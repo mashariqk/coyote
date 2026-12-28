@@ -162,13 +162,16 @@ impl SimpleLoginAliasProvider {
             #[serde(default)]
             mailboxes: Vec<RawMailbox>,
         }
-        #[derive(Deserialize)]
+        #[derive(Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
         struct RawMailbox {
+            #[zeroize(skip)]
             id: u64,
             email: String,
             #[serde(default)]
+            #[zeroize(skip)]
             default: bool,
             #[serde(default = "super_true")]
+            #[zeroize(skip)]
             verified: bool,
         }
         /// Serde default helper treating omitted `verified` fields on `/api/v2/mailboxes` rows as `true`.
@@ -198,22 +201,24 @@ impl SimpleLoginAliasProvider {
             serde_json::from_slice(resp.body.as_slice()).unwrap_or(MailboxesEnvelope {
                 mailboxes: Vec::new(),
             });
-        Ok(parsed
-            .mailboxes
-            .into_iter()
-            .filter(|m| m.verified)
-            .map(|m| AliasMailboxOption {
-                id: m.id,
-                email: m.email,
-                is_default: m.default,
-                verified: m.verified,
-            })
-            .collect())
+        let mut out = Vec::with_capacity(parsed.mailboxes.len());
+        for mut m in parsed.mailboxes {
+            if m.verified {
+                out.push(AliasMailboxOption {
+                    id: m.id,
+                    email: std::mem::take(&mut m.email),
+                    is_default: m.default,
+                    verified: m.verified,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct RawOptionsResponse {
+    #[zeroize(skip)]
     can_create: bool,
     #[serde(default)]
     prefix_suggestion: Option<String>,
@@ -242,14 +247,15 @@ struct CustomCreateBody<'a> {
     name: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct RawCreatedAlias {
     alias: String,
     #[serde(default)]
+    #[zeroize(skip)]
     id: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct RawErrorMessage {
     #[serde(default)]
     error: Option<String>,
@@ -267,29 +273,38 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
     /// [`AliasOptions`] containing quota state, signed suffixes, verified mailboxes, and prefix suggestion,
     /// or [`IntegrationError`] on `401`/`403` auth rejection, `429` rate limiting, or malformed JSON.
     fn fetch_options(&self, hostname_hint: Option<&str>) -> Result<AliasOptions, IntegrationError> {
-        let local_domain = hostname_hint.and_then(extract_registrable_domain);
-        let url = if self.share_hostname
-            && let Some(ref domain) = local_domain
-        {
-            format!(
-                "{}/api/v5/alias/options?hostname={}",
-                self.base_url,
-                percent_encode_component(domain)
-            )
-        } else {
-            format!("{}/api/v5/alias/options", self.base_url)
-        };
+        let local_domain = hostname_hint
+            .and_then(extract_registrable_domain)
+            .map(Zeroizing::new);
+        let url = Zeroizing::new(
+            if self.share_hostname
+                && let Some(ref domain) = local_domain
+            {
+                let encoded = percent_encode_component(domain.as_str());
+                format!(
+                    "{}/api/v5/alias/options?hostname={}",
+                    self.base_url,
+                    encoded.as_str()
+                )
+            } else {
+                format!("{}/api/v5/alias/options", self.base_url)
+            },
+        );
 
         let (h_name, h_val) = self.auth.to_header_pair();
         let response = self.client.get(
-            &url,
+            url.as_str(),
             &[(h_name, h_val.as_str()), ("Accept", "application/json")],
         )?;
         match response.status {
             401 | 403 => return Err(IntegrationError::Unauthorized),
             429 => {
                 return Err(IntegrationError::RateLimited {
-                    retry_after_ms: response.retry_after_secs.unwrap_or(5) * 1000,
+                    retry_after_ms: response
+                        .retry_after_secs
+                        .unwrap_or(5)
+                        .saturating_mul(1000)
+                        .clamp(1_000, 300_000),
                 });
             }
             200 => {}
@@ -315,10 +330,12 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         // Populate a local registrable-domain prefix suggestion when hostname sharing is disabled.
         let prefix_suggestion = parsed
             .prefix_suggestion
+            .take()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 local_domain
                     .as_deref()
+                    .map(String::as_str)
                     .and_then(|d| d.split('.').next())
                     .and_then(sanitize_alias_prefix)
             });
@@ -326,9 +343,9 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         Ok(AliasOptions {
             can_create: parsed.can_create,
             prefix_suggestion,
-            suffixes: parsed.suffixes,
-            mailboxes: parsed.mailboxes,
-            recommendation: parsed.recommendation,
+            suffixes: std::mem::take(&mut parsed.suffixes),
+            mailboxes: std::mem::take(&mut parsed.mailboxes),
+            recommendation: parsed.recommendation.take(),
         })
     }
 
@@ -355,7 +372,7 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         let clean_note = sanitize_optional_note(note)?;
         let body = Zeroizing::new(
             serde_json::to_vec(&NoteBody {
-                note: clean_note.as_deref(),
+                note: clean_note.as_ref().map(|s| s.as_str()),
             })
             .map_err(|_| {
                 IntegrationError::InvalidConfig("failed encoding random alias body".into())
@@ -421,11 +438,11 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
         let clean_name = sanitize_optional_sender_name(req.name.as_deref())?;
         let payload = Zeroizing::new(
             serde_json::to_vec(&CustomCreateBody {
-                alias_prefix: &clean_prefix,
+                alias_prefix: clean_prefix.as_str(),
                 signed_suffix: req.signed_suffix.trim(),
                 mailbox_ids: &mailbox_ids,
-                note: clean_note.as_deref(),
-                name: clean_name.as_deref(),
+                note: clean_note.as_ref().map(|s| s.as_str()),
+                name: clean_name.as_ref().map(|s| s.as_str()),
             })
             .map_err(|_| {
                 IntegrationError::InvalidConfig("failed encoding custom alias body".into())
@@ -456,11 +473,12 @@ impl EmailAliasProvider for SimpleLoginAliasProvider {
 /// # Returns
 /// Sanitized lowercase prefix string (`1..=64` bytes), or [`IntegrationError::InvalidConfig`] when
 /// empty, longer than 64 bytes, or containing disallowed characters.
-fn sanitize_single_line_prefix(raw: &str) -> Result<String, IntegrationError> {
-    let stripped: String = raw
-        .chars()
-        .filter(|ch| !matches!(*ch, '\t' | '\r' | '\n'))
-        .collect();
+fn sanitize_single_line_prefix(raw: &str) -> Result<Zeroizing<String>, IntegrationError> {
+    let stripped = Zeroizing::new(
+        raw.chars()
+            .filter(|ch| !matches!(*ch, '\t' | '\r' | '\n'))
+            .collect::<String>(),
+    );
     let trimmed = stripped.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64
@@ -475,7 +493,7 @@ fn sanitize_single_line_prefix(raw: &str) -> Result<String, IntegrationError> {
             "alias prefix must contain 1..=64 letters, digits, '.', '-', or '_'".into(),
         ));
     }
-    Ok(trimmed.to_ascii_lowercase())
+    Ok(Zeroizing::new(trimmed.to_ascii_lowercase()))
 }
 
 /// Validates and trims an optional alias note (`<= 512` Unicode scalar values, permitting `\n`
@@ -485,9 +503,11 @@ fn sanitize_single_line_prefix(raw: &str) -> Result<String, IntegrationError> {
 /// * `note` - Optional note text attached to a random or custom alias request.
 ///
 /// # Returns
-/// `Ok(None)` when absent or blank, `Ok(Some(trimmed))` when valid, or
+/// `Ok(None)` when absent or blank, `Ok(Some(Zeroizing<String>))` when valid, or
 /// [`IntegrationError::InvalidConfig`] when exceeding 512 characters or containing forbidden control characters.
-fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, IntegrationError> {
+fn sanitize_optional_note(
+    note: Option<&str>,
+) -> Result<Option<Zeroizing<String>>, IntegrationError> {
     let Some(raw) = note.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -500,7 +520,7 @@ fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, Integrat
             "alias note exceeds 512 characters or contains control characters".into(),
         ));
     }
-    Ok(Some(raw.to_owned()))
+    Ok(Some(Zeroizing::new(raw.to_owned())))
 }
 
 /// Validates and trims an optional single-line alias sender display name (`<= 128` characters,
@@ -510,9 +530,11 @@ fn sanitize_optional_note(note: Option<&str>) -> Result<Option<String>, Integrat
 /// * `name` - Optional sender display name associated with a custom alias.
 ///
 /// # Returns
-/// `Ok(None)` when absent or blank, `Ok(Some(trimmed))` when valid, or
+/// `Ok(None)` when absent or blank, `Ok(Some(Zeroizing<String>))` when valid, or
 /// [`IntegrationError::InvalidConfig`] when exceeding 128 characters or containing control/bidi characters.
-fn sanitize_optional_sender_name(name: Option<&str>) -> Result<Option<String>, IntegrationError> {
+fn sanitize_optional_sender_name(
+    name: Option<&str>,
+) -> Result<Option<Zeroizing<String>>, IntegrationError> {
     let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -525,7 +547,7 @@ fn sanitize_optional_sender_name(name: Option<&str>) -> Result<Option<String>, I
             "alias display name exceeds 128 characters or contains control characters".into(),
         ));
     }
-    Ok(Some(raw.to_owned()))
+    Ok(Some(Zeroizing::new(raw.to_owned())))
 }
 
 /// Parses a SimpleLogin alias creation HTTP response (`200`/`201`, `400`, `401`/`403`, `429`),
@@ -549,7 +571,7 @@ fn parse_created_alias_response(
     match status {
         200 | 201 => {
             crate::hibp::ensure_json_content_type_or_shape(content_type, body)?;
-            let created: RawCreatedAlias = serde_json::from_slice(body).map_err(|_| {
+            let mut created: RawCreatedAlias = serde_json::from_slice(body).map_err(|_| {
                 IntegrationError::MalformedResponse("invalid SimpleLogin alias JSON".into())
             })?;
             if created.alias.trim().is_empty() || !created.alias.contains('@') {
@@ -558,13 +580,13 @@ fn parse_created_alias_response(
                 ));
             }
             Ok(CreatedAlias {
-                alias: created.alias,
+                alias: std::mem::take(&mut created.alias),
                 id: created.id,
             })
         }
         401 | 403 => {
-            if let Ok(err_obj) = serde_json::from_slice::<RawErrorMessage>(body)
-                && let Some(msg) = err_obj.error
+            if let Ok(mut err_obj) = serde_json::from_slice::<RawErrorMessage>(body)
+                && let Some(msg) = err_obj.error.take()
                 && (msg.to_ascii_lowercase().contains("quota")
                     || msg.to_ascii_lowercase().contains("upgrade")
                     || msg.to_ascii_lowercase().contains("limit")
@@ -577,7 +599,7 @@ fn parse_created_alias_response(
         400 => {
             let detail = serde_json::from_slice::<RawErrorMessage>(body)
                 .ok()
-                .and_then(|e| e.error)
+                .and_then(|mut e| e.error.take())
                 .unwrap_or_else(|| "SimpleLogin rejected the alias request".into());
             if detail.to_ascii_lowercase().contains("quota")
                 || detail.to_ascii_lowercase().contains("exceed")
@@ -587,7 +609,10 @@ fn parse_created_alias_response(
             Err(IntegrationError::InvalidConfig(detail))
         }
         429 => Err(IntegrationError::RateLimited {
-            retry_after_ms: retry_after_secs.unwrap_or(5) * 1000,
+            retry_after_ms: retry_after_secs
+                .unwrap_or(5)
+                .saturating_mul(1000)
+                .clamp(1_000, 300_000),
         }),
         other => Err(IntegrationError::Transport(format!(
             "SimpleLogin returned HTTP {other}"

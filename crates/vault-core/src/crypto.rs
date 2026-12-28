@@ -1296,6 +1296,8 @@ pub struct VaultRuntimeIndex {
     pub file_parents_base64: String,
     #[serde(default)]
     pub shared_folder_members_base64: std::collections::BTreeMap<Uuid, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub personal_folder_members_base64: std::collections::BTreeMap<Uuid, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trashed_record_ids_base64: String,
 }
@@ -1324,6 +1326,9 @@ impl Zeroize for VaultRuntimeIndex {
         self.personal_folder_ids_base64.zeroize();
         self.file_parents_base64.zeroize();
         for (_, mut members) in std::mem::take(&mut self.shared_folder_members_base64) {
+            members.zeroize();
+        }
+        for (_, mut members) in std::mem::take(&mut self.personal_folder_members_base64) {
             members.zeroize();
         }
         self.trashed_record_ids_base64.zeroize();

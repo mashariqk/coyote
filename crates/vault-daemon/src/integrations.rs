@@ -92,8 +92,11 @@ pub fn host_preferences_path(state_dir: &Path) -> PathBuf {
     state_dir.join("preferences.json")
 }
 
+/// Maximum accepted on-disk byte size for `<state_dir>/preferences.json` (`1 MiB`).
+const MAX_HOST_PREFERENCES_BYTES: u64 = 1_048_576;
+
 /// Loads `<state_dir>/preferences.json`, falling back to [`HostIntegrationPreferences::default`]
-/// if the file is absent, a symlink, non-regular, or unreadable/malformed.
+/// if the file is absent, a symlink, non-regular, larger than `1 MiB`, or unreadable/malformed.
 ///
 /// # Arguments
 /// * `state_dir` - Root private daemon state directory.
@@ -101,17 +104,27 @@ pub fn host_preferences_path(state_dir: &Path) -> PathBuf {
 /// # Returns
 /// * Loaded or default [`HostIntegrationPreferences`].
 pub fn load_host_preferences(state_dir: &Path) -> HostIntegrationPreferences {
+    use std::io::Read;
     let path = host_preferences_path(state_dir);
-    if path
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+    let Ok(meta) = path.symlink_metadata() else {
+        return HostIntegrationPreferences::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HOST_PREFERENCES_BYTES {
+        return HostIntegrationPreferences::default();
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return HostIntegrationPreferences::default();
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_HOST_PREFERENCES_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || (bytes.len() as u64) > MAX_HOST_PREFERENCES_BYTES
     {
         return HostIntegrationPreferences::default();
     }
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<HostIntegrationPreferences>(&bytes).ok())
-        .unwrap_or_default()
+    serde_json::from_slice::<HostIntegrationPreferences>(&bytes).unwrap_or_default()
 }
 
 /// Atomically writes `prefs` to `<state_dir>/preferences.json` with `0600` Unix permissions via
@@ -618,6 +631,19 @@ pub fn build_updated_settings_and_prefs(
         None | Some("") => None,
         Some(raw) => Some(normalize_custom_https_base_url(raw).map_err(map_integration_error)?),
     };
+
+    let supplied_fresh_sl_key = simplelogin_api_key
+        .map(|provided| !provided.as_str().trim().is_empty())
+        .unwrap_or(false);
+    if normalized_base_url != existing.simplelogin_base_url
+        && existing.simplelogin_api_key.is_some()
+        && !clear_simplelogin_key
+        && !supplied_fresh_sl_key
+    {
+        return Err(VaultError::Crypto(
+            "changing the SimpleLogin base URL requires re-entering or clearing the SimpleLogin API key",
+        ));
+    }
 
     let next_sl_key = if clear_simplelogin_key {
         None

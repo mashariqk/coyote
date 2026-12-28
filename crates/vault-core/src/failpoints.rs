@@ -40,6 +40,8 @@ pub enum CoreFailpoint {
     BeforeSyncPoolWrite,
     /// Immediately before [`crate::storage::Vault::recovery_seed`] unwraps `SlotsManifest.recovery_seed`.
     BeforeRecoverySeedUnwrap,
+    /// Immediately after `archive_worker` finishes parsing an archive while `Session` is unlocked.
+    AfterArchiveWorkerParse,
 }
 
 /// Fault behavior executed when a matching [`CoreFailpoint`] fires.

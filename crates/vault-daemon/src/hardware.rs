@@ -32,38 +32,68 @@ use crate::subprocess::{
     HARDWARE_TOUCH_TIMEOUT, NON_INTERACTIVE_TIMEOUT, run_command_with_timeout,
 };
 
-/// Checks whether `path` is an absolute, regular executable `ykman` binary with non-world-writable
-/// file, symlink, and parent-directory permissions on Unix (or an absolute regular file on
-/// non-Unix targets).
+/// Checks whether `path` resolves to an absolute, regular executable `ykman` binary owned by
+/// `root` or the current `euid` with non-group/world-writable binary permissions (`0o022 == 0`)
+/// and non-world-writable parent directories (`0o002 == 0`) on Unix (permitting package-manager
+/// symlinks whose canonical target and parents satisfy ownership and permission checks), or an
+/// absolute regular non-symlink file on non-Unix targets.
 ///
 /// # Arguments
 /// * `path` - Candidate filesystem path to the `ykman` (`ykman.exe`) executable.
 ///
 /// # Returns
-/// `true` when `path` satisfies all platform executable and permission checks; `false` otherwise.
+/// `true` when `path` satisfies all platform executable, ownership, and permission checks; `false`
+/// otherwise.
 fn is_trusted_ykman_binary(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file()
-            && metadata.permissions().mode() & 0o111 != 0
-            && metadata.permissions().mode() & 0o002 == 0
-            && !std::fs::symlink_metadata(path)
-                .is_ok_and(|raw| raw.permissions().mode() & 0o002 != 0)
-            && path
-                .parent()
-                .and_then(|parent| std::fs::metadata(parent).ok())
-                .is_some_and(|parent| parent.permissions().mode() & 0o002 == 0)
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Some(euid) = crate::archive_worker::current_unix_euid() else {
+            return false;
+        };
+        let Some(raw_parent) = path.parent() else {
+            return false;
+        };
+        let Ok(raw_parent_meta) = std::fs::metadata(raw_parent) else {
+            return false;
+        };
+        if !raw_parent_meta.is_dir()
+            || !(raw_parent_meta.uid() == 0 || raw_parent_meta.uid() == euid)
+            || raw_parent_meta.permissions().mode() & 0o002 != 0
+        {
+            return false;
+        }
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let Ok(target_meta) = std::fs::symlink_metadata(&canonical) else {
+            return false;
+        };
+        if !target_meta.is_file()
+            || target_meta.file_type().is_symlink()
+            || !(target_meta.uid() == 0 || target_meta.uid() == euid)
+            || target_meta.permissions().mode() & 0o111 == 0
+            || target_meta.permissions().mode() & 0o022 != 0
+        {
+            return false;
+        }
+        canonical
+            .parent()
+            .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+            .is_some_and(|parent| {
+                parent.is_dir()
+                    && !parent.file_type().is_symlink()
+                    && (parent.uid() == 0 || parent.uid() == euid)
+                    && parent.permissions().mode() & 0o002 == 0
+            })
     }
     #[cfg(not(unix))]
     {
-        metadata.is_file()
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
     }
 }
 

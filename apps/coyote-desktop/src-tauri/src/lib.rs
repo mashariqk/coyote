@@ -904,6 +904,7 @@ pub struct DesktopInner {
     clipboard_condvar: Condvar,
     clipboard_worker_started: AtomicBool,
     active_keyfile_path: Mutex<Option<PathBuf>>,
+    onboarding_backup_keyfile: Mutex<Option<PathBuf>>,
     approved_reveal_paths: Mutex<std::collections::VecDeque<PathBuf>>,
     hard_lock_on_close: AtomicBool,
     biometric_enrolled: AtomicBool,
@@ -974,6 +975,7 @@ impl DesktopState {
                 clipboard_condvar: Condvar::new(),
                 clipboard_worker_started: AtomicBool::new(false),
                 active_keyfile_path: Mutex::new(None),
+                onboarding_backup_keyfile: Mutex::new(None),
                 approved_reveal_paths: Mutex::new(std::collections::VecDeque::new()),
                 app_handle: Mutex::new(None),
             }),
@@ -1157,48 +1159,46 @@ impl DesktopState {
     /// * `Ok(DaemonResponse)` returned by `coyoted`, or `Err(String)` with a sanitized user-facing
     ///   error message on transport, authentication, velocity-guard, or vault failures.
     fn send(&self, request: DaemonRequest) -> Result<DaemonResponse, String> {
-        let mut reconnected = false;
         let mut channel = match self.client()?.open_channel() {
             Ok(channel) => channel,
             Err(open_error) => {
                 self.invalidate_client();
-                reconnected = true;
-                self.client()?
+                let client = self
+                    .client()
+                    .map_err(|retry| format!("{open_error}; reconnect attempt: {retry}"))?;
+                if !matches!(
+                    request,
+                    DaemonRequest::SetSoftLockPolicy { .. }
+                        | DaemonRequest::SetSessionTimeouts { .. }
+                        | DaemonRequest::Shutdown
+                ) {
+                    let _ = self.biometric_enrolled.load(Ordering::SeqCst);
+                    let (required, idle_secs, max_secs, screen_lock) = self
+                        .preferences
+                        .lock()
+                        .map(|prefs| {
+                            (
+                                prefs.lock_requires_password,
+                                prefs.auto_lock_seconds,
+                                prefs.fixed_lock_seconds,
+                                prefs.lock_on_screen_lock,
+                            )
+                        })
+                        .unwrap_or((true, 1200, 0, true));
+                    let _ = client.request_detailed(&DaemonRequest::SetSoftLockPolicy {
+                        allow_soft_lock: !required,
+                    });
+                    let _ = client.request_detailed(&DaemonRequest::SetSessionTimeouts {
+                        idle_timeout_secs: idle_secs,
+                        max_lifetime_secs: max_secs,
+                        lock_on_screen_lock: screen_lock,
+                    });
+                }
+                client
                     .open_channel()
                     .map_err(|retry| format!("{open_error}; reconnect attempt: {retry}"))?
             }
         };
-        if reconnected
-            && !matches!(
-                request,
-                DaemonRequest::SetSoftLockPolicy { .. }
-                    | DaemonRequest::SetSessionTimeouts { .. }
-                    | DaemonRequest::Shutdown
-            )
-            && let Some(client) = self.cached_client()
-        {
-            let enrolled = self.biometric_enrolled.load(Ordering::SeqCst);
-            let (required, idle_secs, max_secs, screen_lock) = self
-                .preferences
-                .lock()
-                .map(|prefs| {
-                    (
-                        prefs.lock_requires_password,
-                        prefs.auto_lock_seconds,
-                        prefs.fixed_lock_seconds,
-                        prefs.lock_on_screen_lock,
-                    )
-                })
-                .unwrap_or((true, 1200, 0, true));
-            let _ = client.request_detailed(&DaemonRequest::SetSoftLockPolicy {
-                allow_soft_lock: enrolled && !required,
-            });
-            let _ = client.request_detailed(&DaemonRequest::SetSessionTimeouts {
-                idle_timeout_secs: idle_secs,
-                max_lifetime_secs: max_secs,
-                lock_on_screen_lock: screen_lock,
-            });
-        }
         if let Err(error) = channel.send_request(0, &request) {
             self.invalidate_client();
             return Err(command_error(error));
@@ -1211,6 +1211,7 @@ impl DesktopState {
                     // copied secret, remembered keyfile, or reveal capability outlives the lock.
                     self.scrub_active_clipboard();
                     set_active_keyfile(self, None);
+                    set_onboarding_backup_keyfile(self, None);
                     self.clear_approved_reveal_paths();
                     Err(HARVEST_LOCKED_MESSAGE.to_owned())
                 } else if kind == DaemonErrorKind::UpdateRequired {
@@ -1333,8 +1334,9 @@ impl DesktopState {
         self.set_close_lock_required(required);
     }
 
-    /// Synchronizes `coyoted`'s idle soft-lock policy with
-    /// `biometric_enrolled && !lock_requires_password`.
+    /// Synchronizes `coyoted`'s app-level soft-lock preference (`!lock_requires_password`) while
+    /// updating local `biometric_enrolled` / `hard_lock_on_close` window-close behavior (`coyoted`
+    /// independently verifies per-vault biometric slot enrollment when sealing `SoftCapsule`s).
     ///
     /// # Arguments
     /// * `self` - Shared [`DesktopState`] holding `preferences` and daemon IPC access.
@@ -1352,7 +1354,7 @@ impl DesktopState {
         let _ = send(
             self,
             DaemonRequest::SetSoftLockPolicy {
-                allow_soft_lock: enrolled && !required,
+                allow_soft_lock: !required,
             },
         )?;
         Ok(())
@@ -1567,6 +1569,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        set_onboarding_backup_keyfile_inner(self, None);
         self.clear_approved_reveal_paths();
         let client = self
             .cached_client()
@@ -1600,6 +1603,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        set_onboarding_backup_keyfile_inner(self, None);
         self.clear_approved_reveal_paths();
         self.scrub_active_clipboard();
         shutdown_macos_pasteboard_worker();
@@ -1734,16 +1738,22 @@ impl DesktopState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *checked {
             drop(checked);
-            return match send_fn(DaemonRequest::Status)? {
-                DaemonResponse::Status { ref status } => Ok(status.clone()),
-                _ => Err("daemon returned an unexpected status response".into()),
+            let status = match send_fn(DaemonRequest::Status)? {
+                DaemonResponse::Status { ref status } => status.clone(),
+                _ => return Err("daemon returned an unexpected status response".into()),
             };
+            if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+                set_onboarding_backup_keyfile_inner(self, None);
+                self.clear_approved_reveal_paths();
+            }
+            return Ok(status);
         }
         let status = match send_fn(DaemonRequest::Status)? {
             DaemonResponse::Status { ref status } => status.clone(),
             _ => return Err("daemon returned an unexpected status response".into()),
         };
         if status.state == coyote_vault_daemon::protocol::SessionState::ColdLocked {
+            set_onboarding_backup_keyfile_inner(self, None);
             self.clear_approved_reveal_paths();
             *checked = true;
             return Ok(status);
@@ -1752,6 +1762,7 @@ impl DesktopState {
             .active_keyfile_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        set_onboarding_backup_keyfile_inner(self, None);
         self.clear_approved_reveal_paths();
         match send_fn(DaemonRequest::Lock { hard: true })? {
             DaemonResponse::Locked {
@@ -2924,10 +2935,14 @@ async fn copy_public_text(state: State<'_, DesktopState>, text: String) -> Resul
         if text.is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err("public text is empty or exceeds the size boundary".into());
         }
+        let lock_epoch = state.clipboard_lock_epoch.load(Ordering::SeqCst);
         let _guard = state
             .clipboard_io_lock
             .lock()
             .map_err(|_| "clipboard I/O lock is unavailable".to_owned())?;
+        if state.clipboard_lock_epoch.load(Ordering::SeqCst) != lock_epoch {
+            return Err("vault locked before clipboard copy completed".into());
+        }
         native_clipboard_write(Some(SensitiveString::new(text)), false)?;
         state.clipboard_generation.fetch_add(1, Ordering::SeqCst);
         state.clipboard_active.store(false, Ordering::SeqCst);
@@ -3711,6 +3726,20 @@ fn backup_keyfile_impl(
         return Err("the emergency source cannot be a symbolic link".into());
     }
     let resolved_source = std::fs::canonicalize(&source_path).map_err(command_error)?;
+    let approved_onboarding_source = state
+        .onboarding_backup_keyfile
+        .lock()
+        .map_err(|_| "onboarding backup keyfile state is unavailable".to_owned())?
+        .clone();
+    if !approved_onboarding_source
+        .as_deref()
+        .is_some_and(|approved| paths_equal(&resolved_source, approved))
+    {
+        return Err(
+            "the emergency keyfile backup capability is only active for the newly created Device Key during onboarding"
+                .into(),
+        );
+    }
     if resolved_source
         .extension()
         .and_then(|extension| extension.to_str())
@@ -3754,17 +3783,61 @@ fn backup_keyfile_impl(
     Ok(resolved_dest)
 }
 
-/// Tauri command wrapper copying a newly generated `.key` Device Key file to an external backup
-/// location on a blocking worker thread.
+/// Verifies with `coyoted` that the active daemon session is currently `SessionState::Unlocked`,
+/// clearing any session-scoped onboarding `.key` backup or folder-reveal capabilities when locked.
 ///
 /// # Arguments
-/// * `state` - Managed [`DesktopState`] enforcing path isolation.
+/// * `state` - Shared [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok(())` when `coyoted` reports `SessionState::Unlocked`, or `Err(String)` when locked or
+///   unreachable.
+fn require_unlocked_session(state: &DesktopState) -> Result<(), String> {
+    match send(state, DaemonRequest::Status)? {
+        DaemonResponse::Status { ref status }
+            if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked =>
+        {
+            Ok(())
+        }
+        _ => {
+            set_onboarding_backup_keyfile(state, None);
+            state.clear_approved_reveal_paths();
+            Err("Unlock your vault before performing this action.".into())
+        }
+    }
+}
+
+/// Requires an active unlocked `coyoted` session before delegating onboarding `.key` backup to
+/// [`backup_keyfile_impl`].
+///
+/// # Arguments
+/// * `state` - Shared [`DesktopState`] enforcing session and path isolation.
+/// * `source_path` - Newly generated onboarding `.key` file path.
+/// * `dest_path` - External `.key` backup destination path.
+///
+/// # Returns
+/// * `Ok(PathBuf)` canonicalized destination `.key` path, or `Err(String)` if locked, unapproved,
+///   or failing path isolation.
+fn backup_keyfile_authorized(
+    state: &DesktopState,
+    source_path: PathBuf,
+    dest_path: PathBuf,
+) -> Result<PathBuf, String> {
+    require_unlocked_session(state)?;
+    backup_keyfile_impl(state, source_path, dest_path)
+}
+
+/// Tauri command wrapper copying a newly generated `.key` Device Key file to an external backup
+/// location on a blocking worker thread while the onboarding session is unlocked.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing session state and path isolation.
 /// * `source_path` - Path to the source `.key` file.
 /// * `dest_path` - Target path for the new `.key` backup copy.
 ///
 /// # Returns
-/// * `Ok(PathBuf)` canonicalized destination `.key` path, or `Err(String)` if validation or I/O
-///   fails.
+/// * `Ok(PathBuf)` canonicalized destination `.key` path, or `Err(String)` if locked, unapproved,
+///   or I/O fails.
 #[tauri::command]
 async fn backup_keyfile(
     state: State<'_, DesktopState>,
@@ -3772,7 +3845,7 @@ async fn backup_keyfile(
     dest_path: PathBuf,
 ) -> Result<PathBuf, String> {
     desktop_command!(state, {
-        backup_keyfile_impl(&state, source_path, dest_path)
+        backup_keyfile_authorized(&state, source_path, dest_path)
     })
 }
 
@@ -4758,6 +4831,7 @@ async fn desktop_bootstrap(state: State<'_, DesktopState>) -> Result<DesktopBoot
             status.keychain_backend,
             status.active_profile_id,
         );
+        let _ = state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst));
         let _ = state.apply_session_timeouts();
         let profiles = match send(&state, DaemonRequest::ListProfiles)? {
             DaemonResponse::Profiles { ref profiles } => profiles.clone(),
@@ -4805,6 +4879,7 @@ fn set_active_profile_context(
     *active_id = profile_id;
     drop(active_id);
     if profile_changed {
+        set_onboarding_backup_keyfile(state, None);
         state.clear_approved_reveal_paths();
     }
 
@@ -4900,6 +4975,41 @@ async fn save_desktop_preferences(
     })
 }
 
+/// Updates or clears the one-time onboarding `.key` Device Key source path eligible for
+/// [`backup_keyfile`] on [`DesktopInner`].
+///
+/// # Arguments
+/// * `inner` - Shared [`DesktopInner`] state owning `onboarding_backup_keyfile`.
+/// * `path` - `Some(PathBuf)` immediately after `--no-keychain` `create_vault`, or `None` on lock,
+///   profile switch, subsequent unlock, or shutdown.
+///
+/// # Returns
+/// * `()` after updating `onboarding_backup_keyfile`.
+fn set_onboarding_backup_keyfile_inner(inner: &DesktopInner, path: Option<PathBuf>) {
+    let resolved = path.map(|candidate| std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    if let Some(ref kp) = resolved {
+        inner.approve_reveal_path(kp);
+    }
+    *inner
+        .onboarding_backup_keyfile
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = resolved;
+}
+
+/// Updates or clears the one-time onboarding `.key` Device Key source path eligible for
+/// [`backup_keyfile`].
+///
+/// # Arguments
+/// * `state` - Shared [`DesktopState`] owning `onboarding_backup_keyfile`.
+/// * `path` - `Some(PathBuf)` immediately after `--no-keychain` `create_vault`, or `None` on lock,
+///   profile switch, subsequent unlock, or shutdown.
+///
+/// # Returns
+/// * `()` after updating `onboarding_backup_keyfile`.
+pub(crate) fn set_onboarding_backup_keyfile(state: &DesktopState, path: Option<PathBuf>) {
+    set_onboarding_backup_keyfile_inner(state, path);
+}
+
 /// Updates or clears the in-memory `.key` Device Key path remembered for `--no-keychain` step-up
 /// prompts during the current unlocked session.
 ///
@@ -4952,19 +5062,32 @@ async fn inspect_profile(
     desktop_command!(state, {
         let response = send(&state, DaemonRequest::InspectProfile { profile_id })?;
         if let DaemonResponse::VaultInspection { inspection } = &response {
-            set_active_profile_context(&state, inspection.profile_id, inspection.data_dir.clone())?;
-            let required = state
-                .preferences
-                .lock()
-                .map(|preferences| preferences.lock_requires_password)
-                .unwrap_or(true);
-            state
-                .biometric_enrolled
-                .store(inspection.biometric_enrolled, Ordering::SeqCst);
-            state
-                .hard_lock_on_close
-                .store(!inspection.biometric_enrolled || required, Ordering::SeqCst);
-            state.apply_soft_lock_policy(inspection.biometric_enrolled)?;
+            let can_adopt_context = match send(&state, DaemonRequest::Status) {
+                Ok(DaemonResponse::Status { ref status }) => {
+                    status.state == coyote_vault_daemon::protocol::SessionState::ColdLocked
+                        || status.active_profile_id == inspection.profile_id
+                }
+                _ => false,
+            };
+            if can_adopt_context {
+                set_active_profile_context(
+                    &state,
+                    inspection.profile_id,
+                    inspection.data_dir.clone(),
+                )?;
+                let required = state
+                    .preferences
+                    .lock()
+                    .map(|preferences| preferences.lock_requires_password)
+                    .unwrap_or(true);
+                state
+                    .biometric_enrolled
+                    .store(inspection.biometric_enrolled, Ordering::SeqCst);
+                state
+                    .hard_lock_on_close
+                    .store(!inspection.biometric_enrolled || required, Ordering::SeqCst);
+                state.apply_soft_lock_policy(inspection.biometric_enrolled)?;
+            }
         }
         Ok(response)
     })
@@ -5006,6 +5129,7 @@ async fn ensure_daemon(state: State<'_, DesktopState>) -> Result<DaemonResponse,
         if let DaemonResponse::Status { ref status } = response
             && status.state != coyote_vault_daemon::protocol::SessionState::Unlocked
         {
+            set_onboarding_backup_keyfile(&state, None);
             state.clear_approved_reveal_paths();
         }
         Ok(response)
@@ -5063,6 +5187,7 @@ async fn daemon_status(state: State<'_, DesktopState>) -> Result<DaemonResponse,
         let response = send(&state, DaemonRequest::Status)?;
         if let DaemonResponse::Status { ref status } = response {
             if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+                set_onboarding_backup_keyfile(&state, None);
                 state.clear_approved_reveal_paths();
             }
             if status.active_profile_id.is_some() {
@@ -5172,6 +5297,7 @@ async fn create_vault(
             }
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
+            set_onboarding_backup_keyfile(&state, keyfile_path.clone());
             state.apply_soft_lock_policy(*biometric_enrolled)?;
         }
         Ok(response)
@@ -5266,6 +5392,7 @@ async fn connect_vault_data_folder(
             }
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
+            set_onboarding_backup_keyfile(&state, None);
             state.apply_soft_lock_policy(*biometric_enrolled)?;
         }
         Ok(response)
@@ -5330,6 +5457,7 @@ async fn unlock_vault(
             Err(error) => {
                 state.scrub_active_clipboard();
                 set_active_keyfile(&state, None);
+                set_onboarding_backup_keyfile(&state, None);
                 state.clear_approved_reveal_paths();
                 return Err(error);
             }
@@ -5342,7 +5470,19 @@ async fn unlock_vault(
         {
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
-            state.apply_soft_lock_policy(state.biometric_enrolled.load(Ordering::SeqCst))?;
+            set_onboarding_backup_keyfile(&state, None);
+            let enrolled = match send(
+                &state,
+                DaemonRequest::InspectProfile {
+                    profile_id: Some(profile.profile_id),
+                },
+            ) {
+                Ok(DaemonResponse::VaultInspection { ref inspection }) => {
+                    inspection.biometric_enrolled
+                }
+                _ => state.biometric_enrolled.load(Ordering::SeqCst),
+            };
+            state.apply_soft_lock_policy(enrolled)?;
         }
         Ok(response)
     })
@@ -5383,6 +5523,7 @@ async fn unlock_biometric(
         if let DaemonResponse::Unlocked { ref profile, .. } = response {
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, None);
+            set_onboarding_backup_keyfile(&state, None);
             state.apply_soft_lock_policy(true)?;
         }
         Ok(response)
@@ -5420,6 +5561,7 @@ async fn lock_vault(
         };
         let response = send(&state, req);
         set_active_keyfile(&state, None);
+        set_onboarding_backup_keyfile(&state, None);
         state.clear_approved_reveal_paths();
         state.scrub_active_clipboard();
         response
@@ -7145,7 +7287,18 @@ async fn revoke_slot(
             }
         };
         if biometric {
-            state.apply_soft_lock_policy(false)?;
+            let still_enrolled = match send(
+                &state,
+                DaemonRequest::InspectProfile {
+                    profile_id: state.active_profile_id()?,
+                },
+            ) {
+                Ok(DaemonResponse::VaultInspection { ref inspection }) => {
+                    inspection.biometric_enrolled
+                }
+                _ => false,
+            };
+            state.apply_soft_lock_policy(still_enrolled)?;
         }
         Ok(response)
     })
@@ -7280,17 +7433,37 @@ fn save_recovery_png_impl(
     Ok(out_path)
 }
 
-/// Tauri command wrapper saving a rendered `CYQ1` Recovery QR PNG image on a blocking worker
-/// thread outside `state_dir` and `data_dir`.
+/// Requires an active unlocked `coyoted` session before delegating `CYQ1` Recovery QR PNG saving
+/// to [`save_recovery_png_impl`].
 ///
 /// # Arguments
-/// * `state` - Managed [`DesktopState`] enforcing path isolation.
+/// * `state` - Shared [`DesktopState`] enforcing session and path isolation.
 /// * `out_path` - Requested `.png` save location.
 /// * `png_base64` - Base64-encoded PNG image payload wrapped in [`SensitiveString`].
 ///
 /// # Returns
-/// * `Ok(PathBuf)` canonicalized `.png` file path, or `Err(String)` if path validation or writing
-///   fails.
+/// * `Ok(PathBuf)` canonicalized `.png` file path, or `Err(String)` if locked or path/image
+///   validation fails.
+fn save_recovery_png_authorized(
+    state: &DesktopState,
+    out_path: PathBuf,
+    png_base64: SensitiveString,
+) -> Result<PathBuf, String> {
+    require_unlocked_session(state)?;
+    save_recovery_png_impl(state, out_path, png_base64)
+}
+
+/// Tauri command wrapper saving a rendered `CYQ1` Recovery QR PNG image on a blocking worker
+/// thread outside `state_dir` and `data_dir` while the vault session is unlocked.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing session state and path isolation.
+/// * `out_path` - Requested `.png` save location.
+/// * `png_base64` - Base64-encoded PNG image payload wrapped in [`SensitiveString`].
+///
+/// # Returns
+/// * `Ok(PathBuf)` canonicalized `.png` file path, or `Err(String)` if locked, path validation
+///   fails, or writing fails.
 #[tauri::command]
 async fn save_recovery_png(
     state: State<'_, DesktopState>,
@@ -7298,7 +7471,7 @@ async fn save_recovery_png(
     png_base64: SensitiveString,
 ) -> Result<PathBuf, String> {
     desktop_command!(state, {
-        save_recovery_png_impl(&state, out_path, png_base64)
+        save_recovery_png_authorized(&state, out_path, png_base64)
     })
 }
 
@@ -7832,6 +8005,7 @@ fn scrub_if_session_ended(state: &DesktopState) {
     if !still_unlocked {
         state.scrub_active_clipboard();
         set_active_keyfile(state, None);
+        set_onboarding_backup_keyfile(state, None);
         state.clear_approved_reveal_paths();
         if let Ok(guard) = state.app_handle.lock()
             && let Some(ref handle) = *guard
@@ -9538,6 +9712,7 @@ mod tests {
                 clipboard_condvar: std::sync::Condvar::new(),
                 clipboard_worker_started: std::sync::atomic::AtomicBool::new(false),
                 active_keyfile_path: std::sync::Mutex::new(None),
+                onboarding_backup_keyfile: std::sync::Mutex::new(None),
                 approved_reveal_paths: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
@@ -10016,6 +10191,17 @@ mod tests {
 
         let source = directory.path().join("source.key");
         fs::write(&source, b"key material").unwrap();
+        let unapproved = directory.path().join("unapproved.key");
+        fs::write(&unapproved, b"other key material").unwrap();
+        // Before onboarding keyfile approval, backup_keyfile_impl must reject arbitrary .key sources.
+        assert!(
+            backup_keyfile_impl(&state, source.clone(), separate.join("unapproved-out.key"))
+                .is_err()
+        );
+        super::set_onboarding_backup_keyfile(&state, Some(source.clone()));
+        assert!(
+            backup_keyfile_impl(&state, unapproved, separate.join("unapproved-out2.key")).is_err()
+        );
         assert!(backup_keyfile_impl(&state, source.clone(), data_dir.join("backup.key")).is_err());
         let destination =
             backup_keyfile_impl(&state, source.clone(), separate.join("backup.key")).unwrap();
@@ -11051,5 +11237,153 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
             state.authorize_reveal_target_path(export_a).is_err(),
             "scrub_if_session_ended must clear approved_reveal_paths when coyoted session is no longer unlocked"
         );
+    }
+
+    #[test]
+    fn locked_session_rejects_backup_keyfile_and_recovery_png_and_cross_profile_inspect_preserves_context()
+     {
+        use coyote_vault_daemon::{
+            base64::{Engine, engine::general_purpose::STANDARD},
+            protocol::{
+                DaemonRequest, DaemonResponse, FactorCredentials, SensitiveString, SessionState,
+            },
+        };
+
+        let directory = TempDir::new().unwrap();
+        let runtime_dir = directory.path().join("runtime");
+        let state_dir = directory.path().join("state");
+        let data_dir_a = directory.path().join("vault-a");
+        let data_dir_b = directory.path().join("vault-b");
+        let separate = directory.path().join("exports");
+        for dir in [
+            &runtime_dir,
+            &state_dir,
+            &data_dir_a,
+            &data_dir_b,
+            &separate,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let key_a = separate.join("onboarding-a.key");
+        let key_b = separate.join("onboarding-b.key");
+
+        let mut config = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+        config.set_kdf_costs(19_456, 1, 1).unwrap();
+        let mut server =
+            DaemonServer::start(config, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+
+        let state = desktop_state(runtime_dir, state_dir, None, None);
+
+        // Create Profile B first, then Profile A so Profile A remains unlocked in `coyoted`.
+        let profile_b = match state
+            .send(DaemonRequest::CreateVault {
+                display_name: "Vault B".into(),
+                data_dir: data_dir_b,
+                master_password: SensitiveString::new("vault-b-passphrase-1234"),
+                label: "primary-b".into(),
+                keyfile_path: Some(key_b),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+            _ => unreachable!(),
+        };
+        let profile_a = match state
+            .send(DaemonRequest::CreateVault {
+                display_name: "Vault A".into(),
+                data_dir: data_dir_a.clone(),
+                master_password: SensitiveString::new("vault-a-passphrase-1234"),
+                label: "primary-a".into(),
+                keyfile_path: Some(key_a.clone()),
+                remember_in_keychain: false,
+                enroll_biometric: true,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+            _ => unreachable!(),
+        };
+        super::remember_profile(&state, profile_a, Some(data_dir_a.clone())).unwrap();
+        super::set_onboarding_backup_keyfile(&state, Some(key_a.clone()));
+        state.apply_soft_lock_policy(true).unwrap();
+
+        // While unlocked during onboarding, both authorized exports succeed.
+        let png = b"\x89PNG\r\n\x1a\nauthorized-qr";
+        let png_b64 = SensitiveString::new(STANDARD.encode(png));
+        let ok_backup = super::backup_keyfile_authorized(
+            &state,
+            key_a.clone(),
+            separate.join("unlocked-copy.key"),
+        )
+        .unwrap();
+        assert!(ok_backup.is_file());
+        let ok_png = super::save_recovery_png_authorized(
+            &state,
+            separate.join("unlocked-qr.png"),
+            SensitiveString::new(png_b64.as_str()),
+        )
+        .unwrap();
+        assert!(ok_png.is_file());
+
+        // Inspecting Profile B while Profile A is Unlocked must NOT clobber Profile A's active context.
+        let inspection_resp = state
+            .send(DaemonRequest::InspectProfile {
+                profile_id: Some(profile_b),
+            })
+            .unwrap();
+        if let DaemonResponse::VaultInspection { ref inspection } = inspection_resp {
+            let status = match state.send(DaemonRequest::Status).unwrap() {
+                DaemonResponse::Status { ref status } => status.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(status.state, SessionState::Unlocked);
+            assert_eq!(status.active_profile_id, Some(profile_a));
+            assert_ne!(status.active_profile_id, inspection.profile_id);
+        }
+        assert_eq!(state.active_profile_id().unwrap(), Some(profile_a));
+
+        // Once SoftLocked or ColdLocked, backup_keyfile_authorized and save_recovery_png_authorized
+        // must fail closed without writing any file to disk.
+        state.send(DaemonRequest::Lock { hard: false }).unwrap();
+        let locked_key_dest = separate.join("softlocked-copy.key");
+        let locked_png_dest = separate.join("softlocked-qr.png");
+        assert!(
+            super::backup_keyfile_authorized(&state, key_a.clone(), locked_key_dest.clone())
+                .is_err()
+        );
+        assert!(
+            super::save_recovery_png_authorized(
+                &state,
+                locked_png_dest.clone(),
+                SensitiveString::new(png_b64.as_str()),
+            )
+            .is_err()
+        );
+        assert!(!locked_key_dest.exists());
+        assert!(!locked_png_dest.exists());
+
+        // Re-unlocking via normal unlock clears onboarding_backup_keyfile permanently.
+        state
+            .send(DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_a),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new("vault-a-passphrase-1234"),
+                    keyfile_paths: vec![key_a.clone()],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        assert!(
+            super::backup_keyfile_authorized(&state, key_a, separate.join("post-onboarding.key"))
+                .is_err()
+        );
+
+        server.stop();
     }
 }

@@ -7,6 +7,7 @@
 # `Contents/MacOS/` alongside Apache-2.0 attribution files in `Contents/Resources/`.
 
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
@@ -170,6 +171,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+chmod 0644 "${CONTENTS_DIR}/PkgInfo" "${CONTENTS_DIR}/Info.plist"
 
 /usr/bin/plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 /usr/bin/plutil -lint "${HELPER_CONTENTS_DIR}/Info.plist" >/dev/null

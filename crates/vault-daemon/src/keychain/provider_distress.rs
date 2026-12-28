@@ -406,9 +406,17 @@ mod platform {
         let encoded = encode_distress_pepper(pepper);
         let entropy = format!("coyote:v1:cnsa2:distress-pepper-dpapi:{locator_id}");
         let protected = super::super::dpapi_protect(encoded.as_bytes(), &entropy)?;
+        let destination = path(provider, locator_id);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::InvalidKeyfile(
+                "distress pepper blob path must not be a symlink".into(),
+            ));
+        }
         let temporary = directory.join(format!(".distress-{}.tmp", uuid::Uuid::new_v4()));
         crate::ipc::write_new_private_file(&temporary, &protected)?;
-        let destination = path(provider, locator_id);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = super::super::zero_wipe_and_remove_file(&temporary);
             return Err(VaultError::Io(error));
@@ -430,7 +438,7 @@ mod platform {
         provider: &SystemKeychainProvider,
         locator_id: &str,
     ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-        let encrypted = Zeroizing::new(std::fs::read(path(provider, locator_id))?);
+        let encrypted = super::super::read_bounded_dpapi_blob(&path(provider, locator_id))?;
         let entropy = format!("coyote:v1:cnsa2:distress-pepper-dpapi:{locator_id}");
         let plaintext = super::super::dpapi_unprotect(&encrypted, &entropy)?;
         decode_distress_pepper(plaintext.as_slice())

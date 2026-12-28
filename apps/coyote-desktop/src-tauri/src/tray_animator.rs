@@ -738,6 +738,7 @@ pub fn spawn_tray_activity_monitor(
                         if known_unlocked {
                             watch_state.scrub_active_clipboard();
                             set_active_keyfile(&watch_state, None);
+                            crate::set_onboarding_backup_keyfile(&watch_state, None);
                             watch_state.clear_approved_reveal_paths();
                             hide_auxiliary_windows(&watch_app, true);
                             if activity.locked_by_harvest_guard {

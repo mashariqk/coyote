@@ -175,7 +175,7 @@ impl BiometricProvider for SystemBiometricProvider {
     /// `true` when the OS biometric backend is operational; `false` otherwise.
     fn is_available(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if platform::ensure_helper(&self.state_dir).is_err() {
+        if platform::resolve_touchid_helper(&self.state_dir).is_err() {
             return false;
         }
         let now = std::time::Instant::now();
@@ -1804,6 +1804,93 @@ mod platform {
         Ok(())
     }
 
+    /// Cached `(dev, ino, len, mtime, ctime)` metadata stamps for a SHA-384-verified standalone
+    /// `state_dir/macos-auth/Coyote Vault.app` bundle so repeated `Status` polls avoid re-reading
+    /// and re-hashing the embedded Mach-O and icon payloads when on-disk files have not changed.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct VerifiedStandaloneHelperStamp {
+        app_dir: PathBuf,
+        app_dir_stamp: UnixFileStamp,
+        contents_dir_stamp: UnixFileStamp,
+        macos_dir_stamp: UnixFileStamp,
+        resources_dir_stamp: UnixFileStamp,
+        sig_dir_stamp: UnixFileStamp,
+        bin_stamp: UnixFileStamp,
+        plist_stamp: UnixFileStamp,
+        icns_stamp: UnixFileStamp,
+        code_resources_stamp: UnixFileStamp,
+    }
+
+    static VERIFIED_STANDALONE_HELPER_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<VerifiedStandaloneHelperStamp>>,
+    > = std::sync::OnceLock::new();
+
+    /// Captures the full `VerifiedStandaloneHelperStamp` for `state_dir/macos-auth/Coyote Vault.app`
+    /// while verifying private non-symlink directory and file permissions (`0o022 == 0`).
+    ///
+    /// # Arguments
+    /// * `state_dir` - Daemon private state root directory.
+    ///
+    /// # Returns
+    /// `Some(VerifiedStandaloneHelperStamp)` when all bundle directories and files exist with safe
+    /// permissions; `None` otherwise.
+    fn capture_standalone_helper_stamp(state_dir: &Path) -> Option<VerifiedStandaloneHelperStamp> {
+        use std::os::unix::fs::PermissionsExt;
+        let app = app_path(state_dir);
+        let auth_dir = app.parent()?;
+        let contents = app.join("Contents");
+        let resources = contents.join("Resources");
+        let executables = contents.join("MacOS");
+        let signatures = contents.join("_CodeSignature");
+        for dir in [
+            auth_dir,
+            &app,
+            &contents,
+            &resources,
+            &executables,
+            &signatures,
+        ] {
+            let meta = fs::symlink_metadata(dir).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.permissions().mode() & 0o077 != 0
+            {
+                return None;
+            }
+        }
+        let plist = contents.join("Info.plist");
+        let icns = resources.join("AppIcon.icns");
+        let code_resources = signatures.join("CodeResources");
+        let bin = executables.join("Coyote Vault");
+        for (file, expected_len) in [
+            (&plist, HELPER_PLIST.len() as u64),
+            (&icns, HELPER_ICNS.len() as u64),
+            (&code_resources, HELPER_CODE_RESOURCES.len() as u64),
+            (&bin, HELPER_MACHO.len() as u64),
+        ] {
+            let meta = fs::symlink_metadata(file).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.permissions().mode() & 0o022 != 0
+                || meta.len() != expected_len
+            {
+                return None;
+            }
+        }
+        Some(VerifiedStandaloneHelperStamp {
+            app_dir: app.clone(),
+            app_dir_stamp: capture_unix_entry_stamp(&app, true)?,
+            contents_dir_stamp: capture_unix_entry_stamp(&contents, true)?,
+            macos_dir_stamp: capture_unix_entry_stamp(&executables, true)?,
+            resources_dir_stamp: capture_unix_entry_stamp(&resources, true)?,
+            sig_dir_stamp: capture_unix_entry_stamp(&signatures, true)?,
+            bin_stamp: capture_unix_entry_stamp(&bin, false)?,
+            plist_stamp: capture_unix_entry_stamp(&plist, false)?,
+            icns_stamp: capture_unix_entry_stamp(&icns, false)?,
+            code_resources_stamp: capture_unix_entry_stamp(&code_resources, false)?,
+        })
+    }
+
     /// Ensures the `0700` `state_dir/macos-auth/Coyote Vault.app` directory hierarchy exists,
     /// repairs any missing or modified helper bundle component, and returns the SHA-384 verified
     /// Mach-O executable path.
@@ -1816,6 +1903,16 @@ mod platform {
     /// directory hardening, atomic repair, or SHA-384 verification fails.
     pub(super) fn ensure_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
         let app = app_path(state_dir);
+        let executable = app.join("Contents").join("MacOS").join("Coyote Vault");
+        let cache = VERIFIED_STANDALONE_HELPER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Some(stamp) = capture_standalone_helper_stamp(state_dir)
+            && cache
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.as_ref() == Some(&stamp))
+        {
+            return Ok(executable);
+        }
         let contents = app.join("Contents");
         let resources = contents.join("Resources");
         let executables = contents.join("MacOS");
@@ -1839,7 +1936,13 @@ mod platform {
             0o600,
         )?;
         write_if_changed(&executables.join("Coyote Vault"), HELPER_MACHO, 0o755)?;
-        verified_helper(state_dir)
+        let verified = verified_helper(state_dir)?;
+        if let Some(stamp) = capture_standalone_helper_stamp(state_dir)
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = Some(stamp);
+        }
+        Ok(verified)
     }
 
     /// Inspects `exe_path` to determine whether the running binary resides inside a macOS
@@ -2164,7 +2267,7 @@ mod platform {
     ///
     /// # Returns
     /// `Ok(PathBuf)` to the verified Touch ID helper executable, or `Err(VaultError)` on verification failure.
-    fn resolve_touchid_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
+    pub(super) fn resolve_touchid_helper(state_dir: &Path) -> Result<PathBuf, VaultError> {
         let euid =
             crate::archive_worker::current_unix_euid().ok_or(VaultError::AuthenticationFailed)?;
         let current_exe = std::env::current_exe().map_err(|_| VaultError::AuthenticationFailed)?;
@@ -2557,12 +2660,25 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
         if output.is_empty() {
             return Err(VaultError::AuthenticationFailed);
         }
-        super::write_new_private_file(&blob_path(state_dir, slot_id), &output)?;
+        let destination = blob_path(state_dir, slot_id);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let temp_path = super::biometric_directory(state_dir)
+            .join(format!(".{slot_id}.{}.dpapi.tmp", Uuid::new_v4()));
+        super::create_new_private_file_sync(&temp_path, &output)?;
+        if let Err(error) = crate::atomic_fs::replace_file(&temp_path, &destination) {
+            let _ = super::zero_wipe_and_remove_file(&temp_path);
+            return Err(VaultError::Io(error));
+        }
         super::verify_stored_biometric_secret(load_biometric_secret_at(state_dir, slot_id), secret)
     }
 
     /// Reads and DPAPI-unprotects `state_dir/biometrics/<slot_id>.dpapi` into a page-locked
-    /// `LockedKey`.
+    /// `LockedKey`, rejecting symlinks, non-regular files, and oversized blobs (`> 64 KiB`).
     ///
     /// # Arguments
     /// * `state_dir` - Daemon private state root directory.
@@ -2570,12 +2686,29 @@ $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect($secretB
     ///
     /// # Returns
     /// `Ok(LockedKey)` containing the 32-byte OS split secret, or a `VaultError` if the blob is
-    /// missing, DPAPI decryption fails, or decoding fails.
+    /// missing, a symlink, oversized, DPAPI decryption fails, or decoding fails.
     pub fn load_biometric_secret_at(
         state_dir: &Path,
         slot_id: &Uuid,
     ) -> Result<LockedKey, VaultError> {
-        let encrypted = Zeroizing::new(fs::read(blob_path(state_dir, slot_id))?);
+        use std::io::Read;
+        const MAX_DPAPI_BLOB_BYTES: u64 = 65_536;
+        let path = blob_path(state_dir, slot_id);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_DPAPI_BLOB_BYTES
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut encrypted = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+        fs::File::open(&path)?
+            .take(MAX_DPAPI_BLOB_BYTES + 1)
+            .read_to_end(&mut encrypted)?;
+        if encrypted.is_empty() || (encrypted.len() as u64) > MAX_DPAPI_BLOB_BYTES {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let entropy = format!("coyote:v1:cnsa2:winhello-dpapi:{slot_id}");
         let script = r#"
 Add-Type -AssemblyName System.Security;

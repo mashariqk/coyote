@@ -95,6 +95,11 @@ New-Item -ItemType Directory -Force -Path $ResolvedOutDir | Out-Null
 
 $SetupFileName = "coyote-$VersionLabel-$Target-setup.exe"
 $SetupOutPath = Join-Path $ResolvedOutDir $SetupFileName
+foreach ($NsisToken in @($ProductName, $AppVersion, $VersionLabel, $Target, $SetupOutPath)) {
+    if ($NsisToken -match '["$`\r\n]') {
+        throw "NSIS packaging metadata or output path contains forbidden quote, dollar, backtick, or newline characters: $NsisToken"
+    }
+}
 if (Test-Path -LiteralPath $SetupOutPath) {
     Remove-Item -LiteralPath $SetupOutPath -Force
 }
@@ -166,8 +171,10 @@ VIAddVersionKey /LANG=`${LANG_ENGLISH} "ProductVersion" "`${PRODUCT_VERSION}"
 
 Section "Install"
   SetShellVarContext current
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-desktop.exe'
   IfFileExists "`$INSTDIR\coyote.exe" 0 +2
     nsExec::ExecToLog '"`$INSTDIR\coyote.exe" daemon stop'
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyoted.exe'
 
   SetOutPath "`$INSTDIR"
   File "coyote-desktop.exe"
@@ -199,8 +206,10 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-desktop.exe'
   IfFileExists "`$INSTDIR\coyote.exe" 0 +2
     nsExec::ExecToLog '"`$INSTDIR\coyote.exe" daemon stop'
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyoted.exe'
 
   Delete "`$SMPROGRAMS\Coyote Vault\Coyote Vault.lnk"
   RMDir "`$SMPROGRAMS\Coyote Vault"

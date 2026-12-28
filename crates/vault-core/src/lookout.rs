@@ -125,8 +125,9 @@ pub mod bytes32_base64 {
         if encoded.len() != 43 {
             return Err(D::Error::custom("invalid 32-byte base64 length"));
         }
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded.as_bytes())
+        let mut decoded = zeroize::Zeroizing::new(Vec::with_capacity(32));
+        STANDARD_NO_PAD
+            .decode_vec(encoded.as_bytes(), &mut decoded)
             .map_err(|_| D::Error::custom("invalid 32-byte base64"))?;
         <[u8; 32]>::try_from(decoded.as_slice())
             .map_err(|_| D::Error::custom("invalid 32-byte payload"))
@@ -178,8 +179,9 @@ pub mod opt_bytes32_base64 {
         if encoded.len() != 43 {
             return Err(D::Error::custom("invalid optional 32-byte base64 length"));
         }
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded.as_bytes())
+        let mut decoded = zeroize::Zeroizing::new(Vec::with_capacity(32));
+        STANDARD_NO_PAD
+            .decode_vec(encoded.as_bytes(), &mut decoded)
             .map_err(|_| D::Error::custom("invalid optional 32-byte base64"))?;
         <[u8; 32]>::try_from(decoded.as_slice())
             .map(Some)
@@ -816,11 +818,10 @@ pub mod compact_breach_cache {
         if encoded.len() > max_b64_len {
             return Err(D::Error::custom("packed breach cache exceeds maximum size"));
         }
-        let raw = Zeroizing::new(
-            STANDARD_NO_PAD
-                .decode(encoded.as_bytes())
-                .map_err(|_| D::Error::custom("invalid compact breach cache base64"))?,
-        );
+        let mut raw = Zeroizing::new(Vec::with_capacity(encoded.len().div_ceil(4) * 3));
+        STANDARD_NO_PAD
+            .decode_vec(encoded.as_bytes(), &mut raw)
+            .map_err(|_| D::Error::custom("invalid compact breach cache base64"))?;
         if raw.len() > MAX_PACKED_RAW_BYTES {
             return Err(D::Error::custom(
                 "decoded breach cache exceeds maximum size",
@@ -1091,6 +1092,35 @@ pub struct VaultSecurityState {
     pub last_master_password_auth_unix: Option<i64>,
     #[serde(default = "default_master_password_cadence_secs")]
     pub master_password_cadence_secs: u64,
+}
+
+impl VaultSecurityState {
+    /// Clones non-breach-cache security posture fields (`Lookout` scan scores, cadence timestamps,
+    /// export timestamp, and bounded `harvest_incidents`) with an empty `breach_cache` so `O(1)`
+    /// `Status` polling never duplicates up to `262,144` cached breach entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - Full [`VaultSecurityState`] stored inside `SlotsManifest`.
+    ///
+    /// # Returns
+    ///
+    /// Lightweight [`VaultSecurityState`] projection omitting `breach_cache`.
+    pub fn without_breach_cache(&self) -> Self {
+        Self {
+            created_at_unix: self.created_at_unix,
+            last_lookout_at_unix: self.last_lookout_at_unix,
+            last_lookout_health_score: self.last_lookout_health_score,
+            last_lookout_issue_count: self.last_lookout_issue_count,
+            lookout_nudge_snoozed_until_unix: self.lookout_nudge_snoozed_until_unix,
+            last_export_at_unix: self.last_export_at_unix,
+            harvest_incidents: self.harvest_incidents.clone(),
+            last_breach_audit_at_unix: self.last_breach_audit_at_unix,
+            breach_cache: Vec::new(),
+            last_master_password_auth_unix: self.last_master_password_auth_unix,
+            master_password_cadence_secs: self.master_password_cadence_secs,
+        }
+    }
 }
 
 impl Default for VaultSecurityState {

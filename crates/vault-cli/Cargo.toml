@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["kdbx-import"]
 fido2-hid = ["coyote-vault-daemon/fido2-hid"]
-kdbx-import = ["dep:keepass", "coyote-vault-daemon/kdbx-import"]
+kdbx-import = ["coyote-vault-daemon/kdbx-import"]
 
 [[bin]]
 name = "coyote"
@@ -37,7 +37,6 @@ uuid.workspace = true
 zeroize.workspace = true
 hex.workspace = true
 getrandom.workspace = true
-keepass = { version = "0.18", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

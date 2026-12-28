@@ -17,7 +17,6 @@
 
 use std::{
     collections::BTreeSet,
-    fs::File,
     io::{Cursor, Read},
     path::Path,
 };
@@ -25,7 +24,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha384};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{VaultError, memory::LockedKey};
 
@@ -82,10 +81,11 @@ fn validate_device_key_bytes(bytes: &[u8]) -> Result<(), VaultError> {
     } else {
         let encoded = std::str::from_utf8(bytes)
             .map_err(|_| VaultError::Crypto("device key must contain exactly 64 bytes"))?;
-        let decoded = STANDARD_NO_PAD
-            .decode(encoded.trim_ascii())
+        let mut buf = Zeroizing::new(Vec::with_capacity(DEVICE_KEY_BYTES));
+        STANDARD_NO_PAD
+            .decode_vec(encoded.trim_ascii(), &mut buf)
             .map_err(|_| VaultError::Crypto("device key must contain exactly 64 bytes"))?;
-        Some(Zeroizing::new(decoded))
+        Some(buf)
     };
     let material = decoded.as_ref().map_or(bytes, |bytes| bytes.as_slice());
     if material.len() != DEVICE_KEY_BYTES {
@@ -197,8 +197,28 @@ pub(crate) fn derive_keyfiles_factor_with_candidate(
                 "keyfile must be a regular file".into(),
             ));
         }
-        let file = File::open(path)?;
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_FLAG_OPEN_REPARSE_POINT` (`0x0020_0000`) refuses to traverse symlinks or NTFS junctions.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0020_0000)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(path)?;
         let metadata = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Reject `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) on the opened descriptor.
+            if (metadata.file_attributes() & 0x0400) != 0 {
+                return Err(VaultError::InvalidKeyfile(
+                    "keyfile cannot be a symbolic link or reparse point".into(),
+                ));
+            }
+        }
         if !metadata.is_file() {
             return Err(VaultError::InvalidKeyfile(
                 "keyfile must be a regular file".into(),
@@ -368,8 +388,10 @@ fn digest_reader_with_candidate(
         small_candidate = None;
     }
     hasher.update(total_read.to_le_bytes());
+    let mut raw_digest = hasher.finalize();
     let mut digest = Zeroizing::new([0u8; 48]);
-    digest.copy_from_slice(&hasher.finalize());
+    digest.copy_from_slice(&raw_digest);
+    raw_digest.zeroize();
     Ok((digest, small_candidate))
 }
 

@@ -771,6 +771,44 @@ $stdout.Write($bytes, 0, $bytes.Length);
     )
 }
 
+/// Maximum accepted on-disk byte size for a Windows DPAPI credential blob (`64 KiB`).
+#[cfg(target_os = "windows")]
+const MAX_KEYCHAIN_DPAPI_BLOB_BYTES: u64 = 65_536;
+
+/// Reads a regular non-symlink Windows `.dpapi` credential blob bounded to
+/// `MAX_KEYCHAIN_DPAPI_BLOB_BYTES` (`64 KiB`) into a `Zeroizing<Vec<u8>>`.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the private `.dpapi` file inside `state_dir/keychain/`.
+///
+/// # Returns
+/// `Ok(Zeroizing<Vec<u8>>)` containing the bounded DPAPI ciphertext bytes, or a `VaultError` if
+/// `path` is missing, a symlink, non-regular, empty, or larger than `64 KiB`.
+#[cfg(target_os = "windows")]
+pub(crate) fn read_bounded_dpapi_blob(path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_KEYCHAIN_DPAPI_BLOB_BYTES
+    {
+        return Err(VaultError::InvalidKeyfile(
+            "keychain DPAPI blob is invalid or oversized".into(),
+        ));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    std::fs::File::open(path)?
+        .take(MAX_KEYCHAIN_DPAPI_BLOB_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_KEYCHAIN_DPAPI_BLOB_BYTES {
+        return Err(VaultError::InvalidKeyfile(
+            "keychain DPAPI blob exceeds size limit".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "windows")]
 impl KeychainProvider for SystemKeychainProvider {
     system_distress_methods!();
@@ -834,9 +872,17 @@ impl KeychainProvider for SystemKeychainProvider {
         let entropy = format!("coyote:v1:cnsa2:slot-key-dpapi:{slot_id}");
         let protected = dpapi_protect(canonical.trim_ascii().as_bytes(), &entropy)?;
         let directory = keychain_directory(&self.state_dir);
+        let destination = slot_blob_path(&self.state_dir, slot_id);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::InvalidKeyfile(
+                "keychain slot blob path must not be a symlink".into(),
+            ));
+        }
         let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
         write_new_private_file(&temporary, protected.as_slice())?;
-        let destination = slot_blob_path(&self.state_dir, slot_id);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
             return Err(VaultError::Io(error));
@@ -854,7 +900,7 @@ impl KeychainProvider for SystemKeychainProvider {
     /// `Ok(Zeroizing<String>)` containing the canonical ASCII Device Key, or a `VaultError` if the
     /// blob is missing, DPAPI decryption fails, or the plaintext is invalid.
     fn load_slot_key_material(&self, slot_id: &Uuid) -> Result<Zeroizing<String>, VaultError> {
-        let encrypted = Zeroizing::new(std::fs::read(slot_blob_path(&self.state_dir, slot_id))?);
+        let encrypted = read_bounded_dpapi_blob(&slot_blob_path(&self.state_dir, slot_id))?;
         let entropy = format!("coyote:v1:cnsa2:slot-key-dpapi:{slot_id}");
         let plaintext = dpapi_unprotect(encrypted.as_slice(), &entropy)?;
         let text = std::str::from_utf8(plaintext.as_slice())
@@ -900,9 +946,17 @@ impl KeychainProvider for SystemKeychainProvider {
         let protected =
             dpapi_protect(canonical.as_bytes(), "coyote:v1:cnsa2:relay-token-dpapi:v1")?;
         let directory = keychain_directory(&self.state_dir);
+        let destination = relay_token_path(&self.state_dir);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::InvalidKeyfile(
+                "relay token blob path must not be a symlink".into(),
+            ));
+        }
         let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
         write_new_private_file(&temporary, protected.as_slice())?;
-        let destination = relay_token_path(&self.state_dir);
         if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
             let _ = zero_wipe_and_remove_file(&temporary);
             return Err(VaultError::Io(error));
@@ -920,7 +974,7 @@ impl KeychainProvider for SystemKeychainProvider {
     /// `Ok(Zeroizing<String>)` containing the validated bearer token, or a `VaultError` if missing,
     /// corrupt, or invalid.
     fn load_relay_token(&self) -> Result<Zeroizing<String>, VaultError> {
-        let encrypted = Zeroizing::new(std::fs::read(relay_token_path(&self.state_dir))?);
+        let encrypted = read_bounded_dpapi_blob(&relay_token_path(&self.state_dir))?;
         let plaintext =
             dpapi_unprotect(encrypted.as_slice(), "coyote:v1:cnsa2:relay-token-dpapi:v1")?;
         let text = std::str::from_utf8(plaintext.as_slice())

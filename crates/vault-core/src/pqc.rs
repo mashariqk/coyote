@@ -813,10 +813,11 @@ pub(crate) fn decode_base64_flexible(encoded: &str) -> Result<Zeroizing<Vec<u8>>
     if unpadded.is_empty() || unpadded.len() % 4 == 1 {
         return Err(());
     }
+    let mut out = Zeroizing::new(Vec::with_capacity(unpadded.len().div_ceil(4) * 3));
     STANDARD_NO_PAD
-        .decode(unpadded)
-        .map(Zeroizing::new)
-        .map_err(|_| ())
+        .decode_vec(unpadded, &mut out)
+        .map_err(|_| ())?;
+    Ok(out)
 }
 
 /// Serde adapter encoding `Vec<u8>` as unpadded Base64 and decoding padded or unpadded Base64 with

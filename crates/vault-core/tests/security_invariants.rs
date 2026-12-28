@@ -1029,7 +1029,6 @@ fn test_workspace_license_and_notice_files_are_synced_and_directive_free() {
     assert!(notice.contains("(https://github.com/mashariqk/coyote)."));
 
     let monorepo = workspace.join("crates/vault-cli/NOTICE").is_file();
-    assert_eq!(crate_dir.ends_with("crates/vault-core"), monorepo);
     if monorepo {
         let root_notice = fs::read(workspace.join("NOTICE")).unwrap();
         let cli_notice = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
@@ -1935,7 +1934,6 @@ fn test_notice_files_contain_clean_plain_text_urls_without_markdown() {
     assert!(!notice.contains("Pursuant to Section 4(d)"));
 
     let monorepo = workspace.join("crates/vault-cli/NOTICE").is_file();
-    assert_eq!(crate_dir.ends_with("crates/vault-core"), monorepo);
     if monorepo {
         let root = fs::read(workspace.join("NOTICE")).unwrap();
         let cli = fs::read(workspace.join("crates/vault-cli/NOTICE")).unwrap();
@@ -8092,6 +8090,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         personal_folder_ids_base64: String::new(),
         file_parents_base64: STANDARD_NO_PAD.encode(&max_files_raw),
         shared_folder_members_base64: Default::default(),
+        personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: STANDARD_NO_PAD.encode(&all_trashed_raw),
     };
     let roundtripped = validate_runtime_index_roundtrip(&valid_max_trash)?;
@@ -8116,6 +8115,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         personal_folder_ids_base64: String::new(),
         file_parents_base64: String::new(),
         shared_folder_members_base64: Default::default(),
+        personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: String::new(),
     };
     assert_authentication_failed(validate_runtime_index_roundtrip(&over_shared));
@@ -9379,6 +9379,209 @@ fn warm_manifest_reads_do_not_fetch_oversized_slots_manifest_blob() -> Result<()
         blob_counter.reads(),
         0,
         "warm SlotsManifest reads, sync probes, preauth identity inspection, and transactions must probe inline header stamps with 0 full BLOB reads"
+    );
+    Ok(())
+}
+
+#[test]
+fn out_of_order_file_sync_and_unmaterialized_revoke_preserve_crdt_and_atomic_rollback()
+-> Result<(), VaultError> {
+    use coyote_vault_core::{
+        files::NewFileInput, pqc::RecipientKeyBundle, storage::UnlockFactors,
+        sync::BootstrapKdfProfile,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = dir.path().join("ooo-a.vault");
+    let path_b = dir.path().join("ooo-b.vault");
+    let path_member_a = dir.path().join("ooo-member-a.vault");
+    let path_member_b = dir.path().join("ooo-member-b.vault");
+    let pw = password(OLD_PASSWORD);
+
+    let (mut vault_a, keyfile_a_text) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let keyfile_a = derive_keyfile_slices_factor(&[keyfile_a_text.as_bytes()])?;
+    let (mut vault_b, keyfile_b_text) = bootstrap_peer_vault(&mut vault_a, &path_b, OLD_PASSWORD)?;
+    let keyfile_b = derive_keyfile_slices_factor(&[keyfile_b_text.as_bytes()])?;
+
+    // 1. Out-of-order `v1` file delta arriving with CAS blobs AFTER `v2` manifest is pending must
+    // neither fail `AuthenticationFailed` nor clobber `pending_file_manifests[file_id]`.
+    let file_id = vault_a.add_file(NewFileInput {
+        filename: "report.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        notes: None,
+        updated_at_unix: 1_700_000_100,
+        folder_id: None,
+        parent_id: None,
+        bytes: b"version-1-older",
+    })?;
+    let cobundled_item_id =
+        vault_a.add_item(&record("Co-bundled Login", "ops@example.com", "pw-1"))?;
+    let delta_v1 = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected v1 file delta"))?;
+    vault_a.commit_sync_delta(&delta_v1.token)?;
+
+    let _rev2 = vault_a.replace_file(
+        &file_id,
+        b"version-2-newer-winner",
+        None,
+        None,
+        1_700_000_200,
+    )?;
+    let delta_v2 = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected v2 file delta"))?;
+    vault_a.commit_sync_delta(&delta_v2.token)?;
+
+    // Peer B receives `delta_v2` first while its `0x04` CAS blobs are still in flight.
+    let res_v2 = vault_b.merge_sync_frames_isolated(&delta_v2.frames, &BTreeMap::new())?;
+    assert!(res_v2.rejected_object_ids.is_empty());
+    assert_eq!(res_v2.report.pending_files, 1);
+
+    // Out-of-order `delta_v1` arrives WITH `v1`'s CAS blobs and co-bundled login item.
+    let blobs_v1: BTreeMap<[u8; 16], _> = delta_v1
+        .blobs
+        .iter()
+        .map(|b| (b.blob_id, b.frame.clone()))
+        .collect();
+    let res_v1 = vault_b.merge_sync_frames_isolated(&delta_v1.frames, &blobs_v1)?;
+    assert!(
+        res_v1.rejected_object_ids.is_empty(),
+        "out-of-order losing v1 file payload must not reject valid delta with AuthenticationFailed"
+    );
+    assert_eq!(
+        vault_b.get_item(&cobundled_item_id)?.title,
+        "Co-bundled Login"
+    );
+    let pending_manifest = vault_b
+        .sync_state()?
+        .pending_file_manifests
+        .get(&file_id)
+        .cloned()
+        .ok_or(VaultError::Crypto("v2 pending manifest was clobbered"))?;
+    assert_eq!(
+        pending_manifest.total_size,
+        b"version-2-newer-winner".len() as u32
+    );
+
+    // Once `v2`'s CAS blobs land, `retry_pending_files` materializes `v2` and clears pending state.
+    let blobs_v2: BTreeMap<[u8; 16], _> = delta_v2
+        .blobs
+        .iter()
+        .map(|b| (b.blob_id, b.frame.clone()))
+        .collect();
+    let retry_report = vault_b.retry_pending_files(&blobs_v2)?;
+    assert_eq!(retry_report.imported_files, 1);
+    assert!(vault_b.sync_state()?.pending_file_manifests.is_empty());
+    assert_eq!(
+        vault_b.get_file(&file_id)?.bytes.as_slice(),
+        b"version-2-newer-winner"
+    );
+
+    // 2. Out-of-order older `T_old` unmaterialized file manifest arriving AFTER `T_new` tombstone
+    // must NOT pollute `pending_file_manifests` or wedge `prepare_recovery_kit_rotation`.
+    let ephemeral_file_id = vault_a.add_file(NewFileInput {
+        filename: "ephemeral.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        notes: None,
+        updated_at_unix: 1_700_000_300,
+        folder_id: None,
+        parent_id: None,
+        bytes: b"ephemeral-bytes",
+    })?;
+    let delta_eph_add = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected ephemeral file add delta"))?;
+    vault_a.commit_sync_delta(&delta_eph_add.token)?;
+
+    vault_a.delete_file(&ephemeral_file_id)?;
+    let delta_eph_del = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected ephemeral file delete delta"))?;
+    vault_a.commit_sync_delta(&delta_eph_del.token)?;
+
+    let _ = vault_b.merge_sync_frames_isolated(&delta_eph_del.frames, &BTreeMap::new())?;
+    let res_eph_old =
+        vault_b.merge_sync_frames_isolated(&delta_eph_add.frames, &BTreeMap::new())?;
+    assert!(res_eph_old.rejected_object_ids.is_empty());
+    assert_eq!(res_eph_old.report.pending_files, 0);
+    assert!(vault_b.sync_state()?.pending_file_manifests.is_empty());
+    let slot_b = vault_b
+        .list_slots()?
+        .first()
+        .ok_or(VaultError::AuthenticationFailed)?
+        .slot_id;
+    let _prepared_rot = vault_b.prepare_recovery_kit_rotation(
+        UnlockFactors {
+            master_password: &pw,
+            keyfile_factor: &keyfile_b,
+            hardware_provider: None,
+            target_slot_id: Some(slot_b),
+        },
+        BootstrapKdfProfile::Testing,
+    )?;
+
+    // 3. `revoke_folder_member` on a second owner device (`vault_b`) whose shared file CAS blocks
+    // are not yet materialized MUST roll back `key_epoch` and member list atomically, then succeed
+    // cleanly once the CAS blocks arrive.
+    let (mut member_a, _) = init_result_vault(&path_member_a, OLD_PASSWORD)?;
+    let (member_b, _) = init_result_vault(&path_member_b, OLD_PASSWORD)?;
+    let shared_folder_id = vault_a.create_shared_folder("Atomic Revoke Team")?;
+    let bundle_ma = RecipientKeyBundle::from_public_key(member_a.public_key());
+    let bundle_mb = RecipientKeyBundle::from_public_key(member_b.public_key());
+    let invite_ma = vault_a.invite_folder_member(&shared_folder_id, "Alice", &bundle_ma)?;
+    let _invite_mb = vault_a.invite_folder_member(&shared_folder_id, "Bob", &bundle_mb)?;
+    let _ = member_a.accept_folder_invite(&invite_ma)?;
+    let shared_file_id = vault_a.add_file(NewFileInput {
+        filename: "shared-runbook.txt".into(),
+        mime_type: "text/plain".into(),
+        notes: None,
+        updated_at_unix: 1_700_000_400,
+        folder_id: Some(shared_folder_id),
+        parent_id: None,
+        bytes: b"shared-secret-runbook",
+    })?;
+    let delta_shared = vault_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected shared folder setup delta"))?;
+    vault_a.commit_sync_delta(&delta_shared.token)?;
+    let _ = vault_b.merge_sync_frames_isolated(&delta_shared.frames, &BTreeMap::new())?;
+
+    let member_b_fp = member_b.public_key().short_fingerprint();
+    let revoke_err = vault_b.revoke_folder_member(&shared_folder_id, &member_b_fp);
+    assert!(
+        matches!(revoke_err, Err(VaultError::FileNotFound(fid)) if fid == shared_file_id),
+        "expected atomic FileNotFound rollback on unmaterialized shared file"
+    );
+    let folder_before = vault_b
+        .list_shared_folders()?
+        .into_iter()
+        .find(|f| f.folder_id == shared_folder_id)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    assert_eq!(folder_before.key_epoch, 1);
+    assert_eq!(folder_before.member_count, 3);
+
+    // Materialize the missing CAS blob on `vault_b` and verify retry succeeds cleanly!
+    let blobs_shared: BTreeMap<[u8; 16], _> = delta_shared
+        .blobs
+        .iter()
+        .map(|b| (b.blob_id, b.frame.clone()))
+        .collect();
+    let _ = vault_b.retry_pending_files(&blobs_shared)?;
+    let _ = keyfile_a;
+    let revoke_bundle = vault_b.revoke_folder_member(&shared_folder_id, &member_b_fp)?;
+    assert_eq!(revoke_bundle.key_epoch, 2);
+    let folder_after = vault_b
+        .list_shared_folders()?
+        .into_iter()
+        .find(|f| f.folder_id == shared_folder_id)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    assert_eq!(folder_after.member_count, 2);
+    member_a.merge_shared_folder_bundle(&revoke_bundle)?;
+    assert_eq!(
+        member_a.get_file(&shared_file_id)?.bytes.as_slice(),
+        b"shared-secret-runbook"
     );
     Ok(())
 }

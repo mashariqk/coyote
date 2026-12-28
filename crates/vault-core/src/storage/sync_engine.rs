@@ -278,15 +278,26 @@ pub(super) fn cas_blob_ids_for_bytes(
 /// `Ok(())` when every field satisfies structural and size invariants, or
 /// [`VaultError::AuthenticationFailed`] if any bound or channel invariant is violated.
 pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultError> {
-    if state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
+    let mut packed_file_blob_bytes = 0usize;
+    for blobs in state.file_cas_blobs.values() {
+        if blobs.len() > MAX_CAS_BLOBS_PER_FILE {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let entry_bytes = blobs
+            .len()
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(18))
+            .ok_or(VaultError::AuthenticationFailed)?;
+        packed_file_blob_bytes = packed_file_blob_bytes
+            .checked_add(entry_bytes)
+            .ok_or(VaultError::AuthenticationFailed)?;
+    }
+    if packed_file_blob_bytes > crate::sync::MAX_PACKED_FILE_BLOBS_BYTES
+        || state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
         || state.applied_op_ids.len() > MAX_APPLIED_OP_IDS
         || state.ignored_object_ids.len() > MAX_APPLIED_OP_IDS
         || state.pending_file_manifests.len() > MAX_TRACKED_CAS_FILES
         || state.file_cas_blobs.len() > MAX_TRACKED_CAS_FILES
-        || state
-            .file_cas_blobs
-            .values()
-            .any(|blobs| blobs.len() > MAX_CAS_BLOBS_PER_FILE)
         || state.channel.sync_epoch == 0
         || !is_valid_object_bytes_shape(state.channel.object_bytes)
         || state.capsule_seq == 0
@@ -644,7 +655,11 @@ impl Vault {
     /// # Returns
     /// Authenticated [`CloudSyncState`], or [`VaultError`] on SQLite or AEAD failure.
     pub fn sync_state(&self) -> Result<CloudSyncState, VaultError> {
-        let state = self.with_verified_manifest(|manifest| (*manifest.sync_state).clone())?;
+        let state = self.with_verified_manifest_and_secrets(|manifest, _seed, channel| {
+            let mut cloned = (*manifest.sync_state).clone();
+            cloned.channel = channel.clone();
+            cloned
+        })?;
         validate_sync_state(&state)?;
         Ok(state)
     }
@@ -657,7 +672,9 @@ impl Vault {
     /// # Returns
     /// 64-character lowercase hexadecimal blind channel directory name, or [`VaultError`] if loading sync state fails.
     pub fn sync_channel_id_hex(&self) -> Result<String, VaultError> {
-        self.with_verified_manifest(|manifest| manifest.sync_state.channel.blind_channel_id_hex())?
+        self.with_verified_manifest_and_secrets(|_manifest, _seed, channel| {
+            channel.blind_channel_id_hex()
+        })?
     }
 
     /// Returns the 32-char lowercase hex `<object_id>` of the active Setup Capsule `.bin` file.
@@ -1281,6 +1298,25 @@ impl Vault {
         } else {
             super::scan_items_filtered_inner(&self.conn, self.key_ring(), true)?.into_records()
         };
+        let active_pending =
+            self.with_verified_manifest_and_secrets(|manifest, _seed, active_ch| {
+                if manifest.sync_state.pending_file_manifests.is_empty() {
+                    return None;
+                }
+                let same_channel = bool::from(
+                    active_ch
+                        .channel_root_secret
+                        .as_slice()
+                        .ct_eq(channel.channel_root_secret.as_slice()),
+                ) && bool::from(
+                    active_ch
+                        .epoch_key
+                        .as_slice()
+                        .ct_eq(channel.epoch_key.as_slice()),
+                ) && active_ch.sync_epoch == channel.sync_epoch
+                    && active_ch.object_bytes == channel.object_bytes;
+                same_channel.then(|| manifest.sync_state.pending_file_manifests.clone())
+            })?;
         let cutoff = current_unix_time()?.saturating_sub(TOMBSTONE_RETENTION_SECS);
         let mut records = Vec::new();
         let mut files = Vec::new();
@@ -1298,6 +1334,27 @@ impl Vault {
                     .file
                     .as_ref()
                     .ok_or(VaultError::AuthenticationFailed)?;
+                if meta.local_storage.is_none()
+                    && let Some(pending_map) = active_pending.as_ref()
+                    && let Some(pending_fm) = pending_map.get(&id)
+                    && pending_fm.total_size == meta.byte_len
+                    && pending_fm.record.file.as_ref().is_some_and(|pf_meta| {
+                        pf_meta.content_hlc == meta.content_hlc
+                            && bool::from(pf_meta.sha384.ct_eq(&meta.sha384))
+                    })
+                {
+                    let total_size = pending_fm.total_size;
+                    let blob_ids = pending_fm.blob_ids.clone();
+                    let file_hmac = pending_fm.file_hmac;
+                    files.push(FileSyncManifest {
+                        file_id: id,
+                        record,
+                        total_size,
+                        blob_ids,
+                        file_hmac,
+                    });
+                    continue;
+                }
                 let bytes = local_file_blocks(&self.conn, &self.subkeys.attachment_key, &id, meta)?;
                 let manifest = FileSyncManifest::from_bytes(id, record, channel, &bytes)?;
                 if let Some(existing) = existing_blobs {
@@ -1669,7 +1726,8 @@ impl Vault {
     }
 
     /// Validates remote HLC drift across personal and per-shared-folder clocks, atomically CRDT-merges
-    /// a prepared batch into SQLite, and classifies completed vs. still-pending file attachments.
+    /// a prepared batch into SQLite, and reconciles touched and deferred file manifests against the
+    /// committed CRDT winners.
     ///
     /// # Arguments
     /// * `channel` - Active [`SyncChannelSecrets`] for `prepare_wire` CAS slice decryption.
@@ -1678,7 +1736,7 @@ impl Vault {
     /// * `blob_frames` - Available `0x04` CAS slice frames keyed by 16-byte `blob_id`.
     ///
     /// # Returns
-    /// `(CloudSyncMergeReport, completed_file_ids, pending_file_manifests)`, or [`VaultError`] if
+    /// `(CloudSyncMergeReport, touched_record_ids, pending_file_manifests)`, or [`VaultError`] if
     /// pool verification, HLC drift validation, CAS authentication, or SQLite merge fails.
     fn merge_prepared_payload(
         &mut self,
@@ -1688,8 +1746,7 @@ impl Vault {
         blob_frames: &BlobFrames,
     ) -> Result<(CloudSyncMergeReport, Vec<Uuid>, Vec<FileSyncManifest>), VaultError> {
         self.ensure_pool_verified()?;
-        let (wire, pending, imported_files) =
-            self.prepare_wire(channel, records, files, blob_frames)?;
+        let (wire, mut pending, _) = self.prepare_wire(channel, records, files, blob_frames)?;
         let mut personal_clock = self.clock.borrow().clone();
         let mut folder_clocks = self.folder_clocks.borrow().clone();
         let now = super::current_wall_ms()?;
@@ -1702,36 +1759,66 @@ impl Vault {
                 validate_and_observe_record_hlcs(record, &mut personal_clock, now)?;
             }
         }
-        let completed = wire
-            .records
+        let touched_ids = wire.records.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let decoded_candidates = wire
+            .files
             .iter()
-            .filter(|(id, record)| {
-                record.kind == RecordKind::File
-                    && !pending.iter().any(|manifest| &manifest.file_id == id)
-            })
-            .map(|(id, _)| *id)
+            .map(|entry| (entry.file_id, entry.sha384))
             .collect::<Vec<_>>();
         let report = self.merge_records_atomic(wire, None, personal_clock, folder_clocks, true)?;
+        let mut imported_files = 0usize;
+        for (file_id, sha384) in &decoded_candidates {
+            if read_record_optional(&self.conn, &self.subkeys.record_key, file_id)?.is_some_and(
+                |committed| {
+                    committed.kind == super::RecordKind::File
+                        && committed.file.as_ref().is_some_and(|meta| {
+                            meta.local_storage.is_some() && bool::from(meta.sha384.ct_eq(sha384))
+                        })
+                },
+            ) {
+                imported_files = imported_files.saturating_add(1);
+            }
+        }
+        let mut filtered_pending = Vec::with_capacity(pending.len());
+        for fm in pending.drain(..) {
+            let keep = if let Some(fm_meta) = fm.record.file.as_ref()
+                && let Some(committed) =
+                    read_record_optional(&self.conn, &self.subkeys.record_key, &fm.file_id)?
+            {
+                committed.kind == super::RecordKind::File
+                    && committed.file.as_ref().is_some_and(|meta| {
+                        meta.local_storage.is_none()
+                            && meta.content_hlc == fm_meta.content_hlc
+                            && meta.byte_len == fm_meta.byte_len
+                            && bool::from(meta.sha384.ct_eq(&fm_meta.sha384))
+                    })
+            } else {
+                false
+            };
+            if keep {
+                filtered_pending.push(fm);
+            }
+        }
         Ok((
             CloudSyncMergeReport {
                 inserted: report.inserted,
                 merged: report.merged,
                 unchanged: report.unchanged,
                 imported_files,
-                pending_files: pending.len(),
+                pending_files: filtered_pending.len(),
                 applied_frames: 0,
             },
-            completed,
-            pending,
+            touched_ids,
+            filtered_pending,
         ))
     }
 
-    /// Persists post-merge bookkeeping (`applied_op_ids`, `pending_file_manifests`,
+    /// Persists post-merge bookkeeping (`applied_op_ids`, CRDT-reconciled `pending_file_manifests`,
     /// `applied_delta_groups`, `last_checkpoint_hlc`, and any `required_upgrade_object_bytes`) inside `SlotsManifest`.
     ///
     /// # Arguments
-    /// * `completed` - File UUIDs whose CAS slices are now fully materialized in SQLite.
-    /// * `pending` - [`FileSyncManifest`] entries still awaiting missing `0x04` CAS slices on disk.
+    /// * `touched_ids` - Record UUIDs evaluated during `merge_prepared_payload` whose committed state reconciles `pending_file_manifests`.
+    /// * `pending` - [`FileSyncManifest`] entries whose winning CRDT file version still awaits `0x04` CAS slices on disk.
     /// * `applied` - Optional `(group_id, shard_object_ids)` of the newly merged delta or checkpoint group.
     /// * `checkpoint_hlc` - `Some(covered_up_to_hlc)` when a `0x03` checkpoint was applied; `None` otherwise.
     /// * `superseded` - 16-byte group/object IDs marked superseded by an applied checkpoint.
@@ -1741,21 +1828,64 @@ impl Vault {
     /// `Ok(())` once `CloudSyncState` is durably updated and WAL-checkpointed, or [`VaultError`].
     fn record_pending_changes(
         &mut self,
-        completed: &[Uuid],
+        touched_ids: &[Uuid],
         pending: Vec<FileSyncManifest>,
         applied: Option<([u8; 16], Vec<[u8; 16]>)>,
         checkpoint_hlc: Option<crate::sync::HlcTimestamp>,
         superseded: &[[u8; 16]],
         required_upgrade_bytes: Option<u32>,
     ) -> Result<(), VaultError> {
-        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+        self.mutate_slots_manifest_conditional(|tx, keys, manifest| {
             let state = &mut *manifest.sync_state;
             state.applied_op_ids.extend(superseded.iter().copied());
-            for id in completed {
-                state.pending_file_manifests.remove(id);
+            for id in touched_ids {
+                match read_record_optional(tx, keys.record(), id)? {
+                    Some(committed) if committed.kind == super::RecordKind::File => {
+                        if let Some(committed_meta) = committed.file.as_ref()
+                            && committed_meta.local_storage.is_none()
+                        {
+                            let stale_existing =
+                                state
+                                    .pending_file_manifests
+                                    .get(id)
+                                    .is_some_and(|existing| {
+                                        existing.record.file.as_ref().is_none_or(|em| {
+                                            em.content_hlc != committed_meta.content_hlc
+                                                || em.byte_len != committed_meta.byte_len
+                                                || !bool::from(
+                                                    em.sha384.ct_eq(&committed_meta.sha384),
+                                                )
+                                        })
+                                    });
+                            if stale_existing {
+                                state.pending_file_manifests.remove(id);
+                            }
+                        } else {
+                            state.pending_file_manifests.remove(id);
+                        }
+                    }
+                    _ => {
+                        state.pending_file_manifests.remove(id);
+                    }
+                }
             }
             for fm in pending {
-                state.pending_file_manifests.insert(fm.file_id, fm);
+                let matches_committed = if let Some(fm_meta) = fm.record.file.as_ref()
+                    && let Some(committed) = read_record_optional(tx, keys.record(), &fm.file_id)?
+                {
+                    committed.kind == super::RecordKind::File
+                        && committed.file.as_ref().is_some_and(|committed_meta| {
+                            committed_meta.local_storage.is_none()
+                                && committed_meta.content_hlc == fm_meta.content_hlc
+                                && committed_meta.byte_len == fm_meta.byte_len
+                                && bool::from(committed_meta.sha384.ct_eq(&fm_meta.sha384))
+                        })
+                } else {
+                    false
+                };
+                if matches_committed {
+                    state.pending_file_manifests.insert(fm.file_id, fm);
+                }
             }
             if let Some((group_id, object_ids)) = applied {
                 state.applied_op_ids.insert(group_id);

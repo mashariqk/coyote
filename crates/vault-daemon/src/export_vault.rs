@@ -615,14 +615,15 @@ struct ZipFileBuilder {
     central_records: Vec<CentralRecord>,
 }
 
-/// Central-directory entry metadata tracked by `ZipFileBuilder` for each written ZIP member.
+/// Central-directory entry metadata tracked by `ZipFileBuilder` for each written ZIP member
+/// (supporting both standard 32-bit PKZIP and automatic ZIP64 promotion above `65,534` entries or `4 GiB`).
 struct CentralRecord {
     name: Zeroizing<String>,
     method: u16,
     crc32: u32,
-    compressed_size: u32,
-    uncompressed_size: u32,
-    local_offset: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_offset: u64,
 }
 
 impl ZipFileBuilder {
@@ -641,21 +642,19 @@ impl ZipFileBuilder {
     }
 
     /// Compresses `data` with raw Deflate (falling back to `STORE` when incompressible), appends a
-    /// PKZIP Local File Header + payload for `name`, and records its `CentralRecord`.
+    /// PKZIP Local File Header (emitting a ZIP64 extra block if `>= 4 GiB`) + payload for `name`,
+    /// and records its `CentralRecord`.
     ///
     /// # Arguments
     /// * `name` - UTF-8 relative entry path inside the `.1pux` ZIP archive.
     /// * `data` - Uncompressed entry bytes to CRC32-hash and Deflate-compress.
     ///
     /// # Returns
-    /// `Ok(())` once appended to the zeroizing ZIP buffer, or a `VaultError` if entry/archive size
-    /// exceeds standard 32-bit PKZIP bounds (`4 GiB`) or Deflate encoding fails.
+    /// `Ok(())` once appended to the zeroizing ZIP buffer, or a `VaultError` if Deflate encoding fails.
     fn add_deflated_file(&mut self, name: &str, data: &[u8]) -> Result<(), VaultError> {
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| VaultError::Serialization)?;
-        let uncompressed_size = u32::try_from(data.len()).map_err(|_| {
-            VaultError::Crypto("export entry exceeds standard 4 GiB ZIP entry ceiling")
-        })?;
+        let uncompressed_size = data.len() as u64;
         let mut crc = Crc::new();
         crc.update(data);
         let crc32 = crc.sum();
@@ -668,28 +667,38 @@ impl ZipFileBuilder {
         } else {
             (0, data)
         };
-        let compressed_size = u32::try_from(payload.len()).map_err(|_| {
-            VaultError::Crypto("export archive exceeds standard 4 GiB ZIP size ceiling")
-        })?;
-        let local_offset = u32::try_from(self.buffer.len()).map_err(|_| {
-            VaultError::Crypto("export archive exceeds standard 4 GiB ZIP size ceiling")
-        })?;
+        let compressed_size = payload.len() as u64;
+        let local_offset = self.buffer.len() as u64;
+        let local_zip64 =
+            uncompressed_size >= u64::from(u32::MAX) || compressed_size >= u64::from(u32::MAX);
+        let version_needed: u16 = if local_zip64 { 45 } else { 20 };
+        let (comp_u32, uncomp_u32, extra_len): (u32, u32, u16) = if local_zip64 {
+            (u32::MAX, u32::MAX, 20)
+        } else {
+            (compressed_size as u32, uncompressed_size as u32, 0)
+        };
 
         // PKZIP Local File Header (PK\x03\x04)
         self.buffer.extend_from_slice(b"PK\x03\x04");
-        self.buffer.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        self.buffer.extend_from_slice(&version_needed.to_le_bytes());
         self.buffer.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
         self.buffer.extend_from_slice(&method.to_le_bytes());
         self.buffer.extend_from_slice(&0u16.to_le_bytes()); // mod time
         self.buffer.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date (2022-01-01)
         self.buffer.extend_from_slice(&crc32.to_le_bytes());
-        self.buffer
-            .extend_from_slice(&compressed_size.to_le_bytes());
-        self.buffer
-            .extend_from_slice(&uncompressed_size.to_le_bytes());
+        self.buffer.extend_from_slice(&comp_u32.to_le_bytes());
+        self.buffer.extend_from_slice(&uncomp_u32.to_le_bytes());
         self.buffer.extend_from_slice(&name_len.to_le_bytes());
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        self.buffer.extend_from_slice(&extra_len.to_le_bytes());
         self.buffer.extend_from_slice(name_bytes);
+        if local_zip64 {
+            self.buffer.extend_from_slice(&0x0001u16.to_le_bytes());
+            self.buffer.extend_from_slice(&16u16.to_le_bytes());
+            self.buffer
+                .extend_from_slice(&uncompressed_size.to_le_bytes());
+            self.buffer
+                .extend_from_slice(&compressed_size.to_le_bytes());
+        }
         self.buffer.extend_from_slice(payload);
 
         self.central_records.push(CentralRecord {
@@ -704,64 +713,154 @@ impl ZipFileBuilder {
     }
 
     /// Appends all PKZIP Central Directory headers (`0600` Unix mode) and the End of Central
-    /// Directory record, returning the completed zeroizing `.1pux` ZIP archive bytes.
+    /// Directory record (automatically emitting ZIP64 EOCD + Locator when `>= 65,535` entries or
+    /// `>= 4 GiB`), returning the completed zeroizing `.1pux` ZIP archive bytes.
     ///
     /// # Arguments
     /// * None.
     ///
     /// # Returns
-    /// `Ok(Zeroizing<Vec<u8>>)` containing the finalized ZIP archive, or a `VaultError` if the
-    /// archive exceeds `65,535` entries or the `4 GiB` standard PKZIP offset ceiling.
+    /// `Ok(Zeroizing<Vec<u8>>)` containing the finalized ZIP/ZIP64 archive, or a `VaultError` on
+    /// serialization overflow.
     fn finish(mut self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let entry_count = u16::try_from(self.central_records.len())
-            .map_err(|_| VaultError::Crypto("export archive exceeds 65,535 ZIP entry limit"))?;
-        let central_offset = u32::try_from(self.buffer.len()).map_err(|_| {
-            VaultError::Crypto("export archive exceeds standard 4 GiB ZIP size ceiling")
-        })?;
+        let total_entries = self.central_records.len() as u64;
+        let central_offset = self.buffer.len() as u64;
 
         for record in &self.central_records {
             let name_bytes = record.name.as_bytes();
             let name_len =
                 u16::try_from(name_bytes.len()).map_err(|_| VaultError::Serialization)?;
+            let need_uncomp64 = record.uncompressed_size >= u64::from(u32::MAX);
+            let need_comp64 = record.compressed_size >= u64::from(u32::MAX);
+            let need_off64 = record.local_offset >= u64::from(u32::MAX);
+            let mut zip64_payload = [0u8; 24];
+            let mut zip64_len = 0usize;
+            if need_uncomp64 {
+                if let Some(dst) = zip64_payload.get_mut(zip64_len..zip64_len + 8) {
+                    dst.copy_from_slice(&record.uncompressed_size.to_le_bytes());
+                }
+                zip64_len += 8;
+            }
+            if need_comp64 {
+                if let Some(dst) = zip64_payload.get_mut(zip64_len..zip64_len + 8) {
+                    dst.copy_from_slice(&record.compressed_size.to_le_bytes());
+                }
+                zip64_len += 8;
+            }
+            if need_off64 {
+                if let Some(dst) = zip64_payload.get_mut(zip64_len..zip64_len + 8) {
+                    dst.copy_from_slice(&record.local_offset.to_le_bytes());
+                }
+                zip64_len += 8;
+            }
+            let extra_len: u16 = if zip64_len > 0 {
+                (4 + zip64_len) as u16
+            } else {
+                0
+            };
+            let version_needed: u16 = if zip64_len > 0 { 45 } else { 20 };
+            let comp_u32 = if need_comp64 {
+                u32::MAX
+            } else {
+                record.compressed_size as u32
+            };
+            let uncomp_u32 = if need_uncomp64 {
+                u32::MAX
+            } else {
+                record.uncompressed_size as u32
+            };
+            let off_u32 = if need_off64 {
+                u32::MAX
+            } else {
+                record.local_offset as u32
+            };
+
             self.buffer.extend_from_slice(b"PK\x01\x02");
-            self.buffer.extend_from_slice(&0x0314u16.to_le_bytes()); // Unix + 2.0
-            self.buffer.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            self.buffer
+                .extend_from_slice(&(0x0300u16 | version_needed).to_le_bytes());
+            self.buffer.extend_from_slice(&version_needed.to_le_bytes());
             self.buffer.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
             self.buffer.extend_from_slice(&record.method.to_le_bytes());
             self.buffer.extend_from_slice(&0u16.to_le_bytes());
             self.buffer.extend_from_slice(&0x5421u16.to_le_bytes());
             self.buffer.extend_from_slice(&record.crc32.to_le_bytes());
-            self.buffer
-                .extend_from_slice(&record.compressed_size.to_le_bytes());
-            self.buffer
-                .extend_from_slice(&record.uncompressed_size.to_le_bytes());
+            self.buffer.extend_from_slice(&comp_u32.to_le_bytes());
+            self.buffer.extend_from_slice(&uncomp_u32.to_le_bytes());
             self.buffer.extend_from_slice(&name_len.to_le_bytes());
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            self.buffer.extend_from_slice(&extra_len.to_le_bytes());
             self.buffer.extend_from_slice(&0u16.to_le_bytes()); // comment len
             self.buffer.extend_from_slice(&0u16.to_le_bytes()); // disk number
             self.buffer.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
             self.buffer
                 .extend_from_slice(&(0o100600u32 << 16).to_le_bytes()); // regular 0600 file
-            self.buffer
-                .extend_from_slice(&record.local_offset.to_le_bytes());
+            self.buffer.extend_from_slice(&off_u32.to_le_bytes());
             self.buffer.extend_from_slice(name_bytes);
+            if zip64_len > 0 {
+                self.buffer.extend_from_slice(&0x0001u16.to_le_bytes());
+                self.buffer
+                    .extend_from_slice(&(zip64_len as u16).to_le_bytes());
+                if let Some(slice) = zip64_payload.get(..zip64_len) {
+                    self.buffer.extend_from_slice(slice);
+                }
+            }
         }
 
-        let central_end = u32::try_from(self.buffer.len()).map_err(|_| {
-            VaultError::Crypto("export archive exceeds standard 4 GiB ZIP size ceiling")
-        })?;
+        let central_end = self.buffer.len() as u64;
         let central_size = central_end
             .checked_sub(central_offset)
             .ok_or(VaultError::Serialization)?;
+        let needs_zip64_eocd = total_entries >= u64::from(u16::MAX)
+            || central_size >= u64::from(u32::MAX)
+            || central_offset >= u64::from(u32::MAX);
+
+        if needs_zip64_eocd {
+            let zip64_eocd_offset = self.buffer.len() as u64;
+            // ZIP64 End of Central Directory Record (PK\x06\x06)
+            self.buffer.extend_from_slice(b"PK\x06\x06");
+            self.buffer.extend_from_slice(&44u64.to_le_bytes()); // remaining size
+            self.buffer.extend_from_slice(&0x032Du16.to_le_bytes()); // Unix + 4.5
+            self.buffer.extend_from_slice(&45u16.to_le_bytes()); // version needed: 4.5
+            self.buffer.extend_from_slice(&0u32.to_le_bytes()); // disk
+            self.buffer.extend_from_slice(&0u32.to_le_bytes()); // central dir disk
+            self.buffer.extend_from_slice(&total_entries.to_le_bytes());
+            self.buffer.extend_from_slice(&total_entries.to_le_bytes());
+            self.buffer.extend_from_slice(&central_size.to_le_bytes());
+            self.buffer.extend_from_slice(&central_offset.to_le_bytes());
+
+            // ZIP64 End of Central Directory Locator (PK\x06\x07)
+            self.buffer.extend_from_slice(b"PK\x06\x07");
+            self.buffer.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
+            self.buffer
+                .extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+            self.buffer.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        }
+
+        let eocd_entries = if total_entries >= u64::from(u16::MAX) {
+            u16::MAX
+        } else {
+            total_entries as u16
+        };
+        let eocd_central_size = if central_size >= u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            central_size as u32
+        };
+        let eocd_central_offset = if central_offset >= u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            central_offset as u32
+        };
 
         // End of Central Directory Record (PK\x05\x06)
         self.buffer.extend_from_slice(b"PK\x05\x06");
         self.buffer.extend_from_slice(&0u16.to_le_bytes()); // disk
         self.buffer.extend_from_slice(&0u16.to_le_bytes()); // central dir start disk
-        self.buffer.extend_from_slice(&entry_count.to_le_bytes());
-        self.buffer.extend_from_slice(&entry_count.to_le_bytes());
-        self.buffer.extend_from_slice(&central_size.to_le_bytes());
-        self.buffer.extend_from_slice(&central_offset.to_le_bytes());
+        self.buffer.extend_from_slice(&eocd_entries.to_le_bytes());
+        self.buffer.extend_from_slice(&eocd_entries.to_le_bytes());
+        self.buffer
+            .extend_from_slice(&eocd_central_size.to_le_bytes());
+        self.buffer
+            .extend_from_slice(&eocd_central_offset.to_le_bytes());
         self.buffer.extend_from_slice(&0u16.to_le_bytes()); // comment len
         Ok(self.buffer)
     }
@@ -980,9 +1079,8 @@ fn build_one_pux_archive(
             }
         ]
     }));
-    let data_bytes = Zeroizing::new(
-        serde_json::to_vec_pretty(&export_data.0).map_err(|_| VaultError::Serialization)?,
-    );
+    let data_bytes =
+        Zeroizing::new(serde_json::to_vec(&export_data.0).map_err(|_| VaultError::Serialization)?);
     drop(export_data);
     zip.add_deflated_file("export.data", data_bytes.as_slice())?;
     drop(data_bytes);
@@ -1344,6 +1442,7 @@ struct KdbxXmlWriter {
     xml: Zeroizing<String>,
     inner_cipher: ChaCha20,
     binaries: Vec<Zeroizing<Vec<u8>>>,
+    binary_index_by_hash: BTreeMap<[u8; 32], Vec<usize>>,
 }
 
 impl KdbxXmlWriter {
@@ -1374,6 +1473,7 @@ impl KdbxXmlWriter {
             xml: Zeroizing::new(String::with_capacity(16_384)),
             inner_cipher,
             binaries: Vec::new(),
+            binary_index_by_hash: BTreeMap::new(),
         })
     }
 
@@ -1438,24 +1538,34 @@ impl KdbxXmlWriter {
         }
     }
 
-    /// Deduplicates `bytes` into the KDBX 4.0 inner-header binary attachment table and returns its
-    /// zero-based `Ref` index.
+    /// Deduplicates `bytes` into the KDBX 4.0 inner-header binary attachment table in `O(1)`
+    /// expected time via `SHA-256` hash buckets and returns its zero-based `Ref` index.
     ///
     /// # Arguments
-    /// * `bytes` - Zeroizing decrypted attachment payload.
+    /// * `bytes` - Zeroizing decrypted attachment payload moved without cloning.
     ///
     /// # Returns
     /// Zero-based inner-header binary slot index referencing `bytes`.
     fn intern_binary(&mut self, bytes: Zeroizing<Vec<u8>>) -> usize {
-        if let Some(existing) = self
-            .binaries
-            .iter()
-            .position(|candidate| candidate.as_slice() == bytes.as_slice())
-        {
-            return existing;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(Sha256::digest(bytes.as_slice()).as_slice());
+        if let Some(bucket) = self.binary_index_by_hash.get(&digest) {
+            for &existing in bucket {
+                if self
+                    .binaries
+                    .get(existing)
+                    .is_some_and(|candidate| candidate.as_slice() == bytes.as_slice())
+                {
+                    return existing;
+                }
+            }
         }
         let index = self.binaries.len();
         self.binaries.push(bytes);
+        self.binary_index_by_hash
+            .entry(digest)
+            .or_default()
+            .push(index);
         index
     }
 }
@@ -1993,12 +2103,31 @@ fn write_kdbx_decrypted_item_entry(
     attachments: Option<&Vec<FileSummary>>,
 ) -> Result<usize, VaultError> {
     let mut binary_refs = Vec::new();
+    let mut used_binary_names = std::collections::BTreeSet::new();
     let mut exported_attachments = 0usize;
     if let Some(files) = attachments {
         for file_meta in files {
-            let decrypted = vault.get_file(&file_meta.id)?;
-            let idx = writer.intern_binary(decrypted.bytes.clone());
-            binary_refs.push((sanitize_imported_filename(&file_meta.filename), idx));
+            let mut decrypted = vault.get_file(&file_meta.id)?;
+            let idx = writer.intern_binary(std::mem::take(&mut decrypted.bytes));
+            let base_name = sanitize_imported_filename(&file_meta.filename);
+            let unique_name = if used_binary_names.insert(base_name.clone()) {
+                base_name
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = match base_name.rfind('.') {
+                        Some(dot) if dot > 0 => {
+                            format!("{} ({suffix}){}", &base_name[..dot], &base_name[dot..])
+                        }
+                        _ => format!("{base_name} ({suffix})"),
+                    };
+                    if used_binary_names.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    suffix = suffix.saturating_add(1);
+                }
+            };
+            binary_refs.push((unique_name, idx));
             exported_attachments = exported_attachments.saturating_add(1);
         }
     }
@@ -2022,8 +2151,8 @@ fn write_kdbx_standalone_file_entry(
     writer: &mut KdbxXmlWriter,
     file: &FileSummary,
 ) -> Result<(), VaultError> {
-    let decrypted = vault.get_file(&file.id)?;
-    let idx = writer.intern_binary(decrypted.bytes.clone());
+    let mut decrypted = vault.get_file(&file.id)?;
+    let idx = writer.intern_binary(std::mem::take(&mut decrypted.bytes));
     let safe_name = sanitize_imported_filename(&file.filename);
     writer.push_raw("<Entry><UUID>");
     writer.push_raw(&STANDARD.encode(file.id.as_bytes()));
@@ -2073,13 +2202,21 @@ fn write_kdbx_record_body(
     writer.push_raw("</UUID>");
     write_kdbx_times(writer, record.updated_at_unix, expires_unix);
 
-    let mut tags = record.tags.clone();
-    if record.favorite && !tags.iter().any(|tag| tag.eq_ignore_ascii_case("favorite")) {
-        tags.push("favorite".to_owned());
-    }
-    if !tags.is_empty() {
+    if !record.tags.is_empty() || record.favorite {
+        let mut joined = Zeroizing::new(record.tags.join(";"));
+        if record.favorite
+            && !record
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("favorite"))
+        {
+            if !joined.is_empty() {
+                joined.push(';');
+            }
+            joined.push_str("favorite");
+        }
         writer.push_raw("<Tags>");
-        writer.push_escaped(&tags.join(";"));
+        writer.push_escaped(joined.as_str());
         writer.push_raw("</Tags>");
     }
 
@@ -2178,7 +2315,51 @@ fn write_kdbx_record_body(
         "URL".to_owned(),
         "Notes".to_owned(),
         "otp".to_owned(),
+        "CoyoteType".to_owned(),
     ]);
+    match &record.details {
+        Some(ItemDetails::PaymentCard(_)) => {
+            for k in [
+                "Cardholder Name",
+                "Card Brand",
+                "Card Number",
+                "Expiry",
+                "CVV",
+                "PIN",
+                "Billing ZIP",
+            ] {
+                used_keys.insert(k.to_owned());
+            }
+        }
+        Some(ItemDetails::Identity(_)) => {
+            for k in [
+                "Full Name",
+                "Email",
+                "Phone",
+                "Company",
+                "Address Line 1",
+                "Address Line 2",
+                "City",
+                "State / Region",
+                "Postal Code",
+                "Country",
+                "ID Number",
+            ] {
+                used_keys.insert(k.to_owned());
+            }
+        }
+        Some(ItemDetails::SshKey(_)) => {
+            for k in ["Public Key", "Private Key", "Fingerprint", "Key Type"] {
+                used_keys.insert(k.to_owned());
+            }
+        }
+        Some(ItemDetails::ApiCredential(_)) => {
+            for k in ["Access Key ID", "Scope"] {
+                used_keys.insert(k.to_owned());
+            }
+        }
+        None => {}
+    }
     for field in &record.custom_fields {
         let mut key = field.label.trim().to_owned();
         if key.is_empty() {
@@ -2270,20 +2451,18 @@ fn build_csv_export(
         let chunk_ids: Vec<Uuid> = summary_chunk.iter().map(|s| s.id).collect();
         let batch = vault.get_items_batch(&chunk_ids)?;
         for (_, record) in batch {
-            let folder_label = if let Some(shared_id) = record.folder_id {
+            let folder_label: &str = if let Some(shared_id) = record.folder_id {
                 structure
                     .shared_folders
                     .get(&shared_id)
-                    .cloned()
-                    .unwrap_or_default()
+                    .map_or("", String::as_str)
             } else if let Some(personal_id) = record.personal_folder_id {
                 structure
                     .personal_folders
                     .get(&personal_id)
-                    .cloned()
-                    .unwrap_or_default()
+                    .map_or("", String::as_str)
             } else {
-                String::new()
+                ""
             };
             let item_type = match record.item_type {
                 ItemType::Login => "login",
@@ -2309,7 +2488,7 @@ fn build_csv_export(
             // `Text` cells are descriptive and neutralized for spreadsheets; `Secret` cells (password
             // and TOTP) are written byte-exact so a migration never silently changes a credential.
             let cells: [(&str, CsvCell); 14] = [
-                (folder_label.as_str(), CsvCell::Text),
+                (folder_label, CsvCell::Text),
                 (if record.favorite { "1" } else { "0" }, CsvCell::Text),
                 (
                     if record.trashed_at_unix.is_some() {
@@ -2379,17 +2558,21 @@ enum CsvCell {
 
 /// Checks whether spreadsheet applications (Excel, Numbers, LibreOffice, Google Sheets) would
 /// interpret `value` as an active formula (OWASP CSV-injection leading characters `=`, `+`, `-`,
-/// `@`, `\t`, or `\r`).
+/// `@`, `|`, `\t`, `\r`, `\n`, including after leading ASCII whitespace).
 ///
 /// # Arguments
 /// * `value` - Cell string slice to inspect.
 ///
 /// # Returns
-/// `true` if `value` starts with an OWASP formula-triggering byte; `false` otherwise.
+/// `true` if `value` starts with an OWASP formula-triggering byte or leading whitespace followed
+/// by a formula-triggering byte; `false` otherwise.
 fn is_spreadsheet_formula_prefix(value: &str) -> bool {
     matches!(
         value.as_bytes().first(),
-        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+        Some(b'=' | b'+' | b'-' | b'@' | b'|' | b'\t' | b'\r' | b'\n')
+    ) || matches!(
+        value.trim_ascii_start().as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'|')
     )
 }
 

@@ -246,4 +246,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --no-deps --document-private-items --locked
+      - name: Bound Windows physical-memory test concurrency
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - run: cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release

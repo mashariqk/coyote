@@ -10798,7 +10798,8 @@ fn test_50k_1pux_import_list_items_and_delta_sync_over_ipc() {
 }
 
 #[test]
-fn distress_pin_enforces_8_char_minimum_and_bidirectional_password_rotation_edit_distance() {
+fn distress_pin_enforces_8_char_minimum_set_edit_distance_and_one_way_rotation_collision_rejection()
+{
     let dir = TempDir::new().unwrap();
     let keychain = Arc::new(SimulatedKeychainProvider::new());
     let mut server = DaemonServer::start_with_all_providers(
@@ -10824,33 +10825,53 @@ fn distress_pin_enforces_8_char_minimum_and_bidirectional_password_rotation_edit
         );
     }
 
-    // 2. Enroll a valid 8+ character Distress PIN ("duress-alpha-9182").
+    // 2. `SetDistressPin` rejects candidate PINs within Levenshtein edit distance < 4 or
+    //    substring/superstring of the current Master Password while both are live in RAM.
+    let mut near_master = HUMAN_PASSWORD.to_owned();
+    near_master.pop();
+    near_master.push('X');
+    for too_close_pin in [
+        near_master.as_str(),
+        &HUMAN_PASSWORD.to_ascii_uppercase(),
+        &format!("prefix-{HUMAN_PASSWORD}-suffix"),
+    ] {
+        let err = client
+            .request_detailed(&DaemonRequest::SetDistressPin {
+                current: credentials(dir.path()),
+                distress_pin: SensitiveString::new(too_close_pin),
+            })
+            .err()
+            .expect("expected SetDistressPin to reject PIN too similar to Master Password");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("too similar")
+                || err.to_string().to_ascii_lowercase().contains("differ"),
+            "expected similarity rejection for {too_close_pin:?}, got: {err}"
+        );
+    }
+
+    // 3. Enroll a valid 8+ character Distress PIN ("duress-alpha-9182"); `DistressEnrollment`
+    //    stores strictly the one-way `verifier_hash`, so `RotateMasterPassword` rejects an exact
+    //    Distress PIN collision in constant time without retaining reversible PIN material on disk.
     client
         .request(&DaemonRequest::SetDistressPin {
             current: credentials(dir.path()),
             distress_pin: SensitiveString::new("duress-alpha-9182"),
         })
         .unwrap();
-
-    // 3. RotateMasterPassword rejects a new password 2 edits away from the Distress PIN
-    //    ("duress-alpha-9199", Levenshtein distance 2 < 4) AND a superstring password.
-    for too_close_password in [
-        "duress-alpha-9199",
-        "DURESS-ALPHA-9180",
-        "prefix-duress-alpha-9182-suffix",
-    ] {
-        let err = client
-            .request_detailed(&DaemonRequest::RotateMasterPassword {
-                current: credentials(dir.path()),
-                new_password: SensitiveString::new(too_close_password),
-            })
-            .err()
-            .expect("expected RotateMasterPassword to reject password too similar to Distress PIN");
-        assert!(
-            err.to_string().to_ascii_lowercase().contains("too similar"),
-            "expected similarity rejection for {too_close_password:?}, got: {err}"
-        );
-    }
+    let exact_err = client
+        .request_detailed(&DaemonRequest::RotateMasterPassword {
+            current: credentials(dir.path()),
+            new_password: SensitiveString::new("duress-alpha-9182"),
+        })
+        .err()
+        .expect("expected RotateMasterPassword to reject exact Distress PIN collision");
+    assert!(
+        exact_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("differ"),
+        "expected exact Distress PIN collision rejection, got: {exact_err}"
+    );
 
     // 4. ClearDistressPin propagates real `delete_pepper` failures instead of discarding them.
     keychain.set_pepper_deletion_allowed(false);
@@ -13053,5 +13074,995 @@ fn breach_status_after_item_edit_decrypts_only_compromised_items_and_zero_when_a
         "when all 200 breach-cache entries are clean, GetBreachAuditStatus after an edit must decrypt 0 vault_items rows"
     );
     drop(clean_counter);
+    server.stop();
+}
+
+#[test]
+fn distress_enrollment_blob_contains_zero_plaintext_or_reversible_pin_material() {
+    use coyote_vault_core::{
+        crypto::{DerivedAeadEnvelope, aead_open_with_subkey},
+        storage::Vault,
+    };
+
+    const DISTRESS_SENTINEL: &str = "DISTRESS-SENTINEL-PIN-9941!";
+
+    let directory = TempDir::new().unwrap();
+    let runtime_dir = directory.path().join("rt");
+    let state_dir = directory.path().join("state");
+    let data_dir = directory.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 1, 1).unwrap();
+    let mut server = DaemonServer::start_with_all_providers(
+        cfg,
+        biometric,
+        Arc::clone(&keychain) as Arc<dyn KeychainProvider>,
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let profile = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "One-Way Distress Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+
+    let current_creds = || FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: Vec::new(),
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Add 15 additional human slots (16 total == MAX_UNLOCK_SLOTS) to verify full-capacity tracking.
+    for idx in 0..15 {
+        let slot_key = directory.path().join(format!("extra-slot-{idx}.key"));
+        client
+            .request(&DaemonRequest::AddUnlockSlot {
+                label: format!("backup-{idx}"),
+                current: current_creds(),
+                new_keyfile_path: Some(slot_key),
+                generate_keyfile: true,
+                reuse_current_keyfiles: false,
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .unwrap();
+    }
+
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: current_creds(),
+            distress_pin: SensitiveString::new(DISTRESS_SENTINEL),
+        })
+        .unwrap();
+
+    // Locate `state_dir/distress/<locator_id>.bin` and inspect BOTH raw disk ciphertext AND
+    // decrypted `DistressEnrollment` JSON plaintext using the simulated keychain's `distress_pepper`.
+    let distress_dir = state_dir.join("distress");
+    let entries = fs::read_dir(&distress_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 1);
+    let enrollment_file = entries[0].path();
+    let locator_id = enrollment_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .to_owned();
+    let raw_file_bytes = fs::read(&enrollment_file).unwrap();
+    assert_no_raw_leak(&raw_file_bytes, DISTRESS_SENTINEL.as_bytes());
+    assert_no_raw_leak(&raw_file_bytes, b"\"distress_pin\"");
+
+    let registry = VaultProfileRegistry::load(&state_dir).unwrap();
+    let cache_vault_path = registry
+        .get(&profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let identity_commitment =
+        Vault::inspect_preauth_identity_commitment(&cache_vault_path).unwrap();
+    let pepper = keychain.load_distress_pepper(&locator_id).unwrap();
+    let envelope: DerivedAeadEnvelope = serde_json::from_slice(&raw_file_bytes).unwrap();
+    let mut aad = Vec::new();
+    aad.extend_from_slice(b"coyote:v1:cnsa2:distress-enrollment-aad:");
+    aad.extend_from_slice(locator_id.as_bytes());
+    aad.extend_from_slice(&identity_commitment);
+    let decrypted_json_bytes = aead_open_with_subkey(
+        &pepper,
+        b"coyote:v1:cnsa2:distress-enrollment-subkey",
+        &envelope,
+        &aad,
+    )
+    .unwrap();
+
+    // Decrypted enrollment JSON MUST NOT contain the Distress PIN or any `distress_pin` field!
+    assert_no_raw_leak(&decrypted_json_bytes, DISTRESS_SENTINEL.as_bytes());
+    assert_no_raw_leak(&decrypted_json_bytes, b"\"distress_pin\"");
+    let parsed: serde_json::Value = serde_json::from_slice(&decrypted_json_bytes).unwrap();
+    assert!(parsed.get("distress_pin").is_none());
+    assert!(parsed.get("verifier_hash").is_some());
+    assert_eq!(parsed["known_slot_ids"].as_array().unwrap().len(), 16);
+
+    // Exact match is still rejected on RotateMasterPassword via constant-time `verifier_hash`.
+    assert!(
+        client
+            .request(&DaemonRequest::RotateMasterPassword {
+                current: current_creds(),
+                new_password: SensitiveString::new(DISTRESS_SENTINEL),
+            })
+            .is_err()
+    );
+
+    // Non-destructive `VerifyDistressPin` still verifies the PIN accurately.
+    match client
+        .request(&DaemonRequest::VerifyDistressPin {
+            candidate_pin: SensitiveString::new(DISTRESS_SENTINEL),
+        })
+        .unwrap()
+    {
+        DaemonResponse::DistressPinVerified { matches } => assert!(matches),
+        _ => unreachable!(),
+    }
+    match client
+        .request(&DaemonRequest::VerifyDistressPin {
+            candidate_pin: SensitiveString::new("wrong-remembered-distress-pin"),
+        })
+        .unwrap()
+    {
+        DaemonResponse::DistressPinVerified { matches } => assert!(!matches),
+        _ => unreachable!(),
+    }
+
+    server.stop();
+}
+
+#[test]
+fn step_up_and_archive_worker_imports_abort_on_mid_flight_profile_or_epoch_change() {
+    use std::sync::Mutex;
+
+    use coyote_vault_core::envelope::ProviderMode;
+    use coyote_vault_daemon::{biometrics::BiometricProvider, protocol::StepUpAuth};
+    use keepass::{Database, DatabaseKey, db::fields};
+
+    struct HookedBiometricProvider {
+        inner: SimulatedBiometricProvider,
+        on_verify: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl BiometricProvider for HookedBiometricProvider {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+
+        fn verify_presence(&self, reason: &str) -> Result<(), VaultError> {
+            self.inner.verify_presence(reason)?;
+            if let Some(hook) = self.on_verify.lock().unwrap().take() {
+                hook();
+            }
+            Ok(())
+        }
+
+        fn store_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            secret: &[u8; 32],
+        ) -> Result<(), VaultError> {
+            self.inner.store_biometric_secret(slot_id, secret)
+        }
+
+        fn load_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            reason: &str,
+        ) -> Result<LockedKey, VaultError> {
+            let key = self.inner.load_biometric_secret(slot_id, reason)?;
+            if let Some(hook) = self.on_verify.lock().unwrap().take() {
+                hook();
+            }
+            Ok(key)
+        }
+
+        fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+            self.inner.delete_biometric_secret(slot_id)
+        }
+    }
+
+    let directory = TempDir::new().unwrap();
+    let runtime_dir = directory.path().join("rt");
+    let state_dir = directory.path().join("state");
+    let data_dir_a = directory.path().join("data-a");
+    let data_dir_b = directory.path().join("data-b");
+    fs::create_dir_all(&data_dir_a).unwrap();
+    fs::create_dir_all(&data_dir_b).unwrap();
+    let key_a = directory.path().join("a.key");
+    let key_b = directory.path().join("b.key");
+
+    let hooked_bio = Arc::new(HookedBiometricProvider {
+        inner: SimulatedBiometricProvider::new(),
+        on_verify: Mutex::new(None),
+    });
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 1, 1).unwrap();
+    let mut server = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::clone(&hooked_bio) as Arc<dyn BiometricProvider>,
+        keychain,
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let profile_b = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Epoch Vault B".into(),
+            data_dir: data_dir_b,
+            master_password: SensitiveString::new("profile-b-master-pass!"),
+            label: "primary-b".into(),
+            keyfile_path: Some(key_b.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    let profile_a = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Epoch Vault A".into(),
+            data_dir: data_dir_a,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-a".into(),
+            keyfile_path: Some(key_a.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => unreachable!(),
+    };
+
+    // 1. Mid-flight epoch bump during biometric `AuditLookout` Step-Up must abort with Authentication!
+    {
+        let rt_hook = runtime_dir.clone();
+        let key_b_hook = key_b.clone();
+        *hooked_bio.on_verify.lock().unwrap() = Some(Box::new(move || {
+            let c = DaemonClient::connect(&rt_hook).unwrap();
+            c.request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_b),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new("profile-b-master-pass!"),
+                    keyfile_paths: vec![key_b_hook],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        }));
+    }
+    let aborted_lookout = client.request_detailed(&DaemonRequest::AuditLookout {
+        auth: StepUpAuth::Biometric {
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    });
+    assert!(
+        matches!(
+            aborted_lookout,
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::Authentication,
+                ..
+            })
+        ),
+        "Step-Up AuditLookout must abort with Authentication when active profile/epoch changes mid-prompt"
+    );
+
+    // 2. Mid-flight profile/epoch change during `EnrollBiometricSlot` must NOT enroll a slot on the new profile/epoch!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    {
+        let rt_hook = runtime_dir.clone();
+        let key_b_hook = key_b.clone();
+        *hooked_bio.on_verify.lock().unwrap() = Some(Box::new(move || {
+            let c = DaemonClient::connect(&rt_hook).unwrap();
+            c.request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_b),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new("profile-b-master-pass!"),
+                    keyfile_paths: vec![key_b_hook],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        }));
+    }
+    let aborted_enroll = client.request_detailed(&DaemonRequest::EnrollBiometricSlot {
+        device_label: "raced-biometric".into(),
+        current: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![key_a.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        yubikey_slot: None,
+        yubikey_fido2: false,
+        new_yubikey_serial: None,
+        new_fido2_pin: None,
+    });
+    assert!(matches!(
+        aborted_enroll,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::Authentication,
+            ..
+        })
+    ));
+    // Profile B must still have strictly 1 human slot and 0 biometric slots!
+    match client.request(&DaemonRequest::ListSlots).unwrap() {
+        DaemonResponse::Slots { ref slots } => {
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].label, "primary-b");
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. Mid-flight profile switch while `coyoted --internal-parse-archive kdbx` is parsing an archive
+    //    must abort before `import_prepared_entries_with_folders` and commit 0 items to Profile B!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    let kdbx_path = directory.path().join("slow-worker.kdbx");
+    let mut db = Database::new();
+    db.root_mut().add_entry().edit(|entry| {
+        entry.set_unprotected(fields::TITLE, "Raced Worker Entry");
+        entry.set_unprotected(fields::USERNAME, "raced@example.com");
+        entry.set_protected(fields::PASSWORD, "raced-worker-secret");
+    });
+    let mut kdbx_bytes = Vec::new();
+    db.save(&mut kdbx_bytes, DatabaseKey::new().with_password("kdbx-pw"))
+        .unwrap();
+    fs::write(&kdbx_path, &kdbx_bytes).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_mutex = Arc::new(std::sync::Mutex::new(release_rx));
+    let release_mutex_hook = Arc::clone(&release_mutex);
+    let _worker_fp = coyote_vault_core::failpoints::install_failpoint(
+        Some(kdbx_path.clone()),
+        coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
+        coyote_vault_core::failpoints::FailpointAction::Custom(Arc::new(move || {
+            let _ = entered_tx.send(());
+            if let Ok(rx) = release_mutex_hook.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        })),
+    );
+    let rt_worker = runtime_dir.clone();
+    let kdbx_worker = kdbx_path.clone();
+    let import_handle = thread::spawn(move || {
+        let c = DaemonClient::connect(&rt_worker).unwrap();
+        c.request_detailed(&DaemonRequest::ImportKdbxFromPath {
+            input_path: kdbx_worker,
+            kdbx_password: Some(SensitiveString::new("kdbx-pw")),
+            keyfile_path: None,
+            include_recycle_bin: false,
+            create_group_folders: true,
+            dry_run: false,
+        })
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("ImportKdbxFromPath should reach AfterArchiveWorkerParse with Session unlocked");
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_b),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new("profile-b-master-pass!"),
+                keyfile_paths: vec![key_b.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    let _ = release_tx.send(());
+    let import_res = import_handle.join().unwrap();
+    assert!(
+        matches!(
+            import_res,
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::Authentication,
+                ..
+            })
+        ),
+        "archive worker import must abort with Authentication when session switches profiles mid-flight"
+    );
+    match client
+        .request(&DaemonRequest::ListItems { folder_id: None })
+        .unwrap()
+    {
+        DaemonResponse::Items { ref items } => assert!(
+            items.is_empty(),
+            "Profile B must receive 0 items from Profile A's aborted worker import"
+        ),
+        _ => unreachable!(),
+    }
+
+    // 4. SimpleLogin BYOK `base_url` origin pinning: changing `simplelogin_base_url` while an
+    //    existing BYOK API key is stored without supplying a new key or `clear_simplelogin_key`
+    //    must fail closed against credential exfiltration!
+    client
+        .request(&DaemonRequest::UpdateIntegrationSettings {
+            simplelogin_mode: ProviderMode::Byok,
+            simplelogin_api_key: Some(SensitiveString::new("sl-pinned-secret-key")),
+            clear_simplelogin_key: false,
+            simplelogin_base_url: Some("app.simplelogin.io".into()),
+            simplelogin_default_mailbox_ids: Vec::new(),
+            simplelogin_share_hostname: false,
+            hibp_account_mode: ProviderMode::Disabled,
+            hibp_api_key: None,
+            clear_hibp_key: false,
+            hibp_rpm_limit: 10,
+            hibp_raw_dump_path: None,
+            clear_hibp_raw_dump_path: false,
+        })
+        .unwrap();
+    let exfil_attempt = client.request_detailed(&DaemonRequest::UpdateIntegrationSettings {
+        simplelogin_mode: ProviderMode::Byok,
+        simplelogin_api_key: None,
+        clear_simplelogin_key: false,
+        simplelogin_base_url: Some("relay.other-origin.example".into()),
+        simplelogin_default_mailbox_ids: Vec::new(),
+        simplelogin_share_hostname: false,
+        hibp_account_mode: ProviderMode::Disabled,
+        hibp_api_key: None,
+        clear_hibp_key: false,
+        hibp_rpm_limit: 10,
+        hibp_raw_dump_path: None,
+        clear_hibp_raw_dump_path: false,
+    });
+    assert!(
+        matches!(
+            exfil_attempt,
+            Err(DaemonClientError::Remote {
+                kind: DaemonErrorKind::InvalidInput,
+                ..
+            })
+        ),
+        "changing SimpleLogin base_url without re-entering or clearing a stored BYOK key must fail closed"
+    );
+
+    // 5. `LockRequireMasterPassword` must durably persist `forced-password-profiles.json` on disk
+    //    immediately so an abrupt daemon restart without `Shutdown` still rejects biometric unlock!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_a],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    client
+        .request(&DaemonRequest::LockRequireMasterPassword)
+        .unwrap();
+    assert!(
+        VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .get(&profile_a)
+            .unwrap()
+            .force_master_password_unlock,
+        "LockRequireMasterPassword must persist force_master_password_unlock in profiles.json immediately"
+    );
+    server.stop();
+
+    // Start a fresh DaemonServer on the same `state_dir` and confirm biometric unlock is still blocked!
+    let mut cfg2 = ServerConfig::new(directory.path().join("rt2"), state_dir).unwrap();
+    cfg2.set_kdf_costs(19_456, 1, 1).unwrap();
+    let mut server2 = DaemonServer::start_with_all_providers(
+        cfg2,
+        hooked_bio as Arc<dyn BiometricProvider>,
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client2 = DaemonClient::connect(&directory.path().join("rt2")).unwrap();
+    assert!(
+        client2
+            .request(&DaemonRequest::UnlockWithBiometric {
+                profile_id: Some(profile_a),
+                slot_id: None,
+                yubikey_serial: None,
+                fido2_pin: None,
+            })
+            .is_err(),
+        "freshly restarted coyoted must enforce persisted LockRequireMasterPassword state"
+    );
+    server2.stop();
+}
+
+#[test]
+fn archive_worker_handles_large_binary_attachments_and_updates_summary_index_incrementally() {
+    use coyote_vault_core::{envelope::ItemType, failpoints::install_db_decrypt_counter};
+    use coyote_vault_daemon::protocol::{ItemQueryParams, ItemQueryScope};
+
+    let directory = TempDir::new().unwrap();
+    let runtime_dir = directory.path().join("rt");
+    let state_dir = directory.path().join("state");
+    let data_dir = directory.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let key_path = directory.path().join("device.key");
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 1, 1).unwrap();
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let profile = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Binary Worker Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+
+    // Pre-populate 40 items so any accidental O(N) full-vault summary re-scan would decrypt >= 41 rows.
+    for idx in 0..40 {
+        client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Preexisting Login #{idx:02}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("preexisting-secret-{idx}")),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://example.com".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    // Build a `.1pux` archive containing a 4 MiB raw binary attachment covering all 256 byte values.
+    let binary_len = 4 * 1024 * 1024;
+    let attachment_bytes: Vec<u8> = (0..binary_len).map(|i| (i % 251) as u8).collect();
+    let onepux_path = directory.path().join("large-binary.1pux");
+    {
+        let attrs = br#"{"version":2,"description":"4mib binary export","createdAt":1750000000}"#;
+        let export_json = serde_json::json!({
+            "accounts": [{
+                "attrs": { "name": "Test", "uuid": "acct-4mib" },
+                "vaults": [{
+                    "attrs": { "uuid": "v1", "name": "Binary Ops", "type": "U" },
+                    "items": [{
+                        "uuid": "item1",
+                        "favIndex": 1,
+                        "createdAt": 1700000000,
+                        "updatedAt": 1700000100,
+                        "state": "active",
+                        "categoryUuid": "001",
+                        "overview": {
+                            "title": "Binary Artifact Bastion",
+                            "subtitle": "ops@binary.example",
+                            "url": "https://binary.example"
+                        },
+                        "details": {
+                            "loginFields": [
+                                { "name": "username", "fieldType": "T", "value": "ops@binary.example", "designation": "username" },
+                                { "name": "password", "fieldType": "P", "value": "binary-import-secret!", "designation": "password" }
+                            ],
+                            "sections": [{
+                                "title": "Files",
+                                "fields": [{
+                                    "title": "Certificate Bundle",
+                                    "id": "f1",
+                                    "value": {
+                                        "file": {
+                                            "fileName": "bundle-4mib.bin",
+                                            "documentId": "doc4mib",
+                                            "decryptedSize": binary_len
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    }]
+                }]
+            }]
+        });
+        let export_bytes = export_json.to_string();
+        let mut zip_buf = Vec::new();
+        let mut central = Vec::new();
+        push_test_zip_entry(
+            &mut zip_buf,
+            &mut central,
+            "export.attributes",
+            attrs,
+            0o100644 << 16,
+        );
+        push_test_zip_entry(
+            &mut zip_buf,
+            &mut central,
+            "export.data",
+            export_bytes.as_bytes(),
+            0o100600 << 16,
+        );
+        push_test_zip_entry(
+            &mut zip_buf,
+            &mut central,
+            "files/doc4mib__bundle-4mib.bin",
+            &attachment_bytes,
+            0o100600 << 16,
+        );
+        fs::write(&onepux_path, finish_test_zip(zip_buf, &central)).unwrap();
+    }
+
+    // Dry run must report exact counts and commit 0 items/files.
+    match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: onepux_path.clone(),
+            include_archived: true,
+            include_trashed: false,
+            create_vault_folders: true,
+            dry_run: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => {
+            assert_eq!(report.imported_items, 1);
+            assert_eq!(report.created_folders, 1);
+            assert_eq!(report.imported_attachments, 1);
+        }
+        _ => unreachable!(),
+    }
+    match client
+        .request(&DaemonRequest::ListFiles {
+            folder_id: None,
+            attached_to: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Files { ref files } => assert!(files.is_empty()),
+        _ => unreachable!(),
+    }
+
+    // Hydrate `VaultSummaryIndex` once before measuring incremental post-import summary updates.
+    client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap();
+
+    let cache_vault_path = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let decrypt_counter = install_db_decrypt_counter(cache_vault_path);
+
+    // Live import via binary-framed archive worker must update `VaultSummaryIndex` in O(|imported|)!
+    match client
+        .request(&DaemonRequest::Import1PuxFromPath {
+            input_path: onepux_path,
+            include_archived: true,
+            include_trashed: false,
+            create_vault_folders: true,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::OnePuxImported { ref report } => {
+            assert_eq!(report.imported_items, 1);
+            assert_eq!(report.created_folders, 1);
+            assert_eq!(report.imported_attachments, 1);
+        }
+        _ => unreachable!(),
+    }
+
+    // QueryItems and ListFiles must immediately reflect the imported item, folder, and 4 MiB file
+    // without triggering an O(N) re-scan of the 40 pre-existing items!
+    let mut query = ItemQueryParams::default();
+    query.scope = ItemQueryScope::All;
+    query.search_query = "Binary Artifact Bastion".into();
+    query.sort_by = "title_asc".into();
+    query.limit = 50;
+    query.now_unix = 1_700_000_200;
+    query.include_sidebar_metrics = true;
+    let queried = match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(query),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => page.clone(),
+        _ => unreachable!(),
+    };
+    let post_import_decrypts = decrypt_counter.evaluations();
+    drop(decrypt_counter);
+    assert!(
+        post_import_decrypts <= 4,
+        "post-import summary index update + QueryItems must run in O(|imported|) (<= 4 decrypts), got {post_import_decrypts} across 40 pre-existing items"
+    );
+    assert_eq!(queried.total_matched, 1);
+    assert_eq!(queried.items[0].title, "Binary Artifact Bastion");
+    assert_eq!(queried.items[0].attachment_count, 1);
+    assert_eq!(
+        queried
+            .sidebar_metrics
+            .as_ref()
+            .unwrap()
+            .by_personal_folder
+            .len(),
+        1
+    );
+
+    let file_id = match client
+        .request(&DaemonRequest::ListFiles {
+            folder_id: None,
+            attached_to: Some(queried.items[0].id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::Files { ref files } => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].byte_len, binary_len as u32);
+            files[0].id
+        }
+        _ => unreachable!(),
+    };
+    let roundtrip_path = directory.path().join("exported-4mib.bin");
+    client
+        .request(&DaemonRequest::SaveFileToPath {
+            file_id,
+            dest_path: roundtrip_path.clone(),
+        })
+        .unwrap();
+    assert_eq!(fs::read(&roundtrip_path).unwrap(), attachment_bytes);
+
+    server.stop();
+}
+
+#[test]
+fn rotate_recovery_kit_distress_pin_executes_without_deadlock_and_harvest_lock_persists_forced_password()
+ {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::protocol::{CopySecretField, DaemonErrorKind};
+
+    let directory = TempDir::new().unwrap();
+    let runtime_dir = directory.path().join("rt");
+    let state_dir = directory.path().join("state");
+    let data_dir_1 = directory.path().join("data-1");
+    let data_dir_2 = directory.path().join("data-2");
+    fs::create_dir_all(&data_dir_1).unwrap();
+    fs::create_dir_all(&data_dir_2).unwrap();
+    let key_1 = directory.path().join("device-1.key");
+    let key_2 = directory.path().join("device-2.key");
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 1, 1).unwrap();
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    // Part A: Tripping Velocity Guard (`HarvestLocked` early `?`) MUST persist
+    // `force_master_password_unlock = true` to `profiles.json` and block cold biometric re-unlock
+    // after daemon restart.
+    let profile_1 = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Harvest Persistence Vault".into(),
+            data_dir: data_dir_1,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_1.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+    let mut item_ids = Vec::new();
+    for idx in 0..10 {
+        let id = match client
+            .request(&DaemonRequest::AddItem {
+                title: format!("Harvest Target #{idx}"),
+                username: format!("u{idx}@example.com"),
+                password: SensitiveString::new(format!("secret-{idx}")),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => unreachable!(),
+        };
+        item_ids.push(id);
+    }
+    for id in &item_ids[..9] {
+        client
+            .request(&DaemonRequest::CopyItemSecret {
+                id: *id,
+                field: CopySecretField::PrimarySecret,
+            })
+            .unwrap();
+    }
+    let tenth_err = match client.request_detailed(&DaemonRequest::CopyItemSecret {
+        id: item_ids[9],
+        field: CopySecretField::PrimarySecret,
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("10th distinct secret read in 10s must trip Velocity Guard"),
+    };
+    assert!(matches!(
+        tenth_err,
+        DaemonClientError::Remote {
+            kind: DaemonErrorKind::HarvestLocked,
+            ..
+        }
+    ));
+    let reg_after_harvest = VaultProfileRegistry::load(&state_dir).unwrap();
+    assert!(
+        reg_after_harvest
+            .get(&profile_1.profile_id)
+            .unwrap()
+            .force_master_password_unlock,
+        "HarvestLocked early-return path must persist force_master_password_unlock = true to profiles.json"
+    );
+
+    // Part B: Entering the Emergency Distress PIN at `RotateRecoveryKit` MUST NOT self-deadlock on
+    // `sync_lock`; it must return opaque `AuthenticationFailed` and destroy local `.key` + `.vault`
+    // unlock headers while leaving `data_dir_2` intact.
+    let profile_2 = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Rotate Distress Vault".into(),
+            data_dir: data_dir_2.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_2.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+    let distress_pin = "RotateDuressPin!9944";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_2.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin),
+        })
+        .unwrap();
+    assert!(key_2.is_file());
+
+    let rot_err = match client.request(&DaemonRequest::RotateRecoveryKit {
+        current: FactorCredentials {
+            master_password: SensitiveString::new(distress_pin),
+            keyfile_paths: vec![key_2.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    }) {
+        Err(err) => err,
+        Ok(_) => {
+            panic!(
+                "Distress PIN at RotateRecoveryKit must execute wipe and return AuthenticationFailed"
+            )
+        }
+    };
+    assert!(matches!(rot_err, VaultError::AuthenticationFailed));
+    assert!(
+        !key_2.exists(),
+        "Distress PIN entered at RotateRecoveryKit must destroy the local .key file without deadlocking"
+    );
+    let status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.state, SessionState::ColdLocked);
+    assert!(
+        data_dir_2.join(&profile_2.blind_channel_id).is_dir(),
+        "Distress PIN must never delete the synced Vault Data Folder"
+    );
+
     server.stop();
 }

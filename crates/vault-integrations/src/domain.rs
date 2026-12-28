@@ -244,21 +244,22 @@ pub fn sanitize_alias_prefix(input: &str) -> Option<String> {
 }
 
 /// Percent-encodes a URL query value or path segment according to RFC 3986 unreserved characters
-/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) inside a pre-sized zeroizing buffer so intermediate
+/// reallocations never leave partial emails or hostnames on the heap.
 ///
 /// # Arguments
 /// * `raw` - UTF-8 string slice to percent-encode byte-by-byte.
 ///
 /// # Returns
-/// Owned ASCII string where every non-unreserved byte is encoded as uppercase `%XX`.
-pub fn percent_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().saturating_mul(2));
+/// `Zeroizing<String>` where every non-unreserved byte is encoded as uppercase `%XX`.
+pub fn percent_encode_component(raw: &str) -> zeroize::Zeroizing<String> {
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(raw.len().saturating_mul(3)));
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(byte));
         } else {
             use std::fmt::Write as _;
-            let _ = write!(out, "%{byte:02X}");
+            let _ = write!(&mut *out, "%{byte:02X}");
         }
     }
     out

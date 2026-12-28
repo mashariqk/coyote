@@ -374,7 +374,11 @@ impl HibpAccountProvider {
         let response = self.client.get(&url, &[("Accept", "application/json")])?;
         if response.status == 429 {
             return Err(IntegrationError::RateLimited {
-                retry_after_ms: response.retry_after_secs.unwrap_or(5) * 1000,
+                retry_after_ms: response
+                    .retry_after_secs
+                    .unwrap_or(5)
+                    .saturating_mul(1000)
+                    .clamp(1_000, 300_000),
             });
         }
         if response.status != 200 {
@@ -473,7 +477,7 @@ impl AccountBreachProvider for HibpAccountProvider {
         if trimmed.is_empty() || !trimmed.contains('@') {
             return Ok(Vec::new());
         }
-        let encoded = Zeroizing::new(percent_encode_component(trimmed));
+        let encoded = percent_encode_component(trimmed);
         let url = Zeroizing::new(format!(
             "{}/api/v3/breachedaccount/{}?truncateResponse=false",
             self.base_url,
@@ -490,7 +494,11 @@ impl AccountBreachProvider for HibpAccountProvider {
             404 => Ok(Vec::new()),
             401 | 403 => Err(IntegrationError::Unauthorized),
             429 => Err(IntegrationError::RateLimited {
-                retry_after_ms: response.retry_after_secs.unwrap_or(6) * 1000,
+                retry_after_ms: response
+                    .retry_after_secs
+                    .unwrap_or(6)
+                    .saturating_mul(1000)
+                    .clamp(1_000, 300_000),
             }),
             200 => {
                 if response.body.is_empty() {
@@ -554,6 +562,25 @@ pub(crate) fn ensure_json_content_type_or_shape(
     Ok(())
 }
 
+/// Returns the number of calendar days in Gregorian `(year, month)` accounting for leap years.
+///
+/// # Arguments
+/// * `year` - Gregorian year in `1970..=2500`.
+/// * `month` - Calendar month in `1..=12`.
+///
+/// # Returns
+/// Exact day count (`28`, `29`, `30`, or `31`) for `(year, month)`.
+fn max_day_for_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// Converts an ISO-8601 `"YYYY-MM-DD"` calendar date into UTC `23:59:59` Unix timestamp seconds
 /// using Howard Hinnant's `days_from_civil` formula with zero external date crates.
 ///
@@ -562,7 +589,7 @@ pub(crate) fn ensure_json_content_type_or_shape(
 ///
 /// # Returns
 /// `Some(unix_seconds)` representing `23:59:59` UTC on that date, or `None` if `raw` is malformed
-/// or outside `1970..=2500` / `01..=12` / `01..=31`.
+/// or outside valid Gregorian per-month calendar bounds (`1970..=2500`, `01..=12`, `01..=max_day`).
 pub fn parse_yyyy_mm_dd_end_of_day_utc(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.len() != 10
@@ -574,7 +601,10 @@ pub fn parse_yyyy_mm_dd_end_of_day_utc(raw: &str) -> Option<i64> {
     let year: i64 = trimmed.get(0..4)?.parse().ok()?;
     let month: i64 = trimmed.get(5..7)?.parse().ok()?;
     let day: i64 = trimmed.get(8..10)?.parse().ok()?;
-    if !(1970..=2500).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1970..=2500).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=max_day_for_month(year, month)).contains(&day)
+    {
         return None;
     }
     let y = year - i64::from(month <= 2);
@@ -705,5 +735,19 @@ mod tests {
             })
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn hibp_date_parser_rejects_impossible_calendar_days() {
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-02-29"), None);
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-02-31"), None);
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2100-02-29"), None);
+        assert!(parse_yyyy_mm_dd_end_of_day_utc("2024-02-29").is_some());
+        assert!(parse_yyyy_mm_dd_end_of_day_utc("2400-02-29").is_some());
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-04-31"), None);
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-06-31"), None);
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-09-31"), None);
+        assert_eq!(parse_yyyy_mm_dd_end_of_day_utc("2026-11-31"), None);
+        assert!(parse_yyyy_mm_dd_end_of_day_utc("2026-12-31").is_some());
     }
 }

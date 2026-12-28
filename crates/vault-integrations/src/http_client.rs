@@ -686,6 +686,8 @@ impl HardenedHttpClient {
             .build();
         let config = Agent::config_builder()
             .tls_config(tls_config)
+            .proxy(None)
+            .https_only(!cfg!(test))
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))

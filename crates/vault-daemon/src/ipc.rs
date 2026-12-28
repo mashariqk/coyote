@@ -782,16 +782,19 @@ impl DaemonServer {
     /// # Returns
     /// `()` after cold-locking session memory, joining workers, and removing owned runtime files.
     pub fn stop(&mut self) {
-        match self.inner.session.lock() {
-            Ok(mut session) => {
-                session.lock(true, Instant::now());
-                self.inner.signal_shutdown();
-            }
-            Err(poisoned) => {
-                let mut session = poisoned.into_inner();
-                session.lock(true, Instant::now());
-                self.inner.signal_shutdown();
-            }
+        let pending_forced = {
+            let mut session = self
+                .inner
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            session.lock(true, Instant::now());
+            let pending = session.take_pending_forced_password_profiles();
+            self.inner.signal_shutdown();
+            pending
+        };
+        if !pending_forced.is_empty() {
+            persist_forced_password_profiles(&self.inner.state_dir, &pending_forced);
         }
         self.inner.breach_coordinator.stop_and_join();
         if let Some(thread) = self.accept_thread.take() {
@@ -1162,7 +1165,7 @@ fn serve_connection(
         else {
             return;
         };
-        if stream.set_timeouts(Duration::from_secs(60)).is_err() {
+        if stream.set_timeouts(Duration::from_secs(300)).is_err() {
             return;
         }
         let shutdown = matches!(request, DaemonRequest::Shutdown);
@@ -2202,7 +2205,7 @@ fn process_request_inner(
     if unlocks {
         inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     }
-    let response: Result<DaemonResponse, RequestError> = match request {
+    let response: Result<DaemonResponse, RequestError> = (|| match request {
         DaemonRequest::Ping => Ok(DaemonResponse::Pong {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_revision: crate::protocol::DAEMON_PROTOCOL_REVISION,
@@ -2213,12 +2216,15 @@ fn process_request_inner(
                 let mut session = lock_session(inner)?;
                 let base_status = session.status_without_item_scan(now);
                 let snapshot = if base_status.state == SessionState::Unlocked {
+                    let (_, unlock_epoch) = session
+                        .unlocked_profile_with_epoch_background(now)
+                        .ok_or(VaultError::AuthenticationFailed)?;
                     let (posture, actual_channel) = session
                         .with_vault_background(now, |vault| {
                             Ok((vault.status_posture()?, vault.sync_channel_id_hex()?))
                         })?;
                     let vault_path = session.current_vault_path(now)?;
-                    Some((posture, actual_channel, vault_path))
+                    Some((unlock_epoch, posture, actual_channel, vault_path))
                 } else {
                     None
                 };
@@ -2231,14 +2237,14 @@ fn process_request_inner(
             status.vault_generation = inner.vault_generation.load(Ordering::SeqCst);
             let last_synced = inner.last_synced_unix.load(Ordering::SeqCst);
             status.last_synced_unix = (last_synced != 0).then_some(last_synced);
-            if let Some((posture, actual_channel, vault_path)) = unlocked_snapshot {
+            if let Some((unlock_epoch, posture, actual_channel, vault_path)) = unlocked_snapshot {
                 status.last_sync_error = inner
                     .last_sync_error
                     .lock()
                     .ok()
                     .and_then(|value| value.clone());
                 if let Some(pid) = status.active_profile_id {
-                    self_heal_profile_channel(inner, pid, &actual_channel);
+                    self_heal_profile_channel(inner, pid, unlock_epoch, &actual_channel);
                 }
                 status.sync_capsule_rekey_pending = posture.sync_capsule_rekey_pending;
                 status.pending_recovery_kit_rotation = posture.pending_recovery_rotation;
@@ -2600,10 +2606,9 @@ fn process_request_inner(
             record.favorite = favorite;
             record.personal_folder_id = personal_folder_id;
             record.tags = tags.clone();
-            let id = lock_session(inner)?.with_vault_mut(now, |vault| vault.add_item(&record))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
-            }
+            let mut session = lock_session(inner)?;
+            let id = session.with_vault_mut(now, |vault| vault.add_item(&record))?;
+            session.sync_summary_index_items(&[id]);
             Ok(DaemonResponse::ItemAdded { id })
         }
         DaemonRequest::UpdateItem {
@@ -2624,71 +2629,88 @@ fn process_request_inner(
             ref tags,
             ref step_up_auth,
         } => {
-            let existing_folder =
-                lock_session(inner)?.with_vault(now, |vault| Ok(vault.get_item(&id)?.folder_id))?;
+            let (profile_id, unlock_epoch, existing_folder) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let existing =
+                    session.with_vault_bound(now, profile.profile_id, epoch, false, |vault| {
+                        Ok(vault.get_item_summary(&id)?.folder_id)
+                    })?;
+                (profile.profile_id, epoch, existing)
+            };
             if existing_folder.is_none() && folder_id.is_some() {
-                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
-            }
-            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
-                let existing = vault.get_item(&id)?;
-                if existing.trashed_at_unix.is_some() {
-                    return Err(VaultError::Crypto("restore item from Trash before editing"));
+                let (step_pid, step_epoch) =
+                    require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+                if step_pid != profile_id || step_epoch != unlock_epoch {
+                    return Err(RequestError::Vault(VaultError::AuthenticationFailed));
                 }
-                let password = password
-                    .as_ref()
-                    .map(|value| value.as_str())
-                    .unwrap_or(existing.password.as_str());
-                let effective_notes = if keep_existing_notes {
-                    existing.notes.clone()
-                } else {
-                    notes.clone()
-                };
-                let mut record = new_record(
-                    title.clone(),
-                    username.clone(),
-                    SensitiveString::new(password),
-                    url.clone(),
-                    effective_notes,
-                    folder_id,
-                )?;
-                record.item_type = item_type;
-                record.totp = match totp.as_ref() {
-                    Some(value) if value.as_str().is_empty() => None,
-                    Some(value) => Some(value.as_str().to_owned()),
-                    None => existing.totp.clone(),
-                };
-                record.details = if matches!(item_type, ItemType::Login | ItemType::SecureNote) {
-                    None
-                } else if details.is_none() && existing.item_type != item_type {
-                    return Err(VaultError::Crypto(
-                        "changing item type to a rich credential requires matching type details",
-                    ));
-                } else {
-                    let matching_existing = (existing.item_type == item_type)
-                        .then_some(existing.details.as_ref())
-                        .flatten();
-                    details_from_input(details.as_ref(), matching_existing)
-                };
-                record.custom_fields = match custom_fields.as_ref() {
-                    Some(fields) => custom_fields_from_input(fields, &existing.custom_fields),
-                    None => existing.custom_fields.clone(),
-                };
-                record.favorite = favorite;
-                record.personal_folder_id = personal_folder_id;
-                record.tags = tags.clone();
-                record.trashed_at_unix = existing.trashed_at_unix;
-                vault.update_item(&id, &record)
-            })?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
             }
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let revision = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    let existing = vault.get_item(&id)?;
+                    if existing.trashed_at_unix.is_some() {
+                        return Err(VaultError::Crypto("restore item from Trash before editing"));
+                    }
+                    let password = password
+                        .as_ref()
+                        .map(|value| value.as_str())
+                        .unwrap_or(existing.password.as_str());
+                    let effective_notes = if keep_existing_notes {
+                        existing.notes.clone()
+                    } else {
+                        notes.clone()
+                    };
+                    let mut record = new_record(
+                        title.clone(),
+                        username.clone(),
+                        SensitiveString::new(password),
+                        url.clone(),
+                        effective_notes,
+                        folder_id,
+                    )?;
+                    record.item_type = item_type;
+                    record.totp = match totp.as_ref() {
+                        Some(value) if value.as_str().is_empty() => None,
+                        Some(value) => Some(value.as_str().to_owned()),
+                        None => existing.totp.clone(),
+                    };
+                    record.details = if matches!(item_type, ItemType::Login | ItemType::SecureNote)
+                    {
+                        None
+                    } else if details.is_none() && existing.item_type != item_type {
+                        return Err(VaultError::Crypto(
+                            "changing item type to a rich credential requires matching type details",
+                        ));
+                    } else {
+                        let matching_existing = (existing.item_type == item_type)
+                            .then_some(existing.details.as_ref())
+                            .flatten();
+                        details_from_input(details.as_ref(), matching_existing)
+                    };
+                    record.custom_fields = match custom_fields.as_ref() {
+                        Some(fields) => custom_fields_from_input(fields, &existing.custom_fields),
+                        None => existing.custom_fields.clone(),
+                    };
+                    record.favorite = favorite;
+                    record.personal_folder_id = personal_folder_id;
+                    record.tags = tags.clone();
+                    record.trashed_at_unix = existing.trashed_at_unix;
+                    vault.update_item(&id, &record)
+                },
+            )?;
+            session.sync_summary_index_items(&[id]);
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::DeleteItem { id } => {
-            lock_session(inner)?.with_vault_mut(now, |vault| vault.delete_item(&id))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_removed_item(id);
-            }
+            let mut session = lock_session(inner)?;
+            session.with_vault_mut(now, |vault| vault.delete_item(&id))?;
+            session.sync_summary_index_removed_item(id);
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::GenerateTotp { id } => {
@@ -2736,11 +2758,10 @@ fn process_request_inner(
             Ok(DaemonResponse::PasswordHistory { entries })
         }
         DaemonRequest::ClearPasswordHistory { id } => {
-            let revision = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.clear_password_history(&id))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_items(&[id]);
-            }
+            let mut session = lock_session(inner)?;
+            let revision =
+                session.with_vault_mut(now, |vault| vault.clear_password_history(&id))?;
+            session.sync_summary_index_items(&[id]);
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::ListFiles {
@@ -2749,12 +2770,8 @@ fn process_request_inner(
         } => {
             let files = lock_session(inner)?.with_vault(now, |vault| {
                 Ok(vault
-                    .list_files()?
+                    .list_files_filtered(folder_id, attached_to)?
                     .into_iter()
-                    .filter(|file| {
-                        folder_id.is_none_or(|folder| file.folder_id == Some(folder))
-                            && attached_to.is_none_or(|parent| file.parent_id == Some(parent))
-                    })
                     .map(file_view)
                     .collect())
             })?;
@@ -2770,41 +2787,49 @@ fn process_request_inner(
         } => {
             validate_filename(filename)?;
             validate_mime_type(mime_type)?;
-            let input_path = validate_input(inner, input_path, now)?;
+            let (input_path, profile_id, unlock_epoch) = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
-            let id = lock_session(inner)?.with_vault_mut(now, |vault| {
-                let effective_folder_id = if folder_id.is_none()
-                    && let Some(parent) = parent_id
-                {
-                    vault.get_item(&parent)?.folder_id
-                } else {
-                    folder_id
-                };
-                vault.add_file(NewFileInput {
-                    filename: filename.clone(),
-                    mime_type: mime_type.clone(),
-                    notes: notes.clone(),
-                    updated_at_unix: current_unix_seconds()?,
-                    folder_id: effective_folder_id,
-                    parent_id,
-                    bytes: &bytes,
-                })
-            })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let parents: Vec<Uuid> = parent_id.into_iter().collect();
-                session.sync_summary_index_items(&parents);
-            }
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let id = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    let effective_folder_id = if folder_id.is_none()
+                        && let Some(parent) = parent_id
+                    {
+                        vault.get_item_summary(&parent)?.folder_id
+                    } else {
+                        folder_id
+                    };
+                    vault.add_file(NewFileInput {
+                        filename: filename.clone(),
+                        mime_type: mime_type.clone(),
+                        notes: notes.clone(),
+                        updated_at_unix: current_unix_seconds()?,
+                        folder_id: effective_folder_id,
+                        parent_id,
+                        bytes: &bytes,
+                    })
+                },
+            )?;
+            let parents: Vec<Uuid> = parent_id.into_iter().collect();
+            session.sync_summary_index_items(&parents);
             Ok(DaemonResponse::FileAdded { id })
         }
         DaemonRequest::SaveFileToPath {
             file_id,
             ref dest_path,
         } => {
-            let dest_path = validate_new_output(inner, dest_path, now)?;
+            let (dest_path, profile_id, unlock_epoch) = validate_new_output(inner, dest_path, now)?;
             let now_unix = current_unix_seconds()?;
-            let bytes = lock_session(inner)?.with_vault_monitored_file(
-                now,
+            let bytes = lock_session(inner)?.with_vault_monitored_file_bound(
+                Instant::now().max(now),
                 now_unix,
+                profile_id,
+                unlock_epoch,
                 file_id,
                 SecretAccessKind::FileRead,
                 |file| Ok(file.bytes.clone()),
@@ -2837,46 +2862,77 @@ fn process_request_inner(
         } => {
             validate_filename(filename)?;
             validate_mime_type(mime_type)?;
-            let (existing_folder, previous_parent, effective_folder_id) = lock_session(inner)?
-                .with_vault(now, |vault| {
-                    let existing_file = vault.get_file_summary(&file_id)?;
-                    let effective = if folder_id.is_none()
+            let (profile_id, unlock_epoch, existing_folder, previous_parent, effective_folder_id) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let (ef, prev_p, eff) =
+                    session.with_vault_bound(now, profile.profile_id, epoch, false, |vault| {
+                        let existing_file = vault.get_file_summary(&file_id)?;
+                        let effective = if folder_id.is_none()
+                            && let Some(parent) = parent_id
+                        {
+                            vault.get_item_summary(&parent)?.folder_id
+                        } else {
+                            folder_id
+                        };
+                        Ok((existing_file.folder_id, existing_file.parent_id, effective))
+                    })?;
+                (profile.profile_id, epoch, ef, prev_p, eff)
+            };
+            if existing_folder.is_none() && effective_folder_id.is_some() {
+                let (step_pid, step_epoch) =
+                    require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+                if step_pid != profile_id || step_epoch != unlock_epoch {
+                    return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+                }
+            }
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let revision = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    let current_file = vault.get_file_summary(&file_id)?;
+                    let resolved_folder_id = if folder_id.is_none()
                         && let Some(parent) = parent_id
                     {
-                        vault.get_item(&parent)?.folder_id
+                        vault.get_item_summary(&parent)?.folder_id
                     } else {
                         folder_id
                     };
-                    Ok((existing_file.folder_id, existing_file.parent_id, effective))
-                })?;
-            if existing_folder.is_none() && effective_folder_id.is_some() {
-                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+                    if current_file.folder_id.is_none()
+                        && resolved_folder_id.is_some()
+                        && !(existing_folder.is_none() && effective_folder_id.is_some())
+                    {
+                        return Err(VaultError::Crypto(
+                            "shared-vault item promotion requires Master Password verification",
+                        ));
+                    }
+                    vault.update_file_metadata(
+                        &file_id,
+                        FileMetadataPatch {
+                            filename: filename.clone(),
+                            mime_type: mime_type.clone(),
+                            notes: notes.clone(),
+                            updated_at_unix: current_unix_seconds()?,
+                            folder_id: resolved_folder_id,
+                            parent_id,
+                        },
+                    )
+                },
+            )?;
+            let mut affected = Vec::new();
+            if let Some(prev) = previous_parent {
+                affected.push(prev);
             }
-            let revision = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.update_file_metadata(
-                    &file_id,
-                    FileMetadataPatch {
-                        filename: filename.clone(),
-                        mime_type: mime_type.clone(),
-                        notes: notes.clone(),
-                        updated_at_unix: current_unix_seconds()?,
-                        folder_id: effective_folder_id,
-                        parent_id,
-                    },
-                )
-            })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let mut affected = Vec::new();
-                if let Some(prev) = previous_parent {
-                    affected.push(prev);
-                }
-                if let Some(curr) = parent_id
-                    && !affected.contains(&curr)
-                {
-                    affected.push(curr);
-                }
-                session.sync_summary_index_items(&affected);
+            if let Some(curr) = parent_id
+                && !affected.contains(&curr)
+            {
+                affected.push(curr);
             }
+            session.sync_summary_index_items(&affected);
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::ReplaceFileFromPath {
@@ -2891,27 +2947,34 @@ fn process_request_inner(
             if let Some(mime_type) = mime_type.as_deref() {
                 validate_mime_type(mime_type)?;
             }
-            let input_path = validate_input(inner, input_path, now)?;
+            let (input_path, profile_id, unlock_epoch) = validate_input(inner, input_path, now)?;
             let bytes = read_file_bounded(&input_path, MAX_FILE_BYTES as u64)?;
-            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
-                let parent = vault.get_file_summary(&file_id)?.parent_id;
-                let rev = vault.replace_file(
-                    &file_id,
-                    &bytes,
-                    filename.clone(),
-                    mime_type.clone(),
-                    current_unix_seconds()?,
-                )?;
-                Ok((rev, parent))
-            })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let parents: Vec<Uuid> = parent_id.into_iter().collect();
-                session.sync_summary_index_items(&parents);
-            }
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let (revision, parent_id) = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    let parent = vault.get_file_summary(&file_id)?.parent_id;
+                    let rev = vault.replace_file(
+                        &file_id,
+                        &bytes,
+                        filename.clone(),
+                        mime_type.clone(),
+                        current_unix_seconds()?,
+                    )?;
+                    Ok((rev, parent))
+                },
+            )?;
+            let parents: Vec<Uuid> = parent_id.into_iter().collect();
+            session.sync_summary_index_items(&parents);
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::DeleteFile { file_id } => {
-            let parent_id = lock_session(inner)?.with_vault_mut(now, |vault| {
+            let mut session = lock_session(inner)?;
+            let parent_id = session.with_vault_mut(now, |vault| {
                 let parent = vault
                     .get_file_summary(&file_id)
                     .ok()
@@ -2919,10 +2982,8 @@ fn process_request_inner(
                 vault.delete_file(&file_id)?;
                 Ok(parent)
             })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let parents: Vec<Uuid> = parent_id.into_iter().collect();
-                session.sync_summary_index_items(&parents);
-            }
+            let parents: Vec<Uuid> = parent_id.into_iter().collect();
+            session.sync_summary_index_items(&parents);
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::ListSlots => {
@@ -3028,11 +3089,10 @@ fn process_request_inner(
         }
         DaemonRequest::CreateSharedFolder { ref name } => {
             validate_folder_name(name)?;
-            let folder_id = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.create_shared_folder(name))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders(None);
-            }
+            let mut session = lock_session(inner)?;
+            let folder_id =
+                session.with_vault_mut(now, |vault| vault.create_shared_folder(name))?;
+            session.sync_summary_index_folders(None);
             Ok(DaemonResponse::FolderCreated { folder_id })
         }
         DaemonRequest::InviteFolderMemberToPath {
@@ -3042,24 +3102,39 @@ fn process_request_inner(
             ref out_path,
             ref step_up_auth,
         } => {
-            require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+            let (profile_id, unlock_epoch) =
+                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
             validate_slot_label(member_label)?;
             recipient.to_public_key()?;
-            let out_path = validate_new_output(inner, out_path, now)?;
-            let invite = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.invite_folder_member(&folder_id, member_label, recipient)
-            })?;
+            let post_now = Instant::now().max(now);
+            let (out_path, validated_profile, validated_epoch) =
+                validate_new_output(inner, out_path, post_now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
+            let invite = lock_session(inner)?.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| vault.invite_folder_member(&folder_id, member_label, recipient),
+            )?;
             write_json_new(&out_path, &invite)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
         DaemonRequest::AcceptFolderInviteFromPath { ref input_path } => {
-            let input_path = validate_input(inner, input_path, now)?;
+            let (input_path, profile_id, unlock_epoch) = validate_input(inner, input_path, now)?;
             let invite: FolderInviteEnvelope = read_json_bounded(&input_path)?;
-            let folder_id = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.accept_folder_invite(&invite))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders(None);
-            }
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let folder_id = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| vault.accept_folder_invite(&invite),
+            )?;
+            session.sync_summary_index_folders(None);
             Ok(DaemonResponse::FolderAccepted { folder_id })
         }
         DaemonRequest::RevokeFolderMemberToPath {
@@ -3068,11 +3143,21 @@ fn process_request_inner(
             ref out_path,
             ref step_up_auth,
         } => {
-            require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
-            let out_path = validate_new_output(inner, out_path, now)?;
-            let bundle = lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.revoke_folder_member(&folder_id, member_fingerprint)
-            })?;
+            let (profile_id, unlock_epoch) =
+                require_human_step_up_for_shared_boundary(inner, step_up_auth.as_ref(), now)?;
+            let post_now = Instant::now().max(now);
+            let (out_path, validated_profile, validated_epoch) =
+                validate_new_output(inner, out_path, post_now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
+            let bundle = lock_session(inner)?.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| vault.revoke_folder_member(&folder_id, member_fingerprint),
+            )?;
             write_json_new(&out_path, &bundle)?;
             Ok(DaemonResponse::PathWritten { path: out_path })
         }
@@ -3195,30 +3280,27 @@ fn process_request_inner(
             Ok(DaemonResponse::PersonalFolders { folders })
         }
         DaemonRequest::CreatePersonalFolder { ref name } => {
-            let folder_id = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.create_personal_folder(name))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders(None);
-            }
+            let mut session = lock_session(inner)?;
+            let folder_id =
+                session.with_vault_mut(now, |vault| vault.create_personal_folder(name))?;
+            session.sync_summary_index_folders(None);
             Ok(DaemonResponse::PersonalFolderCreated { folder_id })
         }
         DaemonRequest::RenamePersonalFolder {
             folder_id,
             ref name,
         } => {
-            let revision = lock_session(inner)?
+            let mut session = lock_session(inner)?;
+            let revision = session
                 .with_vault_mut(now, |vault| vault.rename_personal_folder(&folder_id, name))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders(None);
-            }
+            session.sync_summary_index_folders(None);
             Ok(DaemonResponse::PersonalFolderUpdated { revision })
         }
         DaemonRequest::DeletePersonalFolder { folder_id } => {
-            let unfiled_ids = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_folders_and_items(Some(folder_id), &unfiled_ids);
-            }
+            let mut session = lock_session(inner)?;
+            let unfiled_ids =
+                session.with_vault_mut(now, |vault| vault.delete_personal_folder(&folder_id))?;
+            session.sync_summary_index_folders_and_items(Some(folder_id), &unfiled_ids);
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::GenerateSshKey {
@@ -3251,11 +3333,19 @@ fn process_request_inner(
             })
         }
         DaemonRequest::AuditLookout { ref auth } => {
-            verify_step_up_auth(inner, auth, "run a full Lookout security scan", now)?;
+            let (profile_id, unlock_epoch) =
+                verify_step_up_auth(inner, auth, "run a full Lookout security scan", now)?;
             let now_unix = current_unix_seconds()?;
-            let report = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.run_full_lookout_scan(now_unix))?;
-            lock_session(inner)?.mark_lookout_step_up_verified(now);
+            let post_now = Instant::now().max(now);
+            let mut session = lock_session(inner)?;
+            let report = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| vault.run_full_lookout_scan(now_unix),
+            )?;
+            session.mark_lookout_step_up_verified_bound(post_now, profile_id, unlock_epoch)?;
             Ok(DaemonResponse::Lookout { report })
         }
         DaemonRequest::SnoozeLookoutNudge => {
@@ -3269,11 +3359,17 @@ fn process_request_inner(
             incident_id,
             ref auth,
         } => {
-            require_human_step_up_for_harvest_dismissal(inner, auth, now)?;
+            let (profile_id, unlock_epoch) =
+                require_human_step_up_for_harvest_dismissal(inner, auth, now)?;
             let now_unix = current_unix_seconds()?;
-            lock_session(inner)?.with_vault_mut(now, |vault| {
-                vault.acknowledge_harvest_incident(&incident_id, now_unix)
-            })?;
+            let post_now = Instant::now().max(now);
+            lock_session(inner)?.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| vault.acknowledge_harvest_incident(&incident_id, now_unix),
+            )?;
             Ok(DaemonResponse::Ack)
         }
         DaemonRequest::ExportVaultToPath {
@@ -3283,26 +3379,43 @@ fn process_request_inner(
             ref kdbx_password,
             include_trashed,
         } => {
-            let out_path = validate_export_output(inner, out_path, format, now)?;
-            verify_step_up_auth(inner, auth, "export your Coyote vault", now)?;
+            let (out_path, validated_profile, validated_epoch) =
+                validate_export_output(inner, out_path, format, now)?;
+            let (profile_id, unlock_epoch) =
+                verify_step_up_auth(inner, auth, "export your Coyote vault", now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
             let now_unix = current_unix_seconds()?;
             let kdf_params = fresh_kdf_params(inner)?;
+            let post_now = Instant::now().max(now);
             let mut session = lock_session(inner)?;
-            let prehydrated = session.peek_fresh_export_summaries(include_trashed);
-            let report = session.with_vault_mut(now, |vault| {
-                crate::export_vault::export_vault_to_path_with_summaries(
-                    vault,
-                    crate::export_vault::ExportVaultOptions {
-                        format,
-                        out_path: &out_path,
-                        kdbx_password: kdbx_password.as_ref().map(SensitiveString::as_str),
-                        kdf_params: &kdf_params,
-                        include_trashed,
-                        now_unix,
-                    },
-                    prehydrated,
-                )
-            })?;
+            let prehydrated = session.peek_fresh_export_summaries_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                include_trashed,
+            )?;
+            let report = session.with_vault_mut_bound(
+                post_now,
+                profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    crate::export_vault::export_vault_to_path_with_summaries(
+                        vault,
+                        crate::export_vault::ExportVaultOptions {
+                            format,
+                            out_path: &out_path,
+                            kdbx_password: kdbx_password.as_ref().map(SensitiveString::as_str),
+                            kdf_params: &kdf_params,
+                            include_trashed,
+                            now_unix,
+                        },
+                        prehydrated,
+                    )
+                },
+            )?;
             Ok(DaemonResponse::VaultExported { report })
         }
         ref secret_req @ (DaemonRequest::CopyItemSecret { id, field }
@@ -3367,23 +3480,22 @@ fn process_request_inner(
             })
         }
         DaemonRequest::TrashItem { id } => {
-            let (revision, summary) = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.trash_item_with_summary(&id))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_upserted_summary(summary);
-            }
+            let mut session = lock_session(inner)?;
+            let (revision, summary) =
+                session.with_vault_mut(now, |vault| vault.trash_item_with_summary(&id))?;
+            session.sync_summary_index_upserted_summary(summary);
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::RestoreItem { id } => {
-            let (revision, summary) = lock_session(inner)?
-                .with_vault_mut(now, |vault| vault.restore_item_with_summary(&id))?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_upserted_summary(summary);
-            }
+            let mut session = lock_session(inner)?;
+            let (revision, summary) =
+                session.with_vault_mut(now, |vault| vault.restore_item_with_summary(&id))?;
+            session.sync_summary_index_upserted_summary(summary);
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::TrashFile { file_id } => {
-            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
+            let mut session = lock_session(inner)?;
+            let (revision, parent_id) = session.with_vault_mut(now, |vault| {
                 let parent = vault
                     .get_file_summary(&file_id)
                     .ok()
@@ -3391,14 +3503,13 @@ fn process_request_inner(
                 let rev = vault.trash_file(&file_id)?;
                 Ok((rev, parent))
             })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let parents: Vec<Uuid> = parent_id.into_iter().collect();
-                session.sync_summary_index_items(&parents);
-            }
+            let parents: Vec<Uuid> = parent_id.into_iter().collect();
+            session.sync_summary_index_items(&parents);
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::RestoreFile { file_id } => {
-            let (revision, parent_id) = lock_session(inner)?.with_vault_mut(now, |vault| {
+            let mut session = lock_session(inner)?;
+            let (revision, parent_id) = session.with_vault_mut(now, |vault| {
                 let parent = vault
                     .get_file_summary(&file_id)
                     .ok()
@@ -3406,32 +3517,27 @@ fn process_request_inner(
                 let rev = vault.restore_file(&file_id)?;
                 Ok((rev, parent))
             })?;
-            if let Ok(mut session) = lock_session(inner) {
-                let parents: Vec<Uuid> = parent_id.into_iter().collect();
-                session.sync_summary_index_items(&parents);
-            }
+            let parents: Vec<Uuid> = parent_id.into_iter().collect();
+            session.sync_summary_index_items(&parents);
             Ok(DaemonResponse::FileUpdated { revision })
         }
         DaemonRequest::EmptyTrash => {
-            let purged_entries =
-                lock_session(inner)?.with_vault_mut(now, Vault::empty_trash_entries)?;
+            let mut session = lock_session(inner)?;
+            let purged_entries = session.with_vault_mut(now, Vault::empty_trash_entries)?;
             let purged = purged_entries.len();
             let purged_ids: Vec<Uuid> = purged_entries
                 .into_iter()
                 .map(|(record_id, _)| record_id)
                 .collect();
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_removed_items(&purged_ids);
-            }
+            session.sync_summary_index_removed_items(&purged_ids);
             Ok(DaemonResponse::TrashEmptied { purged })
         }
         DaemonRequest::SetItemFavorite { id, favorite } => {
-            let (revision, summary) = lock_session(inner)?.with_vault_mut(now, |vault| {
+            let mut session = lock_session(inner)?;
+            let (revision, summary) = session.with_vault_mut(now, |vault| {
                 vault.set_item_favorite_with_summary(&id, favorite)
             })?;
-            if let Ok(mut session) = lock_session(inner) {
-                session.sync_summary_index_upserted_summary(summary);
-            }
+            session.sync_summary_index_upserted_summary(summary);
             Ok(DaemonResponse::ItemUpdated { revision })
         }
         DaemonRequest::Import1PuxFromPath {
@@ -3441,17 +3547,29 @@ fn process_request_inner(
             create_vault_folders,
             dry_run,
         } => {
-            let existing_folders = lock_session(inner)?.with_vault(now, |vault| {
-                Ok(vault
-                    .list_personal_folders()?
-                    .into_iter()
-                    .map(|folder| (folder.folder_id, folder.name.clone()))
-                    .collect::<Vec<_>>())
-            })?;
-            let input_path = validate_1pux_input(inner, input_path, now)?;
-            let (created_folders, entries, report) = crate::archive_worker::parse_1pux_in_worker(
+            let (profile_id, unlock_epoch, mut existing_folders) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let folders =
+                    session.with_vault_bound(now, profile.profile_id, epoch, false, |vault| {
+                        Ok(vault
+                            .list_personal_folders()?
+                            .into_iter()
+                            .map(|folder| (folder.folder_id, folder.name.clone()))
+                            .collect::<Vec<_>>())
+                    })?;
+                (profile.profile_id, epoch, ZeroizeFolderList(folders))
+            };
+            let (input_path, validated_profile, validated_epoch) =
+                validate_1pux_input(inner, input_path, now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
+            let failpoint_path = input_path.clone();
+            let worker_folders = std::mem::take(&mut existing_folders.0);
+            let (created_raw, entries, report) = crate::archive_worker::parse_1pux_in_worker(
                 inner.archive_worker_path.as_deref(),
-                existing_folders,
+                worker_folders,
                 input_path,
                 crate::import_1pux::OnePuxImportOptions {
                     include_archived,
@@ -3460,10 +3578,27 @@ fn process_request_inner(
                     dry_run,
                 },
             )?;
+            coyote_vault_core::failpoints::check(
+                &failpoint_path,
+                coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
+            )?;
+            let created_folders = ZeroizeFolderList(created_raw);
             if !dry_run {
-                lock_session(inner)?.with_vault_mut(now, |vault| {
-                    vault.import_prepared_entries_with_folders(&created_folders, &entries)
-                })?;
+                let post_now = Instant::now().max(now);
+                let mut session = lock_session(inner)?;
+                let (_imported_ids, summaries) = session.with_vault_mut_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |vault| {
+                        vault.import_prepared_entries_with_folders_and_summaries(
+                            &created_folders.0,
+                            &entries,
+                        )
+                    },
+                )?;
+                session.sync_summary_index_folders_and_summaries(None, summaries);
             }
             Ok(DaemonResponse::OnePuxImported { report })
         }
@@ -3475,21 +3610,39 @@ fn process_request_inner(
             create_group_folders,
             dry_run,
         } => {
-            let existing_folders = lock_session(inner)?.with_vault(now, |vault| {
-                Ok(vault
-                    .list_personal_folders()?
-                    .into_iter()
-                    .map(|folder| (folder.folder_id, folder.name.clone()))
-                    .collect::<Vec<_>>())
-            })?;
-            let input_path = validate_kdbx_input(inner, input_path, now)?;
-            let keyfile_path = keyfile_path
-                .as_deref()
-                .map(|kf| validate_kdbx_keyfile_input(inner, kf, &input_path, now))
-                .transpose()?;
-            let (created_folders, entries, report) = crate::archive_worker::parse_kdbx_in_worker(
+            let (profile_id, unlock_epoch, mut existing_folders) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let folders =
+                    session.with_vault_bound(now, profile.profile_id, epoch, false, |vault| {
+                        Ok(vault
+                            .list_personal_folders()?
+                            .into_iter()
+                            .map(|folder| (folder.folder_id, folder.name.clone()))
+                            .collect::<Vec<_>>())
+                    })?;
+                (profile.profile_id, epoch, ZeroizeFolderList(folders))
+            };
+            let (input_path, validated_profile, validated_epoch) =
+                validate_kdbx_input(inner, input_path, now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
+            let keyfile_path = if let Some(kf) = keyfile_path.as_deref() {
+                let (resolved_kf, kf_profile, kf_epoch) =
+                    validate_kdbx_keyfile_input(inner, kf, &input_path, now)?;
+                if kf_profile != profile_id || kf_epoch != unlock_epoch {
+                    return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+                }
+                Some(resolved_kf)
+            } else {
+                None
+            };
+            let failpoint_path = input_path.clone();
+            let worker_folders = std::mem::take(&mut existing_folders.0);
+            let (created_raw, entries, report) = crate::archive_worker::parse_kdbx_in_worker(
                 inner.archive_worker_path.as_deref(),
-                existing_folders,
+                worker_folders,
                 input_path,
                 kdbx_password.as_ref().map(SensitiveString::as_str),
                 keyfile_path,
@@ -3499,10 +3652,27 @@ fn process_request_inner(
                     dry_run,
                 },
             )?;
+            coyote_vault_core::failpoints::check(
+                &failpoint_path,
+                coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
+            )?;
+            let created_folders = ZeroizeFolderList(created_raw);
             if !dry_run {
-                lock_session(inner)?.with_vault_mut(now, |vault| {
-                    vault.import_prepared_entries_with_folders(&created_folders, &entries)
-                })?;
+                let post_now = Instant::now().max(now);
+                let mut session = lock_session(inner)?;
+                let (_imported_ids, summaries) = session.with_vault_mut_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |vault| {
+                        vault.import_prepared_entries_with_folders_and_summaries(
+                            &created_folders.0,
+                            &entries,
+                        )
+                    },
+                )?;
+                session.sync_summary_index_folders_and_summaries(None, summaries);
             }
             Ok(DaemonResponse::KdbxImported { report })
         }
@@ -3560,8 +3730,9 @@ fn process_request_inner(
             ref hibp_raw_dump_path,
             clear_hibp_raw_dump_path,
         } => {
+            let mut session = lock_session(inner)?;
             let host_prefs = load_host_preferences(&inner.state_dir);
-            let capabilities = lock_session(inner)?.with_vault_mut(now, |vault| {
+            let capabilities = session.with_vault_mut(now, |vault| {
                 let existing = vault.integration_settings()?;
                 let (updated, next_host_prefs) = build_updated_settings_and_prefs(
                     &existing,
@@ -3581,11 +3752,11 @@ fn process_request_inner(
                     hibp_raw_dump_path.as_deref(),
                     clear_hibp_raw_dump_path,
                 )?;
-                save_host_preferences(&inner.state_dir, &next_host_prefs)?;
                 let caps = inner
                     .provider_registry
                     .capabilities(&updated, next_host_prefs.hibp_raw_dump_path.as_deref());
                 vault.set_integration_settings(updated)?;
+                save_host_preferences(&inner.state_dir, &next_host_prefs)?;
                 Ok(caps)
             })?;
             Ok(DaemonResponse::IntegrationCapabilities { capabilities })
@@ -3639,39 +3810,66 @@ fn process_request_inner(
             ref auth,
             force_refresh,
         } => {
-            let already_verified = lock_session(inner)?.is_lookout_step_up_verified(now);
+            let (mut bound_pid, mut bound_epoch, already_verified) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let verified = session.is_lookout_step_up_verified(now);
+                (profile.profile_id, epoch, verified)
+            };
             if !already_verified {
                 let Some(step_up) = auth.as_ref() else {
                     return Err(RequestError::StepUpRequired(
                         "Step-Up authentication is required before checking data breaches",
                     ));
                 };
-                verify_step_up_auth(
+                (bound_pid, bound_epoch) = verify_step_up_auth(
                     inner,
                     step_up,
                     "check vault items against data breaches",
                     now,
                 )?;
-                lock_session(inner)?.mark_lookout_step_up_verified(now);
+                let post_now = Instant::now().max(now);
+                lock_session(inner)?.mark_lookout_step_up_verified_bound(
+                    post_now,
+                    bound_pid,
+                    bound_epoch,
+                )?;
             } else if let Some(step_up) = auth.as_ref() {
-                verify_step_up_auth(
+                (bound_pid, bound_epoch) = verify_step_up_auth(
                     inner,
                     step_up,
                     "check vault items against data breaches",
                     now,
                 )?;
             }
-            Ok(start_breach_audit(inner, force_refresh, now)?)
+            Ok(start_breach_audit(
+                inner,
+                bound_pid,
+                bound_epoch,
+                force_refresh,
+                Instant::now().max(now),
+            )?)
         }
         DaemonRequest::GetBreachAuditStatus => Ok(get_breach_audit_status(inner, now)?),
         DaemonRequest::CancelBreachAudit => {
             inner.breach_coordinator.request_cancel();
             Ok(get_breach_audit_status(inner, now)?)
         }
+    })();
+    let (maintenance_warning, pending_forced) = {
+        let mut session = inner
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            session.take_vault_maintenance_warning(),
+            session.take_pending_forced_password_profiles(),
+        )
     };
-    if let Some(_warning) = lock_session(inner)
-        .ok()
-        .and_then(|mut session| session.take_vault_maintenance_warning())
+    if !pending_forced.is_empty() {
+        persist_forced_password_profiles(&inner.state_dir, &pending_forced);
+    }
+    if let Some(_warning) = maintenance_warning
         && let Ok(mut slot) = inner.last_sync_error.lock()
     {
         *slot = Some(
@@ -3694,19 +3892,30 @@ fn process_request_inner(
     response
 }
 
-/// Synchronizes the active profile's `blind_channel_id` in both in-memory `Session` metadata and
-/// `profiles.json` whenever the unlocked `.vault` cache reports a newer committed channel hex ID.
+/// Synchronizes the active profile's `blind_channel_id` in both epoch-bound in-memory `Session`
+/// metadata and `profiles.json` whenever the unlocked `.vault` cache reports a newer committed
+/// channel hex ID.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state holding `session` and `state_dir`.
 /// * `profile_id` - UUID of the active vault profile to reconcile.
+/// * `unlock_epoch` - Monotonic unlock epoch binding the in-memory `Session` update.
 /// * `actual_channel` - Authoritative lowercase hex `blind_channel_id` read from the unlocked `Vault`.
 ///
 /// # Returns
 /// `()` after best-effort in-memory and `profiles.json` channel metadata reconciliation.
-fn self_heal_profile_channel(inner: &ServerInner, profile_id: Uuid, actual_channel: &str) {
+fn self_heal_profile_channel(
+    inner: &ServerInner,
+    profile_id: Uuid,
+    unlock_epoch: u64,
+    actual_channel: &str,
+) {
     if let Ok(mut session) = inner.session.lock() {
-        session.update_active_profile_channel(actual_channel.to_owned());
+        session.update_active_profile_channel_bound(
+            profile_id,
+            unlock_epoch,
+            actual_channel.to_owned(),
+        );
     }
     if let Ok(mut registry) = VaultProfileRegistry::load(&inner.state_dir)
         && registry
@@ -3716,6 +3925,76 @@ fn self_heal_profile_channel(inner: &ServerInner, profile_id: Uuid, actual_chann
         registry.update_channel(&profile_id, actual_channel.to_owned());
         let _ = registry.save(&inner.state_dir);
     }
+}
+
+/// Executes local Emergency Distress PIN destruction once `verify_distress_candidate` matches:
+/// immediately pauses watchers, cold-locks `Session` (dropping `session` before acquiring
+/// `sync_lock`), destroys local credentials and SQLite cache headers without waiting on a stalled
+/// `sync_lock` holder, then synchronizes on `sync_lock` (ignoring `inner.shutdown` and mutex
+/// poison) so any in-flight `coyoted-autosync` pass aborts and zeroizes before returning opaque
+/// `VaultError::AuthenticationFailed`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state owning `sync_lock`, `session`, and runtime/state roots.
+/// * `matched` - Verified [`distress::VerifiedDistressMatch`] returned by `verify_distress_candidate`.
+/// * `profile` - Target [`VaultProfileEntry`] whose local cache and credentials are destroyed.
+/// * `keyfile_paths` - Explicit `.key` file paths supplied on the coerced request.
+/// * `effective_default_key` - Optional default `<state_dir>/keys/<profile_id>.key` fallback path.
+/// * `now` - Monotonic timestamp passed to `Session::lock`.
+///
+/// # Returns
+/// Opaque [`VaultError::AuthenticationFailed`] after completing two-stage Distress destruction and
+/// background sync synchronization.
+fn execute_matched_distress(
+    inner: &ServerInner,
+    matched: &distress::VerifiedDistressMatch,
+    profile: &VaultProfileEntry,
+    keyfile_paths: &[PathBuf],
+    effective_default_key: Option<&Path>,
+    now: Instant,
+) -> VaultError {
+    inner.watcher_paused.store(true, Ordering::SeqCst);
+    inner.breach_coordinator.request_cancel();
+    let (active_paths, pending_forced) = {
+        let mut session = inner
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let paths = session
+            .protected_paths(now)
+            .map(|(_, paths)| paths)
+            .unwrap_or_default();
+        let _ = session.lock(true, now);
+        let pending = session.take_pending_forced_password_profiles();
+        (paths, pending)
+    };
+    if !pending_forced.is_empty() {
+        persist_forced_password_profiles(&inner.state_dir, &pending_forced);
+    }
+    let runtime = DistressRuntime {
+        state_dir: &inner.state_dir,
+        keychain: inner.keychain.as_ref(),
+        biometric: inner.biometric.as_ref(),
+        watcher_paused: Some(&inner.watcher_paused),
+        external_runtime_dir: None,
+    };
+    let _ = distress::execute_verified_distress(
+        &runtime,
+        matched,
+        active_paths,
+        &profile.cache_vault_path,
+        Some(profile.data_dir.as_path()),
+        Some(profile.profile_id),
+        keyfile_paths,
+        effective_default_key,
+    );
+    let _sync_guard = inner
+        .sync_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop(_sync_guard);
+    inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
+    VaultError::AuthenticationFailed
 }
 
 /// Converts a core `ItemSummary` into the IPC wire-protocol `ItemSummaryView` without cloning
@@ -4080,31 +4359,20 @@ fn unlock_with_factors(
             let candidate = default_profile_key_path(&inner.state_dir, &profile.profile_id);
             candidate.symlink_metadata().is_ok().then_some(candidate)
         });
-        let runtime = DistressRuntime {
-            state_dir: &inner.state_dir,
-            keychain: inner.keychain.as_ref(),
-            biometric: inner.biometric.as_ref(),
-            watcher_paused: Some(&inner.watcher_paused),
-            external_runtime_dir: None,
-        };
-        let distress_res = {
-            let mut session = lock_session(inner)?;
-            distress::check_and_execute_distress(
-                &runtime,
-                &mut session,
-                &profile.cache_vault_path,
-                Some(profile.data_dir.as_path()),
-                Some(profile.profile_id),
-                candidate_pw,
+        if let Some(matched) = distress::verify_distress_candidate(
+            &inner.state_dir,
+            inner.keychain.as_ref(),
+            &profile.cache_vault_path,
+            candidate_pw,
+        )? {
+            return Err(execute_matched_distress(
+                inner,
+                &matched,
+                &profile,
                 &credentials.keyfile_paths,
                 effective_default_key.as_deref(),
                 now,
-            )
-        };
-        if let Err(err) = distress_res {
-            inner.breach_coordinator.request_cancel();
-            drop(lock_sync(inner));
-            return Err(err);
+            ));
         }
         flush_profile_before_switch(inner, Some(profile.profile_id), now)?;
         let password = SecretString::from(candidate_pw.to_owned());
@@ -4112,9 +4380,17 @@ fn unlock_with_factors(
             .fido2_pin
             .as_ref()
             .map(|pin| SensitiveString::new(pin.as_str()));
-        let (slot_id, item_count, used_keychain) = {
+        let (
+            slot_id,
+            item_count,
+            used_keychain,
+            unlocked_epoch,
+            actual_channel,
+            has_pending_outbound,
+        ) = {
             let _sync_guard = lock_sync(inner)?;
-            lock_session(inner)?.unlock_with_factors(
+            let mut session = lock_session(inner)?;
+            let (slot_id, item_count, used_keychain) = session.unlock_with_factors(
                 profile.clone(),
                 password,
                 credentials.keyfile_paths.clone(),
@@ -4124,36 +4400,46 @@ fn unlock_with_factors(
                 fido2_pin,
                 target_slot_id,
                 now,
-            )?
-        };
-        let (actual_channel, has_pending_outbound) =
-            lock_session(inner)?.with_vault_background(now, |vault| {
+            )?;
+            let (_, epoch) = session
+                .unlocked_profile_with_epoch_background(now)
+                .ok_or(VaultError::AuthenticationFailed)?;
+            let (channel, pending_outbound) = session.with_vault_background(now, |vault| {
                 let state = vault.sync_state()?;
                 let channel = state.channel.blind_channel_id_hex()?;
-                let pending_outbound = state.pending_capsule.is_some()
-                    || !state.dirty_record_ids.is_empty()
-                    || !state.pending_file_manifests.is_empty();
+                let pending_outbound =
+                    vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
                 Ok((channel, pending_outbound))
             })?;
-        self_heal_profile_channel(inner, profile.profile_id, &actual_channel);
-        let mut updated_profile = lock_session(inner)?.active_profile(now).unwrap_or(profile);
+            inner.watcher_paused.store(false, Ordering::SeqCst);
+            if pending_outbound {
+                inner.outbound_dirty.store(true, Ordering::SeqCst);
+            }
+            (
+                slot_id,
+                item_count,
+                used_keychain,
+                epoch,
+                channel,
+                pending_outbound,
+            )
+        };
+        let _ = has_pending_outbound;
+        self_heal_profile_channel(inner, profile.profile_id, unlocked_epoch, &actual_channel);
+        let mut updated_profile = profile;
         if let Ok(now_unix) = current_unix_seconds() {
             let mut reg = VaultProfileRegistry::load(&inner.state_dir).unwrap_or_default();
+            let current_due = reg
+                .get(&updated_profile.profile_id)
+                .and_then(|entry| entry.master_password_due_at_unix)
+                .or(updated_profile.master_password_due_at_unix);
             reg.touch_opened(&updated_profile.profile_id, now_unix);
             reg.update_channel(&updated_profile.profile_id, actual_channel);
-            reg.set_master_password_schedule(
-                &updated_profile.profile_id,
-                updated_profile.master_password_due_at_unix,
-                false,
-            );
+            reg.set_master_password_schedule(&updated_profile.profile_id, current_due, false);
             if let Some(saved) = reg.get(&updated_profile.profile_id) {
                 updated_profile = saved.clone();
             }
             let _ = reg.save(&inner.state_dir);
-        }
-        inner.watcher_paused.store(false, Ordering::SeqCst);
-        if has_pending_outbound {
-            inner.outbound_dirty.store(true, Ordering::SeqCst);
         }
         Ok(DaemonResponse::Unlocked {
             profile: profile_to_view(&updated_profile, Some(updated_profile.profile_id)),
@@ -4206,88 +4492,121 @@ fn unlock_with_biometric(
         res?
     };
 
-    let (unlocked_slot, item_count) = if let Some(expected_slot) = resume_slot {
-        // Interactive Touch ID / Windows Hello prompt runs OUTSIDE `Session`'s mutex.
-        let presence_outcome = inner.biometric.verify_presence("unlock your vault");
-        let _sync_guard = lock_sync(inner)?;
-        let mut session = lock_session(inner)?;
-        let outcome = session.finish_soft_lock_resume(
-            &profile.profile_id,
-            expected_slot,
-            presence_outcome,
-            yubikey_serial,
-            fido2_pin
+    let (unlocked_slot, item_count, unlocked_epoch, actual_channel) =
+        if let Some(expected_slot) = resume_slot {
+            // Interactive Touch ID / Windows Hello prompt runs OUTSIDE `Session`'s mutex.
+            let presence_outcome = inner.biometric.verify_presence("unlock your vault");
+            let _sync_guard = lock_sync(inner)?;
+            let mut session = lock_session(inner)?;
+            let post_now = Instant::now().max(now);
+            let outcome = session.finish_soft_lock_resume(
+                &profile.profile_id,
+                expected_slot,
+                presence_outcome,
+                yubikey_serial,
+                fido2_pin
+                    .as_ref()
+                    .map(|pin| SensitiveString::new(pin.as_str())),
+                post_now,
+            );
+            let pending = session.take_pending_forced_password_profiles();
+            let (unlocked_slot, item_count) = match outcome {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(session);
+                    if !pending.is_empty() {
+                        persist_forced_password_profiles(&inner.state_dir, &pending);
+                    }
+                    return Err(err);
+                }
+            };
+            let (_, epoch) = session
+                .unlocked_profile_with_epoch_background(post_now)
+                .ok_or(VaultError::AuthenticationFailed)?;
+            let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
+                let state = vault.sync_state()?;
+                let channel = state.channel.blind_channel_id_hex()?;
+                let pending_outbound =
+                    vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
+                Ok((channel, pending_outbound))
+            })?;
+            inner.watcher_paused.store(false, Ordering::SeqCst);
+            if pending_outbound {
+                inner.outbound_dirty.store(true, Ordering::SeqCst);
+            }
+            drop(session);
+            if !pending.is_empty() {
+                persist_forced_password_profiles(&inner.state_dir, &pending);
+            }
+            (unlocked_slot, item_count, epoch, channel)
+        } else {
+            let vault_path = lock_session(inner)?.prepare_cold_biometric_unlock(&profile, now)?;
+            let pin = fido2_pin
                 .as_ref()
-                .map(|pin| SensitiveString::new(pin.as_str())),
-            Instant::now().max(now),
-        );
-        let pending = session.take_pending_forced_password_profiles();
-        drop(session);
-        if !pending.is_empty() {
-            persist_forced_password_profiles(&inner.state_dir, &pending);
-        }
-        outcome?
-    } else {
-        let vault_path = lock_session(inner)?.prepare_cold_biometric_unlock(&profile, now)?;
-        let pin = fido2_pin
-            .as_ref()
-            .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
-        let provider = inner.hardware_factory.create(yubikey_serial, pin);
-        // Interactive OS biometric + hardware-key unwrap runs OUTSIDE `Session`'s mutex.
-        let opened = unlock_with_biometric_slot_for_session(
-            &vault_path,
-            &inner.state_dir,
-            inner.biometric.as_ref(),
-            slot_id,
-            Some(provider.as_ref()),
-        );
-        let _sync_guard = lock_sync(inner)?;
-        let mut session = lock_session(inner)?;
-        let outcome = session.finish_cold_biometric_unlock(
-            profile.clone(),
-            opened,
-            fido2_pin
-                .as_ref()
-                .map(|pin| SensitiveString::new(pin.as_str())),
-            yubikey_serial,
-            Instant::now().max(now),
-        );
-        let pending = session.take_pending_forced_password_profiles();
-        drop(session);
-        if !pending.is_empty() {
-            persist_forced_password_profiles(&inner.state_dir, &pending);
-        }
-        outcome?
-    };
+                .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
+            let provider = inner.hardware_factory.create(yubikey_serial, pin);
+            // Interactive OS biometric + hardware-key unwrap runs OUTSIDE `Session`'s mutex.
+            let opened = unlock_with_biometric_slot_for_session(
+                &vault_path,
+                &inner.state_dir,
+                inner.biometric.as_ref(),
+                slot_id,
+                Some(provider.as_ref()),
+            );
+            let _sync_guard = lock_sync(inner)?;
+            let mut session = lock_session(inner)?;
+            let post_now = Instant::now().max(now);
+            let outcome = session.finish_cold_biometric_unlock(
+                profile.clone(),
+                opened,
+                fido2_pin
+                    .as_ref()
+                    .map(|pin| SensitiveString::new(pin.as_str())),
+                yubikey_serial,
+                post_now,
+            );
+            let pending = session.take_pending_forced_password_profiles();
+            let (unlocked_slot, item_count) = match outcome {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(session);
+                    if !pending.is_empty() {
+                        persist_forced_password_profiles(&inner.state_dir, &pending);
+                    }
+                    return Err(err);
+                }
+            };
+            let (_, epoch) = session
+                .unlocked_profile_with_epoch_background(post_now)
+                .ok_or(VaultError::AuthenticationFailed)?;
+            let (channel, pending_outbound) = session.with_vault_background(post_now, |vault| {
+                let state = vault.sync_state()?;
+                let channel = state.channel.blind_channel_id_hex()?;
+                let pending_outbound =
+                    vault.has_pending_outbound_sync()? || !state.pending_file_manifests.is_empty();
+                Ok((channel, pending_outbound))
+            })?;
+            inner.watcher_paused.store(false, Ordering::SeqCst);
+            if pending_outbound {
+                inner.outbound_dirty.store(true, Ordering::SeqCst);
+            }
+            drop(session);
+            if !pending.is_empty() {
+                persist_forced_password_profiles(&inner.state_dir, &pending);
+            }
+            (unlocked_slot, item_count, epoch, channel)
+        };
 
-    let (actual_channel, has_pending_outbound) =
-        lock_session(inner)?.with_vault_background(Instant::now().max(now), |vault| {
-            let state = vault.sync_state()?;
-            let channel = state.channel.blind_channel_id_hex()?;
-            let pending_outbound = state.pending_capsule.is_some()
-                || !state.dirty_record_ids.is_empty()
-                || !state.pending_file_manifests.is_empty();
-            Ok((channel, pending_outbound))
-        })?;
-    self_heal_profile_channel(inner, profile.profile_id, &actual_channel);
-    let mut updated_profile = lock_session(inner)?.active_profile(now).unwrap_or(profile);
+    self_heal_profile_channel(inner, profile.profile_id, unlocked_epoch, &actual_channel);
+    let mut updated_profile = profile;
     if let Ok(now_unix) = current_unix_seconds() {
         let mut reg = VaultProfileRegistry::load(&inner.state_dir).unwrap_or_default();
         reg.touch_opened(&updated_profile.profile_id, now_unix);
         reg.update_channel(&updated_profile.profile_id, actual_channel);
-        reg.set_master_password_schedule(
-            &updated_profile.profile_id,
-            updated_profile.master_password_due_at_unix,
-            false,
-        );
         if let Some(saved) = reg.get(&updated_profile.profile_id) {
             updated_profile = saved.clone();
         }
         let _ = reg.save(&inner.state_dir);
-    }
-    inner.watcher_paused.store(false, Ordering::SeqCst);
-    if has_pending_outbound {
-        inner.outbound_dirty.store(true, Ordering::SeqCst);
     }
     Ok(DaemonResponse::Unlocked {
         profile: profile_to_view(&updated_profile, Some(updated_profile.profile_id)),
@@ -4307,16 +4626,17 @@ fn unlock_with_biometric(
 /// * `now` - Monotonic timestamp for active-session verification.
 ///
 /// # Returns
-/// `Ok(())` when human slot credentials verify cleanly, or `Err(RequestError)` otherwise.
+/// `Ok((profile_id, unlock_epoch))` when human slot credentials verify cleanly on the bound unlock
+/// epoch, or `Err(RequestError)` otherwise.
 fn require_human_step_up_for_harvest_dismissal(
     inner: &Arc<ServerInner>,
     step_up_auth: &StepUpAuth,
     now: Instant,
-) -> Result<(), RequestError> {
+) -> Result<(Uuid, u64), RequestError> {
     match step_up_auth {
         StepUpAuth::HumanCredentials { credentials } => {
-            let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
-            Ok(())
+            let verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
+            Ok((verified.profile_id, verified.unlock_epoch))
         }
         StepUpAuth::Biometric { .. } => Err(RequestError::StepUpRequired(
             "dismissing an anti-harvesting security incident requires Master Password verification",
@@ -4333,16 +4653,17 @@ fn require_human_step_up_for_harvest_dismissal(
 /// * `now` - Monotonic timestamp for active-session verification.
 ///
 /// # Returns
-/// `Ok(())` when a human unlock slot is cryptographically re-verified, or `Err(RequestError)` otherwise.
+/// `Ok((profile_id, unlock_epoch))` when a human unlock slot is cryptographically re-verified on the
+/// bound unlock epoch, or `Err(RequestError)` otherwise.
 fn require_human_step_up_for_shared_boundary(
     inner: &Arc<ServerInner>,
     step_up_auth: Option<&StepUpAuth>,
     now: Instant,
-) -> Result<(), RequestError> {
+) -> Result<(Uuid, u64), RequestError> {
     match step_up_auth {
         Some(StepUpAuth::HumanCredentials { credentials }) => {
-            let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
-            Ok(())
+            let verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
+            Ok((verified.profile_id, verified.unlock_epoch))
         }
         Some(StepUpAuth::Biometric { .. }) => Err(RequestError::StepUpRequired(
             "shared-vault membership and item promotion require Master Password verification",
@@ -4356,7 +4677,8 @@ fn require_human_step_up_for_shared_boundary(
 /// Verifies explicit `StepUpAuth` before full-vault `Lookout` scans, breach audits, or `.1pux` /
 /// `.kdbx` / `.csv` exports—either verifying a non-biometric human slot (with Distress PIN
 /// pre-screening) or unwrapping an enrolled biometric split-secret slot outside the `Session`
-/// mutex and comparing its re-derived DEK via `Vault::verify_slot`.
+/// mutex and comparing its re-derived DEK via `Vault::verify_slot` against the exact bound
+/// `(profile_id, unlock_epoch)`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -4365,20 +4687,26 @@ fn require_human_step_up_for_shared_boundary(
 /// * `now` - Monotonic timestamp confirming the session is currently unlocked.
 ///
 /// # Returns
-/// `Ok(())` when cryptographic slot re-derivation matches the open vault's DEK, or a `VaultError`
-/// on locked session, unavailable biometrics, Distress execution, or factor mismatch.
+/// `Ok((profile_id, unlock_epoch))` when cryptographic slot re-derivation matches the open vault's
+/// DEK on the unchanged unlock epoch, or a `VaultError` on locked/switched session, unavailable
+/// biometrics, Distress execution, or factor mismatch.
 fn verify_step_up_auth(
     inner: &Arc<ServerInner>,
     auth: &StepUpAuth,
     purpose: &str,
     now: Instant,
-) -> Result<(), VaultError> {
-    lock_session(inner)?.with_vault(now, |_| Ok(()))?;
+) -> Result<(Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
 
     match auth {
         StepUpAuth::HumanCredentials { credentials } => {
-            let _verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
-            Ok(())
+            let verified = verify_human_credentials_for_security_op(inner, credentials, now)?;
+            if verified.profile_id != active_profile.profile_id
+                || verified.unlock_epoch != unlock_epoch
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            Ok((verified.profile_id, verified.unlock_epoch))
         }
         StepUpAuth::Biometric {
             yubikey_serial,
@@ -4390,13 +4718,19 @@ fn verify_step_up_auth(
                 ));
             }
             let enrolled_ids = enrolled_biometric_slot_ids(&inner.state_dir);
-            let mut biometric_slots = lock_session(inner)?.with_vault(now, |vault| {
-                Ok(vault
-                    .list_slots()?
-                    .into_iter()
-                    .filter(|slot| enrolled_ids.contains(&slot.slot_id))
-                    .collect::<Vec<_>>())
-            })?;
+            let mut biometric_slots = lock_session(inner)?.with_vault_bound(
+                now,
+                active_profile.profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    Ok(vault
+                        .list_slots()?
+                        .into_iter()
+                        .filter(|slot| enrolled_ids.contains(&slot.slot_id))
+                        .collect::<Vec<_>>())
+                },
+            )?;
             // Prefer a slot that needs no hardware key; only one biometric prompt is shown.
             biometric_slots.sort_by_key(|slot| {
                 (
@@ -4424,17 +4758,25 @@ fn verify_step_up_auth(
                 inner.hardware_factory.create(*yubikey_serial, pin)
             });
             // Cryptographically re-derive this slot's DEK and compare it (constant time) with the
-            // open session's DEK. Failure leaves the unlocked session untouched.
-            lock_session(inner)?.with_vault(now, |vault| {
-                vault
-                    .verify_slot(UnlockFactors {
-                        master_password: &password,
-                        keyfile_factor: &keyfile_factor,
-                        hardware_provider: provider.as_deref(),
-                        target_slot_id: Some(slot.slot_id),
-                    })
-                    .map(|_| ())
-            })
+            // open session's DEK on the exact `(profile_id, unlock_epoch)` captured at entry.
+            let post_now = Instant::now().max(now);
+            lock_session(inner)?.with_vault_bound(
+                post_now,
+                active_profile.profile_id,
+                unlock_epoch,
+                false,
+                |vault| {
+                    vault
+                        .verify_slot(UnlockFactors {
+                            master_password: &password,
+                            keyfile_factor: &keyfile_factor,
+                            hardware_provider: provider.as_deref(),
+                            target_slot_id: Some(slot.slot_id),
+                        })
+                        .map(|_| ())
+                },
+            )?;
+            Ok((active_profile.profile_id, unlock_epoch))
         }
     }
 }
@@ -4446,18 +4788,38 @@ enum VerifiedKeyfileSource {
     None,
 }
 
-/// Verified non-biometric human unlock slot, prepared factor bundle, and Device Key source
-/// returned by `verify_human_credentials_for_security_op`.
+/// Drop-zeroizing wrapper for `(Uuid, String)` folder lists exchanged with `archive_worker`.
+struct ZeroizeFolderList(Vec<(Uuid, String)>);
+
+impl Drop for ZeroizeFolderList {
+    /// Zeroizes every folder name string in `self.0` before dropping the vector.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after scrubbing folder name buffers.
+    fn drop(&mut self) {
+        for (_, name) in &mut self.0 {
+            zeroize::Zeroize::zeroize(name);
+        }
+    }
+}
+
+/// Verified non-biometric human unlock slot, bound `(profile_id, unlock_epoch)`, prepared factor
+/// bundle, and Device Key source returned by `verify_human_credentials_for_security_op`.
 struct VerifiedHumanCredentials {
+    profile_id: Uuid,
+    unlock_epoch: u64,
     slot: KeySlotSummary,
     prepared: PreparedCredentials,
     keyfile_source: VerifiedKeyfileSource,
 }
 
 /// Re-verifies non-biometric human slot credentials (`Master Password` + `.key` Device Key + any
-/// enrolled YubiKey) against the open vault via `Vault::verify_slot`, running pre-authentication
-/// Distress PIN evaluation first, never substituting soft-lock material, and equalizing Argon2id
-/// KDF counts on failure.
+/// enrolled YubiKey) against the open vault via `Vault::verify_slot` bound to `(profile_id, unlock_epoch)`,
+/// running pre-authentication Distress PIN evaluation outside `Session`'s mutex first, never
+/// substituting soft-lock material, and equalizing Argon2id KDF counts on failure.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -4465,15 +4827,16 @@ struct VerifiedHumanCredentials {
 /// * `now` - Monotonic timestamp for active-session access.
 ///
 /// # Returns
-/// `Ok(VerifiedHumanCredentials)` identifying the verified human slot and Device Key source, or a
-/// `VaultError` if `.key` isolation fails, Distress triggers, or no human slot authenticates.
+/// `Ok(VerifiedHumanCredentials)` identifying the verified human slot, bound unlock epoch, and
+/// Device Key source, or a `VaultError` if `.key` isolation fails, Distress triggers, the session
+/// switched/locked mid-verification, or no human slot authenticates.
 fn verify_human_credentials_for_security_op(
     inner: &Arc<ServerInner>,
     current: &FactorCredentials,
     now: Instant,
 ) -> Result<VerifiedHumanCredentials, VaultError> {
     let kdf_before = coyote_vault_core::failpoints::thread_argon2_evaluations();
-    let active_profile = lock_session(inner)?.active_profile(now)?;
+    let (active_profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
     let candidate_pw = current.master_password.as_str();
     validate_master_password(&current.master_password)?;
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
@@ -4490,34 +4853,33 @@ fn verify_human_credentials_for_security_op(
                     default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
                 candidate.symlink_metadata().is_ok().then_some(candidate)
             });
-            let runtime = DistressRuntime {
-                state_dir: &inner.state_dir,
-                keychain: inner.keychain.as_ref(),
-                biometric: inner.biometric.as_ref(),
-                watcher_paused: Some(&inner.watcher_paused),
-                external_runtime_dir: None,
-            };
-            let distress_res = {
-                let mut session = lock_session(inner)?;
-                distress::check_and_execute_distress(
-                    &runtime,
-                    &mut session,
-                    &active_profile.cache_vault_path,
-                    Some(active_profile.data_dir.as_path()),
-                    Some(active_profile.profile_id),
-                    candidate_pw,
+            if let Some(matched) = distress::verify_distress_candidate(
+                &inner.state_dir,
+                inner.keychain.as_ref(),
+                &active_profile.cache_vault_path,
+                candidate_pw,
+            )? {
+                return Err(execute_matched_distress(
+                    inner,
+                    &matched,
+                    &active_profile,
                     &current.keyfile_paths,
                     effective_default_key.as_deref(),
                     now,
-                )
-            };
-            if let Err(err) = distress_res {
-                inner.breach_coordinator.request_cancel();
-                drop(lock_sync(inner));
-                return Err(err);
+                ));
             }
         }
-        let (_vault_path, mut active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+        let mut active_keyfiles = {
+            let mut session = lock_session(inner)?;
+            if !session.matches_unlocked_epoch(
+                Instant::now().max(now),
+                active_profile.profile_id,
+                unlock_epoch,
+            ) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            session.protected_paths(Instant::now().max(now))?.1
+        };
         let profile_default_key =
             default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
         if active_keyfiles.is_empty()
@@ -4536,120 +4898,135 @@ fn verify_human_credentials_for_security_op(
         } else {
             None
         };
+        let post_now = Instant::now().max(now);
         let mut session = lock_session(inner)?;
-        session.with_vault(now, |vault| {
-            let active = vault.unlocked_via_slot_id();
-            let mut candidates = vault
-                .list_slots()?
-                .into_iter()
-                .filter(|slot| {
-                    !slot.label.starts_with("biometric:")
-                        && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
-                })
-                .collect::<Vec<_>>();
-            let requested_hardware = current.use_yubikey || current.yubikey_serial.is_some();
-            let prefer_keychain = current.keyfile_paths.is_empty() && inner.keychain.is_available();
-            candidates.sort_by_key(|slot| {
-                (
-                    slot.slot_id != active,
-                    slot.yubikey_config.is_some() != requested_hardware,
-                    prefer_keychain
-                        && !(slot.requires_keyfile && inner.keychain.has_slot_key(&slot.slot_id)),
-                    !slot.requires_keyfile,
-                    slot.created_at_unix,
-                    slot.slot_id,
-                )
-            });
-            if candidates.is_empty() {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            let mut last_error = VaultError::AuthenticationFailed;
-            for slot in &candidates {
-                prepared.use_yubikey = current.use_yubikey
-                    || current.yubikey_serial.is_some()
-                    || slot.yubikey_config.is_some();
-                if prepared.keyfile.is_none()
-                    && current.keyfile_paths.is_empty()
-                    && slot.requires_keyfile
-                    && inner.keychain.is_available()
-                    && let Ok((factor, material)) =
-                        load_slot_locked_key(inner.keychain.as_ref(), &slot.slot_id)
-                {
-                    prepared.keyfile = Some(factor);
-                    match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
-                        Ok(_) => {
-                            return Ok(VerifiedHumanCredentials {
-                                slot: slot.clone(),
-                                prepared,
-                                keyfile_source: VerifiedKeyfileSource::Keychain(material),
-                            });
-                        }
-                        Err(error) => {
-                            last_error = error;
-                            prepared.keyfile = None;
-                            continue;
-                        }
-                    }
+        session.with_vault_bound(
+            post_now,
+            active_profile.profile_id,
+            unlock_epoch,
+            false,
+            |vault| {
+                let active = vault.unlocked_via_slot_id();
+                let mut candidates = vault
+                    .list_slots()?
+                    .into_iter()
+                    .filter(|slot| {
+                        !slot.label.starts_with("biometric:")
+                            && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
+                    })
+                    .collect::<Vec<_>>();
+                let requested_hardware = current.use_yubikey || current.yubikey_serial.is_some();
+                let prefer_keychain =
+                    current.keyfile_paths.is_empty() && inner.keychain.is_available();
+                candidates.sort_by_key(|slot| {
+                    (
+                        slot.slot_id != active,
+                        slot.yubikey_config.is_some() != requested_hardware,
+                        prefer_keychain
+                            && !(slot.requires_keyfile
+                                && inner.keychain.has_slot_key(&slot.slot_id)),
+                        !slot.requires_keyfile,
+                        slot.created_at_unix,
+                        slot.slot_id,
+                    )
+                });
+                if candidates.is_empty() {
+                    return Err(VaultError::AuthenticationFailed);
                 }
-                if prepared.keyfile.is_some() && !slot.requires_keyfile {
-                    continue;
-                }
-                if let Ok(factors) = prepared.factors(Some(slot.slot_id)) {
-                    match vault.verify_slot(factors) {
-                        Ok(_) => {
-                            if slot.requires_keyfile && prepared.keyfile.is_none() {
-                                prepared.keyfile = disk_default.take();
-                            }
-                            let keyfile_source = if slot.requires_keyfile {
-                                VerifiedKeyfileSource::Disk
-                            } else {
-                                VerifiedKeyfileSource::None
-                            };
-                            return Ok(VerifiedHumanCredentials {
-                                slot: slot.clone(),
-                                prepared,
-                                keyfile_source,
-                            });
-                        }
-                        Err(error) => last_error = error,
-                    }
-                }
-            }
-            if prepared.keyfile.is_none() && current.keyfile_paths.is_empty() {
-                let mut fallback_candidates = Vec::new();
-                if let Some(default_factor) = disk_default.take() {
-                    fallback_candidates.push(default_factor);
-                }
-                if !active_keyfiles.is_empty()
-                    && let Some(active_factor) = derive_optional_keyfiles(&active_keyfiles)?
-                {
-                    fallback_candidates.push(active_factor);
-                }
-                for factor in fallback_candidates {
-                    prepared.keyfile = Some(factor);
-                    for slot in &candidates {
-                        if !slot.requires_keyfile {
-                            continue;
-                        }
-                        prepared.use_yubikey = current.use_yubikey
-                            || current.yubikey_serial.is_some()
-                            || slot.yubikey_config.is_some();
+                let mut last_error = VaultError::AuthenticationFailed;
+                for slot in &candidates {
+                    prepared.use_yubikey = current.use_yubikey
+                        || current.yubikey_serial.is_some()
+                        || slot.yubikey_config.is_some();
+                    if prepared.keyfile.is_none()
+                        && current.keyfile_paths.is_empty()
+                        && slot.requires_keyfile
+                        && inner.keychain.is_available()
+                        && let Ok((factor, material)) =
+                            load_slot_locked_key(inner.keychain.as_ref(), &slot.slot_id)
+                    {
+                        prepared.keyfile = Some(factor);
                         match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
                             Ok(_) => {
                                 return Ok(VerifiedHumanCredentials {
+                                    profile_id: active_profile.profile_id,
+                                    unlock_epoch,
                                     slot: slot.clone(),
                                     prepared,
-                                    keyfile_source: VerifiedKeyfileSource::Disk,
+                                    keyfile_source: VerifiedKeyfileSource::Keychain(material),
+                                });
+                            }
+                            Err(error) => {
+                                last_error = error;
+                                prepared.keyfile = None;
+                                continue;
+                            }
+                        }
+                    }
+                    if prepared.keyfile.is_some() && !slot.requires_keyfile {
+                        continue;
+                    }
+                    if let Ok(factors) = prepared.factors(Some(slot.slot_id)) {
+                        match vault.verify_slot(factors) {
+                            Ok(_) => {
+                                if slot.requires_keyfile && prepared.keyfile.is_none() {
+                                    prepared.keyfile = disk_default.take();
+                                }
+                                let keyfile_source = if slot.requires_keyfile {
+                                    VerifiedKeyfileSource::Disk
+                                } else {
+                                    VerifiedKeyfileSource::None
+                                };
+                                return Ok(VerifiedHumanCredentials {
+                                    profile_id: active_profile.profile_id,
+                                    unlock_epoch,
+                                    slot: slot.clone(),
+                                    prepared,
+                                    keyfile_source,
                                 });
                             }
                             Err(error) => last_error = error,
                         }
                     }
-                    prepared.keyfile = None;
                 }
-            }
-            Err(last_error)
-        })
+                if prepared.keyfile.is_none() && current.keyfile_paths.is_empty() {
+                    let mut fallback_candidates = Vec::new();
+                    if let Some(default_factor) = disk_default.take() {
+                        fallback_candidates.push(default_factor);
+                    }
+                    if !active_keyfiles.is_empty()
+                        && let Some(active_factor) = derive_optional_keyfiles(&active_keyfiles)?
+                    {
+                        fallback_candidates.push(active_factor);
+                    }
+                    for factor in fallback_candidates {
+                        prepared.keyfile = Some(factor);
+                        for slot in &candidates {
+                            if !slot.requires_keyfile {
+                                continue;
+                            }
+                            prepared.use_yubikey = current.use_yubikey
+                                || current.yubikey_serial.is_some()
+                                || slot.yubikey_config.is_some();
+                            match vault.verify_slot(prepared.factors(Some(slot.slot_id))?) {
+                                Ok(_) => {
+                                    return Ok(VerifiedHumanCredentials {
+                                        profile_id: active_profile.profile_id,
+                                        unlock_epoch,
+                                        slot: slot.clone(),
+                                        prepared,
+                                        keyfile_source: VerifiedKeyfileSource::Disk,
+                                    });
+                                }
+                                Err(error) => last_error = error,
+                            }
+                        }
+                        prepared.keyfile = None;
+                    }
+                }
+                Err(last_error)
+            },
+        )
     })();
     if attempt.is_err() {
         equalize_failed_password_kdfs(&inner.kdf_params, candidate_pw, kdf_before);
@@ -4676,9 +5053,13 @@ fn generate_recovery_qr(
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let slot_id = verified.slot.slot_id;
     let prepared = verified.prepared;
-    let bundle = lock_session(inner)?.with_vault(now, |vault| {
-        vault.export_recovery_qr(prepared.factors(Some(slot_id))?)
-    })?;
+    let bundle = lock_session(inner)?.with_vault_bound(
+        Instant::now().max(now),
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| vault.export_recovery_qr(prepared.factors(Some(slot_id))?),
+    )?;
     Ok(DaemonResponse::RecoveryQrGenerated {
         qr: recovery_qr_view(&bundle),
     })
@@ -4751,18 +5132,11 @@ fn validate_isolated_key_destination(
             "device key file path must end in .key".into(),
         ));
     }
+    let state_root = resolve_with_existing_ancestor(&inner.state_dir)?;
     let runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
-    let biometrics =
-        resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
-    let keychain_state = resolve_with_existing_ancestor(&keychain_directory(&inner.state_dir))?;
-    let distress_state = resolve_with_existing_ancestor(&inner.state_dir.join("distress"))?;
-    let vaults_dir = resolve_with_existing_ancestor(&vaults_directory(&inner.state_dir))?;
     if paths_equal(&resolved, vault_path)
+        || path_overlaps_root(&resolved, &state_root)
         || path_overlaps_root(&resolved, &runtime)
-        || path_overlaps_root(&resolved, &biometrics)
-        || path_overlaps_root(&resolved, &keychain_state)
-        || path_overlaps_root(&resolved, &distress_state)
-        || path_overlaps_root(&resolved, &vaults_dir)
     {
         return Err(VaultError::InvalidKeyfile(
             "device key path overlaps protected daemon state".into(),
@@ -4943,9 +5317,9 @@ fn create_vault(
         registry.save(&inner.state_dir)?;
 
         let active_keyfile_paths = disk_keyfile_path.iter().cloned().collect::<Vec<_>>();
-        let (slot_id, _) = {
+        let slot_id = {
             let _sync_guard = lock_sync(inner)?;
-            lock_session(inner)?.adopt_vault(
+            let (slot_id, _) = lock_session(inner)?.adopt_vault(
                 vault,
                 entry.clone(),
                 password,
@@ -4954,11 +5328,12 @@ fn create_vault(
                 None,
                 None,
                 now,
-            )?
+            )?;
+            inner.watcher_paused.store(false, Ordering::SeqCst);
+            inner.outbound_dirty.store(false, Ordering::SeqCst);
+            inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
+            slot_id
         };
-        inner.watcher_paused.store(false, Ordering::SeqCst);
-        inner.outbound_dirty.store(false, Ordering::SeqCst);
-        inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
 
         // Biometric Cancellation Resilience (Section 6.4): keep the new vault unlocked even if
         // Touch ID / Windows Hello prompt is canceled or unavailable during setup.
@@ -5029,7 +5404,8 @@ fn export_device_key_backup(
     out_path: &Path,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let active_profile = lock_session(inner)?.active_profile(now)?;
+    let (active_profile, precheck_epoch, _vault_path, mut active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let resolved_out = validate_isolated_key_destination(
         inner,
@@ -5044,12 +5420,17 @@ fn export_device_key_backup(
             "backup .key destination already exists".into(),
         ));
     }
-    let (_vault_path, mut active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
     let default_key = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
     if active_keyfiles.is_empty() && default_key.is_file() {
         active_keyfiles.push(default_key);
     }
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    if verified.profile_id != active_profile.profile_id
+        || verified.unlock_epoch != precheck_epoch
+        || !session_matches_epoch(inner, verified.profile_id, verified.unlock_epoch)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let keychain_material = match verified.keyfile_source {
         VerifiedKeyfileSource::Keychain(material) => Some(material),
         _ => None,
@@ -5261,15 +5642,19 @@ fn add_unlock_slot(
             "a generated keyfile requires an output path".into(),
         ));
     }
-    let active_profile = lock_session(inner)?.active_profile(now)?;
+    let (active_profile, precheck_epoch, _vault_path, mut active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     let registry = VaultProfileRegistry::load(&inner.state_dir)?;
     let new_keyfile_path = new_keyfile_path
         .as_ref()
         .map(|path| {
-            reject_key_path_inside_data_dirs(path, Some(&active_profile.data_dir), &registry)?;
-            let resolved = resolve_with_existing_ancestor(path)?;
-            reject_key_path_inside_data_dirs(&resolved, Some(&active_profile.data_dir), &registry)?;
-            Ok::<PathBuf, VaultError>(resolved)
+            validate_isolated_key_destination(
+                inner,
+                path,
+                &active_profile.data_dir,
+                &registry,
+                &active_profile.cache_vault_path,
+            )
         })
         .transpose()?;
     if generate_keyfile && let Some(path) = &new_keyfile_path {
@@ -5294,12 +5679,14 @@ fn add_unlock_slot(
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let (_vault_path, mut active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
     let default_key = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
     if active_keyfiles.is_empty() && default_key.is_file() {
         active_keyfiles.push(default_key);
     }
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    if verified.profile_id != active_profile.profile_id || verified.unlock_epoch != precheck_epoch {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let verified_slot = verified.slot;
     let keychain_material = match verified.keyfile_source {
         VerifiedKeyfileSource::Keychain(material) => Some(material),
@@ -5321,73 +5708,59 @@ fn add_unlock_slot(
     } else {
         None
     };
+    let post_now = Instant::now().max(now);
     let mut session = lock_session(inner)?;
-    let vault_path = resolve_with_existing_ancestor(&session.current_vault_path(now)?)?;
-    let runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
-    let biometrics =
-        resolve_with_existing_ancestor(&crate::biometrics::biometric_directory(&inner.state_dir))?;
-    let keychain_state = resolve_with_existing_ancestor(&keychain_directory(&inner.state_dir))?;
-    let distress_state = resolve_with_existing_ancestor(&inner.state_dir.join("distress"))?;
-    let vaults_dir = resolve_with_existing_ancestor(&vaults_directory(&inner.state_dir))?;
-    let sidecars = ["-wal", "-shm", "-journal"].map(|suffix| {
-        let mut path = vault_path.as_os_str().to_os_string();
-        path.push(suffix);
-        PathBuf::from(path)
-    });
-    if let Some(path) = &new_keyfile_path
-        && (path_overlaps_root(path, &runtime)
-            || path_overlaps_root(path, &biometrics)
-            || path_overlaps_root(path, &keychain_state)
-            || path_overlaps_root(path, &distress_state)
-            || path_overlaps_root(path, &vaults_dir)
-            || paths_equal(path, &vault_path)
-            || sidecars.iter().any(|sidecar| paths_equal(path, sidecar)))
-    {
-        return Err(VaultError::Crypto(
-            "keyfile path overlaps protected daemon state",
-        ));
+    if !session.matches_unlocked_epoch(post_now, verified.profile_id, verified.unlock_epoch) {
+        return Err(VaultError::AuthenticationFailed);
     }
+    let vault_path = resolve_with_existing_ancestor(&session.current_vault_path(post_now)?)?;
     let slot_password = SecretString::from(current.master_password.as_str().to_owned());
     let mut generated = false;
-    let outcome = session.with_vault_mut(now, |vault| {
-        vault.add_slot_with(prepared.factors(Some(verified_slot.slot_id))?, || {
-            let keyfile_factor = if let Some(path) = &new_keyfile_path {
-                if generate_keyfile {
-                    let bytes = backup_bytes
-                        .as_deref()
-                        .ok_or(VaultError::AuthenticationFailed)?;
-                    write_new_restricted_user_file(path, bytes)?;
-                    generated = true;
-                }
-                derive_keyfiles_factor(&[path.as_path()])?
-            } else if reuse_current_keyfiles {
-                let factor = prepared
-                    .keyfile
-                    .as_ref()
-                    .or(prepared.default_keyfile.as_ref())
-                    .ok_or_else(|| {
-                        VaultError::InvalidKeyfile(
-                            "the active keyfile is required to reuse it".into(),
-                        )
-                    })?;
-                let mut copied = Zeroizing::new(*factor.expose());
-                LockedKey::from_mut_array(&mut copied)?
-            } else {
-                return Err(VaultError::InvalidKeyfile(
-                    "a 64-byte device key is required for every unlock slot".into(),
-                ));
-            };
-            Ok(OwnedSlotEnrollment {
-                label: label.to_owned(),
-                master_password: slot_password,
-                keyfile_factor,
-                yubikey: hardware
-                    .as_ref()
-                    .map(|(config, provider)| (config.clone(), provider.as_ref())),
-                kdf_params: fresh_kdf_params(inner)?,
+    let outcome = session.with_vault_mut_bound(
+        post_now,
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| {
+            vault.add_slot_with(prepared.factors(Some(verified_slot.slot_id))?, || {
+                let keyfile_factor = if let Some(path) = &new_keyfile_path {
+                    if generate_keyfile {
+                        let bytes = backup_bytes
+                            .as_deref()
+                            .ok_or(VaultError::AuthenticationFailed)?;
+                        write_new_restricted_user_file(path, bytes)?;
+                        generated = true;
+                    }
+                    derive_keyfiles_factor(&[path.as_path()])?
+                } else if reuse_current_keyfiles {
+                    let factor = prepared
+                        .keyfile
+                        .as_ref()
+                        .or(prepared.default_keyfile.as_ref())
+                        .ok_or_else(|| {
+                            VaultError::InvalidKeyfile(
+                                "the active keyfile is required to reuse it".into(),
+                            )
+                        })?;
+                    let mut copied = Zeroizing::new(*factor.expose());
+                    LockedKey::from_mut_array(&mut copied)?
+                } else {
+                    return Err(VaultError::InvalidKeyfile(
+                        "a 64-byte device key is required for every unlock slot".into(),
+                    ));
+                };
+                Ok(OwnedSlotEnrollment {
+                    label: label.to_owned(),
+                    master_password: slot_password,
+                    keyfile_factor,
+                    yubikey: hardware
+                        .as_ref()
+                        .map(|(config, provider)| (config.clone(), provider.as_ref())),
+                    kdf_params: fresh_kdf_params(inner)?,
+                })
             })
-        })
-    });
+        },
+    );
     if outcome.is_err()
         && generated
         && let Some(path) = &new_keyfile_path
@@ -5438,7 +5811,14 @@ fn rotate_master_password(
 ) -> Result<DaemonResponse, VaultError> {
     validate_master_password(new_password)?;
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let vault_path = lock_session(inner)?.current_vault_path(now)?;
+    let vault_path = {
+        let mut session = lock_session(inner)?;
+        let post_now = Instant::now().max(now);
+        if !session.matches_unlocked_epoch(post_now, verified.profile_id, verified.unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        session.current_vault_path(post_now)?
+    };
     distress::reject_distress_password(
         &inner.state_dir,
         inner.keychain.as_ref(),
@@ -5452,39 +5832,50 @@ fn rotate_master_password(
         .as_ref()
         .or(prepared.default_keyfile.as_ref())
         .ok_or(VaultError::AuthenticationFailed)?;
+    let post_now = Instant::now().max(now);
     let mut session = lock_session(inner)?;
-    let active_pid = session.active_profile(now)?.profile_id;
+    let active_pid = verified.profile_id;
     let mut refreshed_due = None;
-    let result = session.with_vault_mut(now, |vault| {
-        let password = SecretString::from(new_password.as_str().to_owned());
-        let rotated = vault.rotate_slot_credentials(
-            UnlockFactors {
-                master_password: &prepared.password,
-                keyfile_factor: current_keyfile,
-                hardware_provider: Some(prepared.provider.as_ref()),
-                target_slot_id: Some(slot.slot_id),
-            },
-            NewSlotEnrollment {
-                label: slot.label.clone(),
-                master_password: &password,
-                keyfile_factor: current_keyfile,
-                yubikey: slot
-                    .yubikey_config
-                    .as_ref()
-                    .map(|config| (config, prepared.provider.as_ref())),
-                kdf_params: fresh_kdf_params(inner)?,
-            },
-        )?;
-        refreshed_due = vault
-            .security_state()
-            .ok()
-            .map(|state| state.master_password_due_at_unix());
-        Ok(rotated)
-    });
+    let result = session.with_vault_mut_bound(
+        post_now,
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| {
+            let password = SecretString::from(new_password.as_str().to_owned());
+            let rotated = vault.rotate_slot_credentials(
+                UnlockFactors {
+                    master_password: &prepared.password,
+                    keyfile_factor: current_keyfile,
+                    hardware_provider: Some(prepared.provider.as_ref()),
+                    target_slot_id: Some(slot.slot_id),
+                },
+                NewSlotEnrollment {
+                    label: slot.label.clone(),
+                    master_password: &password,
+                    keyfile_factor: current_keyfile,
+                    yubikey: slot
+                        .yubikey_config
+                        .as_ref()
+                        .map(|config| (config, prepared.provider.as_ref())),
+                    kdf_params: fresh_kdf_params(inner)?,
+                },
+            )?;
+            refreshed_due = vault
+                .security_state()
+                .ok()
+                .map(|state| state.master_password_due_at_unix());
+            Ok(rotated)
+        },
+    );
     if result.is_ok() {
         session.clear_soft_capsule();
         if let Some(due_at) = refreshed_due {
-            session.update_active_master_password_due(due_at);
+            session.update_active_master_password_due_bound(
+                verified.profile_id,
+                verified.unlock_epoch,
+                due_at,
+            );
         }
     }
     let rotation = result?;
@@ -5497,17 +5888,13 @@ fn rotate_master_password(
         let _ = reg.save(&inner.state_dir);
     }
     if let Ok(_sync_guard) = lock_sync(inner) {
-        let maybe_binding = lock_session(inner)
-            .ok()
-            .and_then(|mut s| s.unlocked_profile_with_epoch(now).ok())
-            .filter(|(p, _)| p.profile_id == active_pid)
-            .map(|(_, unlock_epoch)| SyncSessionBinding {
-                profile_id: active_pid,
-                unlock_epoch,
-                background: false,
-            });
-        if let Some(binding) = maybe_binding
-            && let Err(error) = flush_sync_capsule(inner, now, binding)
+        let binding = SyncSessionBinding {
+            profile_id: verified.profile_id,
+            unlock_epoch: verified.unlock_epoch,
+            background: false,
+        };
+        if session_matches_epoch(inner, binding.profile_id, binding.unlock_epoch)
+            && let Err(error) = flush_sync_capsule(inner, Instant::now().max(now), binding)
             && let Ok(mut slot) = inner.last_sync_error.lock()
         {
             *slot = Some(error.to_string());
@@ -5563,16 +5950,25 @@ fn reverify_master_password(
     current: &FactorCredentials,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let now_unix = current_unix_seconds()?;
+    let post_now = Instant::now().max(now);
     let mut session = lock_session(inner)?;
-    let profile_id = session.active_profile(now)?.profile_id;
-    let due_at =
-        session.with_vault_mut(now, |vault| vault.record_master_password_verified(now_unix))?;
-    session.update_active_master_password_due(due_at);
+    let due_at = session.with_vault_mut_bound(
+        post_now,
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| vault.record_master_password_verified(now_unix),
+    )?;
+    session.update_active_master_password_due_bound(
+        verified.profile_id,
+        verified.unlock_epoch,
+        due_at,
+    );
     drop(session);
     if let Ok(mut registry) = VaultProfileRegistry::load(&inner.state_dir) {
-        registry.set_master_password_schedule(&profile_id, Some(due_at), false);
+        registry.set_master_password_schedule(&verified.profile_id, Some(due_at), false);
         let _ = registry.save(&inner.state_dir);
     }
     Ok(DaemonResponse::Ack)
@@ -5600,11 +5996,17 @@ fn set_master_password_cadence(
     let validated =
         coyote_vault_core::lookout::validate_master_password_cadence_secs(cadence_secs)?;
     let now_unix = current_unix_seconds()?;
-    let (profile_id, existing) = {
+    let (profile_id, unlock_epoch, existing) = {
         let mut session = lock_session(inner)?;
-        let pid = session.active_profile(now)?.profile_id;
-        let sec = session.with_vault(now, Vault::security_state)?;
-        (pid, sec)
+        let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+        let sec = session.with_vault_bound(
+            now,
+            profile.profile_id,
+            epoch,
+            false,
+            Vault::security_state,
+        )?;
+        (profile.profile_id, epoch, sec)
     };
     let lengthening = validated > existing.master_password_cadence_secs;
     let projected_due = existing
@@ -5613,7 +6015,10 @@ fn set_master_password_cadence(
     let would_expire_now = now_unix >= projected_due;
 
     let verified_now = if let Some(creds) = current {
-        let _verified = verify_human_credentials_for_security_op(inner, creds, now)?;
+        let verified = verify_human_credentials_for_security_op(inner, creds, now)?;
+        if verified.profile_id != profile_id || verified.unlock_epoch != unlock_epoch {
+            return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+        }
         true
     } else if lengthening || would_expire_now {
         return Err(RequestError::StepUpRequired(
@@ -5623,14 +6028,16 @@ fn set_master_password_cadence(
         false
     };
 
+    let post_now = Instant::now().max(now);
     let mut session = lock_session(inner)?;
-    let due_at = session.with_vault_mut(now, |vault| {
-        if verified_now {
-            let _ = vault.record_master_password_verified(now_unix)?;
-        }
-        vault.set_master_password_cadence(validated)
-    })?;
-    session.update_active_master_password_due(due_at);
+    let due_at =
+        session.with_vault_mut_bound(post_now, profile_id, unlock_epoch, false, |vault| {
+            if verified_now {
+                let _ = vault.record_master_password_verified(now_unix)?;
+            }
+            vault.set_master_password_cadence(validated)
+        })?;
+    session.update_active_master_password_due_bound(profile_id, unlock_epoch, due_at);
     drop(session);
 
     if let Ok(mut registry) = VaultProfileRegistry::load(&inner.state_dir) {
@@ -5663,86 +6070,122 @@ fn revoke_slot(
     now: Instant,
     biometric_request: bool,
 ) -> Result<(), VaultError> {
-    let target_is_biometric = lock_session(inner)?.with_vault(now, |vault| {
-        let active = vault.unlocked_via_slot_id();
-        let slots = vault.list_slots()?;
-        let target = slots
-            .iter()
-            .find(|slot| slot.slot_id == slot_id)
-            .ok_or(VaultError::SlotNotFound(slot_id))?;
-        let is_biometric = target.label.starts_with("biometric:")
-            || biometric_file(&inner.state_dir, &slot_id).is_file();
-        if biometric_request && !is_biometric {
-            return Err(VaultError::Crypto(
-                "target slot is not a biometric unlock slot",
-            ));
-        }
-        if !is_biometric {
-            let remaining_human = slots
-                .iter()
-                .filter(|slot| {
-                    slot.slot_id != slot_id
-                        && !slot.label.starts_with("biometric:")
-                        && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
-                })
-                .collect::<Vec<_>>();
-            if remaining_human.is_empty() {
-                return Err(VaultError::LastUnlockSlot);
-            }
-            if active == slot_id && !allow_active {
-                return Err(VaultError::Crypto(
-                    "unlock with your backup method first before removing your active Master Password method",
-                ));
-            }
-            if inner.keychain.has_slot_key(&slot_id)
-                && !remaining_human.iter().any(|slot| {
-                    !slot.requires_keyfile || inner.keychain.has_slot_key(&slot.slot_id)
-                })
-            {
-                return Err(VaultError::Crypto(
-                    "this slot holds the only OS Keychain device key usable for local Master Password unlock",
-                ));
-            }
-        }
-        Ok(is_biometric)
-    })?;
+    let (precheck_pid, precheck_epoch, vault_path, target_is_biometric) = {
+        let mut session = lock_session(inner)?;
+        let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+        let is_bio = session.with_vault_bound(
+            now,
+            profile.profile_id,
+            epoch,
+            false,
+            |vault| {
+                let active = vault.unlocked_via_slot_id();
+                let slots = vault.list_slots()?;
+                let target = slots
+                    .iter()
+                    .find(|slot| slot.slot_id == slot_id)
+                    .ok_or(VaultError::SlotNotFound(slot_id))?;
+                let is_biometric = target.label.starts_with("biometric:")
+                    || biometric_file(&inner.state_dir, &slot_id).is_file();
+                if biometric_request && !is_biometric {
+                    return Err(VaultError::Crypto(
+                        "target slot is not a biometric unlock slot",
+                    ));
+                }
+                if !is_biometric {
+                    let remaining_human = slots
+                        .iter()
+                        .filter(|slot| {
+                            slot.slot_id != slot_id
+                                && !slot.label.starts_with("biometric:")
+                                && !biometric_file(&inner.state_dir, &slot.slot_id).is_file()
+                        })
+                        .collect::<Vec<_>>();
+                    if remaining_human.is_empty() {
+                        return Err(VaultError::LastUnlockSlot);
+                    }
+                    if active == slot_id && !allow_active {
+                        return Err(VaultError::Crypto(
+                            "unlock with your backup method first before removing your active Master Password method",
+                        ));
+                    }
+                    if inner.keychain.has_slot_key(&slot_id)
+                        && !remaining_human.iter().any(|slot| {
+                            !slot.requires_keyfile || inner.keychain.has_slot_key(&slot.slot_id)
+                        })
+                    {
+                        return Err(VaultError::Crypto(
+                            "this slot holds the only OS Keychain device key usable for local Master Password unlock",
+                        ));
+                    }
+                }
+                Ok(is_biometric)
+            },
+        )?;
+        (profile.profile_id, epoch, profile.cache_vault_path, is_bio)
+    };
     let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    if verified.profile_id != precheck_pid || verified.unlock_epoch != precheck_epoch {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let prepared = verified.prepared;
     let human_slot_id = verified.slot.slot_id;
+    let post_now = Instant::now().max(now);
     let mut session = lock_session(inner)?;
-    let targets_active_slot = session.with_vault(now, |vault| {
-        Ok(vault.unlocked_via_slot_id() == slot_id && allow_active)
-    })?;
-    let result = session.with_vault_mut(now, |vault| {
-        let active = vault.unlocked_via_slot_id();
-        if active == slot_id && !allow_active {
-            return Err(VaultError::Crypto(
-                "revoking the active slot requires explicit confirmation",
-            ));
-        }
-        let factors = prepared.factors(Some(human_slot_id))?;
-        if target_is_biometric {
-            revoke_biometric_slot(
-                vault,
-                factors,
-                &inner.state_dir,
-                inner.biometric.as_ref(),
-                &slot_id,
-            )?;
-        } else {
-            vault.revoke_slot(factors, &slot_id)?;
-        }
-        Ok(())
-    });
+    let targets_active_slot = session.with_vault_bound(
+        post_now,
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| Ok(vault.unlocked_via_slot_id() == slot_id && allow_active),
+    )?;
+    let result = session.with_vault_mut_bound(
+        post_now,
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| {
+            let active = vault.unlocked_via_slot_id();
+            if active == slot_id && !allow_active {
+                return Err(VaultError::Crypto(
+                    "revoking the active slot requires explicit confirmation",
+                ));
+            }
+            let factors = prepared.factors(Some(human_slot_id))?;
+            if target_is_biometric {
+                revoke_biometric_slot(
+                    vault,
+                    factors,
+                    &inner.state_dir,
+                    inner.biometric.as_ref(),
+                    &slot_id,
+                )?;
+            } else {
+                vault.revoke_slot(factors, &slot_id)?;
+            }
+            Ok(())
+        },
+    );
     if targets_active_slot {
         session.clear_soft_capsule();
     } else if target_is_biometric {
-        let _ = session.clear_soft_capsule_if_no_enrolled_biometric();
+        let _ = session.clear_soft_capsule_if_no_enrolled_biometric_bound(
+            post_now,
+            verified.profile_id,
+            verified.unlock_epoch,
+        );
     }
+    drop(session);
     result?;
     if !target_is_biometric {
         let _ = inner.keychain.delete_slot_key(&slot_id);
     }
+    distress::unregister_revoked_slot(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        &vault_path,
+        &slot_id,
+    );
     Ok(())
 }
 
@@ -5801,22 +6244,38 @@ fn enroll_biometric(
     let post_prompt_now = Instant::now().max(now);
     let (slot_id, enrolled_vault_path) = {
         let mut session = lock_session(inner)?;
+        if !session.matches_unlocked_epoch(
+            post_prompt_now,
+            verified.profile_id,
+            verified.unlock_epoch,
+        ) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let vpath = session.current_vault_path(post_prompt_now).ok();
-        let created = session.with_vault_mut(post_prompt_now, |vault| {
-            let factors = prepared.factors(Some(human_slot_id))?;
-            enroll_biometric_slot_preverified(
-                vault,
-                factors,
-                &inner.state_dir,
-                inner.biometric.as_ref(),
-                device_label,
-                config
-                    .as_ref()
-                    .map(|(config, provider)| (config, provider.as_ref())),
-                fresh_kdf_params(inner)?,
-            )
-        })?;
-        let _ = session.refresh_soft_capsule_after_enrollment(
+        let created = session.with_vault_mut_bound(
+            post_prompt_now,
+            verified.profile_id,
+            verified.unlock_epoch,
+            false,
+            |vault| {
+                let factors = prepared.factors(Some(human_slot_id))?;
+                enroll_biometric_slot_preverified(
+                    vault,
+                    factors,
+                    &inner.state_dir,
+                    inner.biometric.as_ref(),
+                    device_label,
+                    config
+                        .as_ref()
+                        .map(|(config, provider)| (config, provider.as_ref())),
+                    fresh_kdf_params(inner)?,
+                )
+            },
+        )?;
+        let _ = session.refresh_soft_capsule_after_enrollment_bound(
+            post_prompt_now,
+            verified.profile_id,
+            verified.unlock_epoch,
             human_slot_id,
             current.master_password.as_str(),
             prepared.keyfile.as_ref(),
@@ -6463,7 +6922,7 @@ fn set_distress_pin(
     pin: &SensitiveString,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     if bool::from(
         pin.as_str()
             .as_bytes()
@@ -6473,23 +6932,36 @@ fn set_distress_pin(
             "distress PIN must differ from the Master Password",
         ));
     }
-    let active_profile = lock_session(inner)?.active_profile(now)?;
-    let (vault_path, mut paths) = lock_session(inner)?.protected_paths(now)?;
+    let post_now = Instant::now().max(now);
+    let (vault_path, slots, mut paths) = {
+        let mut session = lock_session(inner)?;
+        if !session.matches_unlocked_epoch(post_now, verified.profile_id, verified.unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let (vpath, paths) = session.protected_paths(post_now)?;
+        let slots = session.with_vault_bound(
+            post_now,
+            verified.profile_id,
+            verified.unlock_epoch,
+            false,
+            |vault| {
+                Ok(vault
+                    .list_slots()?
+                    .into_iter()
+                    .map(|slot| slot.slot_id)
+                    .collect::<Vec<_>>())
+            },
+        )?;
+        (vpath, slots, paths)
+    };
     paths.push(default_profile_key_path(
         &inner.state_dir,
-        &active_profile.profile_id,
+        &verified.profile_id,
     ));
     paths.extend(current.keyfile_paths.iter().cloned());
     paths.extend(current.default_keyfile_path.iter().cloned());
     paths.sort();
     paths.dedup();
-    let slots = lock_session(inner)?.with_vault(now, |vault| {
-        Ok(vault
-            .list_slots()?
-            .into_iter()
-            .map(|slot| slot.slot_id)
-            .collect::<Vec<_>>())
-    })?;
     let kdf_params = fresh_kdf_params(inner)?;
     distress::set_distress_pin(
         &inner.state_dir,
@@ -6524,8 +6996,15 @@ fn clear_distress_pin(
     current: &FactorCredentials,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let (vault_path, _) = lock_session(inner)?.protected_paths(now)?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let post_now = Instant::now().max(now);
+    let vault_path = {
+        let mut session = lock_session(inner)?;
+        if !session.matches_unlocked_epoch(post_now, verified.profile_id, verified.unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        session.current_vault_path(post_now)?
+    };
     distress::clear_distress_pin(&inner.state_dir, inner.keychain.as_ref(), &vault_path)?;
     if let Ok(mut attempts) = inner.distress_verify_attempts.lock() {
         attempts.clear();
@@ -6603,21 +7082,30 @@ fn rotate_recovery_kit(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     validate_master_password(&current.master_password)?;
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let _sync_guard = lock_sync(inner)?;
-    let active_profile = lock_session(inner)?.active_profile(now)?;
+    let (active_profile, current_epoch) =
+        lock_session(inner)?.unlocked_profile_with_epoch(Instant::now().max(now))?;
+    if verified.profile_id != active_profile.profile_id || verified.unlock_epoch != current_epoch {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let data_dir = validate_data_dir_isolation(
         &active_profile.data_dir,
         &inner.state_dir,
         &inner.runtime_dir,
         false,
     )?;
-    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let binding = SyncSessionBinding {
+        profile_id: verified.profile_id,
+        unlock_epoch: verified.unlock_epoch,
+        background: false,
+    };
     let slot_id = verified.slot.slot_id;
     let prepared_creds = verified.prepared;
     let kdf_profile = sync_bootstrap_profile(inner);
 
     // Stage 1: Prepare new seed, channel, Setup Capsule, and full checkpoint without touching SQLite.
-    let prepared = lock_session(inner)?.with_vault_mut(now, |vault| {
+    let prepared = sync_write(inner, Instant::now().max(now), binding, |vault| {
         vault.prepare_recovery_kit_rotation(prepared_creds.factors(Some(slot_id))?, kdf_profile)
     })?;
     let object_bytes = prepared.channel_secrets.object_bytes;
@@ -6625,12 +7113,14 @@ fn rotate_recovery_kit(
 
     // Stage 2: Publish and quantize `<data_dir>/<new_channel>/` while `<old_channel>/` stays intact.
     let publish_outcome = (|| -> Result<PoolMaintenance, VaultError> {
+        ensure_sync_write_allowed(inner, binding)?;
         transport.write_object_for_bytes(
             &prepared.new_channel_id_hex,
             &prepared.capsule,
             object_bytes,
         )?;
         for blob in &prepared.checkpoint.blobs {
+            ensure_sync_write_allowed(inner, binding)?;
             transport.write_cas_object_for_bytes(
                 &prepared.new_channel_id_hex,
                 &blob.frame,
@@ -6639,12 +7129,14 @@ fn rotate_recovery_kit(
             )?;
         }
         for frame in &prepared.checkpoint.frames {
+            ensure_sync_write_allowed(inner, binding)?;
             transport.write_object_for_bytes(&prepared.new_channel_id_hex, frame, object_bytes)?;
         }
         let mut new_structured = BTreeSet::new();
         new_structured.insert(prepared.capsule.id);
         new_structured.extend(prepared.checkpoint.token.object_ids.iter().copied());
         new_structured.extend(prepared.checkpoint.blobs.iter().map(|b| b.frame.id));
+        ensure_sync_write_allowed(inner, binding)?;
         transport.ensure_pool_quantized(
             &prepared.new_channel_id_hex,
             &new_structured,
@@ -6667,7 +7159,7 @@ fn rotate_recovery_kit(
     let new_channel_id_hex = prepared.new_channel_id_hex.clone();
     let old_channel_id_hex = prepared.old_channel_id_hex.clone();
     let rotated_at_unix = current_unix_seconds()?;
-    let recovery_qr = match lock_session(inner)?.with_vault_mut(now, |vault| {
+    let recovery_qr = match sync_write(inner, Instant::now().max(now), binding, |vault| {
         vault.commit_recovery_kit_rotation(prepared, &maintenance.created)
     }) {
         Ok(qr) => qr,
@@ -6682,7 +7174,11 @@ fn rotate_recovery_kit(
     // Once `commit_recovery_kit_rotation` has committed in SQLite, NEVER fail the rotation
     // response: best-effort persist `profiles.json` channel metadata so the caller always receives
     // the new CYQ1 Recovery Kit.
-    lock_session(inner)?.update_active_profile_channel(new_channel_id_hex.clone());
+    lock_session(inner)?.update_active_profile_channel_bound(
+        binding.profile_id,
+        binding.unlock_epoch,
+        new_channel_id_hex.clone(),
+    );
     let mut updated_profile = VaultProfileEntry {
         blind_channel_id: new_channel_id_hex.clone(),
         ..active_profile.clone()
@@ -6733,18 +7229,28 @@ fn retrieve_pending_recovery_kit(
     current: &FactorCredentials,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let _verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    let active_profile = lock_session(inner)?.active_profile(now)?;
-    let (actual_channel, bundle) = lock_session(inner)?.with_vault(now, |vault| {
-        let Some((_pending, bundle)) = vault.pending_recovery_rotation()? else {
-            return Err(VaultError::Crypto(
-                "no pending Recovery Kit rotation awaits confirmation",
-            ));
-        };
-        let channel = vault.sync_channel_id_hex()?;
-        Ok((channel, bundle))
-    })?;
-    self_heal_profile_channel(inner, active_profile.profile_id, &actual_channel);
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    let (actual_channel, bundle) = lock_session(inner)?.with_vault_bound(
+        Instant::now().max(now),
+        verified.profile_id,
+        verified.unlock_epoch,
+        false,
+        |vault| {
+            let Some((_pending, bundle)) = vault.pending_recovery_rotation()? else {
+                return Err(VaultError::Crypto(
+                    "no pending Recovery Kit rotation awaits confirmation",
+                ));
+            };
+            let channel = vault.sync_channel_id_hex()?;
+            Ok((channel, bundle))
+        },
+    )?;
+    self_heal_profile_channel(
+        inner,
+        verified.profile_id,
+        verified.unlock_epoch,
+        &actual_channel,
+    );
     Ok(DaemonResponse::RecoveryQrGenerated {
         qr: recovery_qr_view(&bundle),
     })
@@ -6766,15 +7272,27 @@ fn finalize_recovery_kit_rotation(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let _sync_guard = lock_sync(inner)?;
-    let active_profile = lock_session(inner)?.active_profile(now)?;
-    let actual_channel = lock_session(inner)?.with_vault(now, Vault::sync_channel_id_hex)?;
-    self_heal_profile_channel(inner, active_profile.profile_id, &actual_channel);
-    let pending = lock_session(inner)?
-        .with_vault_mut(now, |vault| vault.acknowledge_pending_recovery_rotation())?;
+    let (active_profile, unlock_epoch) = lock_session(inner)?.unlocked_profile_with_epoch(now)?;
+    let binding = SyncSessionBinding {
+        profile_id: active_profile.profile_id,
+        unlock_epoch,
+        background: false,
+    };
+    let actual_channel = sync_read(inner, now, binding, Vault::sync_channel_id_hex)?;
+    self_heal_profile_channel(
+        inner,
+        active_profile.profile_id,
+        unlock_epoch,
+        &actual_channel,
+    );
+    let pending = sync_write(inner, now, binding, |vault| {
+        vault.acknowledge_pending_recovery_rotation()
+    })?;
     let Some(pending) = pending else {
         return Ok(DaemonResponse::Ack);
     };
     if pending.previous_channel_id != pending.new_channel_id {
+        ensure_sync_write_allowed(inner, binding)?;
         let data_dir = validate_data_dir_isolation(
             &active_profile.data_dir,
             &inner.state_dir,
@@ -6789,7 +7307,7 @@ fn finalize_recovery_kit_rotation(
             return Err(error);
         }
     }
-    lock_session(inner)?.with_vault_mut(now, |vault| {
+    sync_write(inner, Instant::now().max(now), binding, |vault| {
         vault.clear_pending_recovery_rotation(Some(&pending.previous_channel_id))
     })?;
     if let Ok(mut slot) = inner.last_sync_error.lock()
@@ -7123,12 +7641,12 @@ fn connect_vault_data_folder(
 
     let active_paths = effective_disk_key_path.iter().cloned().collect::<Vec<_>>();
     let password = SecretString::from(options.master_password.as_str().to_owned());
-    let (slot_id_adopted, _) = {
+    let slot_id_adopted = {
         let _sync_guard = lock_sync(inner)?;
         if lock_session(inner)?.status(now)?.state != SessionState::ColdLocked {
             lock_session(inner)?.lock(true, now);
         }
-        lock_session(inner)?.adopt_vault(
+        let (slot_id_adopted, _) = lock_session(inner)?.adopt_vault(
             vault,
             entry.clone(),
             password,
@@ -7137,12 +7655,13 @@ fn connect_vault_data_folder(
             None,
             None,
             now,
-        )?
+        )?;
+        inner.watcher_paused.store(false, Ordering::SeqCst);
+        inner.outbound_dirty.store(false, Ordering::SeqCst);
+        inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
+        slot_id_adopted
     };
     let _ = slot_id_adopted;
-    inner.watcher_paused.store(false, Ordering::SeqCst);
-    inner.outbound_dirty.store(false, Ordering::SeqCst);
-    inner.last_synced_unix.store(now_unix, Ordering::SeqCst);
 
     // Biometric Cancellation Resilience (Section 6.4): keep the connected vault unlocked if
     // biometric enrollment is skipped or canceled.
@@ -8224,10 +8743,26 @@ fn run_auto_sync(
         return (None, Ok(()));
     }
     let now = Instant::now();
-    let unlocked = match lock_session(inner) {
-        Ok(mut session) => session.unlocked_profile_with_epoch_background(now),
-        Err(err) => return (None, Err(err)),
+    let (shutdown_now, unlocked, pending_forced) = {
+        let mut session = inner
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shutdown_now = inner.shutdown.load(Ordering::SeqCst);
+        let unlocked = if shutdown_now {
+            None
+        } else {
+            session.unlocked_profile_with_epoch_background(now)
+        };
+        let pending = session.take_pending_forced_password_profiles();
+        (shutdown_now, unlocked, pending)
     };
+    if !pending_forced.is_empty() {
+        persist_forced_password_profiles(&inner.state_dir, &pending_forced);
+    }
+    if shutdown_now {
+        return (None, Err(VaultError::AuthenticationFailed));
+    }
     let Some((profile, unlock_epoch)) = unlocked else {
         *last_binding = None;
         observed.clear();
@@ -8755,13 +9290,15 @@ fn sanitize_remote_diagnostic(context: &str, message: &str) -> String {
 /// * `now` - Monotonic timestamp for active-session protected-path lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` containing the validated ancestor-resolved input path, or `Err(VaultError)` on violation.
+/// `Ok((PathBuf, Uuid, u64))` containing the validated ancestor-resolved input path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` on violation.
 fn validate_input(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     let candidate = resolve_with_existing_ancestor(path)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
@@ -8770,7 +9307,7 @@ fn validate_input(
     }
     validate_binary_file_input(path)?;
     validate_binary_file_input(&candidate)?;
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Validates an IPC-supplied `.1pux` import path: rejects protected Coyote path overlap, symlinks,
@@ -8782,13 +9319,15 @@ fn validate_input(
 /// * `now` - Monotonic timestamp for active-session protected-path lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` with the validated ancestor-resolved `.1pux` path, or `Err(VaultError)` otherwise.
+/// `Ok((PathBuf, Uuid, u64))` with the validated ancestor-resolved `.1pux` path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` otherwise.
 fn validate_1pux_input(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "input overlaps protected vault material",
@@ -8811,7 +9350,7 @@ fn validate_1pux_input(
     {
         return Err(VaultError::Crypto("input must be a .1pux file"));
     }
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Validates an IPC-supplied `.kdbx` import path: rejects protected Coyote path overlap, overlap
@@ -8824,13 +9363,15 @@ fn validate_1pux_input(
 /// * `now` - Monotonic timestamp for active-session protected-path lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` with the validated ancestor-resolved `.kdbx` path, or `Err(VaultError)` otherwise.
+/// `Ok((PathBuf, Uuid, u64))` with the validated ancestor-resolved `.kdbx` path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` otherwise.
 fn validate_kdbx_input(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "KDBX input overlaps protected vault material",
@@ -8863,7 +9404,7 @@ fn validate_kdbx_input(
     {
         return Err(VaultError::Crypto("input must be a .kdbx file"));
     }
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Validates an optional `.kdbx` keyfile path supplied to `ImportKdbxFromPath`, ensuring it is a
@@ -8877,14 +9418,16 @@ fn validate_kdbx_input(
 /// * `now` - Monotonic timestamp for active-session protected-path lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` with the validated ancestor-resolved keyfile path, or `Err(VaultError)` otherwise.
+/// `Ok((PathBuf, Uuid, u64))` with the validated ancestor-resolved keyfile path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` otherwise.
 fn validate_kdbx_keyfile_input(
     inner: &Arc<ServerInner>,
     path: &Path,
     kdbx_path: &Path,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "KDBX keyfile overlaps protected Coyote vault or Device Key material",
@@ -8915,7 +9458,7 @@ fn validate_kdbx_keyfile_input(
             return Err(VaultError::Crypto("invalid KDBX keyfile"));
         }
     }
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Validates an IPC-supplied `ExportVaultToPath` destination before step-up KDFs run: confirms an
@@ -8930,15 +9473,16 @@ fn validate_kdbx_keyfile_input(
 /// * `now` - Monotonic timestamp for active-session lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` with the ancestor-resolved export destination path, or `Err(VaultError)` on violation.
+/// `Ok((PathBuf, Uuid, u64))` with the ancestor-resolved export destination path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` on violation.
 fn validate_export_output(
     inner: &Arc<ServerInner>,
     path: &Path,
     format: ExportFormat,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let active_profile = lock_session(inner)?.active_profile(now)?;
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "export destination overlaps protected vault material",
@@ -8981,7 +9525,7 @@ fn validate_export_output(
         }
     }
     crate::export_vault::validate_export_extension(&candidate, format)?;
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Validates a new output path for `SaveFileToPath`, `InviteFolderMemberToPath`, or
@@ -8994,14 +9538,15 @@ fn validate_export_output(
 /// * `now` - Monotonic timestamp for active-session lookup.
 ///
 /// # Returns
-/// `Ok(PathBuf)` with the ancestor-resolved destination path, or `Err(VaultError)` on violation.
+/// `Ok((PathBuf, Uuid, u64))` with the ancestor-resolved destination path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` on violation.
 fn validate_new_output(
     inner: &Arc<ServerInner>,
     path: &Path,
     now: Instant,
-) -> Result<PathBuf, VaultError> {
-    let active_profile = lock_session(inner)?.active_profile(now)?;
-    let (vault_path, active_keyfiles) = lock_session(inner)?.protected_paths(now)?;
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
     if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
         return Err(VaultError::Crypto(
             "output overlaps protected vault material",
@@ -9035,7 +9580,7 @@ fn validate_new_output(
             "sock",
         ],
     )?;
-    Ok(candidate)
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
 /// Checks whether `candidate_raw` (in raw or ancestor-resolved form, using platform-aware
@@ -9355,28 +9900,30 @@ fn get_breach_audit_status(
     Ok(DaemonResponse::BreachAuditStatus { status })
 }
 
-/// Launches a cancellable background `coyoted-breach-audit` worker thread for the active unlocked
-/// profile (checking password k-anonymity / offline raw dumps and optional HIBP account breaches),
-/// persisting results only if the exact same `(profile_id, unlock_epoch)` remains unlocked upon completion.
+/// Launches a cancellable background `coyoted-breach-audit` worker thread for the bound unlocked
+/// `(profile_id, unlock_epoch)` (checking password k-anonymity / offline raw dumps and optional
+/// HIBP account breaches), persisting results only if that exact `(profile_id, unlock_epoch)`
+/// remains unlocked upon completion.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state (caller must already have verified Lookout `StepUpAuth`).
+/// * `profile_id` - Verified active profile UUID bound during Step-Up authorization.
+/// * `unlock_epoch` - Verified monotonic unlock epoch bound during Step-Up authorization.
 /// * `force_refresh` - When `true`, re-checks candidates even when unexpired cached results exist.
 /// * `now` - Monotonic timestamp for session access.
 ///
 /// # Returns
 /// `Ok(DaemonResponse::BreachAuditStatus)` reflecting the newly started job, or `Err(VaultError)`
-/// if the session is locked, another job cannot be prepared, or thread spawning fails.
+/// if the session is locked/switched, another job cannot be prepared, or thread spawning fails.
 fn start_breach_audit(
     inner: &Arc<ServerInner>,
+    profile_id: Uuid,
+    unlock_epoch: u64,
     force_refresh: bool,
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
-    let (profile, unlock_epoch) = lock_session(inner)?
-        .unlocked_profile_with_epoch_background(now)
-        .ok_or(VaultError::AuthenticationFailed)?;
     let binding = SyncSessionBinding {
-        profile_id: profile.profile_id,
+        profile_id,
         unlock_epoch,
         background: true,
     };

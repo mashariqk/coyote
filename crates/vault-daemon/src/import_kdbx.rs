@@ -117,11 +117,53 @@ mod imp {
         0x38,
     ];
 
-    /// Tracks existing and newly planned Personal Folders keyed by ASCII-lowercased folder name.
+    /// Tracks existing and newly planned Personal Folders keyed by ASCII-lowercased folder name,
+    /// zeroizing all map keys and remaining planned folder names on drop.
     struct FolderState {
         existing_by_lower: BTreeMap<String, Uuid>,
         planned_by_lower: BTreeMap<String, Uuid>,
         create: Vec<(Uuid, String)>,
+    }
+
+    impl Drop for FolderState {
+        /// Zeroizes all lowercased map keys and any remaining planned Personal Folder names on drop.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// * `()` after scrubbing all folder name strings in `existing_by_lower`, `planned_by_lower`, and `create`.
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            for (mut key, _) in std::mem::take(&mut self.existing_by_lower) {
+                key.zeroize();
+            }
+            for (mut key, _) in std::mem::take(&mut self.planned_by_lower) {
+                key.zeroize();
+            }
+            for (_, name) in &mut self.create {
+                name.zeroize();
+            }
+        }
+    }
+
+    /// RAII wrapper zeroizing `(Uuid, String)` Personal Folder lists on drop across local `.kdbx` imports.
+    struct ZeroizeKdbxFolders(Vec<(Uuid, String)>);
+
+    impl Drop for ZeroizeKdbxFolders {
+        /// Zeroizes every folder name stored in `self.0` on drop.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// * `()` after scrubbing all folder name strings.
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            for (_, name) in &mut self.0 {
+                name.zeroize();
+            }
+        }
     }
 
     impl FolderState {
@@ -157,26 +199,40 @@ mod imp {
             if cleaned.is_empty() {
                 return Ok(None);
             }
-            let folder_name: String = cleaned
-                .chars()
-                .take(MAX_PERSONAL_FOLDER_NAME_CHARS)
-                .collect::<String>()
-                .trim()
-                .to_owned();
+            let mut folder_name = Zeroizing::new(
+                cleaned
+                    .chars()
+                    .take(MAX_PERSONAL_FOLDER_NAME_CHARS)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned(),
+            );
             if folder_name.is_empty() {
                 return Ok(None);
             }
             validate_personal_folder_name(&folder_name)?;
-            let key = folder_name.to_ascii_lowercase();
-            if let Some(&existing_id) = self.existing_by_lower.get(&key) {
+            let mut key = Zeroizing::new(folder_name.to_ascii_lowercase());
+            if let Some(&existing_id) = self.existing_by_lower.get(key.as_str()) {
                 return Ok(Some(existing_id));
             }
-            if let Some(&planned_id) = self.planned_by_lower.get(&key) {
+            if let Some(&planned_id) = self.planned_by_lower.get(key.as_str()) {
                 return Ok(Some(planned_id));
             }
+            if self
+                .existing_by_lower
+                .len()
+                .saturating_add(self.create.len())
+                >= coyote_vault_core::storage::MAX_INDEX_PERSONAL_FOLDERS
+            {
+                return Err(VaultError::Crypto(
+                    "KDBX personal folder limit exceeded (16,384)",
+                ));
+            }
             let new_id = Uuid::new_v4();
-            self.planned_by_lower.insert(key, new_id);
-            self.create.push((new_id, folder_name));
+            self.planned_by_lower
+                .insert(std::mem::take(&mut *key), new_id);
+            self.create
+                .push((new_id, std::mem::take(&mut *folder_name)));
             Ok(Some(new_id))
         }
     }
@@ -184,11 +240,34 @@ mod imp {
     /// Mutable traversal state accumulating converted items, planned folders, attachment byte totals, and report counters.
     struct ImportAccumulator {
         entries: Vec<PreparedImportEntry>,
+        imported_items_count: usize,
         folders: FolderState,
         options: KdbxImportOptions,
         report: KdbxImportReport,
         total_attachment_bytes: usize,
         updated_at_unix: i64,
+    }
+
+    /// Pre-validates regular non-symlink `.kdbx` archive and optional keyfile bounds plus outer
+    /// `.kdbx` binary headers and `VariantDictionary` KDF cost ceilings before prompting for
+    /// archive or vault credentials.
+    ///
+    /// # Arguments
+    /// * `kdbx_path` - Filesystem path to the candidate `.kdbx` archive (`<= 256 MiB`).
+    /// * `kdbx_keyfile` - Optional path to an external KeePass keyfile (`<= 256 MiB`).
+    ///
+    /// # Returns
+    /// * `Ok(())` when file metadata and outer KDF safety bounds pass, or `Err(VaultError)`.
+    pub(super) fn prevalidate_kdbx_files(
+        kdbx_path: &Path,
+        kdbx_keyfile: Option<&Path>,
+    ) -> Result<(), VaultError> {
+        if let Some(kf) = kdbx_keyfile {
+            let pre = std::fs::symlink_metadata(kf)?;
+            validate_file_metadata(&pre)?;
+        }
+        let source_bytes = read_bounded_file(kdbx_path)?;
+        validate_kdbx_outer_header(source_bytes.as_slice())
     }
 
     /// Validates, opens, and converts a `.kdbx` v3.1 / v4.x database into prepared folders, entries, and summary metrics.
@@ -251,6 +330,7 @@ mod imp {
         };
         let mut acc = ImportAccumulator {
             entries: Vec::new(),
+            imported_items_count: 0,
             folders: FolderState::from_existing(existing_folders),
             options,
             report: KdbxImportReport::default(),
@@ -260,13 +340,17 @@ mod imp {
         visit_group(&db.root(), "", true, false, 0, recycle_bin, &mut acc)?;
         drop(db);
 
-        acc.report.imported_items = acc.entries.len();
+        acc.report.imported_items = acc.imported_items_count;
         acc.report.created_folders = acc.folders.create.len();
 
         if options.dry_run {
             Ok((Vec::new(), Vec::new(), acc.report))
         } else {
-            Ok((acc.folders.create, acc.entries, acc.report))
+            Ok((
+                std::mem::take(&mut acc.folders.create),
+                acc.entries,
+                acc.report,
+            ))
         }
     }
 
@@ -289,15 +373,18 @@ mod imp {
         kdbx_keyfile: Option<&Path>,
         options: KdbxImportOptions,
     ) -> Result<KdbxImportReport, VaultError> {
-        let existing = vault
-            .list_personal_folders()?
-            .into_iter()
-            .map(|folder| (folder.folder_id, folder.name.clone()))
-            .collect::<Vec<_>>();
-        let (created_folders, entries, report) =
-            prepare_import(&existing, kdbx_path, kdbx_password, kdbx_keyfile, options)?;
+        let existing = ZeroizeKdbxFolders(
+            vault
+                .list_personal_folders()?
+                .into_iter()
+                .map(|folder| (folder.folder_id, folder.name.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let (created_raw, entries, report) =
+            prepare_import(&existing.0, kdbx_path, kdbx_password, kdbx_keyfile, options)?;
+        let created_folders = ZeroizeKdbxFolders(created_raw);
         if !options.dry_run {
-            vault.import_prepared_entries_with_folders(&created_folders, &entries)?;
+            vault.import_prepared_entries_with_folders(&created_folders.0, &entries)?;
         }
         Ok(report)
     }
@@ -544,6 +631,7 @@ mod imp {
             ));
         }
         let mut cursor = 2usize;
+        let mut seen_keys = std::collections::BTreeSet::<&str>::new();
         let mut kdf_uuid: Option<[u8; 16]> = None;
         let mut argon_memory: Option<u64> = None;
         let mut argon_iterations: Option<u64> = None;
@@ -556,6 +644,11 @@ mod imp {
             ))?;
             cursor = cursor.saturating_add(1);
             if value_type == 0 {
+                if cursor != dict.len() {
+                    return Err(VaultError::Crypto(
+                        "trailing bytes after KDBX KDF VariantDictionary terminator",
+                    ));
+                }
                 let uuid =
                     kdf_uuid.ok_or(VaultError::Crypto("KDBX KDF parameters missing UUID"))?;
                 if uuid == KDF_UUID_ARGON2D || uuid == KDF_UUID_ARGON2ID {
@@ -612,6 +705,12 @@ mod imp {
             )
             .map_err(|_| VaultError::Crypto("invalid UTF-8 in VariantDictionary key"))?;
 
+            if !seen_keys.insert(key) {
+                return Err(VaultError::Crypto(
+                    "duplicate key in KDBX KDF VariantDictionary",
+                ));
+            }
+
             let val_len_end = key_end.checked_add(4).ok_or(VaultError::Crypto(
                 "truncated VariantDictionary value length",
             ))?;
@@ -629,17 +728,61 @@ mod imp {
                 .ok_or(VaultError::Crypto("truncated VariantDictionary value"))?;
             cursor = val_end;
 
-            match (key, value_type) {
-                ("$UUID", 0x42) if val.len() == 16 => {
-                    if let Ok(uuid) = <[u8; 16]>::try_from(val) {
-                        kdf_uuid = Some(uuid);
+            match key {
+                "$UUID" => {
+                    if value_type != 0x42 || val.len() != 16 {
+                        return Err(VaultError::Crypto("invalid KDBX KDF UUID parameter"));
                     }
+                    kdf_uuid = Some(
+                        <[u8; 16]>::try_from(val)
+                            .map_err(|_| VaultError::Crypto("invalid KDBX KDF UUID parameter"))?,
+                    );
                 }
-                ("M", 0x05 | 0x0D) => argon_memory = read_le_u64(val),
-                ("I", 0x05 | 0x0D) => argon_iterations = read_le_u64(val),
-                ("P", 0x04 | 0x0C) => argon_parallelism = read_le_u32(val).map(u64::from),
-                ("P", 0x05 | 0x0D) => argon_parallelism = read_le_u64(val),
-                ("R", 0x05 | 0x0D) => aes_rounds = read_le_u64(val),
+                "M" => {
+                    if !matches!(value_type, 0x05 | 0x0D) {
+                        return Err(VaultError::Crypto(
+                            "invalid KDBX Argon2 memory parameter type",
+                        ));
+                    }
+                    argon_memory = Some(read_le_u64(val).ok_or(VaultError::Crypto(
+                        "invalid KDBX Argon2 memory parameter length",
+                    ))?);
+                }
+                "I" => {
+                    if !matches!(value_type, 0x05 | 0x0D) {
+                        return Err(VaultError::Crypto(
+                            "invalid KDBX Argon2 iterations parameter type",
+                        ));
+                    }
+                    argon_iterations = Some(read_le_u64(val).ok_or(VaultError::Crypto(
+                        "invalid KDBX Argon2 iterations parameter length",
+                    ))?);
+                }
+                "P" => {
+                    argon_parallelism = Some(match value_type {
+                        0x04 | 0x0C => u64::from(read_le_u32(val).ok_or(VaultError::Crypto(
+                            "invalid KDBX Argon2 parallelism parameter length",
+                        ))?),
+                        0x05 | 0x0D => read_le_u64(val).ok_or(VaultError::Crypto(
+                            "invalid KDBX Argon2 parallelism parameter length",
+                        ))?,
+                        _ => {
+                            return Err(VaultError::Crypto(
+                                "invalid KDBX Argon2 parallelism parameter type",
+                            ));
+                        }
+                    });
+                }
+                "R" => {
+                    if !matches!(value_type, 0x05 | 0x0D) {
+                        return Err(VaultError::Crypto(
+                            "invalid KDBX AES-KDF rounds parameter type",
+                        ));
+                    }
+                    aes_rounds = Some(read_le_u64(val).ok_or(VaultError::Crypto(
+                        "invalid KDBX AES-KDF rounds parameter length",
+                    ))?);
+                }
                 _ => {}
             }
         }
@@ -732,19 +875,23 @@ mod imp {
             format!("{parent_path} / {group_name}")
         };
 
-        let target_folder_id =
-            if !is_recycle_group && acc.options.create_group_folders && !group_path.is_empty() {
-                let resolved = acc.folders.resolve_or_plan(&group_path)?;
-                if acc.options.dry_run { None } else { resolved }
-            } else {
-                None
-            };
+        let has_direct_entries = group.entries().next().is_some();
+        let target_folder_id = if !is_recycle_group
+            && acc.options.create_group_folders
+            && !group_path.is_empty()
+            && has_direct_entries
+        {
+            let resolved = acc.folders.resolve_or_plan(&group_path)?;
+            if acc.options.dry_run { None } else { resolved }
+        } else {
+            None
+        };
 
         let prefix_title_with_group =
             !is_recycle_group && !acc.options.create_group_folders && !group_path.is_empty();
 
         for entry in group.entries() {
-            if acc.entries.len() >= MAX_KDBX_ENTRIES {
+            if acc.imported_items_count >= MAX_KDBX_ENTRIES {
                 return Err(VaultError::Crypto(
                     "KDBX database exceeds maximum importable entry count (131,072)",
                 ));
@@ -760,18 +907,19 @@ mod imp {
                 is_recycle_group,
                 acc.updated_at_unix,
                 &mut acc.report.truncated_fields,
-            );
+            )?;
             record.validate_real_payload()?;
             if is_recycle_group {
                 acc.report.trashed_items = acc.report.trashed_items.saturating_add(1);
             }
             let mut entry_attachments = Vec::new();
+            let mut entry_attachment_count = 0usize;
             for (name, attachment) in entry.attachments_named() {
                 let bytes = attachment.data.get().as_slice();
                 if bytes.len() > MAX_FILE_BYTES {
                     acc.report.skipped_oversized_attachments =
                         acc.report.skipped_oversized_attachments.saturating_add(1);
-                } else if entry_attachments.len() >= MAX_ATTACHMENTS_PER_ITEM {
+                } else if entry_attachment_count >= MAX_ATTACHMENTS_PER_ITEM {
                     acc.report.skipped_excess_attachments =
                         acc.report.skipped_excess_attachments.saturating_add(1);
                 } else {
@@ -783,10 +931,13 @@ mod imp {
                             "KDBX attachments exceed the 256 MiB single-import safety limit",
                         ))?;
                     acc.total_attachment_bytes = next_total;
-                    entry_attachments.push((
-                        sanitize_imported_filename(name),
-                        Zeroizing::new(bytes.to_vec()),
-                    ));
+                    entry_attachment_count = entry_attachment_count.saturating_add(1);
+                    if !acc.options.dry_run {
+                        entry_attachments.push((
+                            sanitize_imported_filename(name),
+                            Zeroizing::new(bytes.to_vec()),
+                        ));
+                    }
                     acc.report.imported_attachments =
                         acc.report.imported_attachments.saturating_add(1);
                 }
@@ -798,12 +949,15 @@ mod imp {
                 && record.password.is_empty()
                 && record.url.is_none()
                 && record.totp.is_none()
-                && !entry_attachments.is_empty()
+                && entry_attachment_count > 0
             {
                 record.item_type = ItemType::SecureNote;
             }
-            acc.entries
-                .push((Uuid::new_v4(), record, entry_attachments));
+            acc.imported_items_count = acc.imported_items_count.saturating_add(1);
+            if !acc.options.dry_run {
+                acc.entries
+                    .push((Uuid::new_v4(), record, entry_attachments));
+            }
         }
 
         for child in group.groups() {
@@ -1208,7 +1362,7 @@ mod imp {
     /// * `truncated_fields` - Mutable counter incremented whenever a field or custom-field list is clamped.
     ///
     /// # Returns
-    /// * Constructed `RecordKind::Real` [`VaultRecord`] ready for `validate_real_payload()`.
+    /// * `Ok(VaultRecord)` constructed as `RecordKind::Real` ready for `validate_real_payload()`, or `Err(VaultError::Crypto)` if protected custom fields exceed `32`.
     fn map_entry(
         entry: &keepass::db::Entry,
         group_prefix: &str,
@@ -1216,7 +1370,7 @@ mod imp {
         in_recycle_bin: bool,
         updated_at_unix: i64,
         truncated_fields: &mut usize,
-    ) -> VaultRecord {
+    ) -> Result<VaultRecord, VaultError> {
         let base_title = sanitize_single_line(entry.get_title().unwrap_or(""));
         let base_title = if base_title.is_empty() {
             "Untitled".to_owned()
@@ -1419,7 +1573,13 @@ mod imp {
                     .contains(&key_str)
             })
             .collect();
-        raw_custom.sort_by(|left, right| left.0.cmp(right.0));
+        raw_custom.sort_by(|left, right| {
+            let left_unprotected = matches!(left.1, KpValue::Unprotected(_));
+            let right_unprotected = matches!(right.1, KpValue::Unprotected(_));
+            left_unprotected
+                .cmp(&right_unprotected)
+                .then_with(|| left.0.cmp(right.0))
+        });
 
         let mut custom_fields = Vec::new();
         for (raw_key, kp_value) in raw_custom {
@@ -1440,26 +1600,34 @@ mod imp {
             };
             let single_line_val =
                 clamp_chars(sanitize_single_line(raw_val), 16_384, truncated_fields);
-            if custom_fields.len() < MAX_CUSTOM_FIELDS && !raw_val.contains('\n') {
+            if is_protected {
+                if custom_fields.len() >= MAX_CUSTOM_FIELDS {
+                    return Err(VaultError::Crypto(
+                        "KDBX entry exceeds maximum custom field limit (32)",
+                    ));
+                }
+                if raw_val.contains('\n') {
+                    *truncated_fields = truncated_fields.saturating_add(1);
+                }
                 custom_fields.push(CustomField {
                     label,
-                    kind: if is_protected {
-                        CustomFieldKind::Hidden
-                    } else {
-                        CustomFieldKind::Text
-                    },
+                    kind: CustomFieldKind::Hidden,
+                    value: single_line_val,
+                });
+            } else if custom_fields.len() < MAX_CUSTOM_FIELDS && !raw_val.contains('\n') {
+                custom_fields.push(CustomField {
+                    label,
+                    kind: CustomFieldKind::Text,
                     value: single_line_val,
                 });
             } else {
                 *truncated_fields = truncated_fields.saturating_add(1);
-                if !is_protected {
-                    if !notes.is_empty() {
-                        notes.push_str("\n\n");
-                    }
-                    notes.push_str(&label);
-                    notes.push_str(": ");
-                    normalize_notes_multiline(raw_val, &mut notes);
+                if !notes.is_empty() {
+                    notes.push_str("\n\n");
                 }
+                notes.push_str(&label);
+                notes.push_str(": ");
+                normalize_notes_multiline(raw_val, &mut notes);
             }
         }
 
@@ -1474,7 +1642,7 @@ mod imp {
             Some(notes.chars().take(MAX_ITEM_NOTES_CHARS).collect())
         };
 
-        VaultRecord {
+        Ok(VaultRecord {
             kind: RecordKind::Real,
             revision: 1,
             title,
@@ -1499,7 +1667,33 @@ mod imp {
             shared_folder: None,
             file: None,
             integration_settings: None,
-        }
+        })
+    }
+}
+
+/// Pre-validates `.kdbx` file/keyfile regular-file bounds and outer `.kdbx` KDF safety ceilings
+/// without prompting for credentials or opening a [`Vault`].
+///
+/// # Arguments
+/// * `kdbx_path` - Path to the candidate `.kdbx` file (`<= 256 MiB`).
+/// * `kdbx_keyfile` - Optional path to an external KeePass keyfile (`<= 256 MiB`).
+///
+/// # Returns
+/// * `Ok(())` when file metadata and outer `.kdbx` KDF header bounds pass, or `Err(VaultError)`.
+pub fn validate_kdbx_file_pre_prompt(
+    kdbx_path: &Path,
+    kdbx_keyfile: Option<&Path>,
+) -> Result<(), VaultError> {
+    #[cfg(feature = "kdbx-import")]
+    {
+        imp::prevalidate_kdbx_files(kdbx_path, kdbx_keyfile)
+    }
+    #[cfg(not(feature = "kdbx-import"))]
+    {
+        let _ = (kdbx_path, kdbx_keyfile);
+        Err(VaultError::Crypto(
+            "KeePass (.kdbx) import is not enabled in this minimal build",
+        ))
     }
 }
 
@@ -1574,5 +1768,435 @@ pub fn import_kdbx_from_path(
         Err(VaultError::Crypto(
             "KeePass (.kdbx) import is not enabled in this minimal build",
         ))
+    }
+}
+
+#[cfg(all(test, feature = "kdbx-import"))]
+mod tests {
+    use std::{fs::File, io::Cursor, path::Path};
+
+    use coyote_vault_core::{
+        crypto::KdfParams,
+        envelope::{CustomField, CustomFieldKind, ItemType, RecordKind, VaultRecord},
+        files::{MAX_FILE_BYTES, NewFileInput},
+        keyfile::derive_keyfile_slices_factor,
+        memory::LockedKey,
+        storage::{NewSlotEnrollment, Vault},
+        sync::HlcTimestamp,
+    };
+    use keepass::{Database, DatabaseKey, db::fields};
+    use secrecy::SecretString;
+    use tempfile::TempDir;
+
+    use super::{
+        KdbxImportOptions, import_kdbx_from_path, prepare_kdbx_from_path,
+        validate_kdbx_file_pre_prompt,
+    };
+    use crate::{
+        export_vault::{ExportVaultOptions, export_vault_to_path},
+        protocol::ExportFormat,
+    };
+
+    const KDBX_PASSWORD: &str = "correct horse battery kdbx";
+    const ENTRY_PASSWORD: &str = "KDBX-IMPORTED-ENTRY-SECRET-8472";
+    const OTP: &str = "otpauth://totp/Coyote:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Coyote&algorithm=SHA1&digits=6&period=30";
+    const RECOVERY_PIN: &str = "CUSTOM-RECOVERY-PIN-6129";
+    const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;
+
+    fn test_device_key(seed: &[u8]) -> LockedKey {
+        let mut padded = [0x42u8; 64];
+        let copy_len = seed.len().min(padded.len());
+        if let (Some(dst), Some(src)) = (padded.get_mut(..copy_len), seed.get(..copy_len)) {
+            dst.copy_from_slice(src);
+        }
+        derive_keyfile_slices_factor(&[&padded]).expect("test device key")
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        assert!(
+            needle.len() >= MIN_RAW_LEAK_SENTINEL_BYTES,
+            "raw-ciphertext leakage sentinel {:?} ({} bytes) must be >= {} bytes",
+            String::from_utf8_lossy(needle),
+            needle.len(),
+            MIN_RAW_LEAK_SENTINEL_BYTES,
+        );
+        if haystack.len() < needle.len() {
+            return false;
+        }
+        let limit = haystack.len() - needle.len();
+        (0..=limit).any(|offset| haystack.get(offset..offset + needle.len()) == Some(needle))
+    }
+
+    fn create_kdbx_fixture(kdbx_path: &Path, keyfile_path: &Path) {
+        let mut db = Database::new();
+        {
+            let mut root = db.root_mut();
+            root.edit(|group| group.name = "PasswordsRoot".into());
+            let mut engineering = root.add_group();
+            engineering.edit(|group| group.name = "Engineering".into());
+            let mut aws = engineering.add_group();
+            aws.edit(|group| group.name = "AWS".into());
+            aws.add_entry().edit(|entry| {
+                entry.set_unprotected(fields::TITLE, "Production-Bastion-9941");
+                entry.set_unprotected(fields::USERNAME, "deployer");
+                entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+                entry.set_unprotected(fields::URL, "https://aws.example");
+                entry.set_unprotected(fields::NOTES, "Production credential");
+                entry.set_protected("otp", OTP);
+                entry.set_protected("recovery_pin", RECOVERY_PIN);
+                entry.set_unprotected("empty_custom", "   ");
+            });
+        }
+
+        let recycle_id = {
+            let mut root = db.root_mut();
+            let mut recycle = root.add_group();
+            recycle.edit(|group| group.name = "Recycle Bin".into());
+            recycle.add_entry().edit(|entry| {
+                entry.set_unprotected(fields::TITLE, "Deleted");
+                entry.set_protected(fields::PASSWORD, "DELETED-ENTRY-SECRET");
+            });
+            recycle.id()
+        };
+        db.meta.recyclebin_enabled = Some(true);
+        db.meta.recyclebin_uuid = Some(recycle_id.uuid());
+
+        let mut destination = Vec::new();
+        let mut keyfile = File::open(keyfile_path).expect("open fixture keyfile");
+        let key = DatabaseKey::new()
+            .with_password(KDBX_PASSWORD)
+            .with_keyfile(&mut keyfile)
+            .expect("composite key");
+        db.save(&mut destination, key).expect("save kdbx fixture");
+        std::fs::write(kdbx_path, &destination).expect("write kdbx fixture");
+    }
+
+    #[test]
+    fn kdbx_control_chars_timeotp_and_protected_custom_fields_map_cleanly() {
+        let directory = TempDir::new().expect("tempdir");
+        let path = directory.path().join("sanitized.kdbx");
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Title\x1bWith\r\nControls");
+            entry.set_unprotected(fields::USERNAME, "user\r\nname");
+            entry.set_protected(fields::PASSWORD, "exact\r\npassword\x07");
+            entry.set_unprotected(fields::URL, "https://example.test/login\x07");
+            entry.set_unprotected(fields::NOTES, "Line 1\r\nLine 2\rOld Mac\x07");
+            entry.set_unprotected("Custom\r\nLabel", "Custom\r\nValue");
+            entry.set_protected("MultiSecret", "line-one\r\nline-two");
+            entry.set_unprotected("TimeOtp-Secret-Base32", "JBSW-Y3DP EHPK3PXP");
+            entry.set_unprotected("TimeOtp-Period", "30");
+            entry.set_unprotected("TimeOtp-Length", "6");
+            entry.set_unprotected("TimeOtp-Algorithm", "HMAC-SHA-256");
+        });
+        let mut encoded = Vec::new();
+        database
+            .save(
+                &mut encoded,
+                DatabaseKey::new().with_password(KDBX_PASSWORD),
+            )
+            .expect("save kdbx");
+        std::fs::write(&path, &encoded).expect("write kdbx");
+
+        let (_folders, entries, _report) = prepare_kdbx_from_path(
+            &[],
+            &path,
+            Some(KDBX_PASSWORD),
+            None,
+            KdbxImportOptions {
+                include_recycle_bin: false,
+                create_group_folders: true,
+                dry_run: false,
+            },
+        )
+        .expect("prepare kdbx");
+        assert_eq!(entries.len(), 1);
+        let record = &entries[0].1;
+        assert_eq!(record.title, "Title With  Controls");
+        assert_eq!(record.username, "user  name");
+        assert_eq!(record.password, "exact\r\npassword\x07");
+        assert_eq!(record.url.as_deref(), Some("https://example.test/login"));
+        let totp = record.totp.as_deref().expect("migrated totp");
+        assert!(totp.contains("secret=JBSWY3DPEHPK3PXP"));
+        assert!(totp.contains("algorithm=HMAC-SHA-256"));
+        let notes = record.notes.as_deref().expect("notes");
+        assert!(notes.contains("Line 1\nLine 2\nOld Mac"));
+        assert!(notes.contains("Custom  Label: Custom\nValue"));
+        assert!(!notes.contains("JBSW"));
+        assert!(!notes.contains("line-one"));
+        assert!(record.custom_fields.iter().any(|field| {
+            field.label == "MultiSecret"
+                && field.kind == CustomFieldKind::Hidden
+                && field.value == "line-one  line-two"
+        }));
+    }
+
+    #[test]
+    fn encrypted_kdbx4_import_supports_group_folders_no_group_folders_and_dry_run_zero_retention() {
+        let directory = TempDir::new().expect("tempdir");
+        let kdbx_path = directory.path().join("passwords.kdbx");
+        let kdbx_keyfile = directory.path().join("kdbx.key");
+        std::fs::write(&kdbx_keyfile, [0x42; 32]).expect("write keyfile");
+        create_kdbx_fixture(&kdbx_path, &kdbx_keyfile);
+
+        let (dry_folders, dry_entries, dry_report) = prepare_kdbx_from_path(
+            &[],
+            &kdbx_path,
+            Some(KDBX_PASSWORD),
+            Some(&kdbx_keyfile),
+            KdbxImportOptions {
+                include_recycle_bin: false,
+                create_group_folders: true,
+                dry_run: true,
+            },
+        )
+        .expect("dry-run prepare");
+        assert_eq!(dry_report.imported_items, 1);
+        assert_eq!(dry_report.created_folders, 1);
+        assert_eq!(dry_report.skipped_recycle_bin, 1);
+        assert!(dry_folders.is_empty());
+        assert!(dry_entries.is_empty());
+
+        let vault_path = directory.path().join("coyote.vault");
+        let factor = test_device_key(b"coyote-test-keyfile");
+        let mut vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &SecretString::from("vault-password"),
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing().expect("test kdf"),
+            },
+        )
+        .expect("init vault");
+
+        let report = import_kdbx_from_path(
+            &mut vault,
+            &kdbx_path,
+            Some(KDBX_PASSWORD),
+            Some(&kdbx_keyfile),
+            KdbxImportOptions {
+                include_recycle_bin: false,
+                create_group_folders: false,
+                dry_run: false,
+            },
+        )
+        .expect("import breadcrumb titles");
+        assert_eq!(report.imported_items, 1);
+        assert_eq!(report.created_folders, 0);
+        let summaries = vault.list_summaries().expect("summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].title,
+            "Engineering / AWS / Production-Bastion-9941"
+        );
+        let record = vault.get_item(&summaries[0].id).expect("get item");
+        assert_eq!(record.password, ENTRY_PASSWORD);
+        assert_eq!(record.totp.as_deref(), Some(OTP));
+        assert!(record.custom_fields.iter().any(|field| {
+            field.label == "recovery_pin"
+                && field.kind == CustomFieldKind::Hidden
+                && field.value == RECOVERY_PIN
+        }));
+        drop(vault);
+
+        let raw = std::fs::read(&vault_path).expect("read raw vault");
+        for sentinel in [
+            ENTRY_PASSWORD,
+            OTP,
+            RECOVERY_PIN,
+            "Production-Bastion-9941",
+            "DELETED-ENTRY-SECRET",
+        ] {
+            assert!(
+                !contains_bytes(&raw, sentinel.as_bytes()),
+                "plaintext sentinel leaked: {sentinel}"
+            );
+        }
+    }
+
+    #[test]
+    fn kdbx4_attachments_blank_passwords_keyfile_only_and_export_roundtrip_succeed() {
+        let directory = TempDir::new().expect("tempdir");
+        let att_path = directory.path().join("attachment.kdbx");
+        let mut db = Database::new();
+        db.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Attachment entry");
+            entry.set_unprotected(fields::USERNAME, "attachment-user");
+            entry.set_protected(fields::PASSWORD, ENTRY_PASSWORD);
+            entry.add_attachment(
+                "recovery.bin",
+                keepass::db::Value::protected(vec![0x00, 0x42, 0xff]),
+            );
+            entry.add_attachment(
+                "too-big.bin",
+                keepass::db::Value::protected(vec![0x24; MAX_FILE_BYTES + 1]),
+            );
+        });
+        let mut encoded = Vec::new();
+        db.save(&mut encoded, DatabaseKey::new().with_password(""))
+            .expect("save blank-pw kdbx");
+        std::fs::write(&att_path, &encoded).expect("write blank-pw kdbx");
+
+        let vault_path = directory.path().join("roundtrip.vault");
+        let export_path = directory.path().join("exported.kdbx");
+        let factor = test_device_key(b"roundtrip-device-key");
+        let kdf = KdfParams::new_for_testing().expect("test kdf");
+        let mut vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &SecretString::from("coyote-master-password"),
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: kdf.clone(),
+            },
+        )
+        .expect("init vault");
+
+        let report = import_kdbx_from_path(
+            &mut vault,
+            &att_path,
+            Some(""),
+            None,
+            KdbxImportOptions {
+                include_recycle_bin: false,
+                create_group_folders: true,
+                dry_run: false,
+            },
+        )
+        .expect("import blank-pw kdbx");
+        assert_eq!(report.imported_items, 1);
+        assert_eq!(report.imported_attachments, 1);
+        assert_eq!(report.skipped_oversized_attachments, 1);
+
+        let folder_id = vault
+            .create_personal_folder("Cloud Ops")
+            .expect("create personal folder");
+        let login = VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Production Bastion".into(),
+            username: "root".into(),
+            password: ENTRY_PASSWORD.into(),
+            item_type: ItemType::Login,
+            totp: Some(OTP.into()),
+            details: None,
+            custom_fields: vec![CustomField {
+                label: "Cluster".into(),
+                kind: CustomFieldKind::Hidden,
+                value: "us-west-prod-01".into(),
+            }],
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://bastion.example.com".into()),
+            notes: Some("Emergency SSH jump host".into()),
+            updated_at_unix: 1_700_000_200,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: Some(folder_id),
+            tags: vec!["ops".into()],
+            trashed_at_unix: None,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+        };
+        let item_id = vault.add_item(&login).expect("add login");
+        vault
+            .add_file(NewFileInput {
+                filename: "bastion-ca.pem".into(),
+                mime_type: "application/x-pem-file".into(),
+                notes: None,
+                updated_at_unix: 1_700_000_200,
+                folder_id: None,
+                parent_id: Some(item_id),
+                bytes: b"-----BEGIN CERTIFICATE-----\nKDBX4TEST\n-----END CERTIFICATE-----\n",
+            })
+            .expect("add file");
+
+        let export_report = export_vault_to_path(
+            &mut vault,
+            ExportVaultOptions {
+                format: ExportFormat::Kdbx,
+                out_path: &export_path,
+                kdbx_password: Some(KDBX_PASSWORD),
+                kdf_params: &kdf,
+                include_trashed: true,
+                now_unix: 1_700_000_300,
+            },
+        )
+        .expect("export kdbx");
+        assert_eq!(export_report.exported_items, 2);
+        assert_eq!(export_report.exported_files, 2);
+        validate_kdbx_file_pre_prompt(&export_path, None).expect("exported kdbx header valid");
+        let raw_export = std::fs::read(&export_path).expect("read export");
+        assert!(!contains_bytes(&raw_export, ENTRY_PASSWORD.as_bytes()));
+        let opened = Database::open(
+            &mut Cursor::new(raw_export.as_slice()),
+            DatabaseKey::new().with_password(KDBX_PASSWORD),
+        )
+        .expect("open exported kdbx in keepass crate");
+        assert_eq!(opened.meta.database_name.as_deref(), Some("Coyote Export"));
+    }
+
+    #[test]
+    fn kdbx_preauth_header_rejects_extreme_kdf_and_duplicate_variant_dictionary_keys() {
+        fn append_field(dict: &mut Vec<u8>, value_type: u8, key: &str, value: &[u8]) {
+            dict.push(value_type);
+            dict.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            dict.extend_from_slice(key.as_bytes());
+            dict.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            dict.extend_from_slice(value);
+        }
+
+        let directory = TempDir::new().expect("tempdir");
+        let dup_path = directory.path().join("duplicate-key.kdbx");
+        let argon2id_uuid: [u8; 16] = [
+            0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0,
+            0xA1, 0xE6,
+        ];
+        let mut dict = vec![0x00, 0x01];
+        append_field(&mut dict, 0x42, "$UUID", &argon2id_uuid);
+        append_field(&mut dict, 0x05, "M", &(64u64 * 1024 * 1024).to_le_bytes());
+        // Second duplicate "M" entry attempting a 16 GiB override!
+        append_field(
+            &mut dict,
+            0x05,
+            "M",
+            &(16u64 * 1024 * 1024 * 1024).to_le_bytes(),
+        );
+        append_field(&mut dict, 0x05, "I", &2u64.to_le_bytes());
+        append_field(&mut dict, 0x04, "P", &1u32.to_le_bytes());
+        dict.push(0);
+
+        let mut header = Vec::new();
+        header.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&4u16.to_le_bytes());
+        header.push(11);
+        header.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+        header.extend_from_slice(&dict);
+        header.push(0);
+        header.extend_from_slice(&4u32.to_le_bytes());
+        header.extend_from_slice(b"\r\n\r\n");
+        std::fs::write(&dup_path, &header).expect("write crafted kdbx");
+        assert!(validate_kdbx_file_pre_prompt(&dup_path, None).is_err());
+
+        let kdbx3_path = directory.path().join("extreme-v3.kdbx");
+        let mut kdbx3 = Vec::new();
+        kdbx3.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+        kdbx3.extend_from_slice(&1u16.to_le_bytes());
+        kdbx3.extend_from_slice(&3u16.to_le_bytes());
+        kdbx3.push(6u8);
+        kdbx3.extend_from_slice(&8u16.to_le_bytes());
+        kdbx3.extend_from_slice(&500_000_000u64.to_le_bytes());
+        kdbx3.push(0u8);
+        kdbx3.extend_from_slice(&4u16.to_le_bytes());
+        kdbx3.extend_from_slice(b"\r\n\r\n");
+        std::fs::write(&kdbx3_path, &kdbx3).expect("write extreme kdbx3");
+        assert!(validate_kdbx_file_pre_prompt(&kdbx3_path, None).is_err());
     }
 }

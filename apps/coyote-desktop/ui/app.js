@@ -1583,6 +1583,7 @@ function scrubAllSecrets() {
   document.querySelectorAll("[data-secret]").forEach((element) => { element.value = ""; });
   byId("current-yubikey-serial").value = "";
   setPathInput("current-keyfile", "");
+  setPathInput("emergency-keyfile-path", "");
   resetAllPasswordVisibility();
   stopRecoveryCamera();
   scrubRecoveryQr();
@@ -3455,8 +3456,9 @@ function renderFilesTable() {
     buttons.className = "row";
     buttons.append(
       makeButton("Save", async () => {
+        const epoch = workspaceEpoch;
         const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
-        if (!destPath) return;
+        if (!destPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
         try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
       }),
       makeButton("Rename", () => {
@@ -4013,6 +4015,7 @@ function closeAllModals(preserveNotices = false) {
   recoveryReturnEmergency = false;
   onboardingRecoveryQr = null;
   promptDistressAfterOnboarding = false;
+  setPathInput("emergency-keyfile-path", "");
   if (activeModal) closeModal(false, preserveNotices);
   byId("emergency-keyfile-modal").hidden = true;
   byId("modal-backdrop").hidden = true;
@@ -4078,6 +4081,7 @@ function closeEmergency() {
   const shouldPromptDistress = promptDistressAfterOnboarding && !currentStatus?.distress_pin_configured;
   promptDistressAfterOnboarding = false;
   onboardingRecoveryQr = null;
+  setPathInput("emergency-keyfile-path", "");
   byId("emergency-keyfile-modal").hidden = true;
   clearNotices();
   showView("vault");
@@ -4263,12 +4267,14 @@ function updatePasswordHint() {
 }
 
 byId("choose-init-data-dir").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   try {
     const selected = await invoke("choose_folder", { prompt: "Choose a Vault Data Folder" });
-    if (selected) {
+    if (selected && epoch === workspaceEpoch && !byId("init-panel").hidden) {
       setPathInput("init-data-dir", selected);
       if (pathValue("init-keyfile")) {
         const warning = await invoke("check_risky_keyfile_path", { dataDir: selected, keyfilePath: pathValue("init-keyfile") });
+        if (epoch !== workspaceEpoch || byId("init-panel").hidden) return;
         byId("init-keyfile-warning").hidden = !warning;
         byId("init-keyfile-warning").textContent = warning || "";
       }
@@ -4455,22 +4461,26 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
   button.addEventListener("click", async () => {
     clearNotices();
     button.disabled = true;
+    const epoch = workspaceEpoch;
+    const wasModal = activeModal;
     try {
       const save = button.dataset.picker === "save";
       const args = save ? { defaultName: button.dataset.defaultName || null, prompt: button.dataset.prompt || null, enforceDefaultExtension: true } : { prompt: button.dataset.prompt || null };
       const selected = await invoke(save ? "choose_save_file" : "choose_file", args);
-      if (selected) {
+      if (selected && epoch === workspaceEpoch && activeModal === wasModal) {
         setPathInput(button.dataset.target, selected);
         if (button.dataset.target === "current-keyfile") configureCurrentAuth();
         if (button.dataset.target === "file-input" && byId("file-name").value.trim() === "") byId("file-name").value = filename(selected);
         if (button.dataset.target === "unlock-keyfile") setPathInput("current-keyfile", selected);
         if (button.dataset.target === "init-keyfile") {
           const warning = await invoke("check_risky_keyfile_path", { dataDir: pathValue("init-data-dir") || null, keyfilePath: selected });
+          if (epoch !== workspaceEpoch || activeModal !== wasModal) return;
           byId("init-keyfile-warning").hidden = !warning;
           byId("init-keyfile-warning").textContent = warning || "";
         }
         if (button.dataset.target === "backup-keyfile-path") {
           const warning = await invoke("check_risky_keyfile_path", { dataDir: currentStatus?.data_dir || null, keyfilePath: selected });
+          if (epoch !== workspaceEpoch || activeModal !== wasModal) return;
           byId("backup-keyfile-warning").hidden = !warning;
           byId("backup-keyfile-warning").textContent = warning || "";
         }
@@ -4483,10 +4493,12 @@ document.querySelectorAll("[data-picker]").forEach((button) => {
 document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
   button.addEventListener("click", async () => {
     button.disabled = true;
+    const epoch = workspaceEpoch;
     try {
       const selected = await invoke("choose_file", { prompt: "Select a Coyote recipient public key" });
-      if (!selected) return;
+      if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       const bundle = await invoke("load_public_key", { path: selected });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       byId("invite-recipient").value = JSON.stringify(bundle);
     } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
   });
@@ -4495,11 +4507,16 @@ document.querySelectorAll("[data-public-key-picker]").forEach((button) => {
 byId("emergency-ack").addEventListener("change", () => { byId("emergency-continue").disabled = !byId("emergency-ack").checked; });
 byId("emergency-continue").addEventListener("click", closeEmergency);
 byId("emergency-backup").addEventListener("click", async () => {
+  const sourcePath = pathValue("emergency-keyfile-path");
+  if (!sourcePath || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   const destPath = await invoke("choose_save_file", { defaultName: "coyote-backup.key", prompt: "Save a backup copy of your 512-bit Device Key (.key) outside your Vault Data Folder", enforceDefaultExtension: true });
-  if (!destPath) return;
+  if (!destPath || epoch !== workspaceEpoch || sessionState !== "unlocked" || byId("emergency-keyfile-modal").hidden || pathValue("emergency-keyfile-path") !== sourcePath) return;
   try {
-    await invoke("backup_keyfile", { sourcePath: pathValue("emergency-keyfile-path"), destPath });
-    byId("emergency-backup-status").hidden = false;
+    await invoke("backup_keyfile", { sourcePath, destPath });
+    if (epoch === workspaceEpoch && !byId("emergency-keyfile-modal").hidden) {
+      byId("emergency-backup-status").hidden = false;
+    }
   } catch (error) { notify(friendlyError(error), true); }
 });
 byId("emergency-reveal").addEventListener("click", async () => {
@@ -4734,10 +4751,11 @@ async function detectTotpDataUrl(dataUrl) {
 }
 
 byId("scan-totp-qr").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const generation = detailGeneration;
   try {
     const imagePath = await invoke("choose_file", { prompt: "Select a TOTP QR image" });
-    if (!imagePath || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
+    if (!imagePath || epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     let value;
     try {
       value = await invoke("decode_totp_qr_image_file", { imagePath });
@@ -4745,7 +4763,7 @@ byId("scan-totp-qr").addEventListener("click", async () => {
       const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
       value = await detectTotpDataUrl(dataUrl);
     }
-    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
+    if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const input = byId("item-totp");
     input.value = value;
     input.dataset.dirty = "true";
@@ -4757,13 +4775,14 @@ byId("scan-totp-qr").addEventListener("click", async () => {
 });
 
 byId("import-private-key").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const generation = detailGeneration;
   try {
     const keyPath = await invoke("choose_file", { prompt: "Import an SSH private key" });
-    if (!keyPath || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
+    if (!keyPath || epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const value = await invoke("read_private_key_file", { keyPath });
     const inspected = await invoke("inspect_ssh_key", { publicKey: null, privateKey: value });
-    if (generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
+    if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     byId("ssh-key-type").value = inspected.key_type;
     byId("ssh-public-key").value = inspected.public_key;
     byId("ssh-fingerprint").value = inspected.fingerprint;
@@ -5035,8 +5054,9 @@ byId("shared-step-up-form").addEventListener("submit", async (event) => {
 });
 
 byId("accept-invite-action").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const inputPath = await invoke("choose_file", { prompt: "Choose a Coyote folder invite" });
-  if (!inputPath) return;
+  if (!inputPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   try { await invoke("accept_folder_invite", { inputPath }); await refreshFolders(); notify("Folder invite accepted."); } catch (error) { notify(friendlyError(error), true); }
 });
 
@@ -5178,10 +5198,14 @@ byId("change-current-keyfile").addEventListener("click", () => {
  * @returns {Promise<void>} Resolves after syncing the shared folder and refreshing the workspace.
  */
 async function syncSharedFolder(folderId) {
+  const epoch = workspaceEpoch;
   const sharedDir = await invoke("choose_folder", { prompt: "Choose the shared sync folder on iCloud, Dropbox, OneDrive, Syncthing, or a NAS" });
-  if (!sharedDir) return;
+  if (!sharedDir || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   try {
     const response = await invoke("sync_data_directory", { folderId, sharedDir });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    await syncGenerationAfterLocalMutation();
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     await refreshAll();
     const skipped = response.report.skipped_invalid > 0 ? ` Skipped ${response.report.skipped_invalid} invalid or stale peer shard(s).` : "";
     notify(`Shared folder sync complete: ${response.report.inserted} new, ${response.report.merged} merged, ${response.report.unchanged} unchanged.${skipped}`);
@@ -5196,8 +5220,9 @@ byId("copy-fingerprint").addEventListener("click", async () => {
   if (currentStatus?.public_key_fingerprint) await copyPublicText(currentStatus.public_key_fingerprint, "Public-key fingerprint copied.");
 });
 byId("save-public-key-action").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const outPath = await invoke("choose_save_file", { defaultName: "coyote-public-key.json", prompt: "Save your sharing public key", enforceDefaultExtension: true });
-  if (!outPath) return;
+  if (!outPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   try { await invoke("save_public_key", { outPath }); notify("Public key saved. Share it with someone you trust."); } catch (error) { notify(friendlyError(error), true); }
 });
 
@@ -5357,14 +5382,20 @@ byId("copy-recovery-code").addEventListener("click", async () => {
   if (currentRecoveryQr) await copy_secret(currentRecoveryQr.grouped_code, "CYQ1 Recovery Kit code copied; clipboard clears automatically.");
 });
 byId("save-recovery-png").addEventListener("click", async () => {
-  if (!currentRecoveryQr) return;
+  const expectedQr = currentRecoveryQr;
+  if (!expectedQr || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   const button = byId("save-recovery-png");
   button.disabled = true;
-  const sheet = document.createElement("canvas");
-  sheet.width = 800;
-  sheet.height = 1040;
-  const context = sheet.getContext("2d");
+  let sheet = null;
+  let context = null;
   try {
+    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — outside your Vault Data Folder", enforceDefaultExtension: true });
+    if (!outPath || epoch !== workspaceEpoch || sessionState !== "unlocked" || currentRecoveryQr !== expectedQr) return;
+    sheet = document.createElement("canvas");
+    sheet.width = 800;
+    sheet.height = 1040;
+    context = sheet.getContext("2d");
     if (!context) throw new Error("Canvas rendering is unavailable.");
     context.fillStyle = "#ffffff";
     context.fillRect(0, 0, sheet.width, sheet.height);
@@ -5383,25 +5414,24 @@ byId("save-recovery-png").addEventListener("click", async () => {
     context.drawImage(qr, 0, 0, qr.width, qr.height, 145, 170, 509.6, 509.6);
     context.textAlign = "left";
     context.font = "16px monospace";
-    const groups = currentRecoveryQr.grouped_code.split("-");
+    const groups = expectedQr.grouped_code.split("-");
     for (let index = 0; index < groups.length; index += 5) {
       context.fillText(groups.slice(index, index + 5).join("-"), 60, 735 + Math.floor(index / 5) * 30);
     }
     context.textAlign = "center";
     context.font = "14px sans-serif";
     context.fillText("Store separately from this computer and your Vault Data Folder. Valid across Master Password changes.", 400, 1000);
-    const outPath = await invoke("choose_save_file", { defaultName: "coyote-recovery-qr.png", prompt: "Save Recovery QR Sheet (.png) — outside your Vault Data Folder", enforceDefaultExtension: true });
-    if (outPath) {
-      const pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
-      await invoke("save_recovery_png", { outPath, pngBase64 });
-      notify("Recovery QR image saved. Store it off this computer and outside your Vault Data Folder.");
-    }
+    const pngBase64 = sheet.toDataURL("image/png").split(",").pop() || "";
+    await invoke("save_recovery_png", { outPath, pngBase64 });
+    notify("Recovery QR image saved. Store it off this computer and outside your Vault Data Folder.");
   } catch (error) {
     notify(friendlyError(error), true);
   } finally {
-    if (context) context.clearRect(0, 0, sheet.width, sheet.height);
-    sheet.width = 1;
-    sheet.height = 1;
+    if (context && sheet) context.clearRect(0, 0, sheet.width, sheet.height);
+    if (sheet) {
+      sheet.width = 1;
+      sheet.height = 1;
+    }
     button.disabled = false;
   }
 });
@@ -6904,9 +6934,10 @@ function filteredVaultItems() {
  * @returns {Promise<void>} Resolves once the public key is copied or an error toast is shown.
  */
 async function copySshPublicKey(id) {
+  const epoch = workspaceEpoch;
   try {
     const response = await invoke("get_item", { id, reveal: false });
-    if (sessionState !== "unlocked") return;
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     await copyPublicText(response.item.details?.public_key || "", "Public key copied.");
   } catch (error) { notify(friendlyError(error), true); }
 }
@@ -7344,8 +7375,9 @@ function renderInspectorAttachments() {
     size.textContent = formatBytes(file.byte_len);
     description.append(title, size);
     row.append(description, makeButton("Save Copy…", async () => {
+      const epoch = workspaceEpoch;
       const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
-      if (!destPath || sessionState !== "unlocked") return;
+      if (!destPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
     }), makeButton("Remove", (event) => requestDelete(event.currentTarget, async () => {
       try {
@@ -10936,18 +10968,20 @@ byId("clear-hibp-api-key").addEventListener("click", () => {
   byId("clear-hibp-api-key").hidden = true;
 });
 byId("choose-hibp-dump-file").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   try {
     const selected = await invoke("choose_file", { prompt: "Select local HIBP pwnedpasswords.txt raw dump" });
-    if (selected) {
+    if (selected && epoch === workspaceEpoch && sessionState === "unlocked" && currentView === "security") {
       pendingClearRawDumpPath = false;
       setRawDumpSelection(selected);
     }
   } catch (error) { notify(friendlyError(error), true); }
 });
 byId("choose-hibp-dump-folder").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   try {
     const selected = await invoke("choose_folder", { prompt: "Select split HIBP 00000.txt..FFFFF.txt dump folder" });
-    if (selected) {
+    if (selected && epoch === workspaceEpoch && sessionState === "unlocked" && currentView === "security") {
       pendingClearRawDumpPath = false;
       setRawDumpSelection(selected);
     }
@@ -11263,6 +11297,7 @@ byId("export-use-biometric").addEventListener("click", () => {
 byId("choose-export-path").addEventListener("click", async () => {
   const ext = exportExtensionForFormat(byId("export-format").value);
   const button = byId("choose-export-path");
+  const epoch = workspaceEpoch;
   button.disabled = true;
   try {
     const selected = await invoke("choose_save_file", {
@@ -11270,7 +11305,9 @@ byId("choose-export-path").addEventListener("click", async () => {
       prompt: `Choose where to save your .${ext} export (outside your Vault Data Folder)`,
       enforceDefaultExtension: true
     });
-    if (selected) setPathInput("export-out-path", selected);
+    if (selected && epoch === workspaceEpoch && sessionState === "unlocked" && activeModal === "export-vault-modal") {
+      setPathInput("export-out-path", selected);
+    }
   } catch (error) { notify(friendlyError(error), true); } finally { button.disabled = false; }
 });
 byId("export-biometric-submit").addEventListener("click", async () => {
@@ -11283,10 +11320,16 @@ byId("export-vault-form").addEventListener("submit", async (event) => {
 });
 
 byId("inspector-export-public").addEventListener("click", async () => {
-  if (!currentItem?.details?.public_key) return;
+  if (!currentItem?.details?.public_key || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const itemId = currentItem.id;
+  const defaultName = `${currentItem.title.replace(/[^a-zA-Z0-9._-]/g, "-")}.pub`;
   try {
-    const outPath = await invoke("choose_save_file", { defaultName: `${currentItem.title.replace(/[^a-zA-Z0-9._-]/g, "-")}.pub`, prompt: "Export SSH public key", enforceDefaultExtension: true });
-    if (outPath) { await invoke("export_ssh_public_key", { id: currentItem.id, outPath }); notify("Public key exported. The private key remains encrypted."); }
+    const outPath = await invoke("choose_save_file", { defaultName, prompt: "Export SSH public key", enforceDefaultExtension: true });
+    if (outPath && epoch === workspaceEpoch && sessionState === "unlocked" && currentItem?.id === itemId) {
+      await invoke("export_ssh_public_key", { id: itemId, outPath });
+      notify("Public key exported. The private key remains encrypted.");
+    }
   } catch (error) { notify(friendlyError(error), true); }
 });
 
@@ -11816,19 +11859,21 @@ function toggleInspectorMenu() {
  * @returns {Promise<void>} Resolves once the file is encrypted, attached, and displayed.
  */
 async function attachToCurrentItem() {
-  if (!currentItem || currentItem.trashed_at_unix != null) return;
+  if (!currentItem || currentItem.trashed_at_unix != null || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   const itemId = currentItem.id;
+  const initialFolderId = currentItem.folder_id;
   const generation = detailGeneration;
   closeInspectorMenu();
   try {
     const inputPath = await invoke("choose_file", { prompt: "Attach an encrypted file to this item" });
-    if (!inputPath) return;
+    if (!inputPath || epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || currentItem?.id !== itemId) return;
     await invoke("add_file", {
       inputPath,
       filename: filename(inputPath),
       mimeType: "application/octet-stream",
       notes: null,
-      folderId: currentItem.folder_id,
+      folderId: currentItem.folder_id ?? initialFolderId,
       parentId: itemId
     });
     await Promise.all([refreshFiles(), refreshSingleItemSummary(itemId), syncGenerationAfterLocalMutation()]);
@@ -11883,9 +11928,13 @@ async function restoreCurrentItem() {
  */
 function emptyCurrentTrash() {
   requestDelete(byId("empty-trash"), async () => {
+    const epoch = workspaceEpoch;
     try {
       const response = await invoke("empty_trash");
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       scrubDetail();
+      await syncGenerationAfterLocalMutation();
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       await refreshAll();
       notify(`Permanently purged ${response.purged} trashed record(s).`);
     } catch (error) { notify(friendlyError(error), true); }
@@ -12270,10 +12319,13 @@ function showRecoveryKit(qr) {
  * @returns {Promise<void>} Resolves once Vault Data Folder sync and UI refresh complete.
  */
 async function syncNowDataFolder() {
+  const epoch = workspaceEpoch;
   try {
     const response = await invoke("sync_data_directory", { folderId: null, sharedDir: null });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    await syncGenerationAfterLocalMutation();
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     await refreshAll();
-    await refreshStatus();
     notify(`Vault Data Folder synced: ${response.report.inserted} new, ${response.report.merged} updated item(s).`);
   } catch (error) { notify(friendlyError(error), true); }
 }
@@ -12456,7 +12508,8 @@ function secondaryPublicMenuInfo(item) {
  */
 async function copyItemSecondaryField(item) {
   const info = secondaryPublicMenuInfo(item);
-  if (!info) return;
+  if (!info || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   if (info.kind === "username") {
     await copyPublicText(item.username, "Username copied.");
   } else if (info.kind === "ssh_public") {
@@ -12472,7 +12525,7 @@ async function copyItemSecondaryField(item) {
     } else {
       try {
         const response = await invoke("get_item", { id: item.id, reveal: false });
-        if (sessionState !== "unlocked") return;
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
         await copyPublicText(response.item?.details?.access_key_id || response.item?.username || "", "Key ID copied.");
       } catch (error) { notify(friendlyError(error), true); }
     }
@@ -12484,7 +12537,7 @@ async function copyItemSecondaryField(item) {
     } else {
       try {
         const response = await invoke("get_item", { id: item.id, reveal: false });
-        if (sessionState !== "unlocked") return;
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
         await copyPublicText(response.item?.details?.email || "", "Email copied.");
       } catch (error) { notify(friendlyError(error), true); }
     }
@@ -12517,8 +12570,9 @@ byId("large-type-copy").addEventListener("click", async () => {
 });
 byId("import-1pux-open").addEventListener("click", open1PuxImport);
 byId("choose-1pux-file").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const selected = await invoke("choose_file", { prompt: "Choose a 1Password .1pux export" });
-  if (!selected) return;
+  if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "import-1pux-modal") return;
   setPathInput("import-1pux-path", selected);
   byId("run-1pux-preview").disabled = false;
   byId("import-1pux-submit").disabled = true;
@@ -12531,8 +12585,9 @@ for (const id of ["import-create-folders", "import-include-archived", "import-in
 }
 byId("import-kdbx-open").addEventListener("click", openKdbxImport);
 byId("choose-kdbx-file").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const selected = await invoke("choose_file", { prompt: "Choose a KeePassXC .kdbx database" });
-  if (!selected) return;
+  if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "import-kdbx-modal") return;
   setPathInput("import-kdbx-path", selected);
   clearChildren(byId("import-kdbx-preview"));
   byId("import-kdbx-preview").hidden = true;
@@ -12541,8 +12596,9 @@ byId("choose-kdbx-file").addEventListener("click", async () => {
   byId("import-kdbx-password").focus();
 });
 byId("choose-kdbx-keyfile").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const selected = await invoke("choose_file", { prompt: "Choose your optional KeePassXC keyfile" });
-  if (!selected) return;
+  if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "import-kdbx-modal") return;
   setPathInput("import-kdbx-keyfile", selected);
   byId("clear-kdbx-keyfile").hidden = false;
   clearChildren(byId("import-kdbx-preview"));
@@ -12585,32 +12641,41 @@ byId("unlock-connect-folder").addEventListener("click", openConnectVault);
 byId("pair-connect-vault").addEventListener("click", openConnectVault);
 byId("open-recovery-connect").addEventListener("click", openConnectVault);
 byId("choose-connect-data-dir").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const selected = await invoke("choose_folder", { prompt: "Choose your Coyote Vault Data Folder" });
-  if (selected) setPathInput("connect-data-dir", selected);
+  if (selected && epoch === workspaceEpoch && activeModal === "connect-vault-modal") {
+    setPathInput("connect-data-dir", selected);
+  }
 });
 byId("connect-use-keychain").addEventListener("change", () => {
   byId("connect-keyfile-row").hidden = byId("connect-use-keychain").checked;
 });
 byId("connect-recovery-key").addEventListener("input", validateConnectRecoveryKey);
 byId("load-connect-recovery-kit").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const selected = await invoke("choose_file", { prompt: "Load a Coyote CYQ1 Recovery Kit (.txt)" });
-  if (!selected) return;
+  if (!selected || epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") return;
   try {
     const recoveryKey = await invoke("load_recovery_kit", { path: selected });
+    if (epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") return;
     byId("connect-recovery-key").value = recoveryKey;
     await validateConnectRecoveryKey();
   } catch (error) { formError("connect-error", friendlyError(error)); }
 });
 byId("scan-connect-qr-photo").addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
   const imagePath = await invoke("choose_file", { prompt: "Choose a photo or screenshot of your CYQ1 Recovery QR" });
-  if (!imagePath) return;
+  if (!imagePath || epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") return;
   try {
     const decoded = await invoke("decode_qr_image_file", { imagePath });
+    if (epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") return;
     await acceptScannedConnectCode(decoded);
   } catch (_nativeError) {
     try {
       const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
-      await acceptScannedConnectCode(await decodeWithBarcodeDetector(dataUrl));
+      const decoded = await decodeWithBarcodeDetector(dataUrl);
+      if (epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") return;
+      await acceptScannedConnectCode(decoded);
     } catch (error) {
       formError("connect-error", `${friendlyError(error)} You can also type the printed 12-group CYQ1 code.`);
     }
@@ -12934,6 +12999,12 @@ function scrubTransientSecretsForBackground() {
     if (!element.closest("#item-form") || byId("item-form").hidden) element.value = "";
   });
   resetAllPasswordVisibility();
+  if (historyLoaded || byId("password-history-panel").open) {
+    scrubDynamicFieldInputs(byId("password-history-list"));
+    clearChildren(byId("password-history-list"));
+    byId("password-history-panel").open = false;
+    historyLoaded = false;
+  }
   stopRecoveryCamera();
   scrubRecoveryQr();
   clearGenerator();

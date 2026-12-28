@@ -552,10 +552,15 @@ impl IndexedEntry {
         let host_span = {
             let url_start = usize::try_from(url_span.0).unwrap_or(0);
             let url_end = usize::try_from(url_span.1).unwrap_or(url_start);
-            let host_start_and_len = blob.get(url_start..url_end).map(|url_slice| {
+            let host_start_and_len = blob.get(url_start..url_end).and_then(|url_slice| {
                 let host_slice = extract_host_from_lowercased_url(url_slice);
-                let offset = host_slice.as_ptr() as usize - url_slice.as_ptr() as usize;
-                (url_start.saturating_add(offset), host_slice.len())
+                if host_slice.is_empty() {
+                    return None;
+                }
+                let offset =
+                    (host_slice.as_ptr() as usize).checked_sub(url_slice.as_ptr() as usize)?;
+                (offset.checked_add(host_slice.len())? <= url_slice.len())
+                    .then(|| (url_start.saturating_add(offset), host_slice.len()))
             });
             if !blob.is_empty() {
                 blob.push(' ');
@@ -1572,6 +1577,19 @@ impl VaultSummaryIndex {
         self.sqlite_data_version = sqlite_data_version;
     }
 
+    /// Drops `cached_sort` before bulk `50,000+`-item insertions so consecutive `upsert_item`
+    /// calls append in `O(1)` amortized time rather than paying `O(K * N)` `Vec::insert` shifts.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable summary index.
+    ///
+    /// # Returns
+    /// * `()` after clearing `cached_sort` and `filtered_cache`.
+    pub(crate) fn invalidate_cached_sort(&mut self) {
+        self.cached_sort = None;
+        self.filtered_cache = None;
+    }
+
     /// Removes `id` from the summary index via `swap_remove`, updating metrics, backlinks, ID lookup
     /// slots, and `cached_sort` in `O(log N)` binary-search comparisons without invalidating sort order.
     ///
@@ -1684,35 +1702,45 @@ impl VaultSummaryIndex {
         self.by_personal_folder
             .retain(|pfid, _| self.personal_folders.contains_key(pfid));
 
-        for entry in &mut self.entries {
-            let prev_pfid = entry.summary.personal_folder_id;
-            if let Some(pfid) = prev_pfid
-                && !self.personal_folders.contains_key(&pfid)
-            {
-                entry.summary.personal_folder_id = None;
-            }
-            let prev_personal_name = prev_pfid.and_then(|pfid| old_personal.get(&pfid));
-            let next_personal_name = entry
-                .summary
-                .personal_folder_id
-                .and_then(|pfid| self.personal_folders.get(&pfid));
-            let prev_shared_name = entry.summary.folder_id.and_then(|fid| old_shared.get(&fid));
-            let next_shared_name = entry
-                .summary
-                .folder_id
-                .and_then(|fid| self.shared_folders.get(&fid));
-            let needs_rebuild = entry.summary.personal_folder_id != prev_pfid
-                || prev_personal_name != next_personal_name
-                || prev_shared_name != next_shared_name;
-            if needs_rebuild {
-                let summary_clone = entry.summary.clone();
-                let labels = entry.outgoing_link_labels.clone();
-                *entry = IndexedEntry::build(
-                    summary_clone,
-                    labels,
-                    &self.personal_folders,
-                    &self.shared_folders,
-                );
+        let only_added_folders = deleted_personal_folder_id.is_none()
+            && old_personal
+                .iter()
+                .all(|(id, name)| self.personal_folders.get(id) == Some(name))
+            && old_shared
+                .iter()
+                .all(|(id, name)| self.shared_folders.get(id) == Some(name));
+
+        if !only_added_folders {
+            for entry in &mut self.entries {
+                let prev_pfid = entry.summary.personal_folder_id;
+                if let Some(pfid) = prev_pfid
+                    && !self.personal_folders.contains_key(&pfid)
+                {
+                    entry.summary.personal_folder_id = None;
+                }
+                let prev_personal_name = prev_pfid.and_then(|pfid| old_personal.get(&pfid));
+                let next_personal_name = entry
+                    .summary
+                    .personal_folder_id
+                    .and_then(|pfid| self.personal_folders.get(&pfid));
+                let prev_shared_name = entry.summary.folder_id.and_then(|fid| old_shared.get(&fid));
+                let next_shared_name = entry
+                    .summary
+                    .folder_id
+                    .and_then(|fid| self.shared_folders.get(&fid));
+                let needs_rebuild = entry.summary.personal_folder_id != prev_pfid
+                    || prev_personal_name != next_personal_name
+                    || prev_shared_name != next_shared_name;
+                if needs_rebuild {
+                    let summary_clone = entry.summary.clone();
+                    let labels = entry.outgoing_link_labels.clone();
+                    *entry = IndexedEntry::build(
+                        summary_clone,
+                        labels,
+                        &self.personal_folders,
+                        &self.shared_folders,
+                    );
+                }
             }
         }
         for name in old_personal.values_mut() {

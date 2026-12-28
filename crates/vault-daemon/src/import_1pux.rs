@@ -318,10 +318,13 @@ struct ZipEntry {
 struct ZipArchive {
     bytes: Zeroizing<Vec<u8>>,
     entries: Vec<ZipEntry>,
+    by_name: BTreeMap<String, usize>,
 }
 
 impl ZipArchive {
-    /// Verifies `path` is a non-symlink regular file within [`MAX_1PUX_ARCHIVE_BYTES`] and parses its ZIP central directory.
+    /// Verifies `path` is a non-symlink regular file within [`MAX_1PUX_ARCHIVE_BYTES`] (`>= 22` bytes),
+    /// confirms `(dev, ino)` consistency on the opened handle, reads at most `MAX_1PUX_ARCHIVE_BYTES + 1`
+    /// bytes, and parses its ZIP central directory.
     ///
     /// # Arguments
     /// * `path` - Filesystem path to the `.1pux` archive.
@@ -329,15 +332,45 @@ impl ZipArchive {
     /// # Returns
     /// * `Ok(ZipArchive)` holding the zeroizing archive buffer and validated entries, or `Err(VaultError)`.
     fn open(path: &Path) -> Result<Self, VaultError> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        let pre_metadata = fs::symlink_metadata(path)?;
+        if pre_metadata.file_type().is_symlink() || !pre_metadata.is_file() {
             return Err(VaultError::Crypto("1PUX input must be a regular file"));
+        }
+        let pre_len = usize::try_from(pre_metadata.len()).map_err(|_| invalid_archive())?;
+        if pre_len > MAX_1PUX_ARCHIVE_BYTES {
+            return Err(VaultError::Crypto("1PUX archive exceeds the size limit"));
+        }
+        if pre_len < 22 {
+            return Err(VaultError::Crypto("invalid 1PUX ZIP structure"));
+        }
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(VaultError::Crypto("1PUX input must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+                return Err(VaultError::Crypto("1PUX input must be a regular file"));
+            }
         }
         let length = usize::try_from(metadata.len()).map_err(|_| invalid_archive())?;
         if length > MAX_1PUX_ARCHIVE_BYTES {
             return Err(VaultError::Crypto("1PUX archive exceeds the size limit"));
         }
-        let bytes = Zeroizing::new(fs::read(path)?);
+        if length < 22 {
+            return Err(VaultError::Crypto("invalid 1PUX ZIP structure"));
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(length.saturating_add(1)));
+        file.take((MAX_1PUX_ARCHIVE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_1PUX_ARCHIVE_BYTES {
+            return Err(VaultError::Crypto("1PUX archive exceeds the size limit"));
+        }
+        if bytes.len() < 22 {
+            return Err(VaultError::Crypto("invalid 1PUX ZIP structure"));
+        }
         Self::parse(bytes).map_err(|error| match error {
             VaultError::Crypto("invalid or unsupported 1Password archive") => {
                 VaultError::Crypto("invalid 1PUX ZIP structure")
@@ -400,8 +433,8 @@ impl ZipArchive {
             return Err(invalid_archive());
         }
         let mut central = checked_window(&bytes, central_offset, central_size)?;
-        let mut entries = Vec::with_capacity(entry_count);
-        let mut names = Vec::<Zeroizing<String>>::with_capacity(entry_count);
+        let mut entries = Vec::with_capacity(entry_count.min(4096));
+        let mut by_name = BTreeMap::<String, usize>::new();
         for _ in 0..entry_count {
             if take_bytes(&mut central, 4)? != b"PK\x01\x02" {
                 return Err(invalid_archive());
@@ -455,10 +488,7 @@ impl ZipArchive {
             {
                 continue;
             }
-            if names
-                .iter()
-                .any(|existing| existing.as_str() == name.as_str())
-            {
+            if by_name.contains_key(name.as_str()) {
                 return Err(invalid_archive());
             }
             let mut compressed = u64::from(compressed_u32);
@@ -490,23 +520,28 @@ impl ZipArchive {
                 .get(..4)
                 .filter(|signature| *signature == b"PK\x03\x04")
                 .ok_or_else(invalid_archive)?;
+            let slot_idx = entries.len();
+            by_name.insert(name.as_str().to_owned(), slot_idx);
             entries.push(ZipEntry {
-                name: name.clone(),
+                name,
                 method,
                 crc32,
                 compressed_size,
                 uncompressed_size,
                 local_offset,
             });
-            names.push(name);
         }
         if !central.is_empty() {
             return Err(invalid_archive());
         }
-        Ok(Self { bytes, entries })
+        Ok(Self {
+            bytes,
+            entries,
+            by_name,
+        })
     }
 
-    /// Looks up a parsed [`ZipEntry`] by exact archive-relative path.
+    /// Looks up a parsed [`ZipEntry`] by exact archive-relative path in `O(log E)`.
     ///
     /// # Arguments
     /// * `name` - Exact archive member path (such as `"export.attributes"` or `"export.data"`).
@@ -514,10 +549,30 @@ impl ZipArchive {
     /// # Returns
     /// * `Ok(&ZipEntry)` when present, or `Err(VaultError::Crypto)` if missing.
     fn entry(&self, name: &str) -> Result<&ZipEntry, VaultError> {
-        self.entries
-            .iter()
-            .find(|entry| entry.name.as_str() == name)
+        self.by_name
+            .get(name)
+            .and_then(|&idx| self.entries.get(idx))
             .ok_or_else(invalid_archive)
+    }
+
+    /// Looks up a document attachment entry matching `expected` exactly or starting with `prefix`
+    /// in `O(log E)`.
+    ///
+    /// # Arguments
+    /// * `expected` - Exact `files/<documentId>__<filename>` path candidate.
+    /// * `prefix` - Fallback `files/<documentId>_` prefix candidate.
+    ///
+    /// # Returns
+    /// * `Some(&ZipEntry)` when a matching attachment member exists; `None` otherwise.
+    fn find_document_entry(&self, expected: &str, prefix: &str) -> Option<&ZipEntry> {
+        if let Some(&idx) = self.by_name.get(expected) {
+            return self.entries.get(idx);
+        }
+        self.by_name
+            .range(prefix.to_owned()..)
+            .next()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .and_then(|(_, &idx)| self.entries.get(idx))
     }
 
     /// Extracts and CRC32-verifies `entry` into a [`Zeroizing`] byte vector while enforcing a hard
@@ -563,7 +618,11 @@ impl ZipArchive {
             0 => Zeroizing::new(compressed.to_vec()),
             8 => {
                 let decoder = flate2::read::DeflateDecoder::new(compressed);
-                let mut output = Zeroizing::new(Vec::with_capacity(entry.uncompressed_size));
+                let initial_cap = entry
+                    .uncompressed_size
+                    .min(maximum)
+                    .min(entry.compressed_size.saturating_mul(8).max(4096));
+                let mut output = Zeroizing::new(Vec::with_capacity(initial_cap));
                 decoder
                     .take((maximum as u64).saturating_add(1))
                     .read_to_end(&mut output)
@@ -608,20 +667,82 @@ impl ZipArchive {
     }
 }
 
-/// Coerces a JSON string, number, boolean, or `{"value": ...}` wrapper object into a plain `String`.
+/// Coerces a JSON string, number, boolean, or `{"value": ...}` wrapper object into a zeroizing `String`.
 ///
 /// # Arguments
 /// * `value` - JSON [`Value`] node to inspect.
 ///
 /// # Returns
-/// * `Some(String)` textual representation for scalar or `{"value": ...}` nodes, or `None` for arrays/null/unwrapped objects.
-fn value_text(value: &Value) -> Option<String> {
+/// * `Some(Zeroizing<String>)` textual representation for scalar or `{"value": ...}` nodes, or `None` for arrays/null/unwrapped objects.
+fn value_text(value: &Value) -> Option<Zeroizing<String>> {
     match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Bool(value) => Some(value.to_string()),
+        Value::String(value) => Some(Zeroizing::new(value.clone())),
+        Value::Number(value) => Some(Zeroizing::new(value.to_string())),
+        Value::Bool(value) => Some(Zeroizing::new(value.to_string())),
         Value::Object(value) => value.get("value").and_then(value_text),
         _ => None,
+    }
+}
+
+/// Checks without heap allocation whether `value` contains a non-empty scalar or `{"value": ...}` string representation.
+///
+/// # Arguments
+/// * `value` - JSON [`Value`] node to inspect.
+///
+/// # Returns
+/// * `true` when `value_text(value)` would produce a non-empty string; `false` otherwise.
+fn has_non_empty_value_text(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Object(map) => map.get("value").is_some_and(has_non_empty_value_text),
+        _ => false,
+    }
+}
+
+/// Walks `map`, nested `fields`, and `sections[*].fields[*]` in a single zero-allocation pass,
+/// marking any candidate key from `candidates` that holds a non-empty scalar value as consumed.
+///
+/// # Arguments
+/// * `map` - JSON object map (`details` or nested value object) to inspect.
+/// * `candidates` - Static candidate field names/IDs recognized by `apply_category`.
+/// * `consumed` - Destination set receiving matched candidate names.
+///
+/// # Returns
+/// * `()` after recording all matched non-empty candidate keys into `consumed`.
+fn mark_present_consumed_keys(
+    map: &Map<String, Value>,
+    candidates: &[&str],
+    consumed: &mut BTreeSet<String>,
+) {
+    for &key in candidates {
+        if map.get(key).is_some_and(has_non_empty_value_text) {
+            consume(consumed, key);
+        }
+    }
+    if let Some(fields) = map.get("fields").and_then(Value::as_object) {
+        mark_present_consumed_keys(fields, candidates, consumed);
+    }
+    if let Some(sections) = map.get("sections").and_then(Value::as_array) {
+        for field in sections
+            .iter()
+            .filter_map(|section| section.get("fields").and_then(Value::as_array))
+            .flatten()
+        {
+            if let Some(id) = field
+                .get("id")
+                .or_else(|| field.get("name"))
+                .and_then(Value::as_str)
+                && candidates.contains(&id)
+                && field.get("value").is_some_and(has_non_empty_value_text)
+            {
+                consume(consumed, id);
+                continue;
+            }
+            if let Some(nested) = field.get("value").and_then(Value::as_object) {
+                mark_present_consumed_keys(nested, candidates, consumed);
+            }
+        }
     }
 }
 
@@ -632,8 +753,8 @@ fn value_text(value: &Value) -> Option<String> {
 /// * `keys` - Candidate field names or IDs checked in priority order.
 ///
 /// # Returns
-/// * `Some(String)` for the first non-empty match, or `None`.
-fn direct_value(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+/// * `Some(Zeroizing<String>)` for the first non-empty match, or `None`.
+fn direct_value(map: &Map<String, Value>, keys: &[&str]) -> Option<Zeroizing<String>> {
     for key in keys {
         if let Some(value) = map.get(*key).and_then(value_text)
             && !value.is_empty()
@@ -799,6 +920,13 @@ fn field_label(section: Option<&str>, raw: Option<&str>) -> String {
 /// # Returns
 /// * `()` after updating `record.notes`.
 fn append_note(record: &mut VaultRecord, text: &str) {
+    if record
+        .notes
+        .as_ref()
+        .is_some_and(|existing| existing.chars().count() >= 65_536)
+    {
+        return;
+    }
     let text = sanitize_notes_text(text, 65_536);
     if text.is_empty() {
         return;
@@ -826,14 +954,14 @@ fn parse_history(details: &Map<String, Value>) -> Vec<PasswordHistoryEntry> {
         .flatten()
         .filter_map(Value::as_object)
         .filter_map(|entry| {
-            let password = value_text(entry.get("value")?)?;
+            let mut password = value_text(entry.get("value")?)?;
             if password.is_empty()
                 || password.len() > coyote_vault_core::envelope::MAX_ITEM_PASSWORD_BYTES
             {
                 return None;
             }
             Some(PasswordHistoryEntry {
-                password,
+                password: std::mem::take(&mut *password),
                 replaced_at_unix: entry.get("time").and_then(value_text)?.parse().ok()?,
                 replaced_hlc: HlcTimestamp::default(),
             })
@@ -905,7 +1033,7 @@ fn date_to_unix(raw: &str) -> Option<i64> {
 ///
 /// # Returns
 /// * `(Some(month), Some(year))` when `month` is in `1..=12` and `year` is in `2000..=2200`, else `(None, None)`.
-fn card_expiry(raw: Option<String>) -> (Option<u8>, Option<u16>) {
+fn card_expiry(raw: Option<Zeroizing<String>>) -> (Option<u8>, Option<u16>) {
     let Some(raw) = raw else { return (None, None) };
     let digits = raw
         .chars()
@@ -1094,11 +1222,13 @@ fn apply_category(
             let first = direct_value(details, &["firstname", "firstName"]).unwrap_or_default();
             let initial = direct_value(details, &["initial", "middleName"]).unwrap_or_default();
             let last = direct_value(details, &["lastname", "lastName"]).unwrap_or_default();
-            let full_name = [first, initial, last]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let full_name = Zeroizing::new(
+                [first.as_str(), initial.as_str(), last.as_str()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
             let address = details.get("address").and_then(Value::as_object);
             let street = address.and_then(|value| direct_value(value, &["street", "address1"]));
             record.item_type = ItemType::Identity;
@@ -1166,11 +1296,19 @@ fn apply_category(
                     .unwrap_or(sanitized_public),
                 private_key: sanitized_private,
                 fingerprint: direct_value(details, &["fingerprint"])
-                    .or_else(|| inspected.as_ref().map(|key| key.fingerprint.clone()))
+                    .or_else(|| {
+                        inspected
+                            .as_ref()
+                            .map(|key| Zeroizing::new(key.fingerprint.clone()))
+                    })
                     .map(|fp| sanitize_text(&fp, 256, false))
                     .filter(|fp| !fp.is_empty()),
                 key_type: direct_value(details, &["keyType", "key_type"])
-                    .or_else(|| inspected.as_ref().map(|key| key.key_type.clone()))
+                    .or_else(|| {
+                        inspected
+                            .as_ref()
+                            .map(|key| Zeroizing::new(key.key_type.clone()))
+                    })
                     .map(|kt| sanitize_text(&kt, 64, false))
                     .filter(|kt| !kt.is_empty()),
             }));
@@ -1244,70 +1382,70 @@ fn apply_category(
             record.notes = Some(sanitized);
         }
     }
-    for key in [
-        "username",
-        "password",
-        "credential",
-        "notesPlain",
-        "notes",
-        "cardholder",
-        "cardholderName",
-        "type",
-        "creditCardType",
-        "ccnum",
-        "creditCardNumber",
-        "expiry",
-        "monthYear",
-        "cvv",
-        "pin",
-        "zip",
-        "billingZip",
-        "firstname",
-        "firstName",
-        "initial",
-        "middleName",
-        "lastname",
-        "lastName",
-        "fullname",
-        "fullName",
-        "name",
-        "email",
-        "defphone",
-        "phone",
-        "cellphone",
-        "company",
-        "address",
-        "ssn",
-        "number",
-        "passport",
-        "driverLicense",
-        "licenseNumber",
-        "sshKey",
-        "private_key",
-        "privateKey",
-        "concealed",
-        "publicKey",
-        "public_key",
-        "fingerprint",
-        "keyType",
-        "key_type",
-        "client_id",
-        "clientId",
-        "accessKeyId",
-        "secret",
-        "hostname",
-        "host",
-        "scope",
-        "validFrom",
-        "filename",
-        "expires",
-        "expiresAt",
-        "expiration",
-    ] {
-        if direct_value(details, &[key]).is_some() {
-            consume(&mut consumed, key);
-        }
-    }
+    mark_present_consumed_keys(
+        details,
+        &[
+            "username",
+            "password",
+            "credential",
+            "notesPlain",
+            "notes",
+            "cardholder",
+            "cardholderName",
+            "type",
+            "creditCardType",
+            "ccnum",
+            "creditCardNumber",
+            "expiry",
+            "monthYear",
+            "cvv",
+            "pin",
+            "zip",
+            "billingZip",
+            "firstname",
+            "firstName",
+            "initial",
+            "middleName",
+            "lastname",
+            "lastName",
+            "fullname",
+            "fullName",
+            "name",
+            "email",
+            "defphone",
+            "phone",
+            "cellphone",
+            "company",
+            "address",
+            "ssn",
+            "number",
+            "passport",
+            "driverLicense",
+            "licenseNumber",
+            "sshKey",
+            "private_key",
+            "privateKey",
+            "concealed",
+            "publicKey",
+            "public_key",
+            "fingerprint",
+            "keyType",
+            "key_type",
+            "client_id",
+            "clientId",
+            "accessKeyId",
+            "secret",
+            "hostname",
+            "host",
+            "scope",
+            "validFrom",
+            "filename",
+            "expires",
+            "expiresAt",
+            "expiration",
+        ],
+        &mut consumed,
+    );
     consumed
 }
 
@@ -1372,21 +1510,25 @@ impl GraphIds {
     }
 }
 
-/// Shared conversion context bundling the open [`ZipArchive`], link graph, mutable report, and running attachment byte total.
+/// Shared conversion context bundling the open [`ZipArchive`], link graph, mutable report,
+/// running attachment byte total, and dry-run disposition.
 struct Conversion<'a> {
     archive: &'a ZipArchive,
     ids: &'a GraphIds,
     report: &'a mut OnePuxImportReport,
     attachment_bytes: usize,
+    dry_run: bool,
 }
 
 /// Locates, bounds-checks (`<= 12 MiB` per file, `<= 8` per item, `<= 256 MiB` total), extracts,
-/// and filename-sanitizes a `files/<documentId>__*` attachment referenced by `attributes`.
+/// and filename-sanitizes a `files/<documentId>__*` attachment referenced by `attributes`, dropping
+/// the decompressed buffer immediately when `conversion.dry_run == true`.
 ///
 /// # Arguments
 /// * `conversion` - Mutable [`Conversion`] context holding the ZIP archive, byte counters, and report.
 /// * `attributes` - `.1pux` `file` or `documentAttributes` JSON object.
 /// * `attachments` - Destination per-item `(sanitized_filename, Zeroizing<Vec<u8>>)` attachment list.
+/// * `item_attachment_count` - Per-item accepted attachment counter (enforced across dry-run and live mode).
 ///
 /// # Returns
 /// * `Ok(())` after extracting or recording a skipped attachment, or `Err(VaultError)` on cumulative cap overflow or ZIP corruption.
@@ -1394,6 +1536,7 @@ fn attach_document(
     conversion: &mut Conversion<'_>,
     attributes: &Map<String, Value>,
     attachments: &mut Vec<(String, Zeroizing<Vec<u8>>)>,
+    item_attachment_count: &mut usize,
 ) -> Result<(), VaultError> {
     let Some(document_id) = attributes
         .get("documentId")
@@ -1410,7 +1553,7 @@ fn attach_document(
     {
         return Ok(());
     }
-    if attachments.len() >= MAX_ATTACHMENTS_PER_ITEM {
+    if *item_attachment_count >= MAX_ATTACHMENTS_PER_ITEM {
         conversion.report.skipped_excess_attachments += 1;
         return Ok(());
     }
@@ -1422,12 +1565,7 @@ fn attach_document(
         .unwrap_or("attachment.bin");
     let expected = format!("files/{document_id}__{filename}");
     let prefix = format!("files/{document_id}_");
-    let Some(entry) = conversion
-        .archive
-        .entries
-        .iter()
-        .find(|entry| entry.name.as_str() == expected || entry.name.starts_with(&prefix))
-    else {
+    let Some(entry) = conversion.archive.find_document_entry(&expected, &prefix) else {
         return Ok(());
     };
     if entry.uncompressed_size > MAX_FILE_BYTES {
@@ -1446,7 +1584,10 @@ fn attach_document(
     if conversion.attachment_bytes > MAX_1PUX_ATTACHMENT_TOTAL_BYTES {
         return Err(VaultError::Crypto("attachment total exceeds its limit"));
     }
-    attachments.push((sanitize_imported_filename(filename), bytes));
+    *item_attachment_count += 1;
+    if !conversion.dry_run {
+        attachments.push((sanitize_imported_filename(filename), bytes));
+    }
     conversion.report.imported_attachments += 1;
     Ok(())
 }
@@ -1462,9 +1603,11 @@ fn attach_document(
 /// * `section` - Optional enclosing section title prefixed onto custom-field labels.
 /// * `consumed` - Set of field IDs already absorbed by [`apply_category`].
 /// * `attachments` - Mutable per-item attachment vector.
+/// * `item_attachment_count` - Per-item attachment counter shared with [`attach_document`].
 ///
 /// # Returns
 /// * `Ok(())` when the field is converted or skipped cleanly, or `Err(VaultError)` if an embedded document fails extraction.
+#[allow(clippy::too_many_arguments)]
 fn convert_section_field(
     conversion: &mut Conversion<'_>,
     record: &mut VaultRecord,
@@ -1473,6 +1616,7 @@ fn convert_section_field(
     section: Option<&str>,
     consumed: &BTreeSet<String>,
     attachments: &mut Vec<(String, Zeroizing<Vec<u8>>)>,
+    item_attachment_count: &mut usize,
 ) -> Result<(), VaultError> {
     let id = field
         .get("id")
@@ -1508,7 +1652,7 @@ fn convert_section_field(
                 label,
                 kind: CustomFieldKind::Text,
                 value: sanitize_text(
-                    &format!("Unresolved 1Password item ({target})"),
+                    &format!("Unresolved 1Password item ({})", target.as_str()),
                     16_384,
                     false,
                 ),
@@ -1537,7 +1681,7 @@ fn convert_section_field(
         .and_then(|value| value.get("file"))
         .and_then(Value::as_object)
     {
-        return attach_document(conversion, attributes, attachments);
+        return attach_document(conversion, attributes, attachments, item_attachment_count);
     }
     let hidden = [
         "concealed",
@@ -1577,7 +1721,8 @@ fn convert_section_field(
             "creditCardType",
         ] {
             if let Some(value) = object.get(key) {
-                let rendered = value_text(value).unwrap_or_else(|| value.to_string());
+                let rendered =
+                    value_text(value).unwrap_or_else(|| Zeroizing::new(value.to_string()));
                 if !rendered.is_empty() {
                     selected = Some((CustomFieldKind::Text, rendered));
                     break;
@@ -1588,7 +1733,7 @@ fn convert_section_field(
     let (kind, text) = selected.unwrap_or_else(|| {
         (
             CustomFieldKind::Text,
-            value_text(value).unwrap_or_else(|| value.to_string()),
+            value_text(value).unwrap_or_else(|| Zeroizing::new(value.to_string())),
         )
     });
     let text = sanitize_text(&text, 16_384, false);
@@ -1626,13 +1771,15 @@ fn preserve_passkeys(value: &Value, record: &mut VaultRecord, report: &mut OnePu
                 || object.contains_key("relying_party");
             if is_passkey {
                 let rp = direct_value(object, &["relyingParty", "rpId", "rp", "relying_party"])
-                    .unwrap_or_else(|| "unknown site".into());
+                    .unwrap_or_else(|| Zeroizing::new("unknown site".into()));
                 let username = direct_value(object, &["username", "userName", "user"])
-                    .unwrap_or_else(|| "unknown user".into());
+                    .unwrap_or_else(|| Zeroizing::new("unknown user".into()));
                 append_note(
                     record,
                     &format!(
-                        "Passkey for {rp} ({username}): the private key was not exported. Re-enroll this passkey after import."
+                        "Passkey for {} ({}): the private key was not exported. Re-enroll this passkey after import.",
+                        rp.as_str(),
+                        username.as_str()
                     ),
                 );
                 report.passkey_notes_count += 1;
@@ -1714,17 +1861,16 @@ fn convert_item(
     personal_folder_id: Option<Uuid>,
 ) -> Result<PreparedImportEntry, VaultError> {
     let _ = vault_uuid;
+    let empty_map = Map::new();
     let overview = item
         .get("overview")
         .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&empty_map);
     let details = item
         .get("details")
         .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let title = direct_value(&overview, &["title"]).unwrap_or_default();
+        .unwrap_or(&empty_map);
+    let title = direct_value(overview, &["title"]).unwrap_or_default();
     let title = sanitize_text(&title, 4096, false);
     let mut record = base_record(if title.is_empty() {
         "Untitled".into()
@@ -1741,7 +1887,7 @@ fn convert_item(
     record.updated_at_unix = item
         .as_object()
         .and_then(|object| direct_value(object, &["updatedAt", "createdAt"]))
-        .or_else(|| direct_value(&overview, &["updatedAt", "createdAt"]))
+        .or_else(|| direct_value(overview, &["updatedAt", "createdAt"]))
         .and_then(|value| value.parse().ok())
         .unwrap_or_default();
     record.trashed_at_unix = (item.get("state").and_then(Value::as_str) == Some("trashed")
@@ -1762,8 +1908,7 @@ fn convert_item(
     let raw_tags = overview
         .get("tags")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[][..], Vec::as_slice);
     for tag in raw_tags.iter().filter_map(Value::as_str) {
         let tag = sanitize_text(tag.trim_start_matches('#'), 64, false);
         if !tag.is_empty() && seen_tags.insert(tag.to_lowercase()) {
@@ -1778,45 +1923,59 @@ fn convert_item(
     let urls = overview
         .get("urls")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let primary_url = direct_value(&overview, &["url"]).or_else(|| {
+        .map_or(&[][..], Vec::as_slice);
+    let primary_url = direct_value(overview, &["url"]).or_else(|| {
         urls.first()
             .and_then(|entry| direct_value(entry.as_object()?, &["url"]))
     });
     record.url = primary_url
         .as_ref()
         .map(|url| sanitize_text(url, 65_536, false));
-    let mut seen_urls = BTreeSet::new();
-    if let Some(url) = &record.url {
-        seen_urls.insert(url.clone());
+    struct ZeroizeUrlSet(BTreeSet<String>);
+    impl Drop for ZeroizeUrlSet {
+        /// Zeroizes every URL string in `self.0` on drop.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// * `()` after draining and scrubbing all URL strings.
+        fn drop(&mut self) {
+            for mut u in std::mem::take(&mut self.0) {
+                u.zeroize();
+            }
+        }
     }
-    for entry in &urls {
+    let mut seen_urls = ZeroizeUrlSet(BTreeSet::new());
+    if let Some(url) = &record.url {
+        seen_urls.0.insert(url.clone());
+    }
+    for entry in urls {
         if let Some(object) = entry.as_object()
             && let Some(url) = direct_value(object, &["url"])
-            && seen_urls.insert(url.clone())
+            && seen_urls.0.insert(url.as_str().to_owned())
         {
+            let raw_label = direct_value(object, &["label"]);
             record.custom_fields.push(CustomField {
                 label: field_label(
                     None,
-                    direct_value(object, &["label"])
-                        .as_deref()
-                        .or(Some("Website")),
+                    raw_label.as_ref().map(|s| s.as_str()).or(Some("Website")),
                 ),
                 kind: CustomFieldKind::Url,
                 value: sanitize_text(&url, 16_384, false),
             });
         }
     }
-    record.password_history = parse_history(&details);
+    record.password_history = parse_history(details);
     let consumed = apply_category(
         &mut record,
         item.get("categoryUuid")
             .and_then(Value::as_str)
             .unwrap_or_default(),
-        &details,
+        details,
     );
     let mut attachments = Vec::new();
+    let mut item_attachment_count = 0usize;
     for (key, value) in details
         .get("fields")
         .and_then(Value::as_object)
@@ -1829,17 +1988,20 @@ fn convert_item(
         let mut field = Map::new();
         field.insert("id".into(), Value::String(key.clone()));
         field.insert("value".into(), value.clone());
+        let field_guard = ZeroizedJson(Value::Object(field));
+        let field_obj = field_guard.as_object().ok_or_else(invalid_archive)?;
         convert_section_field(
             conversion,
             &mut record,
             vault_uuid,
-            &field,
+            field_obj,
             None,
             &consumed,
             &mut attachments,
+            &mut item_attachment_count,
         )?;
     }
-    for (key, value) in &details {
+    for (key, value) in details {
         if consumed.contains(key)
             || [
                 "fields",
@@ -1857,14 +2019,17 @@ fn convert_item(
         let mut field = Map::new();
         field.insert("id".into(), Value::String(key.clone()));
         field.insert("value".into(), value.clone());
+        let field_guard = ZeroizedJson(Value::Object(field));
+        let field_obj = field_guard.as_object().ok_or_else(invalid_archive)?;
         convert_section_field(
             conversion,
             &mut record,
             vault_uuid,
-            &field,
+            field_obj,
             None,
             &consumed,
             &mut attachments,
+            &mut item_attachment_count,
         )?;
     }
     if let Some(sections) = details.get("sections").and_then(Value::as_array) {
@@ -1885,12 +2050,18 @@ fn convert_item(
                     section_title,
                     &consumed,
                     &mut attachments,
+                    &mut item_attachment_count,
                 )?;
             }
         }
     }
     if let Some(attributes) = details.get("documentAttributes").and_then(Value::as_object) {
-        attach_document(conversion, attributes, &mut attachments)?;
+        attach_document(
+            conversion,
+            attributes,
+            &mut attachments,
+            &mut item_attachment_count,
+        )?;
     }
     preserve_passkeys(item, &mut record, conversion.report);
     finish_custom_fields(&mut record, conversion.report);
@@ -1902,6 +2073,57 @@ fn convert_item(
 struct FolderPlan {
     folders: BTreeMap<usize, Option<Uuid>>,
     create: Vec<(Uuid, String)>,
+}
+
+impl Drop for FolderPlan {
+    /// Zeroizes any remaining planned Personal Folder names when `FolderPlan` drops on error or dry run.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after zeroizing every `(Uuid, String)` folder name remaining in `self.create`.
+    fn drop(&mut self) {
+        for (_, name) in &mut self.create {
+            name.zeroize();
+        }
+    }
+}
+
+/// RAII wrapper zeroizing lowercased Personal Folder name lookup keys on drop.
+struct ZeroizeOnePuxNameMap(BTreeMap<String, Uuid>);
+
+impl Drop for ZeroizeOnePuxNameMap {
+    /// Zeroizes every folder-name key in `self.0` on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after draining and scrubbing all map keys.
+    fn drop(&mut self) {
+        for (mut key, _) in std::mem::take(&mut self.0) {
+            key.zeroize();
+        }
+    }
+}
+
+/// RAII wrapper zeroizing `(Uuid, String)` Personal Folder lists on drop across local import paths.
+struct ZeroizeOnePuxFolders(Vec<(Uuid, String)>);
+
+impl Drop for ZeroizeOnePuxFolders {
+    /// Zeroizes every folder name stored in `self.0` on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing all folder name allocations.
+    fn drop(&mut self) {
+        for (_, name) in &mut self.0 {
+            name.zeroize();
+        }
+    }
 }
 
 /// Collects all vault JSON objects from `export.data` across either `accounts[*].vaults[*]` or top-level `vaults[*]`.
@@ -1966,7 +2188,14 @@ fn plan_folders(
     vault_entries: &[&Value],
     options: OnePuxImportOptions,
 ) -> Result<FolderPlan, VaultError> {
-    let mut planned = BTreeMap::new();
+    let empty_map = Map::new();
+    let mut existing_by_lower = ZeroizeOnePuxNameMap(BTreeMap::new());
+    for (existing_id, folder_name) in existing {
+        existing_by_lower
+            .0
+            .insert(folder_name.to_ascii_lowercase(), *existing_id);
+    }
+    let mut planned = ZeroizeOnePuxNameMap(BTreeMap::new());
     let mut plan = FolderPlan {
         folders: BTreeMap::new(),
         create: Vec::new(),
@@ -1975,36 +2204,38 @@ fn plan_folders(
         let attributes = vault_value
             .get("attrs")
             .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let name = sanitize_text(
-            &direct_value(&attributes, &["name"]).unwrap_or_default(),
+            .unwrap_or(&empty_map);
+        let name = Zeroizing::new(sanitize_text(
+            &direct_value(attributes, &["name"]).unwrap_or_default(),
             coyote_vault_core::envelope::MAX_PERSONAL_FOLDER_NAME_CHARS,
             false,
-        );
+        ));
         let is_default_personal = attributes
             .get("default")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            && direct_value(&attributes, &["type"])
+            && direct_value(attributes, &["type"])
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("P"));
         let folder = if options.create_vault_folders && !name.is_empty() && !is_default_personal {
             coyote_vault_core::storage::validate_personal_folder_name(&name)?;
-            if let Some((existing_id, _)) = existing
-                .iter()
-                .find(|(_, folder_name)| folder_name.eq_ignore_ascii_case(&name))
-            {
-                Some(*existing_id)
+            let mut normalized = Zeroizing::new(name.to_ascii_lowercase());
+            if let Some(&existing_id) = existing_by_lower.0.get(normalized.as_str()) {
+                Some(existing_id)
+            } else if let Some(id) = planned.0.get(normalized.as_str()) {
+                Some(*id)
             } else {
-                let normalized = name.to_ascii_lowercase();
-                if let Some(id) = planned.get(&normalized) {
-                    Some(*id)
-                } else {
-                    let id = Uuid::new_v4();
-                    planned.insert(normalized, id);
-                    plan.create.push((id, name));
-                    Some(id)
+                if existing_by_lower.0.len().saturating_add(plan.create.len())
+                    >= coyote_vault_core::storage::MAX_INDEX_PERSONAL_FOLDERS
+                {
+                    return Err(VaultError::Crypto(
+                        "1PUX personal folder limit exceeded (16,384)",
+                    ));
                 }
+                let id = Uuid::new_v4();
+                planned.0.insert(std::mem::take(&mut *normalized), id);
+                let mut owned_name = name;
+                plan.create.push((id, std::mem::take(&mut *owned_name)));
+                Some(id)
             }
         } else {
             None
@@ -2070,20 +2301,22 @@ pub fn prepare_1pux_from_path(
             );
         }
     }
-    let folders = plan_folders(existing_folders, &vault_entries, options)?;
+    let mut folders = plan_folders(existing_folders, &vault_entries, options)?;
     let report_folder_count = folders.create.len();
     let mut report = OnePuxImportReport {
         created_folders: report_folder_count,
         ..OnePuxImportReport::default()
     };
-    let entries = {
+    let (entries, imported_items) = {
         let mut conversion = Conversion {
             archive: &archive,
             ids: &ids,
             report: &mut report,
             attachment_bytes: 0,
+            dry_run: options.dry_run,
         };
         let mut entries = Vec::new();
+        let mut imported_items = 0usize;
         for (vault_index, vault_entry) in vault_entries.iter().enumerate() {
             let vault_uuid = vault_entry
                 .pointer("/attrs/uuid")
@@ -2114,17 +2347,20 @@ pub fn prepare_1pux_from_path(
                         folder_id,
                     )?;
                     converted.1.validate_real_payload()?;
-                    entries.push(converted);
+                    imported_items += 1;
+                    if !options.dry_run {
+                        entries.push(converted);
+                    }
                 }
             }
         }
-        entries
+        (entries, imported_items)
     };
-    report.imported_items = entries.len();
+    report.imported_items = imported_items;
     if options.dry_run {
         Ok((Vec::new(), Vec::new(), report))
     } else {
-        Ok((folders.create, entries, report))
+        Ok((std::mem::take(&mut folders.create), entries, report))
     }
 }
 
@@ -2142,14 +2378,17 @@ pub fn import_1pux_from_path(
     path: &Path,
     options: OnePuxImportOptions,
 ) -> Result<OnePuxImportReport, VaultError> {
-    let existing = vault
-        .list_personal_folders()?
-        .into_iter()
-        .map(|folder| (folder.folder_id, folder.name.clone()))
-        .collect::<Vec<_>>();
-    let (created_folders, entries, report) = prepare_1pux_from_path(&existing, path, options)?;
+    let existing = ZeroizeOnePuxFolders(
+        vault
+            .list_personal_folders()?
+            .into_iter()
+            .map(|folder| (folder.folder_id, folder.name.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let (created_raw, entries, report) = prepare_1pux_from_path(&existing.0, path, options)?;
+    let created_folders = ZeroizeOnePuxFolders(created_raw);
     if !options.dry_run {
-        vault.import_prepared_entries_with_folders(&created_folders, &entries)?;
+        vault.import_prepared_entries_with_folders(&created_folders.0, &entries)?;
     }
     Ok(report)
 }

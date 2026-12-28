@@ -13,8 +13,10 @@
 //!   executable and its parent directory are non-symlinks owned by root or the current `euid` and
 //!   free of group/world-write bits (`0o022 == 0`); Windows verifies a regular non-symlink binary.
 //! - The child environment is cleared except for `SYSTEMROOT`, `WINDIR`, and `PATH`, stdio frames
-//!   are capped at `384 MiB` (`stdout`) and `64 KiB` (`stderr`) under `ARCHIVE_WORKER_TIMEOUT`,
-//!   and all intermediate wire buffers and partially decoded records zeroize on drop or error.
+//!   use binary multi-part framing (`[json_header_len: u32_le][json_metadata][raw_attachment_len: u32_le][raw_attachment_bytes]...`)
+//!   capped at `256 MiB` JSON metadata + `256 MiB` raw attachments (`520 MiB` stdout ceiling) and
+//!   `64 KiB` (`stderr`) under `ARCHIVE_WORKER_TIMEOUT`, and all intermediate wire buffers and
+//!   partially decoded records zeroize on drop or error.
 
 use std::{
     fs,
@@ -23,7 +25,6 @@ use std::{
     process::Command,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{VaultError, envelope::VaultRecord, storage::PreparedImportEntry};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -43,27 +44,36 @@ use crate::{
 /// Maximum `stderr` byte budget captured from `--internal-parse-archive` (`64 KiB`).
 const MAX_ARCHIVE_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
-/// Maximum serialized IPC frame exchanged with `--internal-parse-archive` (`384 MiB`, accommodating
-/// up to `256 MiB` of Base64-encoded attachments plus record metadata).
-pub const MAX_ARCHIVE_WORKER_FRAME_BYTES: usize = 384 * 1024 * 1024;
+/// Maximum serialized JSON header byte budget exchanged with `--internal-parse-archive` (`256 MiB`).
+pub const MAX_ARCHIVE_WORKER_JSON_BYTES: usize = 256 * 1024 * 1024;
 
-/// Serialized file attachment exchanged over stdio between `coyoted` and its isolated archive
-/// parser worker, zeroizing Base64 payload bytes automatically on drop.
+/// Maximum aggregate raw attachment byte budget exchanged with `--internal-parse-archive` (`256 MiB`).
+pub const MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum binary multi-part IPC frame exchanged with `--internal-parse-archive` (`520 MiB`,
+/// accommodating up to `256 MiB` of JSON metadata plus `256 MiB` of raw binary attachment chunks
+/// without Base64 expansion).
+pub const MAX_ARCHIVE_WORKER_FRAME_BYTES: usize =
+    MAX_ARCHIVE_WORKER_JSON_BYTES + MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES + (8 * 1024 * 1024);
+
+/// Attachment metadata descriptor inside the JSON header of a binary multi-part archive worker
+/// response; raw attachment bytes follow the JSON header as length-prefixed binary chunks.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
-struct WireAttachment {
+struct WireAttachmentMeta {
     filename: String,
-    bytes_base64: SensitiveString,
+    #[zeroize(skip)]
+    byte_len: u32,
 }
 
-/// Serialized vault item and its associated attachments returned by the isolated archive parser
-/// worker before parent-side validation and encryption.
+/// Serialized vault item and its associated attachment descriptors returned by the isolated archive
+/// parser worker before parent-side validation and encryption.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WirePreparedEntry {
     id: Uuid,
     record: VaultRecord,
-    attachments: Vec<WireAttachment>,
+    attachments: Vec<WireAttachmentMeta>,
 }
 
 impl Drop for WirePreparedEntry {
@@ -181,32 +191,89 @@ impl Drop for ArchiveWorkerResponse {
     }
 }
 
-/// Converts parsed `PreparedImportEntry` tuples into Base64-wrapped `WirePreparedEntry` values for
-/// length-prefixed JSON transmission over the worker's `stdout`.
+type SplitBinaryWireOutput = (Vec<WirePreparedEntry>, Vec<Zeroizing<Vec<u8>>>);
+
+/// Splits parsed `PreparedImportEntry` tuples into `(Vec<WirePreparedEntry>, Vec<Zeroizing<Vec<u8>>>)`
+/// for binary multi-part transmission (`[json_len][json_metadata][att_len][raw_att_bytes]...`) over
+/// the worker's `stdout` without Base64 expansion.
 ///
 /// # Arguments
 /// * `entries` - Parsed import items and raw attachment byte buffers produced inside the worker.
 ///
 /// # Returns
-/// A `Vec<WirePreparedEntry>` preserving item UUIDs, records, and unpadded Base64 attachments.
-fn encode_entries(entries: Vec<PreparedImportEntry>) -> Vec<WirePreparedEntry> {
-    entries
-        .into_iter()
-        .map(|(id, record, attachments)| {
-            let wire_attachments = attachments
-                .into_iter()
-                .map(|(filename, bytes)| WireAttachment {
-                    filename,
-                    bytes_base64: SensitiveString::new(STANDARD_NO_PAD.encode(bytes.as_slice())),
-                })
-                .collect();
-            WirePreparedEntry {
-                id,
-                record,
-                attachments: wire_attachments,
+/// `Ok(SplitBinaryWireOutput)` preserving item UUIDs, records,
+/// attachment metadata, and ordered zeroizing raw attachment chunks, or `VaultError::Crypto` if
+/// total attachment bytes exceed `MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES`.
+fn split_entries_for_binary_wire(
+    mut entries: Vec<PreparedImportEntry>,
+) -> Result<SplitBinaryWireOutput, VaultError> {
+    let mut wire_entries = Vec::with_capacity(entries.len());
+    let mut raw_chunks: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut total_attachment_bytes = 0usize;
+    for idx in 0..entries.len() {
+        let Some(slot) = entries.get_mut(idx) else {
+            break;
+        };
+        let id = slot.0;
+        let record = std::mem::replace(
+            &mut slot.1,
+            VaultRecord {
+                kind: coyote_vault_core::envelope::RecordKind::Tombstone,
+                revision: 0,
+                title: String::new(),
+                username: String::new(),
+                password: String::new(),
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: Default::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: 0,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: Default::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+            },
+        );
+        let attachments = std::mem::take(&mut slot.2);
+        let mut wire_attachments = Vec::with_capacity(attachments.len());
+        for (mut filename, bytes) in attachments {
+            let Some(next_total) = total_attachment_bytes.checked_add(bytes.len()) else {
+                filename.zeroize();
+                record.clone().zeroize();
+                zeroize_prepared_entries(&mut entries);
+                return Err(VaultError::Crypto("attachment total exceeds its limit"));
+            };
+            let Ok(byte_len) = u32::try_from(bytes.len()) else {
+                filename.zeroize();
+                zeroize_prepared_entries(&mut entries);
+                return Err(VaultError::Crypto("attachment total exceeds its limit"));
+            };
+            if next_total > MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES {
+                filename.zeroize();
+                zeroize_prepared_entries(&mut entries);
+                return Err(VaultError::Crypto("attachment total exceeds its limit"));
             }
-        })
-        .collect()
+            total_attachment_bytes = next_total;
+            wire_attachments.push(WireAttachmentMeta { filename, byte_len });
+            raw_chunks.push(bytes);
+        }
+        wire_entries.push(WirePreparedEntry {
+            id,
+            record,
+            attachments: wire_attachments,
+        });
+    }
+    Ok((wire_entries, raw_chunks))
 }
 
 /// Zeroizes every `VaultRecord` and attachment buffer in a slice of `PreparedImportEntry` items.
@@ -240,21 +307,26 @@ impl Drop for ZeroizePreparedGuard {
     }
 }
 
-/// Validates and decodes wire entries from the archive worker into `out`, zeroizing both the
-/// failing record and all previously staged entries in `out` if any payload violates bounds or
-/// Base64 encoding.
+/// Validates and decodes wire entries plus their trailing length-prefixed binary attachment chunks
+/// from `raw_tail` into `out`, zeroizing both the failing record and all previously staged entries
+/// in `out` if any payload violates bounds or framing.
 ///
 /// # Arguments
 /// * `entries` - Deserialized `WirePreparedEntry` items received from the isolated child worker.
+/// * `raw_tail` - Trailing binary attachment stream (`[raw_attachment_len: u32_le][raw_bytes]...`).
 /// * `out` - Destination buffer receiving validated `(Uuid, VaultRecord, attachments)` tuples.
 ///
 /// # Returns
-/// `Ok(())` when every record passes `VaultRecord::validate_real_payload` and attachment Base64
-/// decoding succeeds, or a `VaultError` after scrubbing all partially decoded plaintext.
+/// `Ok(())` when every record passes `VaultRecord::validate_real_payload`, every attachment chunk
+/// matches its header descriptor within `MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES`, and zero
+/// trailing bytes remain, or a `VaultError` after scrubbing all partially decoded plaintext.
 fn decode_entries_into(
     mut entries: Vec<WirePreparedEntry>,
+    raw_tail: &[u8],
     out: &mut Vec<PreparedImportEntry>,
 ) -> Result<(), VaultError> {
+    let mut cursor = 0usize;
+    let mut total_attachment_bytes = 0usize;
     for entry in &mut entries {
         let mut record = std::mem::replace(
             &mut entry.record,
@@ -292,48 +364,100 @@ fn decode_entries_into(
         }
         let mut attachments = Vec::with_capacity(entry.attachments.len());
         for attachment in &entry.attachments {
-            let raw = match STANDARD_NO_PAD.decode(attachment.bytes_base64.as_str()) {
-                Ok(decoded) => Zeroizing::new(decoded),
-                Err(_) => {
-                    record.zeroize();
-                    attachments.zeroize();
-                    zeroize_prepared_entries(out);
-                    return Err(VaultError::Serialization);
-                }
+            let Some(len_end) = cursor.checked_add(4) else {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
             };
-            attachments.push((attachment.filename.clone(), raw));
+            let Some(prefix_bytes) = raw_tail
+                .get(cursor..len_end)
+                .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            else {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
+            };
+            let chunk_len_u32 = u32::from_le_bytes(prefix_bytes);
+            if chunk_len_u32 != attachment.byte_len {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
+            }
+            let chunk_len = chunk_len_u32 as usize;
+            let Some(next_total) = total_attachment_bytes.checked_add(chunk_len) else {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
+            };
+            if next_total > MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Crypto("attachment total exceeds its limit"));
+            }
+            let Some(chunk_end) = len_end.checked_add(chunk_len) else {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
+            };
+            let Some(chunk_slice) = raw_tail.get(len_end..chunk_end) else {
+                record.zeroize();
+                attachments.zeroize();
+                zeroize_prepared_entries(out);
+                return Err(VaultError::Serialization);
+            };
+            total_attachment_bytes = next_total;
+            cursor = chunk_end;
+            attachments.push((
+                attachment.filename.clone(),
+                Zeroizing::new(chunk_slice.to_vec()),
+            ));
         }
         out.push((entry.id, record, attachments));
+    }
+    if cursor != raw_tail.len() {
+        zeroize_prepared_entries(out);
+        return Err(VaultError::Serialization);
     }
     Ok(())
 }
 
-/// Decodes and validates a batch of `WirePreparedEntry` values under a drop-safe zeroizing guard.
+/// Decodes and validates a batch of `WirePreparedEntry` values and their binary attachment stream
+/// under a drop-safe zeroizing guard.
 ///
 /// # Arguments
 /// * `entries` - Wire entries returned by the isolated archive parser worker.
+/// * `raw_tail` - Trailing binary attachment stream (`[raw_attachment_len: u32_le][raw_bytes]...`).
 ///
 /// # Returns
 /// `Ok(Vec<PreparedImportEntry>)` containing validated records and zeroizing attachment buffers, or
 /// a `VaultError` if any record or attachment fails validation.
-fn decode_entries(entries: Vec<WirePreparedEntry>) -> Result<Vec<PreparedImportEntry>, VaultError> {
+fn decode_entries(
+    entries: Vec<WirePreparedEntry>,
+    raw_tail: &[u8],
+) -> Result<Vec<PreparedImportEntry>, VaultError> {
     let mut guard = ZeroizePreparedGuard(Vec::with_capacity(entries.len()));
-    decode_entries_into(entries, &mut guard.0)?;
+    decode_entries_into(entries, raw_tail, &mut guard.0)?;
     Ok(std::mem::take(&mut guard.0))
 }
 
 /// Serializes `value` as a 4-byte little-endian length-prefixed JSON frame inside a `Zeroizing`
-/// byte buffer bounded by `MAX_ARCHIVE_WORKER_FRAME_BYTES`.
+/// byte buffer bounded by `MAX_ARCHIVE_WORKER_JSON_BYTES`.
 ///
 /// # Arguments
-/// * `value` - Serializable worker request or response value.
+/// * `value` - Serializable worker request value.
 ///
 /// # Returns
 /// `Ok(Zeroizing<Vec<u8>>)` containing the coalesced length prefix and JSON payload, or
-/// `VaultError::Serialization` / `VaultError::Crypto` if serialization fails or exceeds `384 MiB`.
+/// `VaultError::Serialization` / `VaultError::Crypto` if serialization fails or exceeds `256 MiB`.
 fn encode_worker_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let payload = Zeroizing::new(serde_json::to_vec(value).map_err(|_| VaultError::Serialization)?);
-    if payload.is_empty() || payload.len() > MAX_ARCHIVE_WORKER_FRAME_BYTES {
+    if payload.is_empty() || payload.len() > MAX_ARCHIVE_WORKER_JSON_BYTES {
         return Err(VaultError::Crypto(
             "archive worker frame exceeds size limit",
         ));
@@ -345,34 +469,98 @@ fn encode_worker_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, Va
     Ok(frame)
 }
 
-/// Decodes a complete 4-byte little-endian length-prefixed JSON frame from an in-memory byte slice,
-/// rejecting trailing bytes or frames exceeding `MAX_ARCHIVE_WORKER_FRAME_BYTES`.
+/// Encodes an `ArchiveWorkerResponse` plus raw binary attachment chunks in the multi-part wire
+/// format `[json_header_len: u32_le][json_metadata_without_attachment_bytes][raw_attachment_len: u32_le][raw_attachment_bytes]...`
+/// inside a single `Zeroizing` byte buffer.
 ///
 /// # Arguments
-/// * `raw` - Complete captured `stdout` buffer emitted by the archive parser worker.
+/// * `response` - Worker response header containing records and `WireAttachmentMeta` descriptors.
+/// * `raw_attachments` - Ordered zeroizing raw attachment payloads matching the response descriptors.
 ///
 /// # Returns
-/// `Ok(T)` deserialized from the exact frame body, or `VaultError::Serialization` if the length
-/// header is malformed, out of bounds, mismatched with `raw.len()`, or invalid JSON.
-fn decode_worker_frame_bytes<T: DeserializeOwned>(raw: &[u8]) -> Result<T, VaultError> {
+/// `Ok(Zeroizing<Vec<u8>>)` containing the binary multi-part worker output frame, or `VaultError`
+/// if `MAX_ARCHIVE_WORKER_JSON_BYTES` or `MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES` is exceeded.
+fn encode_worker_multipart_response(
+    response: &ArchiveWorkerResponse,
+    raw_attachments: &[Zeroizing<Vec<u8>>],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let json_payload =
+        Zeroizing::new(serde_json::to_vec(response).map_err(|_| VaultError::Serialization)?);
+    if json_payload.is_empty() || json_payload.len() > MAX_ARCHIVE_WORKER_JSON_BYTES {
+        return Err(VaultError::Crypto(
+            "archive worker frame exceeds size limit",
+        ));
+    }
+    let mut total_att_bytes = 0usize;
+    let mut framing_bytes = 4usize
+        .checked_add(json_payload.len())
+        .ok_or(VaultError::Serialization)?;
+    for chunk in raw_attachments {
+        total_att_bytes = total_att_bytes
+            .checked_add(chunk.len())
+            .ok_or(VaultError::Serialization)?;
+        if total_att_bytes > MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES {
+            return Err(VaultError::Crypto("attachment total exceeds its limit"));
+        }
+        let chunk_frame = 4usize
+            .checked_add(chunk.len())
+            .ok_or(VaultError::Serialization)?;
+        framing_bytes = framing_bytes
+            .checked_add(chunk_frame)
+            .ok_or(VaultError::Serialization)?;
+    }
+    if framing_bytes > MAX_ARCHIVE_WORKER_FRAME_BYTES {
+        return Err(VaultError::Crypto(
+            "archive worker frame exceeds size limit",
+        ));
+    }
+    let json_len = u32::try_from(json_payload.len()).map_err(|_| VaultError::Serialization)?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(framing_bytes));
+    frame.extend_from_slice(&json_len.to_le_bytes());
+    frame.extend_from_slice(json_payload.as_slice());
+    for chunk in raw_attachments {
+        let att_len = u32::try_from(chunk.len()).map_err(|_| VaultError::Serialization)?;
+        frame.extend_from_slice(&att_len.to_le_bytes());
+        frame.extend_from_slice(chunk.as_slice());
+    }
+    Ok(frame)
+}
+
+/// Splits a binary multi-part worker `stdout` buffer into the deserialized JSON header and the
+/// unconsumed trailing raw attachment stream slice.
+///
+/// # Arguments
+/// * `raw` - Complete captured `stdout` buffer emitted by `--internal-parse-archive`.
+///
+/// # Returns
+/// `Ok((T, remaining_binary_tail))` when the JSON header is within `MAX_ARCHIVE_WORKER_JSON_BYTES`
+/// and deserializes cleanly, or `VaultError::Serialization` if malformed or out of bounds.
+fn decode_worker_multipart_header<T: DeserializeOwned>(
+    raw: &[u8],
+) -> Result<(T, &[u8]), VaultError> {
+    if raw.len() > MAX_ARCHIVE_WORKER_FRAME_BYTES {
+        return Err(VaultError::Serialization);
+    }
     let prefix: [u8; 4] = raw
         .get(..4)
         .and_then(|slice| slice.try_into().ok())
         .ok_or(VaultError::Serialization)?;
     let len = u32::from_le_bytes(prefix) as usize;
-    if len == 0 || len > MAX_ARCHIVE_WORKER_FRAME_BYTES {
+    if len == 0 || len > MAX_ARCHIVE_WORKER_JSON_BYTES {
         return Err(VaultError::Serialization);
     }
     let end = 4usize.checked_add(len).ok_or(VaultError::Serialization)?;
     let body = raw.get(4..end).ok_or(VaultError::Serialization)?;
-    if end != raw.len() {
+    let tail = raw.get(end..).ok_or(VaultError::Serialization)?;
+    if tail.len() > MAX_ARCHIVE_WORKER_TOTAL_ATTACHMENT_BYTES + (8 * 1024 * 1024) {
         return Err(VaultError::Serialization);
     }
-    serde_json::from_slice(body).map_err(|_| VaultError::Serialization)
+    let parsed = serde_json::from_slice(body).map_err(|_| VaultError::Serialization)?;
+    Ok((parsed, tail))
 }
 
 /// Reads and deserializes a single 4-byte little-endian length-prefixed JSON frame from `reader`
-/// into a `Zeroizing` staging buffer after enforcing `MAX_ARCHIVE_WORKER_FRAME_BYTES` pre-allocation.
+/// into a `Zeroizing` staging buffer after enforcing `MAX_ARCHIVE_WORKER_JSON_BYTES` pre-allocation.
 ///
 /// # Arguments
 /// * `reader` - Byte stream (such as locked child `stdin`) supplying the length-prefixed frame.
@@ -386,7 +574,7 @@ fn read_worker_frame_from_reader<T: DeserializeOwned>(
     let mut prefix = [0u8; 4];
     reader.read_exact(&mut prefix)?;
     let len = u32::from_le_bytes(prefix) as usize;
-    if len == 0 || len > MAX_ARCHIVE_WORKER_FRAME_BYTES {
+    if len == 0 || len > MAX_ARCHIVE_WORKER_JSON_BYTES {
         return Err(VaultError::Serialization);
     }
     let mut payload = Zeroizing::new(vec![0u8; len]);
@@ -446,6 +634,15 @@ fn restore_vault_error(is_io: bool, message: &str) -> VaultError {
         }
         "attachment total exceeds its limit" => {
             VaultError::Crypto("attachment total exceeds its limit")
+        }
+        "1PUX personal folder limit exceeded (16,384)" => {
+            VaultError::Crypto("1PUX personal folder limit exceeded (16,384)")
+        }
+        "KDBX personal folder limit exceeded (16,384)" => {
+            VaultError::Crypto("KDBX personal folder limit exceeded (16,384)")
+        }
+        "KDBX entry exceeds maximum custom field limit (32)" => {
+            VaultError::Crypto("KDBX entry exceeds maximum custom field limit (32)")
         }
         "KeePass (.kdbx) authentication or parsing failed — check the archive password and optional keyfile" => {
             VaultError::Crypto(
@@ -508,7 +705,7 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
     let request: ArchiveWorkerRequest =
         read_worker_frame_from_reader(&mut stdin).map_err(|_| "invalid worker input".to_owned())?;
 
-    let response = match (kind, &request) {
+    let (response, raw_attachments) = match (kind, &request) {
         (
             "1pux",
             ArchiveWorkerRequest::OnePux {
@@ -517,12 +714,26 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
                 options,
             },
         ) => match prepare_1pux_from_path(existing_folders, input_path, *options) {
-            Ok((created_folders, entries, report)) => ArchiveWorkerResponse::OnePuxOk {
-                created_folders,
-                entries: encode_entries(entries),
-                report,
-            },
-            Err(error) => map_worker_error(error),
+            Ok((created_folders, entries, report)) => {
+                match split_entries_for_binary_wire(entries) {
+                    Ok((wire_entries, raw_chunks)) => (
+                        ArchiveWorkerResponse::OnePuxOk {
+                            created_folders,
+                            entries: wire_entries,
+                            report,
+                        },
+                        raw_chunks,
+                    ),
+                    Err(error) => {
+                        let mut created_folders = created_folders;
+                        for (_, name) in &mut created_folders {
+                            name.zeroize();
+                        }
+                        (map_worker_error(error), Vec::new())
+                    }
+                }
+            }
+            Err(error) => (map_worker_error(error), Vec::new()),
         },
         (
             "kdbx",
@@ -540,22 +751,40 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
             keyfile_path.as_deref(),
             *options,
         ) {
-            Ok((created_folders, entries, report)) => ArchiveWorkerResponse::KdbxOk {
-                created_folders,
-                entries: encode_entries(entries),
-                report,
+            Ok((created_folders, entries, report)) => {
+                match split_entries_for_binary_wire(entries) {
+                    Ok((wire_entries, raw_chunks)) => (
+                        ArchiveWorkerResponse::KdbxOk {
+                            created_folders,
+                            entries: wire_entries,
+                            report,
+                        },
+                        raw_chunks,
+                    ),
+                    Err(error) => {
+                        let mut created_folders = created_folders;
+                        for (_, name) in &mut created_folders {
+                            name.zeroize();
+                        }
+                        (map_worker_error(error), Vec::new())
+                    }
+                }
+            }
+            Err(error) => (map_worker_error(error), Vec::new()),
+        },
+        _ => (
+            ArchiveWorkerResponse::Error {
+                is_io: false,
+                message: "worker format mismatch".to_owned(),
             },
-            Err(error) => map_worker_error(error),
-        },
-        _ => ArchiveWorkerResponse::Error {
-            is_io: false,
-            message: "worker format mismatch".to_owned(),
-        },
+            Vec::new(),
+        ),
     };
     drop(request);
 
-    let encoded =
-        encode_worker_frame(&response).map_err(|_| "failed to encode worker output".to_owned())?;
+    let encoded = encode_worker_multipart_response(&response, &raw_attachments)
+        .map_err(|_| "failed to encode worker output".to_owned())?;
+    drop(raw_attachments);
     drop(response);
 
     let mut stdout = io::stdout().lock();
@@ -612,7 +841,7 @@ pub(crate) fn current_unix_euid() -> Option<u32> {
 /// # Returns
 /// `true` when `path` passes all platform ownership, file-type, and permission checks; `false`
 /// otherwise.
-pub(crate) fn is_trusted_worker_binary(path: &Path) -> bool {
+pub fn is_trusted_worker_binary(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -724,6 +953,13 @@ pub fn locate_archive_worker(override_path: Option<&Path>) -> Result<PathBuf, Va
         };
     }
 
+    if let Some(env_bin) = std::env::var_os("COYOTED_BIN") {
+        let candidate = PathBuf::from(env_bin);
+        if candidate.is_absolute() && is_trusted_worker_binary(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
     let bin_name = if cfg!(windows) {
         "coyoted.exe"
     } else {
@@ -764,7 +1000,7 @@ pub fn locate_archive_worker(override_path: Option<&Path>) -> Result<PathBuf, Va
 
 /// Spawns `coyoted --internal-parse-archive <kind>` with a sanitized environment, feeds the
 /// length-prefixed `request` over `stdin`, enforces `ARCHIVE_WORKER_TIMEOUT` and output byte caps,
-/// and decodes the worker's `ArchiveWorkerResponse`.
+/// and returns the raw zeroizing multi-part `stdout` buffer for zero-Base64 decoding.
 ///
 /// # Arguments
 /// * `override_path` - Optional explicit path to a trusted `coyoted` worker binary.
@@ -772,13 +1008,13 @@ pub fn locate_archive_worker(override_path: Option<&Path>) -> Result<PathBuf, Va
 /// * `request` - Structured `ArchiveWorkerRequest` serialized into a zeroizing stdio frame.
 ///
 /// # Returns
-/// `Ok(ArchiveWorkerResponse)` on clean exit and valid output framing, or a `VaultError` on worker
-/// untrusted path, timeout, oversized output, abnormal exit, or malformed response bytes.
-fn invoke_archive_worker(
+/// `Ok(Zeroizing<Vec<u8>>)` containing the worker's binary multi-part response buffer, or a
+/// `VaultError` on untrusted path, timeout, oversized output, or abnormal worker exit.
+fn invoke_archive_worker_raw(
     override_path: Option<&Path>,
     kind: &'static str,
     request: &ArchiveWorkerRequest,
-) -> Result<ArchiveWorkerResponse, VaultError> {
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let worker = locate_archive_worker(override_path)?;
     let frame = encode_worker_frame(request)?;
     let mut command = Command::new(worker);
@@ -805,8 +1041,7 @@ fn invoke_archive_worker(
             "archive parser worker terminated unexpectedly",
         ));
     }
-    decode_worker_frame_bytes(output.stdout.as_slice())
-        .map_err(|_| VaultError::Crypto("archive parser worker returned invalid output"))
+    Ok(output.stdout)
 }
 
 /// Parses a `.1pux` archive inside an isolated `coyoted --internal-parse-archive 1pux` child
@@ -833,24 +1068,47 @@ pub fn parse_1pux_in_worker(
         input_path,
         options,
     };
-    let mut response = invoke_archive_worker(worker_override, "1pux", &request)?;
+    let raw_output = invoke_archive_worker_raw(worker_override, "1pux", &request)?;
+    let (mut response, raw_tail) =
+        decode_worker_multipart_header::<ArchiveWorkerResponse>(raw_output.as_slice())
+            .map_err(|_| VaultError::Crypto("archive parser worker returned invalid output"))?;
     match response {
         ArchiveWorkerResponse::OnePuxOk {
             ref mut created_folders,
             ref mut entries,
             ref report,
         } => {
-            let folders = std::mem::take(created_folders);
+            let mut folders = std::mem::take(created_folders);
             let report_out = report.clone();
             if options.dry_run {
+                if !entries.is_empty() || !raw_tail.is_empty() {
+                    for (_, name) in &mut folders {
+                        name.zeroize();
+                    }
+                    return Err(VaultError::Crypto(
+                        "archive parser worker returned invalid output",
+                    ));
+                }
                 Ok((folders, Vec::new(), report_out))
             } else {
                 let raw_entries = std::mem::take(entries);
-                drop(response);
-                Ok((folders, decode_entries(raw_entries)?, report_out))
+                match decode_entries(raw_entries, raw_tail) {
+                    Ok(decoded) => Ok((folders, decoded, report_out)),
+                    Err(error) => {
+                        for (_, name) in &mut folders {
+                            name.zeroize();
+                        }
+                        Err(error)
+                    }
+                }
             }
         }
         ArchiveWorkerResponse::Error { is_io, ref message } => {
+            if !raw_tail.is_empty() {
+                return Err(VaultError::Crypto(
+                    "archive parser worker returned invalid output",
+                ));
+            }
             Err(restore_vault_error(is_io, message))
         }
         ArchiveWorkerResponse::KdbxOk { .. } => Err(VaultError::Crypto(
@@ -890,24 +1148,47 @@ pub fn parse_kdbx_in_worker(
         keyfile_path,
         options,
     };
-    let mut response = invoke_archive_worker(worker_override, "kdbx", &request)?;
+    let raw_output = invoke_archive_worker_raw(worker_override, "kdbx", &request)?;
+    let (mut response, raw_tail) =
+        decode_worker_multipart_header::<ArchiveWorkerResponse>(raw_output.as_slice())
+            .map_err(|_| VaultError::Crypto("archive parser worker returned invalid output"))?;
     match response {
         ArchiveWorkerResponse::KdbxOk {
             ref mut created_folders,
             ref mut entries,
             ref report,
         } => {
-            let folders = std::mem::take(created_folders);
+            let mut folders = std::mem::take(created_folders);
             let report_out = *report;
             if options.dry_run {
+                if !entries.is_empty() || !raw_tail.is_empty() {
+                    for (_, name) in &mut folders {
+                        name.zeroize();
+                    }
+                    return Err(VaultError::Crypto(
+                        "archive parser worker returned invalid output",
+                    ));
+                }
                 Ok((folders, Vec::new(), report_out))
             } else {
                 let raw_entries = std::mem::take(entries);
-                drop(response);
-                Ok((folders, decode_entries(raw_entries)?, report_out))
+                match decode_entries(raw_entries, raw_tail) {
+                    Ok(decoded) => Ok((folders, decoded, report_out)),
+                    Err(error) => {
+                        for (_, name) in &mut folders {
+                            name.zeroize();
+                        }
+                        Err(error)
+                    }
+                }
             }
         }
         ArchiveWorkerResponse::Error { is_io, ref message } => {
+            if !raw_tail.is_empty() {
+                return Err(VaultError::Crypto(
+                    "archive parser worker returned invalid output",
+                ));
+            }
             Err(restore_vault_error(is_io, message))
         }
         ArchiveWorkerResponse::OnePuxOk { .. } => Err(VaultError::Crypto(
@@ -993,7 +1274,7 @@ mod tests {
             attachments: Vec::new(),
         };
         let mut staged = Vec::new();
-        assert!(decode_entries_into(vec![valid_first, invalid_second], &mut staged).is_err());
+        assert!(decode_entries_into(vec![valid_first, invalid_second], &[], &mut staged).is_err());
         assert_eq!(staged.len(), 1);
         assert!(staged[0].1.title.is_empty());
         assert!(staged[0].1.username.is_empty());
@@ -1011,6 +1292,6 @@ mod tests {
             record: sample_real_record("Entry Two", &"Y".repeat(MAX_ITEM_PASSWORD_BYTES + 1)),
             attachments: Vec::new(),
         };
-        assert!(decode_entries(vec![valid_again, bad_again]).is_err());
+        assert!(decode_entries(vec![valid_again, bad_again], &[]).is_err());
     }
 }

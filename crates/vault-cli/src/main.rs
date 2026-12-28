@@ -37,9 +37,6 @@
     )
 )]
 
-#[cfg(feature = "kdbx-import")]
-mod import_kdbx;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -52,8 +49,6 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-#[cfg(feature = "kdbx-import")]
-use coyote_vault_core::storage::EntryWithAttachments;
 use coyote_vault_core::{
     VaultError,
     envelope::{
@@ -367,6 +362,8 @@ enum Command {
         kdbx_key_file: Option<PathBuf>,
         #[arg(long)]
         include_recycle_bin: bool,
+        #[arg(long)]
+        no_group_folders: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -922,13 +919,21 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Command::Keyfile {
             command: KeyfileCommand::Generate { path },
         } => {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("key"))
+            {
+                bail!("keyfile destination must end in .key");
+            }
             let state_dir = cli_sync_state_dir(cli)?;
             let registry = VaultProfileRegistry::load(&state_dir)?;
             reject_key_path_inside_data_dirs(path, None, &registry)?;
-            let resolved = resolve_with_existing_ancestor(path)?;
+            let resolved = validate_new_cli_output(path)?;
             reject_key_path_inside_data_dirs(&resolved, None, &registry)?;
-            validate_parent_dir(path)?;
-            generate_keyfile(path)?;
+            reject_protected_cli_path(cli, path, &registry, true)?;
+            reject_protected_cli_path(cli, &resolved, &registry, true)?;
+            generate_keyfile(&resolved)?;
             println!("Generated keyfile: {}", path.display());
             Ok(())
         }
@@ -946,119 +951,16 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             kdbx_path,
             kdbx_key_file,
             include_recycle_bin,
+            no_group_folders,
             dry_run,
-        } => {
-            #[cfg(not(feature = "kdbx-import"))]
-            {
-                let _ = (kdbx_path, kdbx_key_file, include_recycle_bin, dry_run);
-                bail!(
-                    "KDBX import requires building with --features kdbx-import (enabled by default)"
-                );
-            }
-            #[cfg(feature = "kdbx-import")]
-            {
-                if let Some(cache_override) = cli.cache_path.as_deref()
-                    && let Ok(metadata) = fs::metadata(cache_override)
-                    && !metadata.is_file()
-                {
-                    bail!(
-                        "vault path is not a regular file: {}",
-                        cache_override.display()
-                    );
-                }
-                let preliminary_vault_path = cli
-                    .cache_path
-                    .clone()
-                    .or_else(|| {
-                        resolve_cli_profile(cli)
-                            .ok()
-                            .map(|profile| profile.cache_vault_path)
-                    })
-                    .unwrap_or_else(|| PathBuf::from(".coyote-dry-run.vault"));
-                import_kdbx::validate_kdbx_paths(
-                    cli,
-                    kdbx_path,
-                    kdbx_key_file.as_deref(),
-                    &preliminary_vault_path,
-                )?;
-                if !*dry_run {
-                    let profile = resolve_cli_profile(cli)?;
-                    let metadata = fs::metadata(&profile.cache_vault_path).with_context(|| {
-                        format!(
-                            "vault cache does not exist: {}",
-                            profile.cache_vault_path.display()
-                        )
-                    })?;
-                    if !metadata.is_file() {
-                        bail!(
-                            "vault path is not a regular file: {}",
-                            profile.cache_vault_path.display()
-                        );
-                    }
-                    import_kdbx::validate_kdbx_paths(
-                        cli,
-                        kdbx_path,
-                        kdbx_key_file.as_deref(),
-                        &profile.cache_vault_path,
-                    )?;
-                }
-                let batch = import_kdbx::extract_kdbx_interactive(
-                    kdbx_path,
-                    kdbx_key_file.as_deref(),
-                    *include_recycle_bin,
-                )?;
-                if batch.skipped_oversized_attachments > 0 {
-                    eprintln!(
-                        "Warning: skipped {} attachment(s) over 12 MiB; retain your .kdbx backup for those files",
-                        batch.skipped_oversized_attachments
-                    );
-                }
-                if batch.skipped_excess_attachments > 0 {
-                    eprintln!(
-                        "Warning: kept the first 8 attachments per entry and skipped {} excess attachment(s)",
-                        batch.skipped_excess_attachments
-                    );
-                }
-                if batch.truncated_fields > 0 {
-                    eprintln!(
-                        "Warning: truncated {} imported field(s) to Coyote's storage limits",
-                        batch.truncated_fields
-                    );
-                }
-                if *dry_run {
-                    println!(
-                        "Dry run: found {} importable entries and {} attachments (skipped {} recycle-bin entries, {} oversized attachments); vault unchanged",
-                        batch.records.len(),
-                        batch.imported_attachments,
-                        batch.skipped_recycle_bin,
-                        batch.skipped_oversized_attachments
-                    );
-                    return Ok(());
-                }
-                if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
-                    bail!(
-                        "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct KDBX cache import"
-                    );
-                }
-                let mut session = unlock_session(cli)?;
-                let imported_count = batch.records.len();
-                let imported_attachments = batch.imported_attachments;
-                let skipped_recycle_bin = batch.skipped_recycle_bin;
-                let entries: Vec<EntryWithAttachments> = batch
-                    .records
-                    .iter()
-                    .cloned()
-                    .zip(batch.attachments)
-                    .collect();
-                session.vault.import_entries_with_attachments(&entries)?;
-                flush_cli_mutation_to_data_dir(&mut session)?;
-                println!(
-                    "Imported {} entries and {} attachments (skipped {} recycle-bin entries)",
-                    imported_count, imported_attachments, skipped_recycle_bin
-                );
-                Ok(())
-            }
-        }
+        } => import_kdbx_cli(
+            cli,
+            kdbx_path,
+            kdbx_key_file.as_deref(),
+            *include_recycle_bin,
+            !*no_group_folders,
+            *dry_run,
+        ),
         Command::Import1Pux {
             input_path,
             no_vault_folders,
@@ -1392,6 +1294,16 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             if !target_is_biometric && let Ok(keychain) = system_keychain(cli) {
                 let _ = keychain.delete_slot_key(slot_id);
             }
+            if let Some(ref dir) = state_dir
+                && let Ok(keychain) = system_keychain(cli)
+            {
+                coyote_vault_daemon::distress::unregister_revoked_slot(
+                    dir,
+                    &keychain,
+                    &session.profile.cache_vault_path,
+                    slot_id,
+                );
+            }
             println!("Revoked unlock slot {slot_id}");
             Ok(())
         }
@@ -1517,7 +1429,7 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
         DistressCommand::Set => {
             let pin = read_tty_line_hidden("Distress PIN: ")?;
             let confirmation = read_tty_line_hidden("Confirm Distress PIN: ")?;
-            if pin.as_str() != confirmation.as_str() {
+            if !constant_time_str_eq(pin.as_str(), confirmation.as_str()) {
                 bail!("distress PINs do not match");
             }
             let slot_ids = session
@@ -1526,7 +1438,7 @@ fn distress_command(cli: &Cli, command: &DistressCommand) -> anyhow::Result<()> 
                 .into_iter()
                 .map(|slot| slot.slot_id)
                 .collect();
-            let mut keyfile_paths = cli.key_file.clone();
+            let mut keyfile_paths = daemon_keyfile_paths(cli);
             let default_key = default_profile_key_path(&state_dir, &session.profile.profile_id);
             if default_key.is_file() {
                 keyfile_paths.push(default_key);
@@ -1640,12 +1552,26 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                     .map(|config| (config, &new_provider as &dyn HardwareKeyProvider)),
                 coyote_vault_core::crypto::KdfParams::new_default()?,
             )?;
+            if let Ok(keychain) = system_keychain(cli) {
+                coyote_vault_daemon::distress::register_enrolled_slot_and_paths(
+                    &state_dir,
+                    &keychain,
+                    &session.profile.cache_vault_path,
+                    Some(slot_id),
+                    &[],
+                );
+            }
             println!("Enrolled biometric unlock slot {slot_id}");
             Ok(())
         }
         BiometricCommand::Unlock => {
             let profile = resolve_cli_profile(cli)?;
-            let provider = SystemHardwareProvider::new(cli.yubikey_serial);
+            let fido2_pin = if cli.fido2_pin_stdin {
+                read_cli_fido2_pin(cli)?.map(|pin| Zeroizing::new(pin.as_str().to_owned()))
+            } else {
+                None
+            };
+            let provider = SystemHardwareProvider::with_fido2_pin(cli.yubikey_serial, fido2_pin);
             let vault = unlock_with_biometric_slot(
                 &profile.cache_vault_path,
                 &state_dir,
@@ -1687,6 +1613,14 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                 &biometric,
                 slot_id,
             )?;
+            if let Ok(keychain) = system_keychain(cli) {
+                coyote_vault_daemon::distress::unregister_revoked_slot(
+                    &state_dir,
+                    &keychain,
+                    &session.profile.cache_vault_path,
+                    slot_id,
+                );
+            }
             println!("Revoked biometric unlock slot {slot_id}");
             Ok(())
         }
@@ -2125,15 +2059,11 @@ fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
             path.display()
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if link_meta.permissions().mode() & 0o022 != 0 {
-            bail!(
-                "refusing to execute group- or world-writable coyoted binary: {}",
-                path.display()
-            );
-        }
+    if !coyote_vault_daemon::archive_worker::is_trusted_worker_binary(path) {
+        bail!(
+            "refusing to execute untrusted or group/world-writable coyoted binary or directory: {}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -3362,13 +3292,12 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
     };
 
     let target_cache_path = if let Some(override_cache) = cli.cache_path.as_ref() {
-        let resolved = resolve_with_existing_ancestor(override_cache)?;
-        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
-        if resolved.symlink_metadata().is_ok() {
-            bail!("cache path already exists: {}", resolved.display());
-        }
-        validate_parent_dir(&resolved)?;
-        resolved
+        validate_cli_override_cache_output(
+            cli,
+            override_cache,
+            Some(&canonical_data_dir),
+            &registry,
+        )?
     } else if existing.is_none() && !default_profile_cache_path(&state_dir, &profile_id).exists() {
         default_profile_cache_path(&state_dir, &profile_id)
     } else {
@@ -3381,18 +3310,14 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         if cli.key_file.len() > 1 {
             bail!("connect accepts at most one explicit --key-file output path");
         }
-        reject_key_path_inside_data_dirs(first, Some(&canonical_data_dir), &registry)?;
-        if first.symlink_metadata().is_ok() {
-            bail!("device key destination already exists: {}", first.display());
-        }
-        let resolved = resolve_with_existing_ancestor(first)?;
-        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
-        validate_parent_dir(&resolved)?;
-        if resolved.symlink_metadata().is_ok() {
-            bail!(
-                "device key destination already exists: {}",
-                resolved.display()
-            );
+        let resolved = validate_generated_cli_keyfile_output(
+            cli,
+            first,
+            Some(&canonical_data_dir),
+            &registry,
+        )?;
+        if paths_equal(&resolved, &target_cache_path) {
+            bail!("vault cache and keyfile paths must be different");
         }
         Some(resolved)
     } else {
@@ -3939,7 +3864,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             out,
         } => {
             validate_slot_label(label)?;
-            let bytes = read_json_input(pubkey)?;
+            let bytes = read_json_input(cli, pubkey)?;
             let recipient: RecipientKeyBundle = serde_json::from_slice(&bytes)?;
             validate_json_output(cli, out)?;
             if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
@@ -3965,7 +3890,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             Ok(())
         }
         FolderCommand::Accept { path } => {
-            let bytes = read_json_input(path)?;
+            let bytes = read_json_input(cli, path)?;
             let invite: FolderInviteEnvelope = serde_json::from_slice(&bytes)?;
             if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
                 if let DaemonResponse::FolderAccepted { folder_id } =
@@ -4027,7 +3952,7 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
             sync_directory(cli, dir.as_deref(), Some(*folder_id))
         }
         FolderCommand::SyncIn { path } => {
-            let bytes = read_json_input(path)?;
+            let bytes = read_json_input(cli, path)?;
             let bundle: SharedFolderSyncBundle = serde_json::from_slice(&bytes)?;
             if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
                 bail!(
@@ -4146,13 +4071,12 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
 
     let profile_id = Uuid::new_v4();
     let vault_path = if let Some(override_cache) = cli.cache_path.as_ref() {
-        validate_parent_dir(override_cache)?;
-        let resolved = resolve_with_existing_ancestor(override_cache)?;
-        reject_key_path_inside_data_dirs(&resolved, Some(&canonical_data_dir), &registry)?;
-        if resolved.symlink_metadata().is_ok() {
-            bail!("vault cache path already exists: {}", resolved.display());
-        }
-        resolved
+        validate_cli_override_cache_output(
+            cli,
+            override_cache,
+            Some(&canonical_data_dir),
+            &registry,
+        )?
     } else {
         default_profile_cache_path(&state_dir, &profile_id)
     };
@@ -4177,7 +4101,12 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
             bail!("vault cache and keyfile paths must be different");
         }
         if path.symlink_metadata().is_err() {
-            validate_parent_dir(path)?;
+            let _ = validate_generated_cli_keyfile_output(
+                cli,
+                path,
+                Some(&canonical_data_dir),
+                &registry,
+            )?;
         } else if options.generate_key_file {
             bail!("--generate-key-file requires all explicit keyfile paths to be new");
         } else {
@@ -4490,8 +4419,16 @@ fn unlock_session_with_password(
         }
         Some(derive_keyfiles_factor(&path_refs)?)
     };
-    let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() {
-        Some(SystemHardwareProvider::new(cli.yubikey_serial))
+    let hardware_provider = if cli.yubikey || cli.yubikey_serial.is_some() || cli.fido2_pin_stdin {
+        let fido2_pin = if cli.fido2_pin_stdin {
+            read_cli_fido2_pin(cli)?.map(|pin| Zeroizing::new(pin.as_str().to_owned()))
+        } else {
+            None
+        };
+        Some(SystemHardwareProvider::with_fido2_pin(
+            cli.yubikey_serial,
+            fido2_pin,
+        ))
     } else {
         None
     };
@@ -4647,15 +4584,27 @@ fn slot_add(cli: &Cli, options: NewSlotOptions<'_>) -> anyhow::Result<()> {
     let profile = resolve_cli_profile(cli)?;
     for path in options.new_key_files {
         reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
-        reject_protected_cli_path(cli, path, &registry, false)?;
+        let resolved = resolve_with_existing_ancestor(path)?;
+        reject_key_path_inside_data_dirs(&resolved, Some(&profile.data_dir), &registry)?;
+        reject_protected_cli_path(cli, path, &registry, true)?;
+        reject_protected_cli_path(cli, &resolved, &registry, true)?;
     }
     if let Some(path) = options.generate_key_file {
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("key"))
+        {
+            bail!("keyfile destination must end in .key");
+        }
         reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
         let resolved = resolve_with_existing_ancestor(path)?;
         reject_key_path_inside_data_dirs(&resolved, Some(&profile.data_dir), &registry)?;
-        reject_protected_cli_path(cli, path, &registry, false)?;
+        reject_protected_cli_path(cli, path, &registry, true)?;
+        reject_protected_cli_path(cli, &resolved, &registry, true)?;
         validate_parent_dir(path)?;
         if path.symlink_metadata().is_ok()
+            || resolved.symlink_metadata().is_ok()
             || paths_equal(&resolved, &profile.cache_vault_path)
             || options
                 .new_key_files
@@ -5255,12 +5204,17 @@ fn reject_protected_cli_path(
 
     let mut protected_files = vec![
         state_dir.join("desktop-prefs.json"),
+        state_dir.join("preferences.json"),
         state_dir.join("coyote.key"),
         profiles_file_path(&state_dir),
     ];
     protected_files.extend(cli.key_file.iter().cloned());
     if let Some(cache) = &cli.cache_path {
         protected_files.extend(sqlite_path_family(cache));
+    }
+    for profile in &registry.profiles {
+        protected_files.extend(sqlite_path_family(&profile.cache_vault_path));
+        protected_files.push(default_profile_key_path(&state_dir, &profile.profile_id));
     }
     for protected in protected_files {
         if paths_equal(candidate, &protected) {
@@ -5276,6 +5230,162 @@ fn reject_protected_cli_path(
         }
     }
     Ok(())
+}
+
+/// Validates a newly generated user-chosen `.key` Device Key destination in `coyote init` or
+/// `coyote connect`: enforces the `.key` extension, existing parent directory, non-existence on
+/// disk, and complete disjointness from `data_dir`, Zone-1 `state_dir` / `runtime_dir` roots, and
+/// registered `.vault` SQLite families without self-rejecting `cli.key_file`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments supplying `state_dir`, `runtime_dir`, and `cache_path`.
+/// * `candidate` - Proposed new `.key` file path supplied via `--key-file`.
+/// * `active_data_dir` - Optional active Vault Data Folder being initialized or connected.
+/// * `registry` - Loaded [`VaultProfileRegistry`] of registered vault profiles.
+///
+/// # Returns
+/// `Ok(PathBuf)` containing the validated ancestor-resolved `.key` path, or an `anyhow::Error` on violation.
+fn validate_generated_cli_keyfile_output(
+    cli: &Cli,
+    candidate: &Path,
+    active_data_dir: Option<&Path>,
+    registry: &VaultProfileRegistry,
+) -> anyhow::Result<PathBuf> {
+    reject_key_path_inside_data_dirs(candidate, active_data_dir, registry)?;
+    validate_parent_dir(candidate)?;
+    if candidate.symlink_metadata().is_ok() {
+        bail!(
+            "device key destination already exists: {}",
+            candidate.display()
+        );
+    }
+    let resolved = resolve_with_existing_ancestor(candidate)?;
+    reject_key_path_inside_data_dirs(&resolved, active_data_dir, registry)?;
+    if resolved.symlink_metadata().is_ok() {
+        bail!(
+            "device key destination already exists: {}",
+            resolved.display()
+        );
+    }
+    if candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("key"))
+        || resolved
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("key"))
+    {
+        bail!("keyfile destination must end in .key");
+    }
+    let state_dir = resolve_with_existing_ancestor(&cli_sync_state_dir(cli)?)?;
+    let runtime_dir = resolve_with_existing_ancestor(
+        &cli.runtime_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_runtime_dir)?,
+    )?;
+    for check in [candidate, resolved.as_path()] {
+        for root in [
+            state_dir.as_path(),
+            runtime_dir.as_path(),
+            coyote_vault_daemon::biometrics::biometric_directory(&state_dir).as_path(),
+            keychain_directory(&state_dir).as_path(),
+            state_dir.join("distress").as_path(),
+            vaults_directory(&state_dir).as_path(),
+            keys_directory(&state_dir).as_path(),
+        ] {
+            if path_overlaps_root(check, root) {
+                bail!("keyfile destination must be outside Coyote state and runtime directories");
+            }
+        }
+        let mut protected_files = vec![
+            state_dir.join("desktop-prefs.json"),
+            state_dir.join("preferences.json"),
+            state_dir.join("coyote.key"),
+            profiles_file_path(&state_dir),
+        ];
+        if let Some(cache) = &cli.cache_path {
+            protected_files.extend(sqlite_path_family(cache));
+        }
+        for profile in &registry.profiles {
+            protected_files.extend(sqlite_path_family(&profile.cache_vault_path));
+            protected_files.push(default_profile_key_path(&state_dir, &profile.profile_id));
+        }
+        for protected in protected_files {
+            if paths_equal(check, &protected) {
+                bail!("keyfile destination overlaps protected vault material");
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Validates an explicit `--cache-path` SQLite `.vault` destination in `coyote init` or
+/// `coyote connect`, ensuring its parent directory exists, it does not overwrite an existing path,
+/// and it never overlaps Vault Data Folders, `runtime_dir`, non-vault secret subdirectories under
+/// `state_dir`, or any registered `.vault` SQLite family.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments supplying `state_dir` and `runtime_dir`.
+/// * `candidate` - Proposed `--cache-path` destination.
+/// * `active_data_dir` - Optional active Vault Data Folder being initialized or connected.
+/// * `registry` - Loaded [`VaultProfileRegistry`] of registered vault profiles.
+///
+/// # Returns
+/// `Ok(PathBuf)` containing the validated ancestor-resolved cache path, or an `anyhow::Error` on violation.
+fn validate_cli_override_cache_output(
+    cli: &Cli,
+    candidate: &Path,
+    active_data_dir: Option<&Path>,
+    registry: &VaultProfileRegistry,
+) -> anyhow::Result<PathBuf> {
+    validate_parent_dir(candidate)?;
+    reject_key_path_inside_data_dirs(candidate, active_data_dir, registry)?;
+    if candidate.symlink_metadata().is_ok() {
+        bail!("vault cache path already exists: {}", candidate.display());
+    }
+    let resolved = resolve_with_existing_ancestor(candidate)?;
+    reject_key_path_inside_data_dirs(&resolved, active_data_dir, registry)?;
+    if resolved.symlink_metadata().is_ok() {
+        bail!("vault cache path already exists: {}", resolved.display());
+    }
+    let state_dir = resolve_with_existing_ancestor(&cli_sync_state_dir(cli)?)?;
+    let runtime_dir = resolve_with_existing_ancestor(
+        &cli.runtime_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_runtime_dir)?,
+    )?;
+    for check in [candidate, resolved.as_path()] {
+        for forbidden_root in [
+            runtime_dir.as_path(),
+            coyote_vault_daemon::biometrics::biometric_directory(&state_dir).as_path(),
+            keychain_directory(&state_dir).as_path(),
+            state_dir.join("distress").as_path(),
+            keys_directory(&state_dir).as_path(),
+        ] {
+            if path_overlaps_root(check, forbidden_root) {
+                bail!("vault cache path overlaps protected runtime or credential material");
+            }
+        }
+        let mut protected_files = vec![
+            state_dir.join("desktop-prefs.json"),
+            state_dir.join("preferences.json"),
+            state_dir.join("coyote.key"),
+            profiles_file_path(&state_dir),
+        ];
+        for profile in &registry.profiles {
+            protected_files.extend(sqlite_path_family(&profile.cache_vault_path));
+            protected_files.push(default_profile_key_path(&state_dir, &profile.profile_id));
+        }
+        for protected in protected_files {
+            if paths_equal(check, &protected) {
+                bail!("vault cache path overlaps protected vault material");
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// Validates that an output path for exported JSON, saved files, or recovery sheets has an
@@ -5389,7 +5499,8 @@ fn read_file_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         Some(state_dir) => VaultProfileRegistry::load(&state_dir)?,
         None => VaultProfileRegistry::default(),
     };
-    reject_protected_cli_path(cli, path, &registry, false)?;
+    reject_protected_cli_path(cli, path, &registry, true)?;
+    reject_protected_cli_path(cli, &canonical_path, &registry, true)?;
     let file = fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
@@ -5444,21 +5555,35 @@ fn current_unix_seconds() -> anyhow::Result<i64> {
 }
 
 /// Reads a non-empty regular JSON file up to `128 MiB` into a `Zeroizing<Vec<u8>>` buffer with
-/// Unix `dev`/`ino` TOCTOU verification for shared-folder public-key, invite, and bundle files.
+/// symlink/protected-path rejection and Unix `dev`/`ino` TOCTOU verification for shared-folder
+/// public-key, invite, and bundle files.
 ///
 /// # Arguments
+/// * `cli` - Parsed global CLI arguments used to reject protected Coyote paths.
 /// * `path` - Filesystem path to the JSON input file.
 ///
 /// # Returns
 /// `Ok(Zeroizing<Vec<u8>>)` containing the raw JSON bytes, or an `anyhow::Error` if the file is
-/// missing, not a regular file, empty, larger than `128 MiB`, or swapped during open.
-fn read_json_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+/// missing, a symlink, overlaps protected state, empty, larger than `128 MiB`, or swapped during open.
+fn read_json_input(cli: &Cli, path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let pre_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
-    if !pre_metadata.is_file() || pre_metadata.len() == 0 || pre_metadata.len() > 128 * 1024 * 1024
+    if pre_metadata.file_type().is_symlink()
+        || !pre_metadata.is_file()
+        || pre_metadata.len() == 0
+        || pre_metadata.len() > 128 * 1024 * 1024
     {
         bail!("input must be a non-empty regular file no larger than 128 MiB");
     }
+    reject_protected_extension(path)?;
+    let resolved = resolve_with_existing_ancestor(path)?;
+    reject_protected_extension(&resolved)?;
+    let registry = match cli.state_dir.clone().or_else(|| default_state_dir().ok()) {
+        Some(state_dir) => VaultProfileRegistry::load(&state_dir)?,
+        None => VaultProfileRegistry::default(),
+    };
+    reject_protected_cli_path(cli, path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved, &registry, true)?;
     let file = fs::File::open(path)
         .with_context(|| format!("cannot access input file {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -6433,16 +6558,17 @@ fn update_cli_item(
         let update_details =
             item_type_supplied || options.prompt_secrets || rich_metadata_requested(options);
         let details = if update_details {
-            build_details(
+            build_daemon_update_details(
                 cli,
                 effective_type,
                 options,
-                None,
-                true,
-                options.prompt_secrets || item_type_supplied,
+                existing
+                    .details
+                    .as_ref()
+                    .filter(|_| existing.item_type == effective_type),
+                options.prompt_secrets
+                    || (item_type_supplied && existing.item_type != effective_type),
             )?
-            .as_ref()
-            .map(core_details_to_daemon_input)
         } else {
             None
         };
@@ -6556,7 +6682,7 @@ fn update_cli_item(
             options,
             Some(&existing),
             true,
-            options.prompt_secrets || item_type_supplied,
+            options.prompt_secrets || (item_type_supplied && existing.item_type != item_type),
         )?
     } else {
         existing.details.clone()
@@ -7000,6 +7126,539 @@ fn cold_lock_soft_locked_daemon_for_cli_profile(cli: &Cli, profile_id: Uuid) -> 
     Ok(())
 }
 
+/// Builds `ItemDetailsInput` for a daemon-backed `coyote update`, preserving concealed stored
+/// card numbers, CVVs, PINs, ID numbers, and SSH private keys (`None` secret fields) whenever
+/// `prompt_rich_secrets` is `false` and no replacement file/secret was supplied.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments used when reading SSH key files.
+/// * `item_type` - Effective `ItemType` after applying any `--item-type` flag.
+/// * `options` - Structured `RichItemOptions` supplied on the CLI.
+/// * `existing` - Optional redacted `ItemDetailsView` from `GetItem { reveal: false }` when the item type did not change.
+/// * `prompt_rich_secrets` - `true` when concealed card/identity secrets should be prompted on TTY.
+///
+/// # Returns
+/// `Ok(Some(ItemDetailsInput))` for rich item types, `Ok(None)` for `Login`/`SecureNote`, or an
+/// `anyhow::Error` if file reading or TTY prompting fails.
+fn build_daemon_update_details(
+    cli: &Cli,
+    item_type: ItemType,
+    options: &RichItemOptions,
+    existing: Option<&coyote_vault_daemon::protocol::ItemDetailsView>,
+    prompt_rich_secrets: bool,
+) -> anyhow::Result<Option<coyote_vault_daemon::protocol::ItemDetailsInput>> {
+    use coyote_vault_daemon::protocol::{
+        ApiCredentialDetailsInput, CardDetailsInput, IdentityDetailsInput, ItemDetailsInput,
+        ItemDetailsView, SensitiveString, SshKeyDetailsInput,
+    };
+    match item_type {
+        ItemType::Login | ItemType::SecureNote => Ok(None),
+        ItemType::PaymentCard => {
+            let current = match existing {
+                Some(ItemDetailsView::PaymentCard(card)) => Some(card),
+                _ => None,
+            };
+            let card_number = if prompt_rich_secrets {
+                let raw = read_password("Card Number (blank keeps current): ")?;
+                (!raw.expose_secret().is_empty()).then(|| SensitiveString::new(raw.expose_secret()))
+            } else {
+                None
+            };
+            let cvv = if prompt_rich_secrets {
+                let raw = read_password("CVV (blank keeps current): ")?;
+                (!raw.expose_secret().is_empty()).then(|| SensitiveString::new(raw.expose_secret()))
+            } else {
+                None
+            };
+            let pin = if prompt_rich_secrets {
+                let raw = read_password("PIN (blank keeps current): ")?;
+                (!raw.expose_secret().is_empty()).then(|| SensitiveString::new(raw.expose_secret()))
+            } else {
+                None
+            };
+            Ok(Some(ItemDetailsInput::PaymentCard(CardDetailsInput {
+                cardholder_name: options
+                    .cardholder
+                    .clone()
+                    .or_else(|| current.map(|card| card.cardholder_name.clone()))
+                    .unwrap_or_default(),
+                brand: options
+                    .brand
+                    .clone()
+                    .or_else(|| current.and_then(|card| card.brand.clone())),
+                card_number,
+                expiry_month: options
+                    .exp_month
+                    .or_else(|| current.and_then(|card| card.expiry_month)),
+                expiry_year: options
+                    .exp_year
+                    .or_else(|| current.and_then(|card| card.expiry_year)),
+                cvv,
+                pin,
+                billing_zip: options
+                    .billing_zip
+                    .clone()
+                    .or_else(|| current.and_then(|card| card.billing_zip.clone())),
+            })))
+        }
+        ItemType::Identity => {
+            let current = match existing {
+                Some(ItemDetailsView::Identity(identity)) => Some(identity),
+                _ => None,
+            };
+            let id_number = if prompt_rich_secrets {
+                let raw = read_password("ID / Passport / SSN (blank keeps current): ")?;
+                (!raw.expose_secret().is_empty()).then(|| SensitiveString::new(raw.expose_secret()))
+            } else {
+                None
+            };
+            Ok(Some(ItemDetailsInput::Identity(IdentityDetailsInput {
+                full_name: options
+                    .full_name
+                    .clone()
+                    .or_else(|| current.map(|id| id.full_name.clone()))
+                    .unwrap_or_default(),
+                email: options
+                    .email
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.email.clone())),
+                phone: options
+                    .phone
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.phone.clone())),
+                company: options
+                    .company
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.company.clone())),
+                address_line1: options
+                    .address
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.address_line1.clone())),
+                address_line2: current.and_then(|id| id.address_line2.clone()),
+                city: options
+                    .city
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.city.clone())),
+                state_or_region: options
+                    .region
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.state_or_region.clone())),
+                postal_code: options
+                    .postal_code
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.postal_code.clone())),
+                country: options
+                    .country
+                    .clone()
+                    .or_else(|| current.and_then(|id| id.country.clone())),
+                id_number,
+            })))
+        }
+        ItemType::SshKey => {
+            let current = match existing {
+                Some(ItemDetailsView::SshKey(ssh)) => Some(ssh),
+                _ => None,
+            };
+            let public_key = if let Some(path) = &options.public_key_file {
+                read_text_file(cli, path)?.trim_end_matches('\n').to_owned()
+            } else {
+                current
+                    .map(|ssh| ssh.public_key.clone())
+                    .unwrap_or_default()
+            };
+            let private_key = if let Some(path) = &options.private_key_file {
+                Some(SensitiveString::new(read_text_file(cli, path)?.as_str()))
+            } else {
+                None
+            };
+            Ok(Some(ItemDetailsInput::SshKey(SshKeyDetailsInput {
+                public_key,
+                private_key,
+                fingerprint: options
+                    .fingerprint
+                    .clone()
+                    .or_else(|| current.and_then(|ssh| ssh.fingerprint.clone())),
+                key_type: options
+                    .key_type
+                    .clone()
+                    .or_else(|| current.and_then(|ssh| ssh.key_type.clone())),
+            })))
+        }
+        ItemType::ApiCredential => {
+            let current = match existing {
+                Some(ItemDetailsView::ApiCredential(api)) => Some(api),
+                _ => None,
+            };
+            Ok(Some(ItemDetailsInput::ApiCredential(
+                ApiCredentialDetailsInput {
+                    access_key_id: options
+                        .access_key_id
+                        .clone()
+                        .or_else(|| current.map(|api| api.access_key_id.clone()))
+                        .unwrap_or_default(),
+                    scope: options
+                        .scope
+                        .clone()
+                        .or_else(|| current.and_then(|api| api.scope.clone())),
+                    expires_at_unix: options
+                        .expires_unix
+                        .or_else(|| current.and_then(|api| api.expires_at_unix)),
+                },
+            )))
+        }
+    }
+}
+
+/// Compares two UTF-8 secret strings without short-circuiting on mismatched bytes once lengths match.
+///
+/// # Arguments
+/// * `left` - First secret string slice.
+/// * `right` - Second secret string slice.
+///
+/// # Returns
+/// `true` if `left` and `right` have identical lengths and byte sequences; `false` otherwise.
+fn constant_time_str_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in left.as_bytes().iter().zip(right.as_bytes().iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+/// Drop-zeroizing guard for `(Uuid, String)` folder lists received from `archive_worker`.
+struct ZeroizeCliFolderList(Vec<(Uuid, String)>);
+
+impl Drop for ZeroizeCliFolderList {
+    /// Zeroizes every folder name string in `self.0` before dropping the vector.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after scrubbing folder name buffers.
+    fn drop(&mut self) {
+        for (_, name) in &mut self.0 {
+            zeroize::Zeroize::zeroize(name);
+        }
+    }
+}
+
+/// Drop-zeroizing guard for lowercased Personal Folder name maps used during standalone CLI imports.
+struct ZeroizeCliNameMap(BTreeMap<String, Uuid>);
+
+impl Drop for ZeroizeCliNameMap {
+    /// Zeroizes every lowercased folder-name key in `self.0` on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `()` after draining and scrubbing all map keys.
+    fn drop(&mut self) {
+        for (mut key, _) in std::mem::take(&mut self.0) {
+            zeroize::Zeroize::zeroize(&mut key);
+        }
+    }
+}
+
+/// Validates `.kdbx` database and optional `.kdbx` keyfile paths for `coyote import-kdbx`,
+/// ensuring both are bounded regular non-symlink files disjoint from Coyote state, runtime,
+/// Vault Data Folders, `.vault` SQLite caches, and `.key` Device Keys.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `kdbx_path` - Source `.kdbx` archive path.
+/// * `kdbx_keyfile` - Optional KeePass keyfile path.
+/// * `vault_path` - Target Coyote `.vault` SQLite cache path.
+///
+/// # Returns
+/// `Ok((PathBuf, Option<PathBuf>))` with ancestor-resolved `.kdbx` and keyfile paths, or an
+/// `anyhow::Error` on missing/symlink/oversized files or protected-path overlap.
+#[cfg(feature = "kdbx-import")]
+fn validate_cli_kdbx_paths(
+    cli: &Cli,
+    kdbx_path: &Path,
+    kdbx_keyfile: Option<&Path>,
+    vault_path: &Path,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
+    let check_regular = |candidate: &Path| -> anyhow::Result<()> {
+        let meta = fs::symlink_metadata(candidate)
+            .with_context(|| format!("cannot access input file {}", candidate.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "input is not a regular file or is a symbolic link: {}",
+                candidate.display()
+            );
+        }
+        if meta.len() == 0 || meta.len() > coyote_vault_daemon::import_kdbx::MAX_KDBX_BYTES {
+            bail!(
+                "input file is empty or exceeds 256 MiB: {}",
+                candidate.display()
+            );
+        }
+        Ok(())
+    };
+    check_regular(kdbx_path)?;
+    let resolved_kdbx = resolve_with_existing_ancestor(kdbx_path)?;
+    check_regular(&resolved_kdbx)?;
+    let registry = VaultProfileRegistry::load(&cli_sync_state_dir(cli)?)?;
+    reject_protected_cli_path(cli, kdbx_path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved_kdbx, &registry, true)?;
+    for protected in sqlite_path_family(vault_path) {
+        if paths_equal(kdbx_path, &protected) || paths_equal(&resolved_kdbx, &protected) {
+            bail!("KDBX input must not overlap the Coyote vault");
+        }
+    }
+    for coyote_keyfile in &cli.key_file {
+        if paths_equal(kdbx_path, coyote_keyfile) || paths_equal(&resolved_kdbx, coyote_keyfile) {
+            bail!("KDBX input must not overlap a Coyote keyfile");
+        }
+    }
+    let resolved_keyfile = if let Some(keyfile) = kdbx_keyfile {
+        check_regular(keyfile)?;
+        let resolved_kf = resolve_with_existing_ancestor(keyfile)?;
+        check_regular(&resolved_kf)?;
+        reject_protected_cli_path(cli, keyfile, &registry, true)?;
+        reject_protected_cli_path(cli, &resolved_kf, &registry, true)?;
+        for protected in sqlite_path_family(vault_path) {
+            if paths_equal(keyfile, &protected) || paths_equal(&resolved_kf, &protected) {
+                bail!("KDBX keyfile overlaps the Coyote vault");
+            }
+        }
+        if paths_equal(&resolved_kf, &resolved_kdbx) {
+            bail!("KDBX keyfile must differ from its database");
+        }
+        for coyote_keyfile in &cli.key_file {
+            if paths_equal(keyfile, coyote_keyfile) || paths_equal(&resolved_kf, coyote_keyfile) {
+                bail!("KDBX keyfile must not overlap a Coyote keyfile");
+            }
+        }
+        Some(resolved_kf)
+    } else {
+        None
+    };
+    Ok((resolved_kdbx, resolved_keyfile))
+}
+
+/// Executes `coyote import-kdbx`, pre-validating `.kdbx` file bounds and outer KDF safety ceilings
+/// before TTY prompting, delegating to `coyoted`'s `ImportKdbxFromPath` IPC handler when running
+/// without `--cache-path` or parsing inside an isolated `coyoted --internal-parse-archive` subprocess
+/// **before** unlocking `Vault` in standalone mode.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `kdbx_path` - Filesystem path to the source `.kdbx` database.
+/// * `kdbx_key_file` - Optional filesystem path to a KeePass keyfile.
+/// * `include_recycle_bin` - When `true`, imports entries inside the `.kdbx` Recycle Bin group.
+/// * `create_group_folders` - When `true` (`!--no-group-folders`), maps `.kdbx` groups into Personal Folders.
+/// * `dry_run` - When `true`, validates and previews counts without modifying the vault.
+///
+/// # Returns
+/// `Ok(())` after printing the dry-run or committed import report, or an `anyhow::Error` if the
+/// feature is disabled, pre-validation fails, worker parsing fails, or commit/sync fails.
+fn import_kdbx_cli(
+    cli: &Cli,
+    kdbx_path: &Path,
+    kdbx_key_file: Option<&Path>,
+    include_recycle_bin: bool,
+    create_group_folders: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    #[cfg(not(feature = "kdbx-import"))]
+    {
+        let _ = (
+            cli,
+            kdbx_path,
+            kdbx_key_file,
+            include_recycle_bin,
+            create_group_folders,
+            dry_run,
+        );
+        bail!("KDBX import requires building with --features kdbx-import (enabled by default)");
+    }
+    #[cfg(feature = "kdbx-import")]
+    {
+        if let Some(cache_override) = cli.cache_path.as_deref()
+            && let Ok(metadata) = fs::metadata(cache_override)
+            && !metadata.is_file()
+        {
+            bail!(
+                "vault path is not a regular file: {}",
+                cache_override.display()
+            );
+        }
+        let preliminary_vault_path = cli
+            .cache_path
+            .clone()
+            .or_else(|| {
+                resolve_cli_profile(cli)
+                    .ok()
+                    .map(|profile| profile.cache_vault_path)
+            })
+            .unwrap_or_else(|| PathBuf::from(".coyote-dry-run.vault"));
+        let (mut resolved_kdbx, mut resolved_keyfile) =
+            validate_cli_kdbx_paths(cli, kdbx_path, kdbx_key_file, &preliminary_vault_path)?;
+        let daemon_client = if cli.cache_path.is_none() {
+            connect_cli_daemon(cli).ok()
+        } else {
+            None
+        };
+        if !dry_run && daemon_client.is_none() {
+            let profile = resolve_cli_profile(cli)?;
+            let metadata = fs::metadata(&profile.cache_vault_path).with_context(|| {
+                format!(
+                    "vault cache does not exist: {}",
+                    profile.cache_vault_path.display()
+                )
+            })?;
+            if !metadata.is_file() {
+                bail!(
+                    "vault path is not a regular file: {}",
+                    profile.cache_vault_path.display()
+                );
+            }
+            (resolved_kdbx, resolved_keyfile) =
+                validate_cli_kdbx_paths(cli, kdbx_path, kdbx_key_file, &profile.cache_vault_path)?;
+        }
+        coyote_vault_daemon::import_kdbx::validate_kdbx_file_pre_prompt(
+            &resolved_kdbx,
+            resolved_keyfile.as_deref(),
+        )?;
+        if let Some(ref kf) = resolved_keyfile
+            && !check_keyfile_permissions(kf)?
+        {
+            eprintln!(
+                "Warning: KDBX keyfile {} is accessible by group or other users; chmod 600 is recommended",
+                kf.display()
+            );
+        }
+        if !std::io::stdin().is_terminal() {
+            bail!("failed to read KDBX password from TTY: standard input is not a terminal");
+        }
+        let kdbx_password = SecretString::from(rpassword::prompt_password(
+            "KeePassXC (.kdbx) Password (leave empty if none): ",
+        )?);
+
+        let report = if let Some(client) = daemon_client {
+            unlock_cli_daemon(cli, &client)?;
+            match client.request_detailed(&DaemonRequest::ImportKdbxFromPath {
+                input_path: resolved_kdbx,
+                kdbx_password: Some(coyote_vault_daemon::protocol::SensitiveString::new(
+                    kdbx_password.expose_secret(),
+                )),
+                keyfile_path: resolved_keyfile,
+                include_recycle_bin,
+                create_group_folders,
+                dry_run,
+            })? {
+                DaemonResponse::KdbxImported { ref report } => *report,
+                _ => bail!("unexpected KDBX import response from daemon"),
+            }
+        } else {
+            if !dry_run && probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct KDBX cache import"
+                );
+            }
+            // Parse the untrusted `.kdbx` archive inside an isolated `coyoted --internal-parse-archive`
+            // subprocess BEFORE unlocking `Vault` so zero vault DEK material exists in process RAM
+            // during archive parsing.
+            let (created_raw, mut entries, mut report) =
+                coyote_vault_daemon::archive_worker::parse_kdbx_in_worker(
+                    None,
+                    Vec::new(),
+                    resolved_kdbx,
+                    Some(kdbx_password.expose_secret()),
+                    resolved_keyfile,
+                    coyote_vault_daemon::import_kdbx::KdbxImportOptions {
+                        include_recycle_bin,
+                        create_group_folders,
+                        dry_run,
+                    },
+                )?;
+            let created_folders = ZeroizeCliFolderList(created_raw);
+            if !dry_run {
+                let mut session = unlock_session(cli)?;
+                let existing_by_lower = ZeroizeCliNameMap(
+                    session
+                        .vault
+                        .list_personal_folders()?
+                        .into_iter()
+                        .map(|folder| (folder.name.to_ascii_lowercase(), folder.folder_id))
+                        .collect(),
+                );
+                let mut remap: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+                let mut net_new_raw = Vec::with_capacity(created_folders.0.len());
+                for (planned_id, name) in &created_folders.0 {
+                    let key = Zeroizing::new(name.to_ascii_lowercase());
+                    if let Some(&existing_id) = existing_by_lower.0.get(key.as_str()) {
+                        remap.insert(*planned_id, existing_id);
+                    } else {
+                        net_new_raw.push((*planned_id, name.clone()));
+                    }
+                }
+                let net_new_folders = ZeroizeCliFolderList(net_new_raw);
+                if !remap.is_empty() {
+                    for (_, record, _) in &mut entries {
+                        if let Some(pid) = record.personal_folder_id
+                            && let Some(&mapped) = remap.get(&pid)
+                        {
+                            record.personal_folder_id = Some(mapped);
+                        }
+                    }
+                }
+                report.created_folders = net_new_folders.0.len();
+                let _ = session
+                    .vault
+                    .import_prepared_entries_with_folders(&net_new_folders.0, &entries)?;
+                flush_cli_mutation_to_data_dir(&mut session)?;
+            }
+            report
+        };
+
+        if report.skipped_oversized_attachments > 0 {
+            eprintln!(
+                "Warning: skipped {} attachment(s) over 12 MiB; retain your .kdbx backup for those files",
+                report.skipped_oversized_attachments
+            );
+        }
+        if report.skipped_excess_attachments > 0 {
+            eprintln!(
+                "Warning: kept the first 8 attachments per entry and skipped {} excess attachment(s)",
+                report.skipped_excess_attachments
+            );
+        }
+        if report.truncated_fields > 0 {
+            eprintln!(
+                "Warning: truncated {} imported field(s) to Coyote's storage limits",
+                report.truncated_fields
+            );
+        }
+        if dry_run {
+            println!(
+                "Dry run: found {} importable entries, {} folders, and {} attachments (skipped {} recycle-bin entries, {} oversized attachments); vault unchanged",
+                report.imported_items,
+                report.created_folders,
+                report.imported_attachments,
+                report.skipped_recycle_bin,
+                report.skipped_oversized_attachments
+            );
+        } else {
+            println!(
+                "Imported {} entries, {} folders, and {} attachments (skipped {} recycle-bin entries)",
+                report.imported_items,
+                report.created_folders,
+                report.imported_attachments,
+                report.skipped_recycle_bin
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Converts core `ItemDetails` into daemon IPC `ItemDetailsInput`, wrapping sensitive card,
 /// identity, and SSH private-key strings in zeroizing `SensitiveString` fields.
 ///
@@ -7150,9 +7809,9 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates a regular non-symlink `.1pux` archive path (`<= 256 MiB`, disjoint from protected
-/// Coyote paths), unlocks the target profile in `coyoted`, executes `Import1PuxFromPath` (which
-/// parses the archive inside `coyoted`'s isolated subprocess worker), and prints import totals.
+/// Validates a regular non-symlink `.1pux` archive path (`22 B..=512 MiB`, disjoint from protected
+/// Coyote paths) and executes `Import1PuxFromPath` via `coyoted` (or standalone isolated
+/// `coyoted --internal-parse-archive` subprocess when `--cache-path` is set or `coyoted` is offline).
 ///
 /// # Arguments
 /// * `cli` - Parsed global CLI arguments.
@@ -7164,7 +7823,7 @@ fn unlock_cli_daemon(cli: &Cli, client: &DaemonClient) -> anyhow::Result<()> {
 ///
 /// # Returns
 /// `Ok(())` after printing the import or preview summary and shredding reminder, or an
-/// `anyhow::Error` if path bounds fail, `coyoted` is offline, unlock fails, or import fails.
+/// `anyhow::Error` if path bounds fail, unlock fails, or import fails.
 fn import_1pux_cli(
     cli: &Cli,
     input_path: &Path,
@@ -7183,25 +7842,96 @@ fn import_1pux_cli(
     let metadata = fs::symlink_metadata(input_path)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
+        || metadata.len() < 22
         || metadata.len() > coyote_vault_daemon::import_1pux::MAX_1PUX_ARCHIVE_BYTES as u64
     {
-        bail!("input must be a regular .1pux file no larger than 256 MiB");
+        bail!("input must be a non-empty regular .1pux file no larger than 512 MiB");
     }
     let resolved_input = resolve_with_existing_ancestor(input_path)?;
+    let resolved_meta = fs::symlink_metadata(&resolved_input)?;
+    if resolved_meta.file_type().is_symlink()
+        || !resolved_meta.is_file()
+        || resolved_meta.len() < 22
+        || resolved_meta.len() > coyote_vault_daemon::import_1pux::MAX_1PUX_ARCHIVE_BYTES as u64
+    {
+        bail!("input must be a non-empty regular .1pux file no larger than 512 MiB");
+    }
     let registry = VaultProfileRegistry::load(&cli_sync_state_dir(cli)?)?;
-    reject_protected_cli_path(cli, input_path, &registry, false)?;
-    reject_protected_cli_path(cli, &resolved_input, &registry, false)?;
-    let client = connect_cli_daemon(cli)?;
-    unlock_cli_daemon(cli, &client)?;
-    let report = match client.request_detailed(&DaemonRequest::Import1PuxFromPath {
-        input_path: resolved_input,
-        include_archived,
-        include_trashed,
-        create_vault_folders,
-        dry_run,
-    })? {
-        DaemonResponse::OnePuxImported { ref report } => report.clone(),
-        _ => bail!("unexpected 1PUX import response"),
+    reject_protected_cli_path(cli, input_path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved_input, &registry, true)?;
+    let daemon_client = if cli.cache_path.is_none() {
+        connect_cli_daemon(cli).ok()
+    } else {
+        None
+    };
+    let report = if let Some(client) = daemon_client {
+        unlock_cli_daemon(cli, &client)?;
+        match client.request_detailed(&DaemonRequest::Import1PuxFromPath {
+            input_path: resolved_input,
+            include_archived,
+            include_trashed,
+            create_vault_folders,
+            dry_run,
+        })? {
+            DaemonResponse::OnePuxImported { ref report } => report.clone(),
+            _ => bail!("unexpected 1PUX import response"),
+        }
+    } else {
+        if !dry_run && probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+            bail!(
+                "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct 1PUX cache import"
+            );
+        }
+        let (created_raw, mut entries, mut report) =
+            coyote_vault_daemon::archive_worker::parse_1pux_in_worker(
+                None,
+                Vec::new(),
+                resolved_input,
+                coyote_vault_daemon::import_1pux::OnePuxImportOptions {
+                    include_archived,
+                    include_trashed,
+                    create_vault_folders,
+                    dry_run,
+                },
+            )?;
+        let created_folders = ZeroizeCliFolderList(created_raw);
+        if !dry_run {
+            let mut session = unlock_session(cli)?;
+            let existing_by_lower = ZeroizeCliNameMap(
+                session
+                    .vault
+                    .list_personal_folders()?
+                    .into_iter()
+                    .map(|folder| (folder.name.to_ascii_lowercase(), folder.folder_id))
+                    .collect(),
+            );
+            let mut remap: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+            let mut net_new_raw = Vec::with_capacity(created_folders.0.len());
+            for (planned_id, name) in &created_folders.0 {
+                let key = Zeroizing::new(name.to_ascii_lowercase());
+                if let Some(&existing_id) = existing_by_lower.0.get(key.as_str()) {
+                    remap.insert(*planned_id, existing_id);
+                } else {
+                    net_new_raw.push((*planned_id, name.clone()));
+                }
+            }
+            let net_new_folders = ZeroizeCliFolderList(net_new_raw);
+            if !remap.is_empty() {
+                for (_, record, _) in &mut entries {
+                    if let Some(pid) = record.personal_folder_id
+                        && let Some(&mapped) = remap.get(&pid)
+                    {
+                        record.personal_folder_id = Some(mapped);
+                    }
+                }
+            }
+            report.created_folders = net_new_folders.0.len();
+            let _ = session
+                .vault
+                .import_prepared_entries_with_folders(&net_new_folders.0, &entries)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
+        }
+        report
     };
     println!(
         "{} {} item(s), {} folder(s), {} linked relationship(s), and {} attachment(s)",
@@ -7848,13 +8578,13 @@ fn unlock_standalone_vault_with_step_up(
         if !bio.is_available() {
             bail!("biometric authentication is unavailable on this device");
         }
-        let hardware = SystemHardwareProvider::new(cli.yubikey_serial);
-        let hardware_ref: Option<&dyn HardwareKeyProvider> =
-            if cli.yubikey || cli.yubikey_serial.is_some() {
-                Some(&hardware)
-            } else {
-                None
-            };
+        let fido2_pin = if cli.fido2_pin_stdin {
+            read_cli_fido2_pin(cli)?.map(|pin| Zeroizing::new(pin.as_str().to_owned()))
+        } else {
+            None
+        };
+        let hardware = SystemHardwareProvider::with_fido2_pin(cli.yubikey_serial, fido2_pin);
+        let hardware_ref: Option<&dyn HardwareKeyProvider> = Some(&hardware);
         let _ = reason;
         return unlock_with_biometric_slot(
             &profile.cache_vault_path,

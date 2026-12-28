@@ -705,7 +705,7 @@ const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
 const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
 const MAX_PACKED_CHANNEL_CHAFF_BYTES: usize = 512 * 16;
 const MAX_PACKED_SHARED_DIRTY_FOLDERS: usize = 4_096;
-const MAX_PACKED_FILE_BLOBS_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PACKED_FILE_BLOBS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACKED_BLOBS_PER_FILE: usize = 256;
 
 mod packed_uuid_set {
@@ -939,6 +939,11 @@ mod packed_file_blob_map {
             for blob_id in blobs {
                 raw.extend_from_slice(blob_id);
             }
+        }
+        if raw.len() > super::MAX_PACKED_FILE_BLOBS_BYTES {
+            return Err(serde::ser::Error::custom(
+                "packed file CAS blob map exceeds maximum byte budget",
+            ));
         }
         serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
     }

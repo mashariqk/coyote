@@ -1493,7 +1493,7 @@ fn test_raw_ciphertext_leakage_assertions_enforce_collision_safe_sentinel_floor(
             root.join("crates/vault-daemon/tests/daemon_security.rs"),
             1usize,
         ));
-        targets.push((root.join("crates/vault-cli/src/import_kdbx.rs"), 2usize));
+        targets.push((root.join("crates/vault-daemon/src/import_kdbx.rs"), 0usize));
     }
 
     let windows_prefix = concat!(".", "windows(");
@@ -1847,4 +1847,38 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             "{rel_path} must carry a descriptive file-level header comment ({marker})"
         );
     }
+
+    // ADR-031 structural invariants: DistressEnrollment stores strictly one-way verifier hashes
+    // (never plaintext/reversible `distress_pin`), and `vault-cli` delegates `.kdbx` parsing to
+    // `vault-daemon`'s isolated archive worker without a duplicate parser or direct `keepass` dep.
+    let distress_src =
+        fs::read_to_string(root.join("crates/vault-daemon/src/distress.rs")).unwrap();
+    let struct_start = distress_src
+        .find("struct DistressEnrollment {")
+        .expect("DistressEnrollment struct must exist");
+    let struct_end = distress_src[struct_start..]
+        .find('}')
+        .map(|off| struct_start + off)
+        .unwrap();
+    let enrollment_struct_body = &distress_src[struct_start..=struct_end];
+    assert!(
+        !enrollment_struct_body.contains("distress_pin"),
+        "DistressEnrollment must store only one-way verifier_hash, never reversible distress_pin"
+    );
+    assert!(
+        !root.join("crates/vault-cli/src/import_kdbx.rs").exists(),
+        "crates/vault-cli/src/import_kdbx.rs must stay deleted; KDBX parsing runs out-of-process in vault-daemon"
+    );
+    let cli_cargo = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
+    let cli_runtime_deps = cli_cargo
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap()
+        .split("\n[")
+        .next()
+        .unwrap();
+    assert!(
+        !cli_runtime_deps.contains("keepass"),
+        "vault-cli [dependencies] must not depend directly on keepass; route through coyote-vault-daemon/kdbx-import"
+    );
 }

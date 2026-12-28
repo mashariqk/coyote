@@ -8,6 +8,7 @@
 # FreeDesktop `.desktop` launcher, 512x512 icon, and Apache-2.0 attribution files.
 
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
@@ -137,6 +138,7 @@ Description: Zero-knowledge, post-quantum password manager
 EOF
 chmod 0755 "${DEBIAN_DIR}"
 chmod 0644 "${DEBIAN_DIR}/control"
+find "${STAGE_DIR}" -type d -exec chmod 0755 {} +
 
 DEB_FILENAME="coyote-${VERSION_LABEL}-${TARGET}.deb"
 DEB_PATH="${OUT_DIR}/${DEB_FILENAME}"

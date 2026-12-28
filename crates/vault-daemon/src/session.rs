@@ -1915,7 +1915,7 @@ pub struct Session {
     lock_on_screen_lock: bool,
     allow_soft_biometric: bool,
     anti_harvest_policy: AntiHarvestPolicy,
-    last_lock_reason: Option<LockReasonView>,
+    last_lock_reason: Option<(Option<Uuid>, LockReasonView)>,
     biometric_locked_profiles: BTreeSet<Uuid>,
     pending_forced_password_profiles: BTreeSet<Uuid>,
     biometric_cold_failures: BTreeMap<Uuid, u8>,
@@ -2096,7 +2096,7 @@ impl Session {
             }
             let by_harvest = matches!(
                 self.last_lock_reason,
-                Some(LockReasonView::HarvestGuard { .. })
+                Some((_, LockReasonView::HarvestGuard { .. }))
             );
             self.activity_notifier.on_lock(by_harvest);
         }
@@ -2187,6 +2187,37 @@ impl Session {
         self.lock_on_screen_lock
     }
 
+    /// Updates the cached `master_password_due_at_unix` deadline on the active session when bound
+    /// to `(expected_profile_id, expected_unlock_epoch)`.
+    ///
+    /// # Arguments
+    /// * `expected_profile_id` - Profile UUID verified during human Step-Up authentication.
+    /// * `expected_unlock_epoch` - Unlock epoch verified during human Step-Up authentication.
+    /// * `due_at_unix` - Next Unix timestamp (seconds) when Master Password re-verification becomes mandatory.
+    ///
+    /// # Returns
+    /// * `()` after refreshing the matching `Unlocked` profile state.
+    pub fn update_active_master_password_due_bound(
+        &mut self,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        due_at_unix: i64,
+    ) {
+        if let State::Unlocked {
+            profile,
+            unlock_epoch,
+            master_password_due_at_unix,
+            ..
+        } = &mut self.state
+            && profile.profile_id == expected_profile_id
+            && *unlock_epoch == expected_unlock_epoch
+        {
+            *master_password_due_at_unix = due_at_unix;
+            profile.master_password_due_at_unix = Some(due_at_unix);
+            profile.force_master_password_unlock = false;
+        }
+    }
+
     /// Updates the cached `master_password_due_at_unix` deadline on the active session.
     ///
     /// # Arguments
@@ -2247,14 +2278,15 @@ impl Session {
                 .master_password_due_at_unix
                 .is_some_and(|due| now_unix.is_some_and(|ts| ts >= due))
             || self.biometric_locked_profiles.contains(&profile.profile_id)
-            || matches!(
-                self.last_lock_reason,
-                Some(
-                    LockReasonView::HarvestGuard { .. }
-                        | LockReasonView::MasterPasswordRequired
-                        | LockReasonView::MasterPasswordPeriodic
-                )
-            )
+            || self.last_lock_reason.is_some_and(|(locked_pid, reason)| {
+                locked_pid.is_none_or(|pid| pid == profile.profile_id)
+                    && matches!(
+                        reason,
+                        LockReasonView::HarvestGuard { .. }
+                            | LockReasonView::MasterPasswordRequired
+                            | LockReasonView::MasterPasswordPeriodic
+                    )
+            })
     }
 
     /// Evaluates both monotonic and wall-clock idle/hard timeouts (catching system sleep jumps),
@@ -2299,7 +2331,10 @@ impl Session {
             self.biometric_locked_profiles.insert(expired_profile_id);
             self.pending_forced_password_profiles
                 .insert(expired_profile_id);
-            self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+            self.last_lock_reason = Some((
+                Some(expired_profile_id),
+                LockReasonView::MasterPasswordPeriodic,
+            ));
             self.state = State::ColdLocked;
             self.sync_notifier_locked_if_needed();
             return;
@@ -2488,7 +2523,7 @@ impl Session {
             last_sync_error: None,
             update_required_bytes: None,
             sync_capsule_rekey_pending: false,
-            last_lock_reason: self.last_lock_reason,
+            last_lock_reason: self.last_lock_reason.map(|(_, reason)| reason),
             last_lookout_at_unix: None,
             last_lookout_health_score: None,
             last_lookout_issue_count: None,
@@ -2896,6 +2931,8 @@ impl Session {
                 *count = count.saturating_add(1);
                 if *count >= MAX_BIOMETRIC_RESUME_FAILURES {
                     self.biometric_locked_profiles.insert(profile.profile_id);
+                    self.pending_forced_password_profiles
+                        .insert(profile.profile_id);
                 }
                 return Err(error);
             }
@@ -2906,7 +2943,10 @@ impl Session {
             self.biometric_locked_profiles.insert(profile.profile_id);
             self.pending_forced_password_profiles
                 .insert(profile.profile_id);
-            self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+            self.last_lock_reason = Some((
+                Some(profile.profile_id),
+                LockReasonView::MasterPasswordPeriodic,
+            ));
             self.state = State::ColdLocked;
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
@@ -3091,14 +3131,15 @@ impl Session {
         if self
             .biometric_locked_profiles
             .contains(requested_profile_id)
-            || matches!(
-                self.last_lock_reason,
-                Some(
-                    LockReasonView::HarvestGuard { .. }
-                        | LockReasonView::MasterPasswordRequired
-                        | LockReasonView::MasterPasswordPeriodic
-                )
-            )
+            || self.last_lock_reason.is_some_and(|(locked_pid, reason)| {
+                locked_pid.is_none_or(|pid| &pid == requested_profile_id)
+                    && matches!(
+                        reason,
+                        LockReasonView::HarvestGuard { .. }
+                            | LockReasonView::MasterPasswordRequired
+                            | LockReasonView::MasterPasswordPeriodic
+                    )
+            })
         {
             self.state = State::ColdLocked;
             self.sync_notifier_locked_if_needed();
@@ -3183,14 +3224,15 @@ impl Session {
         if self
             .biometric_locked_profiles
             .contains(requested_profile_id)
-            || matches!(
-                self.last_lock_reason,
-                Some(
-                    LockReasonView::HarvestGuard { .. }
-                        | LockReasonView::MasterPasswordRequired
-                        | LockReasonView::MasterPasswordPeriodic
-                )
-            )
+            || self.last_lock_reason.is_some_and(|(locked_pid, reason)| {
+                locked_pid.is_none_or(|pid| &pid == requested_profile_id)
+                    && matches!(
+                        reason,
+                        LockReasonView::HarvestGuard { .. }
+                            | LockReasonView::MasterPasswordRequired
+                            | LockReasonView::MasterPasswordPeriodic
+                    )
+            })
         {
             self.state = State::ColdLocked;
             self.sync_notifier_locked_if_needed();
@@ -3245,6 +3287,7 @@ impl Session {
                 };
             } else {
                 self.biometric_locked_profiles.insert(profile_id);
+                self.pending_forced_password_profiles.insert(profile_id);
             }
             self.sync_notifier_locked_if_needed();
             return Err(error);
@@ -3292,7 +3335,8 @@ impl Session {
             let sec_state = vault.security_state()?;
             if now_unix.is_some_and(|ts| sec_state.is_master_password_overdue(ts)) {
                 self.pending_forced_password_profiles.insert(profile_id);
-                self.last_lock_reason = Some(LockReasonView::MasterPasswordPeriodic);
+                self.last_lock_reason =
+                    Some((Some(profile_id), LockReasonView::MasterPasswordPeriodic));
                 return Err(VaultError::AuthenticationFailed);
             }
             let due_at = sec_state.master_password_due_at_unix();
@@ -3347,6 +3391,7 @@ impl Session {
             self.activity_notifier.on_unlock();
         } else {
             self.biometric_locked_profiles.insert(profile_id);
+            self.pending_forced_password_profiles.insert(profile_id);
             self.state = State::ColdLocked;
             self.sync_notifier_locked_if_needed();
         }
@@ -3503,19 +3548,96 @@ impl Session {
         Ok(())
     }
 
-    /// Refreshes the in-memory `VaultProfileEntry` (e.g., after `RotateRecoveryKit` updates `blind_channel_id`).
+    /// Epoch-bound variant of [`Self::refresh_soft_capsule_after_enrollment`] verifying that the
+    /// session is still `State::Unlocked` for `(expected_profile_id, expected_unlock_epoch)` after
+    /// interactive biometric presence verification completes outside `Session`'s mutex.
     ///
     /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID verified before dropping the session mutex.
+    /// * `expected_unlock_epoch` - Unlock epoch verified before dropping the session mutex.
+    /// * `slot_id` - Active unlock slot UUID bound into the capsule AAD.
+    /// * `password` - Verified Master Password sealed into the capsule.
+    /// * `keyfile_factor` - Optional 32-byte derived `.key` factor sealed into the capsule.
+    /// * `fido2_pin` - Optional FIDO2 PIN sealed into the capsule.
+    /// * `yubikey_serial` - Optional YubiKey serial number required on resume.
+    /// * `requires_yubikey` - Whether resuming `slot_id` requires a YubiKey hardware challenge.
+    ///
+    /// # Returns
+    /// * `Ok(())` after populating `soft_capsule` (if eligible), or `Err(VaultError::AuthenticationFailed)` if the session locked or switched epochs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_soft_capsule_after_enrollment_bound(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        slot_id: Uuid,
+        password: &str,
+        keyfile_factor: Option<&LockedKey>,
+        fido2_pin: Option<SensitiveString>,
+        yubikey_serial: Option<u32>,
+        requires_yubikey: bool,
+    ) -> Result<(), VaultError> {
+        if !self.matches_unlocked_epoch(now, expected_profile_id, expected_unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        self.refresh_soft_capsule_after_enrollment(
+            slot_id,
+            password,
+            keyfile_factor,
+            fido2_pin,
+            yubikey_serial,
+            requires_yubikey,
+        )
+    }
+
+    /// Epoch-bound variant of [`Self::clear_soft_capsule_if_no_enrolled_biometric`] verifying
+    /// `(expected_profile_id, expected_unlock_epoch)` before inspecting remaining unlock slots.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID verified during human Step-Up authentication.
+    /// * `expected_unlock_epoch` - Unlock epoch verified during human Step-Up authentication.
+    ///
+    /// # Returns
+    /// * `Ok(())` after clearing `soft_capsule` if no biometric slots remain, or `Err(VaultError)` on epoch mismatch or SQLite error.
+    pub(crate) fn clear_soft_capsule_if_no_enrolled_biometric_bound(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> Result<(), VaultError> {
+        if !self.matches_unlocked_epoch(now, expected_profile_id, expected_unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        self.clear_soft_capsule_if_no_enrolled_biometric()
+    }
+
+    /// Refreshes `blind_channel_id` on the active `Unlocked` profile only when still matching
+    /// `(expected_profile_id, expected_unlock_epoch)`.
+    ///
+    /// # Arguments
+    /// * `expected_profile_id` - Profile UUID bound to the active `RotateRecoveryKit` transaction.
+    /// * `expected_unlock_epoch` - Unlock epoch bound to the active `RotateRecoveryKit` transaction.
     /// * `blind_channel_id` - New 64-character lowercase hex blind channel directory name.
     ///
     /// # Returns
-    /// * `()` after updating the active `Unlocked` or `SoftLocked` profile entry.
-    pub fn update_active_profile_channel(&mut self, blind_channel_id: String) {
-        match &mut self.state {
-            State::Unlocked { profile, .. } | State::SoftLocked { profile, .. } => {
-                profile.blind_channel_id = blind_channel_id;
-            }
-            State::ColdLocked => {}
+    /// * `()` after updating `profile.blind_channel_id` on a matching unlocked session.
+    pub fn update_active_profile_channel_bound(
+        &mut self,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        blind_channel_id: String,
+    ) {
+        if let State::Unlocked {
+            profile,
+            unlock_epoch,
+            ..
+        } = &mut self.state
+            && profile.profile_id == expected_profile_id
+            && *unlock_epoch == expected_unlock_epoch
+        {
+            profile.blind_channel_id = blind_channel_id;
         }
     }
 
@@ -3532,6 +3654,41 @@ impl Session {
             State::Unlocked { profile, .. } => Some(profile.clone()),
             State::SoftLocked { .. } | State::ColdLocked => None,
         }
+    }
+
+    /// Epoch-bound variant of [`Self::mark_lookout_step_up_verified`] that verifies the session is
+    /// still `State::Unlocked` for `(expected_profile_id, expected_unlock_epoch)` before recording
+    /// Lookout Step-Up authorization.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID verified during Step-Up authentication.
+    /// * `expected_unlock_epoch` - Unlock epoch verified during Step-Up authentication.
+    ///
+    /// # Returns
+    /// * `Ok(())` when the session still matches and `lookout_step_up_verified` is recorded, or
+    ///   `Err(VaultError::AuthenticationFailed)` if locked or switched mid-flight.
+    pub fn mark_lookout_step_up_verified_bound(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> Result<(), VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            profile,
+            unlock_epoch,
+            lookout_step_up_verified,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        if profile.profile_id != expected_profile_id || *unlock_epoch != expected_unlock_epoch {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        *lookout_step_up_verified = true;
+        Ok(())
     }
 
     /// Records that the user completed Step-Up authorization for Lookout during this unlock session.
@@ -3640,8 +3797,9 @@ impl Session {
         };
         if let Some(pid) = active_id {
             self.biometric_locked_profiles.insert(pid);
+            self.pending_forced_password_profiles.insert(pid);
         }
-        self.last_lock_reason = Some(LockReasonView::MasterPasswordRequired);
+        self.last_lock_reason = Some((active_id, LockReasonView::MasterPasswordRequired));
         self.state = State::ColdLocked;
         self.sync_notifier_locked_if_needed();
         (self.state(), active_id)
@@ -3677,6 +3835,7 @@ impl Session {
         };
         let State::Unlocked {
             vault,
+            profile,
             harvest_monitor,
             ..
         } = &mut self.state
@@ -3685,16 +3844,22 @@ impl Session {
                 VaultError::AuthenticationFailed,
             ));
         };
+        let active_profile_id = profile.profile_id;
         if let Err(incident) =
             harvest_monitor.check_before_decrypt(policy, now, now_unix, target, item_id, None)
         {
             let _ = vault.record_harvest_incident(incident);
-            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
-            self.last_lock_reason = Some(LockReasonView::HarvestGuard {
-                detected_at_unix: now_unix,
-            });
+            self.biometric_locked_profiles.insert(active_profile_id);
+            self.pending_forced_password_profiles
+                .insert(active_profile_id);
+            self.last_lock_reason = Some((
+                Some(active_profile_id),
+                LockReasonView::HarvestGuard {
+                    detected_at_unix: now_unix,
+                },
+            ));
             self.state = State::ColdLocked;
-            self.activity_notifier.on_lock(true);
+            self.sync_notifier_locked_if_needed();
             return Err(MonitoredAccessError::HarvestLocked);
         }
         let record = vault.get_item(&item_id)?;
@@ -3741,6 +3906,7 @@ impl Session {
         let policy = self.anti_harvest_policy;
         let State::Unlocked {
             vault,
+            profile,
             harvest_monitor,
             ..
         } = &mut self.state
@@ -3749,6 +3915,7 @@ impl Session {
                 VaultError::AuthenticationFailed,
             ));
         };
+        let active_profile_id = profile.profile_id;
         let summary = vault
             .get_file_summary(&file_id)
             .map_err(|error| match error {
@@ -3774,12 +3941,17 @@ impl Session {
             Some(summary.filename.clone()),
         ) {
             let _ = vault.record_harvest_incident(incident);
-            self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
-            self.last_lock_reason = Some(LockReasonView::HarvestGuard {
-                detected_at_unix: now_unix,
-            });
+            self.biometric_locked_profiles.insert(active_profile_id);
+            self.pending_forced_password_profiles
+                .insert(active_profile_id);
+            self.last_lock_reason = Some((
+                Some(active_profile_id),
+                LockReasonView::HarvestGuard {
+                    detected_at_unix: now_unix,
+                },
+            ));
             self.state = State::ColdLocked;
-            self.activity_notifier.on_lock(true);
+            self.sync_notifier_locked_if_needed();
             return Err(MonitoredAccessError::HarvestLocked);
         }
         let file = vault.get_file(&file_id)?;
@@ -3799,6 +3971,41 @@ impl Session {
         let result = operation(file)?;
         self.touch(now);
         Ok(result)
+    }
+
+    /// Epoch-bound variant of [`Self::with_vault_monitored_file`] ensuring `State::Unlocked` still
+    /// matches `(expected_profile_id, expected_unlock_epoch)` after output-path validation ran
+    /// outside `Session`'s mutex.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
+    /// * `expected_profile_id` - Profile UUID captured during pre-read path validation.
+    /// * `expected_unlock_epoch` - Unlock epoch captured during pre-read path validation.
+    /// * `file_id` - Target encrypted file or attachment [`Uuid`].
+    /// * `access_kind` - [`SecretAccessKind`] classifying the file download/read.
+    /// * `operation` - Closure consuming the reassembled [`DecryptedFile`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` produced by `operation`, `Err(MonitoredAccessError::HarvestLocked)` if cold-locked
+    ///   pre-decryption, or `Err(MonitoredAccessError::Vault(_))` on lock/epoch mismatch or vault error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_vault_monitored_file_bound<T>(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        file_id: Uuid,
+        access_kind: SecretAccessKind,
+        operation: impl FnOnce(DecryptedFile) -> Result<T, VaultError>,
+    ) -> Result<T, MonitoredAccessError> {
+        if !self.matches_unlocked_epoch(now, expected_profile_id, expected_unlock_epoch) {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        }
+        self.with_vault_monitored_file(now, now_unix, file_id, access_kind, operation)
     }
 
     /// Enforces timeouts, runs `operation` against `&Vault` while `Unlocked`, and refreshes foreground user activity on success.
@@ -4007,6 +4214,33 @@ impl Session {
         let result = operation(vault, index)?;
         self.touch(now);
         Ok(result)
+    }
+
+    /// Epoch-bound variant of [`Self::peek_fresh_export_summaries`] verifying that the session is
+    /// still `State::Unlocked` for `(expected_profile_id, expected_unlock_epoch)` after Step-Up
+    /// authentication completes.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Profile UUID verified during Step-Up authentication.
+    /// * `expected_unlock_epoch` - Unlock epoch verified during Step-Up authentication.
+    /// * `include_trashed` - Whether trashed items should be included in the returned summaries.
+    ///
+    /// # Returns
+    /// * `Ok(Some(Vec<ItemSummary>))` when a fresh `VaultSummaryIndex` is live on the matching
+    ///   session, `Ok(None)` when not yet hydrated, or `Err(VaultError::AuthenticationFailed)` if
+    ///   the session locked or switched epochs.
+    pub(crate) fn peek_fresh_export_summaries_bound(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        include_trashed: bool,
+    ) -> Result<Option<Vec<coyote_vault_core::storage::ItemSummary>>, VaultError> {
+        if !self.matches_unlocked_epoch(now, expected_profile_id, expected_unlock_epoch) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(self.peek_fresh_export_summaries(include_trashed))
     }
 
     /// Clones export-header [`coyote_vault_core::storage::ItemSummary`] entries directly from a
@@ -4365,6 +4599,9 @@ impl Session {
             index.advance_epoch(epoch, dv);
             return;
         }
+        if item_ids.len() > 64 {
+            index.invalidate_cached_sort();
+        }
         for id in item_ids {
             index.remove_item(id, epoch, dv);
         }
@@ -4452,17 +4689,80 @@ impl Session {
             *summary_index = None;
             return;
         };
-        for id in updated_item_ids {
-            match vault.get_item_summary(id) {
-                Ok(summary) => index.upsert_item(summary, epoch, dv),
-                Err(VaultError::ItemNotFound(_)) => index.remove_item(id, epoch, dv),
-                Err(_) => {
-                    *summary_index = None;
-                    return;
+        index.sync_folders(&personal, &shared, deleted_personal_folder_id, epoch, dv);
+        if updated_item_ids.len() > 64 {
+            index.invalidate_cached_sort();
+        }
+        if updated_item_ids.is_empty() {
+            return;
+        }
+        let mut sorted_ids = updated_item_ids.to_vec();
+        if sorted_ids.len() > 16 {
+            sorted_ids.sort_unstable();
+        }
+        match vault.get_item_summaries_for_ids(&sorted_ids) {
+            Ok(batch) => {
+                for (id, summary_opt) in batch {
+                    match summary_opt {
+                        Some(summary) => index.upsert_item(summary, epoch, dv),
+                        None => index.remove_item(&id, epoch, dv),
+                    }
                 }
             }
+            Err(_) => {
+                *summary_index = None;
+            }
         }
+    }
+
+    /// Incrementally synchronizes personal/shared folder names and upserts pre-projected
+    /// [`coyote_vault_core::storage::ItemSummary`] entries produced during a bulk `.1pux` or `.kdbx`
+    /// import with zero post-commit SQLite row decryptions.
+    ///
+    /// # Arguments
+    /// * `deleted_personal_folder_id` - Optional deleted Personal Folder UUID.
+    /// * `summaries` - Pre-projected [`coyote_vault_core::storage::ItemSummary`] vector from the committed import.
+    ///
+    /// # Returns
+    /// * `()` after updating folder maps and upserting all imported item summaries (or clearing `summary_index` if stale).
+    pub(crate) fn sync_summary_index_folders_and_summaries(
+        &mut self,
+        deleted_personal_folder_id: Option<Uuid>,
+        summaries: Vec<coyote_vault_core::storage::ItemSummary>,
+    ) {
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(index) = summary_index.as_deref_mut() else {
+            return;
+        };
+        let epoch = vault.items_mutation_epoch();
+        let Ok(dv) = vault.current_sqlite_data_version() else {
+            *summary_index = None;
+            return;
+        };
+        if !index.can_advance_single_step(epoch, dv) {
+            *summary_index = None;
+            return;
+        };
+        let (Ok(personal), Ok(shared)) =
+            (vault.list_personal_folders(), vault.list_shared_folders())
+        else {
+            *summary_index = None;
+            return;
+        };
         index.sync_folders(&personal, &shared, deleted_personal_folder_id, epoch, dv);
+        if summaries.len() > 64 {
+            index.invalidate_cached_sort();
+        }
+        for summary in summaries {
+            index.upsert_item(summary, epoch, dv);
+        }
     }
 
     /// Returns the active or soft-locked SQLite `.vault` cache path and active on-disk `.key` paths
@@ -4490,6 +4790,37 @@ impl Session {
                 active_keyfile_paths.clone(),
             )),
             State::ColdLocked => Err(VaultError::AuthenticationFailed),
+        }
+    }
+
+    /// Atomically snapshots `(VaultProfileEntry, unlock_epoch, cache_vault_path, active_keyfile_paths)`
+    /// for an actively `Unlocked` session so multi-step path validators and security mutations bind
+    /// their pre-checks and commit phases to a single unlock epoch.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`] used to enforce session timeouts first.
+    ///
+    /// # Returns
+    /// * `Ok((profile, unlock_epoch, cache_vault_path, active_keyfiles))` while `Unlocked`, or
+    ///   `Err(VaultError::AuthenticationFailed)` when `ColdLocked` or `SoftLocked`.
+    pub fn unlocked_protected_paths_with_epoch(
+        &mut self,
+        now: Instant,
+    ) -> Result<(VaultProfileEntry, u64, PathBuf, Vec<PathBuf>), VaultError> {
+        self.enforce_timeouts(now);
+        match &self.state {
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                active_keyfile_paths,
+                ..
+            } => Ok((
+                profile.clone(),
+                *unlock_epoch,
+                profile.cache_vault_path.clone(),
+                active_keyfile_paths.clone(),
+            )),
+            State::SoftLocked { .. } | State::ColdLocked => Err(VaultError::AuthenticationFailed),
         }
     }
 

@@ -342,11 +342,7 @@ fn metadata_from_blob(blob: &[u8], comment: Option<&str>) -> Result<SshKeyMetada
 ///
 /// Returns `Ok(Zeroizing<Vec<u8>>)` on valid Base64, or [`VaultError::Crypto`] on decode failure.
 fn decode_base64(value: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    STANDARD
-        .decode(value)
-        .or_else(|_| STANDARD_NO_PAD.decode(value))
-        .map(Zeroizing::new)
-        .map_err(|_| invalid_ssh_key())
+    crate::pqc::decode_base64_flexible(value).map_err(|_| invalid_ssh_key())
 }
 
 /// Parses an OpenSSH `authorized_keys`-formatted `<key-type> <base64-blob> [comment]` line and

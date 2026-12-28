@@ -346,11 +346,45 @@ fn verify_same_opened_file(
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = link_meta;
+        if (fd_meta.file_attributes() & 0x0400) != 0 {
+            return Err(IntegrationError::RawDump(
+                "reparse-point raw dump file rejected".into(),
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (link_meta, fd_meta);
     }
     Ok(())
+}
+
+/// Opens a regular non-reparse-point raw dump file for reading (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
+///
+/// # Arguments
+/// * `path` - Filesystem path to open without traversing symbolic links or NTFS reparse points.
+/// * `err_msg` - Static diagnostic message returned inside [`IntegrationError::RawDump`] on open failure.
+///
+/// # Returns
+/// Opened [`File`] handle, or [`IntegrationError::RawDump`] if opening fails.
+fn open_raw_dump_file(path: &Path, err_msg: &'static str) -> Result<File, IntegrationError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .open(path)
+            .map_err(|_| IntegrationError::RawDump(err_msg.into()))
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).map_err(|_| IntegrationError::RawDump(err_msg.into()))
+    }
 }
 
 /// Performs a stateless positioned read at byte `offset` without mutating the OS file cursor.
@@ -431,8 +465,7 @@ fn search_monolithic_file(
             "symlinked monolithic raw dump rejected".into(),
         ));
     }
-    let file = File::open(path)
-        .map_err(|_| IntegrationError::RawDump("failed opening monolithic raw dump".into()))?;
+    let file = open_raw_dump_file(path, "failed opening monolithic raw dump")?;
     let meta = file
         .metadata()
         .map_err(|_| IntegrationError::RawDump("failed reading raw dump metadata".into()))?;
@@ -529,9 +562,7 @@ fn search_split_directory(
                         "symlinked split range file rejected".into(),
                     ));
                 }
-                let file = File::open(&canonical_child).map_err(|_| {
-                    IntegrationError::RawDump("failed opening split range file".into())
-                })?;
+                let file = open_raw_dump_file(&canonical_child, "failed opening split range file")?;
                 let meta = file.metadata().map_err(|_| {
                     IntegrationError::RawDump("failed reading split range metadata".into())
                 })?;
