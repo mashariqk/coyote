@@ -23,7 +23,10 @@ CLI_PACKAGE="coyote-vault-cli"
 HOST_TRIPLE="$(rustc -vV | awk '/^host: / { print $2 }')"
 INSTALLED_TARGETS="$(rustup target list --installed 2>/dev/null || true)"
 
-echo "==> [1/10] Formatting checks (workspace + isolated Tauri desktop)"
+echo "==> [1/10] Static self-audit & formatting checks (workspace + isolated Tauri desktop)"
+if command -v python3 >/dev/null 2>&1; then
+  python3 .agents/skills/pre-commit-self-audit/scripts/self-audit.py
+fi
 cargo fmt --all -- --check
 cargo fmt --manifest-path "${TAURI_MANIFEST}" --all -- --check
 

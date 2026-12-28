@@ -1285,9 +1285,16 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         );
     }
     let full_check = skills_directory.join("verify-and-commit/scripts/full-check.sh");
+    let self_audit = skills_directory.join("pre-commit-self-audit/scripts/self-audit.py");
     assert!(full_check.is_file());
+    assert!(self_audit.is_file());
     assert!(fs::metadata(&full_check).unwrap().len() > 0);
+    assert!(fs::metadata(&self_audit).unwrap().len() > 0);
     let full_check_source = fs::read_to_string(&full_check).unwrap();
+    assert!(
+        full_check_source.contains(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"),
+        "full-check.sh must invoke deterministic pre-commit self-audit.py gate"
+    );
     for required_target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
         assert!(
             full_check_source.contains(required_target),
@@ -1301,6 +1308,11 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             fs::metadata(&full_check).unwrap().permissions().mode() & 0o111,
             0,
             "full-check.sh must be executable"
+        );
+        assert_ne!(
+            fs::metadata(&self_audit).unwrap().permissions().mode() & 0o111,
+            0,
+            "self-audit.py must be executable"
         );
     }
 
@@ -1836,6 +1848,10 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         ("scripts/release.sh", "# "),
         (
             ".agents/skills/verify-and-commit/scripts/full-check.sh",
+            "# ",
+        ),
+        (
+            ".agents/skills/pre-commit-self-audit/scripts/self-audit.py",
             "# ",
         ),
     ] {

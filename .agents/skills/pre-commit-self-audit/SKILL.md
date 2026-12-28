@@ -5,7 +5,7 @@ description: "Mandatory cross-boundary pre-commit self-audit eliminating status-
 
 # Coyote Pre-Commit Cross-Boundary Self-Audit
 
-Run this checklist **before** executing `full-check.sh` on any change touching storage, daemon IPC, filesystem permissions, desktop Tauri commands, packaging scripts, or `.github/workflows/`. External audits repeatedly surfaced defects not in core AEAD math, but at **seams between subsystems**—check all eight gates explicitly on your diff.
+Run this checklist **before** executing `full-check.sh` on any change touching storage, daemon IPC, filesystem permissions, desktop Tauri commands, packaging scripts, or `.github/workflows/`. First run `python3 .agents/skills/pre-commit-self-audit/scripts/self-audit.py --emit-delta-brief` to execute all seven deterministic static gates (`< 1s`, zero LLM file-paging turns) and print the changed-function + caller map, then audit all eight cross-boundary seams below.
 
 ## 1. Zero-Decrypt Polling, `O(|matched|)` Post-Edit Projections & Inline Header Stamps
 
@@ -53,11 +53,12 @@ Whenever maintaining derived per-item or sync state in `SlotsManifest` or `Sessi
 - Every custom SHA-256 `git fetch` checkout across `ci.yml`, `release.yml`, and `codeql.yml` must set `git config --local credential.helper ""`, install `trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT`, and pass `-c protocol.file.allow=never`. Keep `RUSTDOCFLAGS="-D warnings"` paired with `--document-private-items` and `RUST_TEST_THREADS=1` on Windows across both `test-matrix` and `desktop-ui`.
 - Packaging scripts must set `umask 022` (`0755` staged dirs / `0644` plists on macOS & Linux), escape/reject NSIS quote/`$`/backtick tokens and terminate `coyote-desktop.exe` + `coyoted.exe` before overwriting binaries on Windows, and keep crate integration tests free of monorepo-root assertions outside `is_monorepo(&root)` guards so standalone `cargo package` tarballs test cleanly.
 
-## 8. Mandatory Iterative Full-Codebase Multi-Domain Review Loop (Before Committing)
+## 8. Token-Lean Iterative Multi-Domain Review Protocol (Before Committing)
 
-- **Audit the ENTIRE repository, not just changed modules:** Before staging or committing, run an adversarial security & 100k-performance review across **all four repository domains** (fanning out 4 parallel `research` subagents on non-trivial changes):
-  1. `vault-core` & `vault-integrations` (AEAD/KDF/PQC, one-way verifiers, symmetric write/read bounds including `MAX_PACKED_FILE_BLOBS_BYTES`, 5-path `personal_folder_members`/`breach_cache`/`CloudSyncState` transitions, SSRF/calendar/TLS checks)
+- **Zero-Token Static Sweep First:** Run `python3 .agents/skills/pre-commit-self-audit/scripts/self-audit.py --emit-delta-brief` before spawning any audit subagent so SPDX headers, context byte budgets, 3-part `///`/JSDoc + `<placeholder>` escaping, WebView DOM/URL bans, Zone-1/2/3 `.create_new` boundaries, `ipc.rs` `sync_lock -> session` & multi-lock `(profile_id, unlock_epoch)` bindings, and 3-workflow CI checkouts are verified in `< 1s` without paging 14,000-line files in LLM turns.
+- **Cycle 1 — Full-Codebase 4-Domain Deep Review:** On non-trivial changes, fan out 4 parallel `research` subagents across the entire repository (instructing each subagent to use targeted `ripgrep`/Python structural queries first and read full logic only for state machines, security boundaries, and flagged functions):
+  1. `vault-core` & `vault-integrations` (AEAD/KDF/PQC, one-way verifiers, symmetric write/read bounds including `MAX_PACKED_FILE_BLOBS_BYTES`, 5-path `personal_folder_members`/`files_by_parent`/`breach_cache`/`CloudSyncState` transitions, SSRF/calendar/TLS checks)
   2. `vault-daemon` IPC, Auth & Coercion (`sync_lock -> session` hierarchy, universal foreground & background `(profile_id, unlock_epoch)` binding, out-of-lock Distress KDF, one-way `DistressEnrollment`, `ForcedPasswordState` durability, `300s` socket timeouts, BYOK URL key-pinning)
   3. Archive Worker, Importers/Exporters & `vault-cli` (binary multi-part worker framing, zero-retention `dry_run`, pre-unlock standalone CLI worker isolation, `O(|imported|)` `VaultSummaryIndex` updates, `state_dir`-wide protected-path rejection, concealed-field preservation on `coyote update`)
   4. `apps/coyote-desktop`, Packaging & CI (`require_unlocked_session`, `onboarding_backup_keyfile`, pre-channel reconnect policy sync, `workspaceEpoch` on every `choose_*`/`get_item` continuation, off-DOM QR canvas lifetime, packaging hygiene, and CI parity)
-- Fix every issue uncovered, add regression coverage, and re-run the full-repo audit cycle until **all four domains report zero findings**.
+- **Cycles 2+ — Fresh-Context Delta & Call-Graph Re-Audit (Never Re-Message Bloated Subagents):** After fixing Cycle-1 findings and adding regression tests, re-run `self-audit.py --emit-delta-brief` and verify fixes in a **fresh** subagent context (never `send_message` to a 200k–450k-token Cycle-1 subagent) scoped strictly to `git diff` plus full callers/callees and shared-state invariants of every touched function until **zero findings** remain.
