@@ -103,32 +103,18 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
-/// Verifies that a candidate `coyoted` or native helper path is a regular non-symlink file without
-/// group or world write bits on Unix.
-///
-/// Uses `symlink_metadata` so symbolic links are rejected prior to execution, and checks mode
-/// mask `0o022 == 0` on Unix targets.
+/// Verifies that a candidate `coyoted` or native helper path is a regular non-symlink file owned
+/// by root or the current `euid` without group or world write bits on both the file and its
+/// parent directory (`0o022 == 0` on Unix).
 ///
 /// # Arguments
 /// * `path` - Filesystem path to the candidate executable binary.
 ///
 /// # Returns
-/// * `true` when `path` exists as a regular non-symlink file with safe permissions; `false`
-///   otherwise.
+/// * `true` when `path` passes [`coyote_vault_daemon::archive_worker::is_trusted_worker_binary`];
+///   `false` otherwise.
 fn validate_daemon_binary(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    let regular_file = !metadata.file_type().is_symlink() && metadata.is_file();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        regular_file && metadata.permissions().mode() & 0o022 == 0
-    }
-    #[cfg(not(unix))]
-    {
-        regular_file
-    }
+    coyote_vault_daemon::archive_worker::is_trusted_worker_binary(path)
 }
 
 /// Resolves a trusted Windows system executable relative to `%SystemRoot%` (defaulting to
@@ -1895,10 +1881,13 @@ fn workspace_daemon_candidate(
 ///   unsafe or no trusted daemon binary is found.
 fn locate_daemon() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
-        if validate_daemon_binary(&path) {
+        if path.is_absolute() && validate_daemon_binary(&path) {
             return Ok(path);
         }
-        return Err("COYOTED_BIN does not identify a safe regular executable file".into());
+        return Err(
+            "COYOTED_BIN must be an absolute path identifying a safe regular executable file"
+                .into(),
+        );
     }
     let name = if cfg!(windows) {
         "coyoted.exe"
@@ -1906,18 +1895,28 @@ fn locate_daemon() -> Result<PathBuf, String> {
         "coyoted"
     };
     let current = std::env::current_exe().map_err(|error| error.to_string())?;
-    if let Some(sibling) = current
-        .parent()
-        .map(|directory| directory.join(name))
-        .filter(|path| validate_daemon_binary(path))
+    let mut exe_candidates = vec![current.clone()];
+    if let Ok(canonical) = std::fs::canonicalize(&current)
+        && canonical != current
     {
-        return Ok(sibling);
+        exe_candidates.push(canonical);
+    }
+    for exe in &exe_candidates {
+        if let Some(sibling) = exe
+            .parent()
+            .map(|directory| directory.join(name))
+            .filter(|path| validate_daemon_binary(path))
+        {
+            return Ok(sibling);
+        }
     }
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    if let Some(candidate) =
-        workspace_daemon_candidate(&current, &workspace_root, cfg!(debug_assertions), name)
-    {
-        return Ok(candidate);
+    for exe in &exe_candidates {
+        if let Some(candidate) =
+            workspace_daemon_candidate(exe, &workspace_root, cfg!(debug_assertions), name)
+        {
+            return Ok(candidate);
+        }
     }
     Err("coyoted was not found beside the app or in workspace build directories".into())
 }

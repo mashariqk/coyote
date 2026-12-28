@@ -10,6 +10,7 @@
 set -euo pipefail
 umask 022
 
+CALLER_PWD="$(pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -26,7 +27,15 @@ if [[ "${1:-}" == "--build" ]]; then
   HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
   TARGET="${2:-${HOST_TARGET}}"
   VERSION_LABEL="v${APP_VERSION}"
-  OUT_DIR="${3:-target/deb}"
+  if [[ -n "${3:-}" ]]; then
+    if [[ "${3}" == /* ]]; then
+      OUT_DIR="${3}"
+    else
+      OUT_DIR="${CALLER_PWD}/${3}"
+    fi
+  else
+    OUT_DIR="${REPO_ROOT}/target/deb"
+  fi
   printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
   cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
   cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
@@ -34,11 +43,18 @@ if [[ "${1:-}" == "--build" ]]; then
 elif [[ "$#" -eq 3 ]]; then
   TARGET="$1"
   VERSION_LABEL="$2"
-  OUT_DIR="$3"
+  if [[ "$3" == /* ]]; then
+    OUT_DIR="$3"
+  else
+    OUT_DIR="${CALLER_PWD}/$3"
+  fi
 else
   printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
   exit 1
 fi
+
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 case "${TARGET}" in
   x86_64-unknown-linux-gnu)
@@ -72,6 +88,7 @@ done
 PRODUCT_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["productName"])' "${TAURI_CONF}")"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coyote-deb.XXXXXX")"
+WORK_DIR="$(cd "${WORK_DIR}" && pwd)"
 cleanup() {
   if [[ -n "${WORK_DIR:-}" && -d "${WORK_DIR}" ]]; then
     rm -rf "${WORK_DIR}"

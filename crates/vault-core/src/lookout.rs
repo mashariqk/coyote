@@ -467,7 +467,7 @@ pub mod compact_breach_cache {
     const FLAG_CUSTOM_TIMESTAMP: u8 = 0x20;
     const KNOWN_FLAGS_MASK: u8 = 0x3f;
     /// Maximum packed binary `CYBC1` byte budget (`8 MiB` raw = `~10.67 MiB` Base64, strictly
-    /// bounded within `MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES = 16 MiB`).
+    /// bounded within `MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES = 96 MiB` alongside runtime and sync maps).
     pub const MAX_PACKED_RAW_BYTES: usize = 8 * 1024 * 1024;
     /// Maximum number of deduplicated breach catalog titles permitted in the `CYBC1` string table.
     pub const MAX_UNIQUE_BREACH_TITLES: usize = 8_192;
@@ -1226,6 +1226,15 @@ impl VaultSecurityState {
         }
         let mut seen_breach_ids = std::collections::HashSet::with_capacity(self.breach_cache.len());
         let mut unique_breach_titles = std::collections::HashSet::new();
+        let base_ts = self
+            .breach_cache
+            .first()
+            .map_or(0, |first| first.checked_at_unix);
+        let mut packed_cybc1_bytes = if self.breach_cache.is_empty() {
+            0usize
+        } else {
+            20usize
+        };
         for entry in &self.breach_cache {
             if entry.item_id == crate::envelope::INTEGRATION_SETTINGS_RECORD_ID
                 || !seen_breach_ids.insert(entry.item_id)
@@ -1242,24 +1251,68 @@ impl VaultSecurityState {
                 if name.is_empty() || name.len() > 256 {
                     return Err(VaultError::AuthenticationFailed);
                 }
-                unique_breach_titles.insert(name.as_str());
-                if unique_breach_titles.len() > compact_breach_cache::MAX_UNIQUE_BREACH_TITLES {
-                    return Err(VaultError::AuthenticationFailed);
+                if unique_breach_titles.insert(name.as_str()) {
+                    if unique_breach_titles.len() > compact_breach_cache::MAX_UNIQUE_BREACH_TITLES {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    packed_cybc1_bytes = packed_cybc1_bytes
+                        .checked_add(2usize.saturating_add(name.len()))
+                        .ok_or(VaultError::AuthenticationFailed)?;
                 }
+            }
+            let mut entry_bytes = 17usize;
+            let ts_delta =
+                compact_breach_cache::encode_timestamp_delta(entry.checked_at_unix, base_ts);
+            if ts_delta != 0 {
+                entry_bytes =
+                    entry_bytes.saturating_add(compact_breach_cache::uleb128_len(ts_delta));
+            }
+            if entry.password_hmac_tag.is_some() {
+                entry_bytes = entry_bytes.saturating_add(32);
+            }
+            if entry.email_hmac_tag.is_some() {
+                entry_bytes = entry_bytes.saturating_add(32);
+            }
+            if entry.pwned_count > 0 {
+                entry_bytes = entry_bytes
+                    .saturating_add(compact_breach_cache::uleb128_len(entry.pwned_count));
+            }
+            if !entry.site_breach_names.is_empty() {
+                entry_bytes = entry_bytes
+                    .saturating_add(2usize.saturating_add(entry.site_breach_names.len() * 2));
+            }
+            if !entry.account_breach_names.is_empty() {
+                entry_bytes = entry_bytes
+                    .saturating_add(2usize.saturating_add(entry.account_breach_names.len() * 2));
+            }
+            packed_cybc1_bytes = packed_cybc1_bytes
+                .checked_add(entry_bytes)
+                .ok_or(VaultError::AuthenticationFailed)?;
+            if packed_cybc1_bytes > compact_breach_cache::MAX_PACKED_RAW_BYTES {
+                return Err(VaultError::AuthenticationFailed);
             }
         }
         for incident in &self.harvest_incidents {
             if incident.window_seconds == 0
                 || incident.exposed_items.len() > MAX_EXPOSED_ITEMS_PER_INCIDENT
-                || incident
-                    .blocked_target_title
-                    .as_ref()
-                    .is_some_and(|title| title.len() > 16_384)
+                || incident.blocked_target_title.as_ref().is_some_and(|title| {
+                    !crate::envelope::valid_text(
+                        title,
+                        crate::envelope::MAX_ITEM_TITLE_CHARS,
+                        false,
+                        false,
+                    )
+                })
             {
                 return Err(VaultError::AuthenticationFailed);
             }
             for item in &incident.exposed_items {
-                if item.title.len() > 16_384 {
+                if !crate::envelope::valid_text(
+                    &item.title,
+                    crate::envelope::MAX_ITEM_TITLE_CHARS,
+                    false,
+                    false,
+                ) {
                     return Err(VaultError::AuthenticationFailed);
                 }
             }

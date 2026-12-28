@@ -5491,18 +5491,25 @@ async function decodeWithBarcodeDetector(dataUrl) {
  * Populates `#connect-recovery-key` with a scanned QR string, runs CRC-32 validation via
  * `validateConnectRecoveryKey()`, and stops the camera on valid CYQ1 detection or clears invalid input.
  * @param {string} code - Raw QR code string decoded from camera or image file.
- * @returns {Promise<void>} Resolves after validating the scanned CYQ1 code and notifying the user.
+ * @returns {Promise<boolean>} Resolves to `true` when a valid CYQ1 code was accepted, or `false` otherwise.
  */
 async function acceptScannedConnectCode(code) {
+  const epoch = workspaceEpoch;
+  if (activeModal !== "connect-vault-modal") return false;
   byId("connect-recovery-key").value = code;
   const valid = await validateConnectRecoveryKey();
+  if (epoch !== workspaceEpoch || activeModal !== "connect-vault-modal") {
+    stopRecoveryCamera();
+    return false;
+  }
   if (valid) {
     stopRecoveryCamera();
     notify("CYQ1 Recovery QR scanned and CRC-verified.");
-  } else {
-    byId("connect-recovery-key").value = "";
-    notify("The image did not contain a valid CYQ1 Recovery Code.", true);
+    return true;
   }
+  byId("connect-recovery-key").value = "";
+  notify("The image did not contain a valid CYQ1 Recovery Code.", true);
+  return false;
 }
 
 /**
@@ -5514,6 +5521,11 @@ async function acceptScannedConnectCode(code) {
  */
 async function scanRecoveryFrame() {
   if (!recoveryStream || recoveryScanBusy) return;
+  if (document.hidden || activeModal !== "connect-vault-modal") {
+    stopRecoveryCamera();
+    return;
+  }
+  const epoch = workspaceEpoch;
   recoveryScanBusy = true;
   try {
     const video = byId("recovery-camera-preview");
@@ -5529,28 +5541,41 @@ async function scanRecoveryFrame() {
         canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
         canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
         const context = canvas.getContext("2d");
-        if (context) context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const png = canvas.toDataURL("image/png").split(",").pop() || "";
+        let png = "";
+        try {
+          if (context) context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          png = canvas.toDataURL("image/png").split(",").pop() || "";
+        } finally {
+          context?.clearRect(0, 0, canvas.width, canvas.height);
+          canvas.width = 1;
+          canvas.height = 1;
+        }
         decoded = await invoke("decode_qr_png_base64", { pngBase64: png });
-        context?.clearRect(0, 0, canvas.width, canvas.height);
       } else {
         stopRecoveryCamera();
         byId("recovery-camera-status").textContent = "Live camera QR decoding is unavailable in this WebView. Use Scan QR Image or type the printed code.";
         byId("recovery-camera-status").hidden = false;
         return;
       }
-      if (decoded) {
-        await acceptScannedConnectCode(decoded);
+      if (!recoveryStream || epoch !== workspaceEpoch || document.hidden || activeModal !== "connect-vault-modal") {
+        stopRecoveryCamera();
+        return;
+      }
+      if (decoded && (await acceptScannedConnectCode(decoded))) {
         return;
       }
     }
   } catch (_error) {
-    byId("recovery-camera-status").textContent = "Camera scan is still looking. Scan QR Image or typed code also works.";
-    byId("recovery-camera-status").hidden = false;
+    if (epoch === workspaceEpoch && activeModal === "connect-vault-modal" && !document.hidden) {
+      byId("recovery-camera-status").textContent = "Camera scan is still looking. Scan QR Image or typed code also works.";
+      byId("recovery-camera-status").hidden = false;
+    }
   } finally {
     recoveryScanBusy = false;
   }
-  if (recoveryStream) recoveryScanTimer = setTimeout(scanRecoveryFrame, 400);
+  if (recoveryStream && epoch === workspaceEpoch && activeModal === "connect-vault-modal" && !document.hidden) {
+    recoveryScanTimer = setTimeout(scanRecoveryFrame, 400);
+  }
 }
 
 // --- Workspace Views, Sidebar & Inspector ---
@@ -12691,9 +12716,10 @@ byId("scan-connect-qr-camera").addEventListener("click", async () => {
     byId("recovery-camera-status").hidden = false;
     return;
   }
+  const epoch = workspaceEpoch;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-    if (document.hidden || activeModal !== "connect-vault-modal") {
+    if (epoch !== workspaceEpoch || document.hidden || activeModal !== "connect-vault-modal") {
       stream.getTracks().forEach((track) => track.stop());
       stopRecoveryCamera();
       return;
@@ -12703,13 +12729,19 @@ byId("scan-connect-qr-camera").addEventListener("click", async () => {
     video.srcObject = recoveryStream;
     video.hidden = false;
     await video.play();
+    if (!recoveryStream || epoch !== workspaceEpoch || document.hidden || activeModal !== "connect-vault-modal") {
+      stopRecoveryCamera();
+      return;
+    }
     byId("recovery-camera-status").textContent = "Point the camera at your CYQ1 Recovery QR sheet.";
     byId("recovery-camera-status").hidden = false;
     scanRecoveryFrame();
   } catch (_error) {
     stopRecoveryCamera();
-    byId("recovery-camera-status").textContent = "Camera permission was unavailable. Use Scan QR Image or enter the printed code.";
-    byId("recovery-camera-status").hidden = false;
+    if (epoch === workspaceEpoch && activeModal === "connect-vault-modal" && !document.hidden) {
+      byId("recovery-camera-status").textContent = "Camera permission was unavailable. Use Scan QR Image or enter the printed code.";
+      byId("recovery-camera-status").hidden = false;
+    }
   }
 });
 

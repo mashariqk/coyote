@@ -14066,3 +14066,304 @@ fn rotate_recovery_kit_distress_pin_executes_without_deadlock_and_harvest_lock_p
 
     server.stop();
 }
+
+#[test]
+fn distress_and_hard_lock_return_promptly_even_when_sync_lock_is_held_by_stalled_io() {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use std::sync::{Condvar, Mutex};
+
+    let count_bin_files = |channel_dir: &std::path::Path| -> usize {
+        std::fs::read_dir(channel_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                s.ends_with(".bin") && !s.starts_with(".tmp-")
+            })
+            .count()
+    };
+
+    let temp = TempDir::new().unwrap();
+    let runtime_dir = temp.path().join("rt");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("stalled-share-data");
+    let key_path = temp.path().join("stalled-share.key");
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg.idle_timeout = Duration::from_secs(300);
+    cfg.max_lifetime = Duration::from_secs(600);
+    let mut server = DaemonServer::start_with_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let profile = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Stalled Sync Share Vault".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+    let distress_pin = "StalledSyncDuress!8811";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_path.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin),
+        })
+        .unwrap();
+
+    let cache_vault_path = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let channel_dir = data_dir.join(&profile.blind_channel_id);
+    let baseline_bins = count_bin_files(&channel_dir);
+
+    // Part A: Stall `coyoted-autosync` inside `BeforeSyncPoolWrite` while it holds `sync_lock`,
+    // then issue `DaemonRequest::Lock { hard: true }` and verify it completes in `< 2s` and the
+    // stalled sync worker aborts without writing `.bin` files when released.
+    {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let _fp = install_failpoint(
+            Some(cache_vault_path.clone()),
+            CoreFailpoint::BeforeSyncPoolWrite,
+            FailpointAction::Custom(Arc::new(move || {
+                let (lock, cvar) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !state.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+                Ok(())
+            })),
+        );
+
+        client
+            .request(&DaemonRequest::AddItem {
+                item_type: coyote_vault_core::envelope::ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                title: "Stalled Delta A".into(),
+                username: "user-a".into(),
+                password: SensitiveString::new("secret-a"),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for background sync to enter BeforeSyncPoolWrite"
+                );
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+        }
+
+        let lock_started = Instant::now();
+        match client.request(&DaemonRequest::Lock { hard: true }).unwrap() {
+            DaemonResponse::Locked { state } => assert_eq!(state, SessionState::ColdLocked),
+            _ => panic!("expected Locked response"),
+        }
+        assert!(
+            lock_started.elapsed() < Duration::from_secs(2),
+            "hard lock must return promptly (< 2s) even while sync_lock is stalled: {:?}",
+            lock_started.elapsed()
+        );
+
+        // Release the stalled sync worker and verify it aborts cleanly without writing new `.bin` files.
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            count_bin_files(&channel_dir),
+            baseline_bins,
+            "stalled autosync worker must abort post-lock without writing delta .bin files"
+        );
+    }
+
+    // Part B: Re-unlock, stall `coyoted-autosync` inside `BeforeSyncPoolWrite` again, submit the
+    // Emergency Distress PIN, and verify it wipes local credentials + SQLite headers and returns
+    // opaque `AuthenticationFailed` in `< 2s` without deadlocking on the stalled `sync_lock` holder.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_path.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    // Flush Part A's pending dirty item so Part B starts from a known settled pool count.
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    let settled_bins = count_bin_files(&channel_dir);
+
+    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_b_hook = Arc::clone(&gate_b);
+    let _fp_b = install_failpoint(
+        Some(cache_vault_path.clone()),
+        CoreFailpoint::BeforeSyncPoolWrite,
+        FailpointAction::Custom(Arc::new(move || {
+            let (lock, cvar) = &*gate_b_hook;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cvar.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !state.1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+            Ok(())
+        })),
+    );
+
+    client
+        .request(&DaemonRequest::AddItem {
+            item_type: coyote_vault_core::envelope::ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            title: "Stalled Delta B".into(),
+            username: "user-b".into(),
+            password: SensitiveString::new("secret-b"),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+    {
+        let (lock, cvar) = &*gate_b;
+        let mut state = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for background sync to enter BeforeSyncPoolWrite (Part B)"
+            );
+            let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+            state = next;
+        }
+    }
+
+    // Submit the Emergency Distress PIN through `AddUnlockSlot` (with `yubikey_fido2: true` and a
+    // distinct `new_keyfile_path` so pre-Step-Up `reject_distress_password` or premature FIDO2
+    // enrollment would defeat or disclose Distress!), verifying stealth `AuthenticationFailed`
+    // destruction in `< 2s` despite the stalled `sync_lock` holder.
+    let backup_slot_key = temp.path().join("never-written-backup.key");
+    let distress_started = Instant::now();
+    let distress_res = client.request(&DaemonRequest::AddUnlockSlot {
+        current: FactorCredentials {
+            master_password: SensitiveString::new(distress_pin),
+            keyfile_paths: vec![key_path.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        label: "coerced-slot".into(),
+        new_keyfile_path: Some(backup_slot_key.clone()),
+        generate_keyfile: true,
+        reuse_current_keyfiles: false,
+        yubikey_slot: None,
+        yubikey_fido2: true,
+        new_yubikey_serial: None,
+        new_fido2_pin: None,
+    });
+    assert!(
+        matches!(distress_res, Err(VaultError::AuthenticationFailed)),
+        "Distress PIN submitted to AddUnlockSlot must trigger stealth AuthenticationFailed"
+    );
+    assert!(!backup_slot_key.exists());
+    assert!(
+        distress_started.elapsed() < Duration::from_secs(2),
+        "Distress execution must return promptly (< 2s) even while sync_lock is stalled: {:?}",
+        distress_started.elapsed()
+    );
+    assert!(
+        !key_path.exists(),
+        "Distress execution must destroy the local .key file immediately despite stalled sync_lock"
+    );
+    let status = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(status.state, SessionState::ColdLocked);
+
+    {
+        let (lock, cvar) = &*gate_b;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cvar.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        count_bin_files(&channel_dir),
+        settled_bins,
+        "stalled autosync worker must abort post-Distress without writing delta .bin files"
+    );
+    drop(_fp_b);
+    server.stop();
+}

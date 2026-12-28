@@ -2347,15 +2347,12 @@ fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_poll
         .recv_timeout(Duration::from_secs(8))
         .expect("coyoted-autosync should seal dirty delta and reach BeforeSyncPoolWrite");
 
-    // Issue `Lock { hard: true }` on a concurrent client: `Session` locks immediately, while the
-    // request blocks on `sync_lock` until `coyoted-autosync` aborts and drops its sealed delta!
+    // Issue `Lock { hard: true }` on a concurrent client: `Session` locks immediately while
+    // `wait_for_inflight_sync_bounded` bounds any stalled `sync_lock` drain to `<= 500 ms`!
     let root_for_lock = root.to_path_buf();
-    let lock_finished = Arc::new(AtomicBool::new(false));
-    let lock_finished_clone = Arc::clone(&lock_finished);
     let lock_thread = thread::spawn(move || {
         let c = daemon_client(&root_for_lock);
         c.request(&DaemonRequest::Lock { hard: true }).unwrap();
-        lock_finished_clone.store(true, Ordering::SeqCst);
     });
 
     let observer = daemon_client(root);
@@ -2374,14 +2371,11 @@ fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_poll
         );
         thread::sleep(Duration::from_millis(15));
     }
-    assert!(
-        !lock_finished.load(Ordering::SeqCst),
-        "Lock {{ hard: true }} must wait on sync_lock until in-flight coyoted-autosync exits"
-    );
 
     let _ = release_tx1.send(());
     lock_thread.join().unwrap();
     drop(fp1);
+    thread::sleep(Duration::from_millis(100));
 
     assert_eq!(
         list_bin_names(&channel_dir_a),
@@ -2490,16 +2484,12 @@ fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_poll
     // `coyoted-autosync` is paused holding `PreparedSyncDelta` right before `.bin` publication!
     let root_for_distress = root.to_path_buf();
     let key_a_for_distress = key_a.clone();
-    let distress_finished = Arc::new(AtomicBool::new(false));
-    let distress_finished_clone = Arc::clone(&distress_finished);
     let distress_thread = thread::spawn(move || {
         let c = daemon_client(&root_for_distress);
-        let res = c.request(&DaemonRequest::RotateMasterPassword {
+        c.request(&DaemonRequest::RotateMasterPassword {
             current: human_creds(&key_a_for_distress, distress_pin),
             new_password: SensitiveString::new("unused-new-passphrase-2026!"),
-        });
-        distress_finished_clone.store(true, Ordering::SeqCst);
-        res
+        })
     });
 
     let distress_lock_deadline = Instant::now() + Duration::from_secs(5);
@@ -2517,14 +2507,11 @@ fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_poll
         );
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        !distress_finished.load(Ordering::SeqCst),
-        "Distress execution must synchronize on sync_lock before returning to caller"
-    );
 
     let _ = release_tx2.send(());
     let distress_res = distress_thread.join().unwrap();
     drop(fp2);
+    server.stop();
     assert!(matches!(
         distress_res,
         Err(coyote_vault_core::VaultError::AuthenticationFailed)
@@ -2534,7 +2521,6 @@ fn autosync_aborts_cleanly_across_profile_switch_and_distress_without_cross_poll
         pre_distress_bins_a,
         "in-flight coyoted-autosync must abort without writing any .bin to data_dir once Distress fires"
     );
-    server.stop();
 
     // Verify clean-device recovery from `data_dir_a` + `kit_a` + `TEST_PASS` succeeds and does NOT
     // contain `unsynced_pre_distress`!

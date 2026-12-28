@@ -233,7 +233,7 @@ type ExportRecordParts = (
 );
 
 /// Maximum queued dirty record IDs tracked across multi-batch outbound delta drains.
-pub(super) const MAX_DIRTY_RECORD_IDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS;
+pub(super) const MAX_DIRTY_RECORD_IDS: usize = crate::sync::MAX_UNION_DIRTY_RECORDS;
 const MAX_TRACKED_CAS_FILES: usize = 65_536;
 const MAX_CAS_BLOBS_PER_FILE: usize = 256;
 
@@ -292,20 +292,53 @@ pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultErr
             .checked_add(entry_bytes)
             .ok_or(VaultError::AuthenticationFailed)?;
     }
+    if !crate::sync::SUPPORTED_OBJECT_BYTES.contains(&state.channel.object_bytes) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let pending_chunk_cap = max_cas_chunk_bytes(state.channel.object_bytes);
+    if pending_chunk_cap == 0 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut packed_pending_file_bytes = 0usize;
+    for (file_id, pending) in &state.pending_file_manifests {
+        let expected_blobs = if pending.total_size == 0 {
+            0
+        } else {
+            (pending.total_size as usize).div_ceil(pending_chunk_cap)
+        };
+        if pending.file_id != *file_id
+            || pending.total_size as usize > MAX_FILE_BYTES
+            || pending.blob_ids.len() > MAX_CAS_BLOBS_PER_FILE
+            || pending.blob_ids.len() != expected_blobs
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let entry_bytes = pending
+            .blob_ids
+            .len()
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(122))
+            .ok_or(VaultError::AuthenticationFailed)?;
+        packed_pending_file_bytes = packed_pending_file_bytes
+            .checked_add(entry_bytes)
+            .ok_or(VaultError::AuthenticationFailed)?;
+    }
     if packed_file_blob_bytes > crate::sync::MAX_PACKED_FILE_BLOBS_BYTES
+        || packed_pending_file_bytes > crate::sync::MAX_PACKED_PENDING_FILE_MANIFESTS_BYTES
         || state.dirty_record_ids.len() > MAX_DIRTY_RECORD_IDS
         || state.applied_op_ids.len() > MAX_APPLIED_OP_IDS
         || state.ignored_object_ids.len() > MAX_APPLIED_OP_IDS
         || state.pending_file_manifests.len() > MAX_TRACKED_CAS_FILES
         || state.file_cas_blobs.len() > MAX_TRACKED_CAS_FILES
         || state.channel.sync_epoch == 0
-        || !is_valid_object_bytes_shape(state.channel.object_bytes)
         || state.capsule_seq == 0
         || state.sealed_capsule_box.is_empty()
+        || state.sealed_capsule_box.len() > crate::sync::MAX_SEALED_CAPSULE_BOX_BYTES
         || state.pending_capsule.as_ref().is_some_and(|capsule| {
             capsule.sequence == 0
                 || capsule.bytes.len() != state.channel.object_bytes as usize
                 || capsule.sealed_capsule_box.is_empty()
+                || capsule.sealed_capsule_box.len() > crate::sync::MAX_SEALED_CAPSULE_BOX_BYTES
         })
         || state
             .required_upgrade_object_bytes
@@ -1338,10 +1371,8 @@ impl Vault {
                     && let Some(pending_map) = active_pending.as_ref()
                     && let Some(pending_fm) = pending_map.get(&id)
                     && pending_fm.total_size == meta.byte_len
-                    && pending_fm.record.file.as_ref().is_some_and(|pf_meta| {
-                        pf_meta.content_hlc == meta.content_hlc
-                            && bool::from(pf_meta.sha384.ct_eq(&meta.sha384))
-                    })
+                    && pending_fm.content_hlc == meta.content_hlc
+                    && bool::from(pending_fm.sha384.ct_eq(&meta.sha384))
                 {
                     let total_size = pending_fm.total_size;
                     let blob_ids = pending_fm.blob_ids.clone();
@@ -1849,13 +1880,11 @@ impl Vault {
                                     .pending_file_manifests
                                     .get(id)
                                     .is_some_and(|existing| {
-                                        existing.record.file.as_ref().is_none_or(|em| {
-                                            em.content_hlc != committed_meta.content_hlc
-                                                || em.byte_len != committed_meta.byte_len
-                                                || !bool::from(
-                                                    em.sha384.ct_eq(&committed_meta.sha384),
-                                                )
-                                        })
+                                        existing.content_hlc != committed_meta.content_hlc
+                                            || existing.total_size != committed_meta.byte_len
+                                            || !bool::from(
+                                                existing.sha384.ct_eq(&committed_meta.sha384),
+                                            )
                                     });
                             if stale_existing {
                                 state.pending_file_manifests.remove(id);
@@ -1884,7 +1913,8 @@ impl Vault {
                     false
                 };
                 if matches_committed {
-                    state.pending_file_manifests.insert(fm.file_id, fm);
+                    let compact = crate::sync::PendingFileManifest::from_wire(&fm)?;
+                    state.pending_file_manifests.insert(fm.file_id, compact);
                 }
             }
             if let Some((group_id, object_ids)) = applied {
@@ -1935,6 +1965,154 @@ impl Vault {
         )
     }
 
+    /// Returns `true` strictly when `payload` passes pool, wire, CAS-slice/HMAC/SHA-384, HLC-drift,
+    /// cross-kind parent, and local CRDT-compatibility checks and contains at least one
+    /// non-`SharedFolder` record or attachment whose `folder_id` is not yet present in SQLite (so
+    /// malformed or poisoned `.bin` deltas always fall through to immediate rejection).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle providing `runtime_index`, clocks, and SQLite lookups.
+    /// * `channel` - Active [`SyncChannelSecrets`] authenticating `0x04` CAS slices and file HMACs.
+    /// * `payload` - Decoded [`crate::sync::SyncDeltaPayload`] candidate inspected prior to merge.
+    /// * `blob_frames` - Available `0x04` CAS slice frames keyed by 16-byte `blob_id`.
+    ///
+    /// # Returns
+    /// `true` if `payload` is fully valid apart from an unhydrated `RecordKind::SharedFolder`;
+    /// `false` if no shared folder is missing or if `payload` fails any validation check.
+    fn delta_missing_shared_folder(
+        &self,
+        channel: &SyncChannelSecrets,
+        payload: &crate::sync::SyncDeltaPayload,
+        blob_frames: &BlobFrames,
+    ) -> bool {
+        let batch_shared = payload
+            .records
+            .iter()
+            .filter(|entry| entry.record.kind == RecordKind::SharedFolder)
+            .map(|entry| entry.id)
+            .collect::<BTreeSet<_>>();
+        let has_candidate_unknown_shared = {
+            let known_shared = &self.runtime_index.borrow().shared_folder_ids;
+            let rec_unknown = payload.records.iter().any(|entry| {
+                entry.record.kind != RecordKind::SharedFolder
+                    && entry.record.folder_id.is_some_and(|fid| {
+                        !known_shared.contains(&fid) && !batch_shared.contains(&fid)
+                    })
+            });
+            let file_unknown = payload.files.iter().any(|fm| {
+                fm.record
+                    .folder_id
+                    .is_some_and(|fid| !known_shared.contains(&fid) && !batch_shared.contains(&fid))
+            });
+            rec_unknown || file_unknown
+        };
+        if !has_candidate_unknown_shared {
+            return false;
+        }
+        if self.ensure_pool_verified().is_err() {
+            return false;
+        }
+        let Ok((wire, _, _)) = self.prepare_wire(
+            channel,
+            payload.records.clone(),
+            payload.files.clone(),
+            blob_frames,
+        ) else {
+            return false;
+        };
+        if super::decode_wire_files(&wire, true).is_err() {
+            return false;
+        }
+        let Ok(now) = super::current_wall_ms() else {
+            return false;
+        };
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
+        for (_, record) in &wire.records {
+            let hlc_res = if let Some(folder_id) = record.folder_id {
+                let base = personal_clock.fork_with_same_node_id();
+                let clock = folder_clocks.entry(folder_id).or_insert(base);
+                validate_and_observe_record_hlcs(record, clock, now)
+            } else {
+                validate_and_observe_record_hlcs(record, &mut personal_clock, now)
+            };
+            if hlc_res.is_err() {
+                return false;
+            }
+        }
+        let Ok(saw_missing_shared) = super::validate_incoming_parent_relations_with_mode(
+            &self.conn,
+            &self.subkeys.record_key,
+            &wire.records,
+            None,
+            true,
+        ) else {
+            return false;
+        };
+        if !saw_missing_shared {
+            return false;
+        }
+        {
+            let rt_index = self.runtime_index.borrow();
+            for (id, record) in &wire.records {
+                if rt_index.personal_folder_members.contains_key(id)
+                    && (!matches!(
+                        record.kind,
+                        RecordKind::PersonalFolder | RecordKind::Tombstone
+                    ) || record.folder_id.is_some())
+                {
+                    return false;
+                }
+                if rt_index.files_by_parent.contains_key(id)
+                    && !matches!(record.kind, RecordKind::Real | RecordKind::Tombstone)
+                {
+                    return false;
+                }
+                if record.kind != RecordKind::SharedFolder
+                    && let Some(fid) = record.folder_id
+                    && (rt_index.personal_folder_members.contains_key(&fid)
+                        || rt_index.files_by_parent.contains_key(&fid)
+                        || rt_index.personal_folder_ids.contains(&fid)
+                        || rt_index.file_parents.contains_key(&fid)
+                        || rt_index.trashed_record_ids.contains(&fid))
+                {
+                    return false;
+                }
+                if let Some(pfid) = record.personal_folder_id
+                    && (rt_index.files_by_parent.contains_key(&pfid)
+                        || rt_index.shared_folder_ids.contains(&pfid)
+                        || rt_index.file_parents.contains_key(&pfid)
+                        || rt_index.trashed_record_ids.contains(&pfid))
+                {
+                    return false;
+                }
+                if record.kind == RecordKind::File
+                    && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
+                    && (rt_index.personal_folder_members.contains_key(&pid)
+                        || rt_index.personal_folder_ids.contains(&pid)
+                        || rt_index.shared_folder_ids.contains(&pid)
+                        || rt_index.file_parents.contains_key(&pid))
+                {
+                    return false;
+                }
+            }
+        }
+        for (id, record) in &wire.records {
+            match read_record_optional(&self.conn, &self.subkeys.record_key, id) {
+                Ok(None) => {}
+                Ok(Some(local)) => {
+                    if local.kind == RecordKind::Chaff
+                        || crate::sync::merge_crdt_records(&local, record).is_err()
+                    {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Fault-isolated personal sync merge using an explicit per-pass decoded byte budget.
     ///
     /// # Arguments
@@ -1959,7 +2137,12 @@ impl Vault {
         }
         ensure_supported_object_bytes(initial_state.channel.object_bytes)?;
         let channel = initial_state.channel.clone();
-        let mut remaining = frames
+        let frame_lookup = frames
+            .iter()
+            .filter(|frame| !initial_state.applied_op_ids.contains(&frame.id))
+            .map(|frame| (frame.id, frame.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut unopened_frames = frames
             .iter()
             .filter(|frame| !initial_state.applied_op_ids.contains(&frame.id))
             .cloned()
@@ -1969,127 +2152,166 @@ impl Vault {
         let mut incomplete_deferred_ids = BTreeSet::new();
         let mut required_upgrade: Option<u32> = None;
 
-        while !remaining.is_empty() {
-            let current_len = remaining.len();
-            let state = self.sync_state()?;
-            let batch = crate::sync::open_personal_objects_isolated_with_budget(
-                &channel,
-                &remaining,
-                max_batch_bytes,
-            )?;
-            rejected_object_ids.extend(batch.rejected_object_ids);
-            let budget_deferred = batch
-                .budget_deferred_object_ids
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            for deferred_id in batch.deferred_object_ids {
-                if !budget_deferred.contains(&deferred_id) {
-                    incomplete_deferred_ids.insert(deferred_id);
-                }
-            }
-            let mut checkpoints = Vec::new();
-            let mut deltas = Vec::new();
-            for object in batch.objects {
-                match object {
-                    PersonalSyncObject::Checkpoint {
-                        object_ids,
-                        payload,
-                    } => {
-                        if !state.applied_op_ids.contains(&payload.checkpoint_id) {
-                            checkpoints.push((object_ids, payload));
-                        }
-                    }
-                    PersonalSyncObject::Delta {
-                        object_ids,
-                        payload,
-                    } => {
-                        if !state.applied_op_ids.contains(&payload.op_id) {
-                            deltas.push((object_ids, payload));
-                        }
+        while !unopened_frames.is_empty() {
+            let shared_folders_before_round = self.runtime_index.borrow().shared_folder_ids.len();
+            let mut folder_deferred_round_ids = BTreeSet::new();
+
+            while !unopened_frames.is_empty() {
+                let current_len = unopened_frames.len();
+                let state = self.sync_state()?;
+                let batch = crate::sync::open_personal_objects_isolated_with_budget(
+                    &channel,
+                    &unopened_frames,
+                    max_batch_bytes,
+                )?;
+                rejected_object_ids.extend(batch.rejected_object_ids);
+                let budget_deferred = batch
+                    .budget_deferred_object_ids
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                for deferred_id in batch.deferred_object_ids {
+                    if !budget_deferred.contains(&deferred_id) {
+                        incomplete_deferred_ids.insert(deferred_id);
                     }
                 }
-            }
-            checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
-            deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
-            for (object_ids, mut payload) in checkpoints {
-                let notice_req = match inspect_notices(&payload.notices) {
-                    Ok(req) => req,
-                    Err(_) => {
-                        rejected_object_ids.extend(object_ids);
-                        continue;
-                    }
-                };
-                let group_id = payload.checkpoint_id;
-                let covered = payload.covered_up_to_hlc;
-                let superseded = std::mem::take(&mut payload.superseded_group_ids);
-                let records = std::mem::take(&mut payload.records);
-                let files = std::mem::take(&mut payload.files);
-                match self.merge_prepared_payload(&channel, records, files, blob_frames) {
-                    Ok((mut report, completed, pending)) => {
-                        if let Some(req) = notice_req {
-                            required_upgrade =
-                                Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                let mut checkpoints = Vec::new();
+                let mut deltas = Vec::new();
+                for object in batch.objects {
+                    match object {
+                        PersonalSyncObject::Checkpoint {
+                            object_ids,
+                            payload,
+                        } => {
+                            if !state.applied_op_ids.contains(&payload.checkpoint_id) {
+                                checkpoints.push((object_ids, payload));
+                            }
                         }
-                        report.applied_frames = 1;
-                        self.record_pending_changes(
-                            &completed,
-                            pending,
-                            Some((group_id, object_ids)),
-                            Some(covered),
-                            &superseded,
-                            required_upgrade,
-                        )?;
-                        accumulate(&mut total, report);
-                    }
-                    Err(_) => {
-                        rejected_object_ids.extend(object_ids);
+                        PersonalSyncObject::Delta {
+                            object_ids,
+                            payload,
+                        } => {
+                            if !state.applied_op_ids.contains(&payload.op_id) {
+                                deltas.push((object_ids, payload));
+                            }
+                        }
                     }
                 }
-            }
-            for (object_ids, mut payload) in deltas {
-                let notice_req = match inspect_notices(&payload.notices) {
-                    Ok(req) => req,
-                    Err(_) => {
-                        rejected_object_ids.extend(object_ids);
-                        continue;
-                    }
-                };
-                let group_id = payload.op_id;
-                let records = std::mem::take(&mut payload.records);
-                let files = std::mem::take(&mut payload.files);
-                match self.merge_prepared_payload(&channel, records, files, blob_frames) {
-                    Ok((mut report, completed, pending)) => {
-                        if let Some(req) = notice_req {
-                            required_upgrade =
-                                Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                checkpoints.sort_by_key(|(_, payload)| payload.covered_up_to_hlc);
+                deltas.sort_by_key(|(_, payload)| payload.emitted_hlc);
+                for (object_ids, mut payload) in checkpoints {
+                    let notice_req = match inspect_notices(&payload.notices) {
+                        Ok(req) => req,
+                        Err(_) => {
+                            rejected_object_ids.extend(object_ids);
+                            continue;
                         }
-                        report.applied_frames = 1;
-                        self.record_pending_changes(
-                            &completed,
-                            pending,
-                            Some((group_id, object_ids)),
-                            None,
-                            &[],
-                            required_upgrade,
-                        )?;
-                        accumulate(&mut total, report);
-                    }
-                    Err(_) => {
-                        rejected_object_ids.extend(object_ids);
+                    };
+                    let group_id = payload.checkpoint_id;
+                    let covered = payload.covered_up_to_hlc;
+                    let superseded = std::mem::take(&mut payload.superseded_group_ids);
+                    let records = std::mem::take(&mut payload.records);
+                    let files = std::mem::take(&mut payload.files);
+                    match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                        Ok((mut report, completed, pending)) => {
+                            if let Some(req) = notice_req {
+                                required_upgrade =
+                                    Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                            }
+                            report.applied_frames = 1;
+                            self.record_pending_changes(
+                                &completed,
+                                pending,
+                                Some((group_id, object_ids)),
+                                Some(covered),
+                                &superseded,
+                                required_upgrade,
+                            )?;
+                            accumulate(&mut total, report);
+                        }
+                        Err(_) => {
+                            rejected_object_ids.extend(object_ids);
+                        }
                     }
                 }
+
+                let mut pending_deltas = deltas;
+                loop {
+                    let mut next_round = Vec::new();
+                    let mut made_progress = false;
+                    for (object_ids, mut payload) in pending_deltas {
+                        let notice_req = match inspect_notices(&payload.notices) {
+                            Ok(req) => req,
+                            Err(_) => {
+                                rejected_object_ids.extend(object_ids);
+                                continue;
+                            }
+                        };
+                        if self.delta_missing_shared_folder(&channel, &payload, blob_frames) {
+                            next_round.push((object_ids, payload));
+                            continue;
+                        }
+                        let group_id = payload.op_id;
+                        let records = std::mem::take(&mut payload.records);
+                        let files = std::mem::take(&mut payload.files);
+                        match self.merge_prepared_payload(&channel, records, files, blob_frames) {
+                            Ok((mut report, completed, pending)) => {
+                                if let Some(req) = notice_req {
+                                    required_upgrade =
+                                        Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                                }
+                                report.applied_frames = 1;
+                                self.record_pending_changes(
+                                    &completed,
+                                    pending,
+                                    Some((group_id, object_ids)),
+                                    None,
+                                    &[],
+                                    required_upgrade,
+                                )?;
+                                accumulate(&mut total, report);
+                                made_progress = true;
+                            }
+                            Err(_) => {
+                                rejected_object_ids.extend(object_ids);
+                            }
+                        }
+                    }
+                    if !made_progress || next_round.is_empty() {
+                        for (object_ids, _) in next_round {
+                            folder_deferred_round_ids.extend(object_ids);
+                        }
+                        break;
+                    }
+                    pending_deltas = next_round;
+                }
+
+                if budget_deferred.is_empty() {
+                    break;
+                }
+                let updated_state = self.sync_state()?;
+                unopened_frames.retain(|frame| {
+                    budget_deferred.contains(&frame.id)
+                        && !updated_state.applied_op_ids.contains(&frame.id)
+                });
+                if unopened_frames.len() >= current_len {
+                    incomplete_deferred_ids.extend(unopened_frames.iter().map(|frame| frame.id));
+                    break;
+                }
             }
-            if budget_deferred.is_empty() {
+
+            if folder_deferred_round_ids.is_empty() {
                 break;
             }
-            let updated_state = self.sync_state()?;
-            remaining.retain(|frame| {
-                budget_deferred.contains(&frame.id)
-                    && !updated_state.applied_op_ids.contains(&frame.id)
-            });
-            if remaining.len() >= current_len {
-                incomplete_deferred_ids.extend(remaining.iter().map(|frame| frame.id));
+            if self.runtime_index.borrow().shared_folder_ids.len() > shared_folders_before_round {
+                let updated_state = self.sync_state()?;
+                unopened_frames = folder_deferred_round_ids
+                    .into_iter()
+                    .filter(|id| !updated_state.applied_op_ids.contains(id))
+                    .filter_map(|id| frame_lookup.get(&id).cloned())
+                    .collect();
+            } else {
+                incomplete_deferred_ids.extend(folder_deferred_round_ids);
                 break;
             }
         }
@@ -2197,25 +2419,40 @@ impl Vault {
             )?;
             accumulate(&mut total, report);
         }
-        for (object_ids, mut payload) in deltas {
-            if let Some(req) = inspect_notices(&payload.notices)? {
-                required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+        let mut pending_deltas = deltas;
+        loop {
+            let mut next_round = Vec::new();
+            let mut made_progress = false;
+            for (object_ids, mut payload) in pending_deltas {
+                let notice_req = inspect_notices(&payload.notices)?;
+                if self.delta_missing_shared_folder(&channel, &payload, blob_frames) {
+                    next_round.push((object_ids, payload));
+                    continue;
+                }
+                if let Some(req) = notice_req {
+                    required_upgrade = Some(required_upgrade.map_or(req, |prev| prev.max(req)));
+                }
+                let group_id = payload.op_id;
+                let records = std::mem::take(&mut payload.records);
+                let files = std::mem::take(&mut payload.files);
+                let (mut report, completed, pending) =
+                    self.merge_prepared_payload(&channel, records, files, blob_frames)?;
+                report.applied_frames = 1;
+                self.record_pending_changes(
+                    &completed,
+                    pending,
+                    Some((group_id, object_ids)),
+                    None,
+                    &[],
+                    required_upgrade,
+                )?;
+                accumulate(&mut total, report);
+                made_progress = true;
             }
-            let group_id = payload.op_id;
-            let records = std::mem::take(&mut payload.records);
-            let files = std::mem::take(&mut payload.files);
-            let (mut report, completed, pending) =
-                self.merge_prepared_payload(&channel, records, files, blob_frames)?;
-            report.applied_frames = 1;
-            self.record_pending_changes(
-                &completed,
-                pending,
-                Some((group_id, object_ids)),
-                None,
-                &[],
-                required_upgrade,
-            )?;
-            accumulate(&mut total, report);
+            if !made_progress || next_round.is_empty() {
+                break;
+            }
+            pending_deltas = next_round;
         }
         if let Some(required_object_bytes) = required_upgrade {
             return Err(VaultError::UpdateRequired {
@@ -2243,10 +2480,42 @@ impl Vault {
         if state.pending_file_manifests.is_empty() {
             return Ok(CloudSyncMergeReport::default());
         }
-        let files = state.pending_file_manifests.values().cloned().collect();
-        let records = Vec::new();
-        let (report, completed, pending) =
-            self.merge_prepared_payload(&state.channel, records, files, blob_frames)?;
+        let mut files = Vec::with_capacity(state.pending_file_manifests.len());
+        let mut stale_ids = Vec::new();
+        for pf in state.pending_file_manifests.values() {
+            let valid_committed =
+                read_record_optional(&self.conn, &self.subkeys.record_key, &pf.file_id)?.filter(
+                    |committed| {
+                        committed.kind == super::RecordKind::File
+                            && committed.file.as_ref().is_some_and(|meta| {
+                                meta.local_storage.is_none()
+                                    && meta.byte_len == pf.total_size
+                                    && meta.content_hlc == pf.content_hlc
+                                    && bool::from(meta.sha384.ct_eq(&pf.sha384))
+                            })
+                    },
+                );
+            if let Some(record) = valid_committed {
+                files.push(FileSyncManifest {
+                    file_id: pf.file_id,
+                    record,
+                    total_size: pf.total_size,
+                    blob_ids: pf.blob_ids.clone(),
+                    file_hmac: pf.file_hmac,
+                });
+            } else {
+                stale_ids.push(pf.file_id);
+            }
+        }
+        if files.is_empty() {
+            if !stale_ids.is_empty() {
+                self.record_pending_changes(&stale_ids, Vec::new(), None, None, &[], None)?;
+            }
+            return Ok(CloudSyncMergeReport::default());
+        }
+        let (report, mut completed, pending) =
+            self.merge_prepared_payload(&state.channel, Vec::new(), files, blob_frames)?;
+        completed.extend(stale_ids);
         self.record_pending_changes(&completed, pending, None, None, &[], None)?;
         Ok(report)
     }

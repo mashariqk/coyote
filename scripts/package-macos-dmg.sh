@@ -9,6 +9,7 @@
 set -euo pipefail
 umask 022
 
+CALLER_PWD="$(pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -17,6 +18,7 @@ ENTITLEMENTS_PLIST="apps/coyote-desktop/src-tauri/entitlements.plist"
 ICON_ICNS="apps/coyote-desktop/src-tauri/icons/icon.icns"
 TOUCHID_HELPER_SRC="crates/vault-daemon/macos/coyote_touchid_helper.m"
 TOUCHID_HELPER_PLIST="crates/vault-daemon/macos/Info.plist"
+TOUCHID_HELPER_PNG="crates/vault-daemon/assets/app-icon.png"
 
 APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["version"])' "${TAURI_CONF}")"
 
@@ -28,7 +30,15 @@ if [[ "${1:-}" == "--build" ]]; then
   HOST_TARGET="$(rustc -vV | awk '/^host: / { print $2 }')"
   TARGET="${2:-${HOST_TARGET}}"
   VERSION_LABEL="v${APP_VERSION}"
-  OUT_DIR="${3:-target/dmg}"
+  if [[ -n "${3:-}" ]]; then
+    if [[ "${3}" == /* ]]; then
+      OUT_DIR="${3}"
+    else
+      OUT_DIR="${CALLER_PWD}/${3}"
+    fi
+  else
+    OUT_DIR="${REPO_ROOT}/target/dmg"
+  fi
   printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
   cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
   cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
@@ -36,17 +46,24 @@ if [[ "${1:-}" == "--build" ]]; then
 elif [[ "$#" -eq 3 ]]; then
   TARGET="$1"
   VERSION_LABEL="$2"
-  OUT_DIR="$3"
+  if [[ "$3" == /* ]]; then
+    OUT_DIR="$3"
+  else
+    OUT_DIR="${CALLER_PWD}/$3"
+  fi
 else
-  printf 'Usage: %s --build [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
+  printf 'Usage: %s --build [target-triple] [output-dir]\n   or: %s <target-triple> <version-label> <output-dir>\n' "$0" "$0" >&2
   exit 1
 fi
+
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 DESKTOP_BIN="apps/coyote-desktop/src-tauri/target/${TARGET}/release/coyote-desktop"
 DAEMON_BIN="target/${TARGET}/release/coyoted"
 CLI_BIN="target/${TARGET}/release/coyote"
 
-for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${TOUCHID_HELPER_SRC}" "${TOUCHID_HELPER_PLIST}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${TOUCHID_HELPER_SRC}" "${TOUCHID_HELPER_PLIST}" "${TOUCHID_HELPER_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then
     printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
     exit 1
@@ -57,6 +74,7 @@ PRODUCT_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], 
 BUNDLE_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["identifier"])' "${TAURI_CONF}")"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coyote-dmg.XXXXXX")"
+WORK_DIR="$(cd "${WORK_DIR}" && pwd)"
 DMG_MNT="${WORK_DIR}/mnt"
 TEMP_KEYCHAIN=""
 EXISTING_KEYCHAINS=()
@@ -114,16 +132,31 @@ cp "${DAEMON_BIN}" "${MACOS_DIR}/coyoted"
 cp "${CLI_BIN}" "${MACOS_DIR}/coyote"
 chmod 0755 "${MACOS_DIR}/coyote-desktop" "${MACOS_DIR}/coyoted" "${MACOS_DIR}/coyote"
 
-/usr/bin/clang \
-  -O2 \
-  -fobjc-arc \
-  -target "${CLANG_TARGET}" \
-  -framework Foundation \
-  -framework LocalAuthentication \
-  "${TOUCHID_HELPER_SRC}" \
-  -o "${HELPER_MACOS_DIR}/Coyote Vault"
+(
+  cd crates/vault-daemon
+  /usr/bin/clang \
+    -O2 \
+    -fobjc-arc \
+    -target "${CLANG_TARGET}" \
+    -framework Foundation \
+    -framework LocalAuthentication \
+    "macos/coyote_touchid_helper.m" \
+    -o "${WORK_DIR}/CoyoteVaultTouchId"
+)
+cp "${WORK_DIR}/CoyoteVaultTouchId" "${HELPER_MACOS_DIR}/Coyote Vault"
+rm -f "${WORK_DIR}/CoyoteVaultTouchId"
 cp "${TOUCHID_HELPER_PLIST}" "${HELPER_CONTENTS_DIR}/Info.plist"
-cp "${ICON_ICNS}" "${HELPER_RESOURCES_DIR}/AppIcon.icns"
+python3 - "${TOUCHID_HELPER_PNG}" "${HELPER_RESOURCES_DIR}/AppIcon.icns" <<'PY'
+import pathlib, struct, sys
+
+icon = pathlib.Path(sys.argv[1]).read_bytes()
+width = struct.unpack(">I", icon[16:20])[0]
+kind = {128: b"ic07", 256: b"ic08", 512: b"ic09", 1024: b"ic10"}[width]
+chunk_len = len(icon) + 8
+total_len = chunk_len + 8
+icns = b"icns" + struct.pack(">I", total_len) + kind + struct.pack(">I", chunk_len) + icon
+pathlib.Path(sys.argv[2]).write_bytes(icns)
+PY
 chmod 0755 "${HELPER_MACOS_DIR}/Coyote Vault"
 chmod 0644 "${HELPER_CONTENTS_DIR}/Info.plist" "${HELPER_RESOURCES_DIR}/AppIcon.icns"
 
@@ -257,7 +290,7 @@ sys.exit(1)
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyote"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_DIR}"
-elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "${APPLE_SIGNING_IDENTITY}" != "-" ]]; then
   LOCAL_SIGN_ID="$(python3 -c 'import os; s = os.environ["APPLE_SIGNING_IDENTITY"].strip(); print(s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'\''" else s)')"
   printf '==> Signing %s.app using local Keychain identity (%s)\n' "${PRODUCT_NAME}" "${LOCAL_SIGN_ID}"
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${HELPER_APP_DIR}"

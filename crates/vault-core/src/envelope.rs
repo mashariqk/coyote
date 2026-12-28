@@ -45,9 +45,13 @@ pub const MAX_RECORD_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum valid `XChaCha20-Poly1305` ciphertext length accepted when unwrapping a `vault_items` row.
 pub const MAX_RECORD_CIPHERTEXT_BYTES: usize =
     MAX_RECORD_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
-/// Hard ceiling (`16 MiB`) on serialized `SlotsManifest` JSON prior to block padding so string-interned
-/// `CYBC1` breach caches (`<= 8 MiB` raw / `~10.67 MiB` Base64) and sync indices fit within tight bounds.
-pub const MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling (`96 MiB`) on serialized `SlotsManifest` JSON prior to block padding, strictly
+/// bounding the worst-case composite sum of all packed subfields (`CYBC1` `<= 8 MiB` raw,
+/// `chaff_entries_base64` `<= 8 MiB` raw, `pending_file_manifests` `<= 10 MiB` raw,
+/// `file_cas_blobs` `<= 4 MiB` raw, `harvest_incidents`, `trashed_record_ids_base64`,
+/// `personal_folder_members_base64` / `shared_folder_members_base64`, `dirty_record_ids`,
+/// `dirty_shared_records`, and sync op/ignore/chaff sets `< 90 MiB` Base64 total).
+pub const MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 96 * 1024 * 1024;
 /// Maximum valid AEAD ciphertext length accepted when unwrapping `vault_header.wrapped_slots_manifest`.
 pub const MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES: usize =
     MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES + PAD_BLOCK_SIZE + POLY1305_TAG_BYTES;
@@ -737,7 +741,7 @@ pub fn is_bidi_control(character: char) -> bool {
 /// # Returns
 ///
 /// Returns `true` when `value` satisfies all bounds and character hygiene checks, else `false`.
-fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
+pub(crate) fn valid_text(value: &str, maximum: usize, allow_empty: bool, multiline: bool) -> bool {
     (allow_empty || !value.is_empty())
         && value.chars().count() <= maximum
         && value.chars().all(|character| {

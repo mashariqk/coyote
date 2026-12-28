@@ -320,7 +320,15 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         assert!(MAX_CHECKPOINT_RECORDS >= 262_144);
         assert!(MAX_CACHED_BREACH_ENTRIES == MAX_CHECKPOINT_RECORDS);
         assert!(MAX_SYNC_BUNDLE_PLAINTEXT_BYTES == MAX_CHECKPOINT_BYTES);
-        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES == 16 * 1024 * 1024);
+        assert!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES == 96 * 1024 * 1024);
+        assert!(
+            coyote_vault_core::storage::MAX_INDEX_SHARED_MEMBERS
+                == MAX_CHECKPOINT_RECORDS + coyote_vault_core::storage::MAX_INDEX_FILES
+        );
+        assert!(
+            coyote_vault_core::sync::MAX_UNION_DIRTY_RECORDS
+                == MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096
+        );
         assert!(
             coyote_vault_core::lookout::compact_breach_cache::MAX_PACKED_RAW_BYTES
                 == 8 * 1024 * 1024
@@ -1896,5 +1904,42 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     assert!(
         !cli_runtime_deps.contains("keepass"),
         "vault-cli [dependencies] must not depend directly on keepass; route through coyote-vault-daemon/kdbx-import"
+    );
+
+    // ADR-032 structural invariants: packed binary `personal_folder_members_base64: String`,
+    // bounded `wait_for_inflight_sync_bounded` draining on lock/Distress, streaming multi-part
+    // archive worker + standalone CLI `--internal-parse-archive`, and macOS Touch ID helper
+    // `CFBundleIdentifier` + ad-hoc digest pinning.
+    let crypto_src = fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
+    assert!(
+        crypto_src.contains("pub personal_folder_members_base64: String,"),
+        "VaultRuntimeIndex.personal_folder_members_base64 must use a single packed binary-Base64 String"
+    );
+    let ipc_src = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    assert!(
+        ipc_src.contains("fn wait_for_inflight_sync_bounded(")
+            && ipc_src.contains("struct SyncLockGuard<"),
+        "ipc.rs must track sync_in_flight via SyncLockGuard and drain boundedly via wait_for_inflight_sync_bounded"
+    );
+    let worker_src =
+        fs::read_to_string(root.join("crates/vault-daemon/src/archive_worker.rs")).unwrap();
+    assert!(
+        worker_src.contains("fn read_worker_multipart_stream(")
+            && worker_src.contains("fn locate_archive_worker_from_exe(")
+            && !worker_src.contains("run_command_with_timeout_bounded("),
+        "archive_worker.rs must stream child stdout directly and canonicalize current_exe()"
+    );
+    let cli_main_src = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    assert!(
+        cli_main_src.contains("maybe_run_internal_archive_worker_from_args()")
+            && cli_main_src.contains("--internal-parse-archive"),
+        "vault-cli must handle --internal-parse-archive early for standalone installs without coyoted"
+    );
+    let bio_src = fs::read_to_string(root.join("crates/vault-daemon/src/biometrics.rs")).unwrap();
+    assert!(
+        bio_src.contains("EXPECTED_TOUCHID_HELPER_BUNDLE_ID")
+            && bio_src.contains("\"com.coyote.vault.touchid\"")
+            && bio_src.contains("fn parse_codesign_identity_info("),
+        "biometrics.rs must pin bundled macOS Touch ID helper Identifier=com.coyote.vault.touchid"
     );
 }

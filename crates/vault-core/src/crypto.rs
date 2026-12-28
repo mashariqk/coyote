@@ -1296,8 +1296,8 @@ pub struct VaultRuntimeIndex {
     pub file_parents_base64: String,
     #[serde(default)]
     pub shared_folder_members_base64: std::collections::BTreeMap<Uuid, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub personal_folder_members_base64: std::collections::BTreeMap<Uuid, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub personal_folder_members_base64: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trashed_record_ids_base64: String,
 }
@@ -1328,9 +1328,7 @@ impl Zeroize for VaultRuntimeIndex {
         for (_, mut members) in std::mem::take(&mut self.shared_folder_members_base64) {
             members.zeroize();
         }
-        for (_, mut members) in std::mem::take(&mut self.personal_folder_members_base64) {
-            members.zeroize();
-        }
+        self.personal_folder_members_base64.zeroize();
         self.trashed_record_ids_base64.zeroize();
     }
 }
@@ -1416,7 +1414,7 @@ pub fn slots_manifest_aad(
 }
 
 /// Serializes [`SlotsManifest`] to JSON in a zeroizing buffer, applies ISO/IEC 7816-4 `512`-byte
-/// block padding capped at [`MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES`] (`16 MiB`), and encrypts it under
+/// block padding capped at [`MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES`] (`96 MiB`), and encrypts it under
 /// `dek` (`coyote:v1:cnsa2:slots-manifest-subkey`) and [`slots_manifest_aad`].
 ///
 /// # Arguments

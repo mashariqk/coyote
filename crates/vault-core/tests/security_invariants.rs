@@ -8809,7 +8809,7 @@ fn cybc1_string_interning_fits_100k_breached_items_under_manifest_cap_and_reject
         lookout::{PersistedBreachEntry, VaultSecurityState, compact_breach_cache},
     };
 
-    assert_eq!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, 96 * 1024 * 1024);
     assert_eq!(compact_breach_cache::MAX_PACKED_RAW_BYTES, 8 * 1024 * 1024);
 
     let dir = TempDir::new().map_err(VaultError::Io)?;
@@ -9583,5 +9583,447 @@ fn out_of_order_file_sync_and_unmaterialized_revoke_preserve_crdt_and_atomic_rol
         member_a.get_file(&shared_file_id)?.bytes.as_slice(),
         b"shared-secret-runbook"
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_slots_manifest()
+-> Result<(), VaultError> {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::{
+        crypto::{
+            SlotMetadata, SlotsManifest, VaultRuntimeIndex, unwrap_slots_manifest,
+            wrap_slots_manifest,
+        },
+        envelope::{INTEGRATION_SETTINGS_RECORD_ID, MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES},
+        lookout::{PersistedBreachEntry, VaultSecurityState},
+        storage::{MIN_CHAFF_RESERVE, validate_runtime_index_roundtrip},
+        sync::{CloudSyncState, HlcTimestamp, SyncChannelSecrets},
+    };
+
+    assert_eq!(MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES, 96 * 1024 * 1024);
+
+    let encode_uuids = |ids: &[Uuid]| -> String {
+        let mut sorted = ids.to_vec();
+        sorted.sort();
+        let mut raw = Vec::with_capacity(sorted.len() * 16);
+        for id in sorted {
+            raw.extend_from_slice(id.as_bytes());
+        }
+        STANDARD_NO_PAD.encode(&raw)
+    };
+    let encode_personal_frames = |frames: &[(Uuid, &[Uuid])]| -> String {
+        let mut raw = Vec::new();
+        for (fid, members) in frames {
+            raw.extend_from_slice(fid.as_bytes());
+            let count = u32::try_from(members.len()).unwrap_or(0);
+            raw.extend_from_slice(&count.to_le_bytes());
+            for mid in *members {
+                raw.extend_from_slice(mid.as_bytes());
+            }
+        }
+        STANDARD_NO_PAD.encode(&raw)
+    };
+
+    // Build a valid baseline 64-row quantized `VaultRuntimeIndex`:
+    // 2 shared folders, 2 personal folders, 1 file, 4 active real items => 9 non-chaff + 55 chaff = 64 rows.
+    let mut chaff_raw = Vec::with_capacity(55 * 24);
+    let first_chaff = Uuid::from_u128(0x1000_0001);
+    for idx in 1..=55u128 {
+        let cid = Uuid::from_u128(0x1000_0000 + idx);
+        chaff_raw.extend_from_slice(cid.as_bytes());
+        chaff_raw.extend_from_slice(&1u64.to_le_bytes());
+    }
+    const {
+        assert!(55 >= MIN_CHAFF_RESERVE);
+    }
+
+    let sf1 = Uuid::from_u128(0x2000_0001);
+    let sf2 = Uuid::from_u128(0x2000_0002);
+    let pf1 = Uuid::from_u128(0x3000_0001);
+    let pf2 = Uuid::from_u128(0x3000_0002);
+    let file1 = Uuid::from_u128(0x4000_0001);
+    let item1 = Uuid::from_u128(0x5000_0001);
+    let item2 = Uuid::from_u128(0x5000_0002);
+    let item3 = Uuid::from_u128(0x5000_0003);
+    let item4 = Uuid::from_u128(0x5000_0004);
+
+    let mut file_raw = Vec::with_capacity(33);
+    file_raw.extend_from_slice(file1.as_bytes());
+    file_raw.push(0);
+    file_raw.extend_from_slice(&[0u8; 16]);
+
+    let mut base_shared_members = BTreeMap::new();
+    base_shared_members.insert(sf1, encode_uuids(&[item3]));
+    base_shared_members.insert(sf2, encode_uuids(&[item4]));
+
+    let baseline = VaultRuntimeIndex {
+        non_chaff_rows: 9,
+        total_real_items: 4,
+        active_real_items: 4,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: BTreeMap::new(),
+        chaff_entries_base64: STANDARD_NO_PAD.encode(&chaff_raw),
+        shared_folder_ids_base64: encode_uuids(&[sf1, sf2]),
+        personal_folder_ids_base64: encode_uuids(&[pf1, pf2]),
+        file_parents_base64: STANDARD_NO_PAD.encode(&file_raw),
+        shared_folder_members_base64: base_shared_members,
+        personal_folder_members_base64: encode_personal_frames(&[(pf1, &[item1]), (pf2, &[item2])]),
+        trashed_record_ids_base64: String::new(),
+    };
+    let roundtripped = validate_runtime_index_roundtrip(&baseline)?;
+    assert!(roundtripped == baseline);
+
+    // 1. Reject duplicate item across two distinct `personal_folder_members` folders.
+    let mut dup_personal = baseline.clone();
+    dup_personal.personal_folder_members_base64 =
+        encode_personal_frames(&[(pf1, &[item1]), (pf2, &[item1])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&dup_personal));
+
+    // 2. Reject duplicate item across two distinct `shared_folder_members` folders.
+    let mut dup_shared = baseline.clone();
+    dup_shared
+        .shared_folder_members_base64
+        .insert(sf2, encode_uuids(&[item3]));
+    assert_authentication_failed(validate_runtime_index_roundtrip(&dup_shared));
+
+    // 3. Reject `shared_folder_members` key that is absent from `shared_folder_ids`.
+    let mut orphan_shared_key = baseline.clone();
+    orphan_shared_key
+        .shared_folder_members_base64
+        .insert(Uuid::from_u128(0x2999_9999), encode_uuids(&[item1]));
+    assert_authentication_failed(validate_runtime_index_roundtrip(&orphan_shared_key));
+
+    // 4. Reject `personal_folder_members` member overlapping `chaff_entries`, `file_parents`,
+    //    `personal_folder_ids`, `shared_folder_ids`, or `shared_folder_members`.
+    for bad_member in [
+        first_chaff,
+        file1,
+        pf2,
+        sf1,
+        item3,
+        INTEGRATION_SETTINGS_RECORD_ID,
+    ] {
+        let mut bad = baseline.clone();
+        bad.personal_folder_members_base64 =
+            encode_personal_frames(&[(pf1, &[bad_member]), (pf2, &[item2])]);
+        assert_authentication_failed(validate_runtime_index_roundtrip(&bad));
+    }
+
+    // 5. Reject `shared_folder_members` member overlapping `chaff_entries`, `personal_folder_ids`,
+    //    or `shared_folder_ids`.
+    for bad_shared_member in [first_chaff, pf1, sf2, INTEGRATION_SETTINGS_RECORD_ID] {
+        let mut bad = baseline.clone();
+        bad.shared_folder_members_base64
+            .insert(sf1, encode_uuids(&[bad_shared_member]));
+        assert_authentication_failed(validate_runtime_index_roundtrip(&bad));
+    }
+
+    // 6. Reject malformed packed `personal_folder_members_base64` wire frames: unsorted folder IDs,
+    //    `member_count == 0`, unsorted member IDs, and trailing bytes.
+    let mut unsorted_folders = baseline.clone();
+    unsorted_folders.personal_folder_members_base64 =
+        encode_personal_frames(&[(pf2, &[item2]), (pf1, &[item1])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&unsorted_folders));
+
+    let mut zero_count = baseline.clone();
+    zero_count.personal_folder_members_base64 = encode_personal_frames(&[(pf1, &[])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&zero_count));
+
+    let mut unsorted_members = baseline.clone();
+    unsorted_members.personal_folder_members_base64 =
+        encode_personal_frames(&[(pf1, &[item2, item1])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&unsorted_members));
+
+    let mut trailing_bytes = baseline.clone();
+    let mut raw_trailing = Vec::new();
+    raw_trailing.extend_from_slice(pf1.as_bytes());
+    raw_trailing.extend_from_slice(&1u32.to_le_bytes());
+    raw_trailing.extend_from_slice(item1.as_bytes());
+    raw_trailing.push(0x7f);
+    trailing_bytes.personal_folder_members_base64 = STANDARD_NO_PAD.encode(&raw_trailing);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&trailing_bytes));
+
+    // 7. Verify `Vault::collect_breach_candidates_for_ids` fails closed if a queried ID resolves to
+    //    a `RecordKind::Chaff` row in `vault_items`.
+    {
+        let dir = TempDir::new().map_err(VaultError::Io)?;
+        let path = dir.path().join("chaff_tamper_breach.vault");
+        let (vault, _) = init_result_vault(&path, "chaff-tamper-check-pass!")?;
+        let conn = rusqlite::Connection::open(&path)
+            .map_err(|_| VaultError::Crypto("open sqlite failed"))?;
+        let chaff_id_str: String = conn
+            .query_row("SELECT id FROM vault_items LIMIT 1", [], |row| row.get(0))
+            .map_err(|_| VaultError::Crypto("expected chaff row"))?;
+        let chaff_uuid =
+            Uuid::parse_str(&chaff_id_str).map_err(|_| VaultError::Crypto("bad chaff uuid"))?;
+        assert_authentication_failed(vault.collect_breach_candidates_for_ids(&[chaff_uuid]));
+    }
+
+    // 8. Construct a composite `> 33 MiB` `SlotsManifest` combining:
+    //    - `~7.5 MiB` raw `CYBC1` `breach_cache` (`100,000` dense entries with password + email tags)
+    //    - `~3.5 MiB` raw `file_cas_blobs` (`54,000` file manifests × 3 CAS blob IDs)
+    //    - `~7.8 MiB` raw binary-packed `pending_file_manifests` (`50,000` deferred files × 2 CAS blobs)
+    //    - `100,000` packed `personal_folder_members` across `200` personal folders
+    //    - `100,000` `trashed_record_ids`
+    //    and verify `validate_runtime_index_roundtrip` + `wrap_slots_manifest` + `unwrap_slots_manifest`
+    //    succeed cleanly under the `96 MiB` composite sum-of-caps ceiling.
+    let mut personal_folder_ids = Vec::with_capacity(200);
+    for f_idx in 1..=200u128 {
+        personal_folder_ids.push(Uuid::from_u128(0x6000_0000 + f_idx));
+    }
+    let mut folder_frames_vec: Vec<(Uuid, Vec<Uuid>)> = personal_folder_ids
+        .iter()
+        .map(|&fid| (fid, Vec::with_capacity(500)))
+        .collect();
+    let mut trashed_ids = Vec::with_capacity(100_000);
+    let mut breach_entries = Vec::with_capacity(100_000);
+    let mut tag_a = [0x41u8; 32];
+    let mut tag_b = [0x82u8; 32];
+    for i in 0..100_000u128 {
+        let item_id = Uuid::from_u128(0x7000_0000_0000 + i + 1);
+        trashed_ids.push(item_id);
+        let folder_slot = usize::try_from(i % 200).unwrap_or(0);
+        if let Some(slot) = folder_frames_vec.get_mut(folder_slot) {
+            slot.1.push(item_id);
+        }
+        let low_bytes = (i as u64).to_le_bytes();
+        if let Some(dest) = tag_a.get_mut(..8) {
+            dest.copy_from_slice(&low_bytes);
+        }
+        if let Some(dest) = tag_b.get_mut(..8) {
+            dest.copy_from_slice(&low_bytes);
+        }
+        breach_entries.push(PersistedBreachEntry {
+            item_id,
+            checked_at_unix: 1_780_000_000 + ((i % 97) as i64),
+            password_hmac_tag: Some(tag_a),
+            email_hmac_tag: Some(tag_b),
+            pwned_count: if i < 15_000 { 7 } else { 0 },
+            site_breach_names: if i < 15_000 {
+                vec!["Adobe".to_owned(), "Dropbox".to_owned()]
+            } else {
+                Vec::new()
+            },
+            account_breach_names: Vec::new(),
+        });
+    }
+    let folder_frame_refs: Vec<(Uuid, &[Uuid])> = folder_frames_vec
+        .iter()
+        .map(|(fid, vec)| (*fid, vec.as_slice()))
+        .collect();
+
+    // `100,000` real items + `200` personal folders = `100,200` non-chaff rows;
+    // next multiple of 64 with >= 16 chaff is `100,224` (`24` chaff rows).
+    let mut big_chaff_raw = Vec::with_capacity(24 * 24);
+    for idx in 1..=24u128 {
+        let cid = Uuid::from_u128(0x9000_0000 + idx);
+        big_chaff_raw.extend_from_slice(cid.as_bytes());
+        big_chaff_raw.extend_from_slice(&1u64.to_le_bytes());
+    }
+    let large_index = VaultRuntimeIndex {
+        non_chaff_rows: 100_200,
+        total_real_items: 100_000,
+        active_real_items: 0,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: BTreeMap::new(),
+        chaff_entries_base64: STANDARD_NO_PAD.encode(&big_chaff_raw),
+        shared_folder_ids_base64: String::new(),
+        personal_folder_ids_base64: encode_uuids(&personal_folder_ids),
+        file_parents_base64: String::new(),
+        shared_folder_members_base64: BTreeMap::new(),
+        personal_folder_members_base64: encode_personal_frames(&folder_frame_refs),
+        trashed_record_ids_base64: encode_uuids(&trashed_ids),
+    };
+    let verified_large_index = validate_runtime_index_roundtrip(&large_index)?;
+    assert!(verified_large_index == large_index);
+
+    let mut file_cas_blobs = BTreeMap::new();
+    for f_i in 0..54_000u128 {
+        let fid = Uuid::from_u128(0xa000_0000_0000 + f_i + 1);
+        let b1 = (0xb100_0000_0000u128 + f_i).to_be_bytes();
+        let b2 = (0xb200_0000_0000u128 + f_i).to_be_bytes();
+        let b3 = (0xb300_0000_0000u128 + f_i).to_be_bytes();
+        file_cas_blobs.insert(fid, vec![b1, b2, b3]);
+    }
+    let raw_cas_bytes = file_cas_blobs.len() * (16 + 4 + 3 * 16);
+    assert!(raw_cas_bytes > 3_400_000 && raw_cas_bytes <= 4 * 1024 * 1024);
+
+    let mut pending_file_manifests = BTreeMap::new();
+    for p_i in 0..50_000u128 {
+        let pf_id = Uuid::from_u128(0xc000_0000_0000 + p_i + 1);
+        let pb1 = (0xc100_0000_0000u128 + p_i).to_be_bytes();
+        let pb2 = (0xc200_0000_0000u128 + p_i).to_be_bytes();
+        pending_file_manifests.insert(
+            pf_id,
+            coyote_vault_core::sync::PendingFileManifest {
+                file_id: pf_id,
+                total_size: 700_000,
+                file_hmac: [0x5cu8; 32],
+                content_hlc: HlcTimestamp {
+                    wall_ms: 1_780_000_000_000,
+                    logical: 1,
+                    node_id: 7,
+                },
+                sha384: [0x9du8; 48],
+                blob_ids: vec![pb1, pb2],
+            },
+        );
+    }
+
+    let mut dirty_record_ids = std::collections::BTreeSet::new();
+    for d_i in 0..200_000u128 {
+        dirty_record_ids.insert(Uuid::from_u128(0xd000_0000_0000 + d_i + 1));
+    }
+
+    let recovery_seed = [0x5au8; 32];
+    let channel = SyncChannelSecrets::from_recovery_seed(&recovery_seed)?;
+    let sync_state = CloudSyncState {
+        channel,
+        channel_created_at_unix: 1_780_000_000,
+        capsule_seq: 1,
+        capsule_object_id: [0x11u8; 16],
+        sealed_capsule_box: vec![0x22u8; 128].into(),
+        pending_capsule: None,
+        last_checkpoint_hlc: HlcTimestamp::default(),
+        applied_delta_groups: 0,
+        dirty_record_ids,
+        dirty_shared_records: BTreeMap::new(),
+        full_shared_checkpoint_folders: Default::default(),
+        applied_op_ids: Default::default(),
+        ignored_object_ids: Default::default(),
+        pending_file_manifests,
+        file_cas_blobs,
+        required_upgrade_object_bytes: None,
+        local_chaff_ids: BTreeMap::new(),
+        ignored_shared_object_ids: BTreeMap::new(),
+        pending_recovery_rotation: None,
+    };
+    let mut security_state = VaultSecurityState::default();
+    security_state.breach_cache = breach_entries;
+    security_state.validate()?;
+
+    let composite_manifest = SlotsManifest {
+        version: 1,
+        recovery_seed,
+        slots: vec![SlotMetadata {
+            slot_id: Uuid::from_u128(0xdead_beef_0001),
+            label: "primary".to_owned(),
+            created_at_unix: 1_780_000_000,
+        }],
+        sync_state: Box::new(sync_state),
+        security_state,
+        runtime_index: verified_large_index,
+    };
+    let dek = test_device_key(b"composite-32mib-slots-manifest-dek");
+    let identity_commitment = [0x33u8; 48];
+    let all_slots_sha384 = [0x44u8; 48];
+    let wrapped = wrap_slots_manifest(
+        &dek,
+        1,
+        &composite_manifest,
+        &identity_commitment,
+        &all_slots_sha384,
+    )?;
+    assert!(
+        wrapped.ciphertext.len() > 32 * 1024 * 1024,
+        "composite manifest fixture ({} B) must exceed 32 MiB to prove 96 MiB sum-of-caps headroom",
+        wrapped.ciphertext.len()
+    );
+    let unwrapped =
+        unwrap_slots_manifest(&dek, &wrapped, 1, &identity_commitment, &all_slots_sha384)?;
+    assert!(unwrapped.runtime_index == composite_manifest.runtime_index);
+    assert_eq!(
+        unwrapped.security_state.breach_cache.len(),
+        composite_manifest.security_state.breach_cache.len()
+    );
+    assert_eq!(
+        unwrapped.sync_state.file_cas_blobs.len(),
+        composite_manifest.sync_state.file_cas_blobs.len()
+    );
+    assert_eq!(
+        unwrapped.sync_state.pending_file_manifests.len(),
+        composite_manifest.sync_state.pending_file_manifests.len()
+    );
+
+    // 9. Verify out-of-order personal sync deltas where an item in `SharedFolder F` is presented
+    //    ahead of the delta introducing `SharedFolder F` converge cleanly in a single call across
+    //    BOTH `Vault::merge_sync_frames` (CYQ1 new-device bootstrap) and `Vault::merge_sync_frames_isolated_with_budget(..., 1)`.
+    {
+        let dir_sync = tempfile::TempDir::new().map_err(VaultError::Io)?;
+        let (mut origin, _key_origin) =
+            init_result_vault(&dir_sync.path().join("origin.vault"), OLD_PASSWORD)?;
+        let pending_cap = origin
+            .pending_sync_capsule()?
+            .ok_or(VaultError::Crypto("expected initial pending sync capsule"))?;
+        let cap_frame = coyote_vault_core::sync::CloudSyncFrame {
+            id: pending_cap.object_id,
+            bytes: pending_cap.bytes.clone(),
+        };
+        origin.commit_pending_sync_capsule(&pending_cap)?;
+        let seed = origin.recovery_seed()?;
+        let peer_key_factor = test_device_key(b"out-of-order-shared-delta-peer-key");
+        let mut peer_strict = Vault::create_from_bootstrap_capsule_with_profile(
+            &dir_sync.path().join("peer_strict.vault"),
+            OLD_PASSWORD.as_bytes(),
+            &seed,
+            &cap_frame,
+            coyote_vault_core::storage::BootstrapOptions {
+                kdf_params: KdfParams::new_for_testing()?,
+                keyfile_factor: &peer_key_factor,
+                profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+            },
+        )?;
+        let mut peer_iso = Vault::create_from_bootstrap_capsule_with_profile(
+            &dir_sync.path().join("peer_iso.vault"),
+            OLD_PASSWORD.as_bytes(),
+            &seed,
+            &cap_frame,
+            coyote_vault_core::storage::BootstrapOptions {
+                kdf_params: KdfParams::new_for_testing()?,
+                keyfile_factor: &peer_key_factor,
+                profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+            },
+        )?;
+
+        let shared_id = origin.create_shared_folder("OutOfOrder Ops")?;
+        let folder_delta = origin
+            .export_sync_delta()?
+            .ok_or(VaultError::Serialization)?;
+        origin.commit_sync_delta(&folder_delta.token)?;
+
+        let mut shared_item = record("Shared Secret", "ops", "topsecret");
+        shared_item.folder_id = Some(shared_id);
+        let shared_item_id = origin.add_item(&shared_item)?;
+        let item_delta = origin
+            .export_sync_delta()?
+            .ok_or(VaultError::Serialization)?;
+        origin.commit_sync_delta(&item_delta.token)?;
+
+        let empty_blobs = BTreeMap::new();
+        // `item_delta` alone without `folder_delta` must defer cleanly without `AuthenticationFailed`.
+        let deferred_only = peer_strict.merge_sync_frames(&item_delta.frames, &empty_blobs)?;
+        assert_eq!(deferred_only.applied_frames, 0);
+        // Combined `[item_delta, folder_delta]` in reverse order must converge in one `merge_sync_frames` call.
+        let mut reversed_frames = item_delta.frames.clone();
+        reversed_frames.extend(folder_delta.frames.clone());
+        let strict_merged = peer_strict.merge_sync_frames(&reversed_frames, &empty_blobs)?;
+        assert_eq!(strict_merged.applied_frames, 2);
+        assert_eq!(
+            peer_strict.get_item(&shared_item_id)?.title,
+            "Shared Secret"
+        );
+
+        // Verify `merge_sync_frames_isolated_with_budget(..., 1)` also converges in one call when
+        // `item_delta` precedes `folder_delta` across single-frame budget passes.
+        let iso_merged =
+            peer_iso.merge_sync_frames_isolated_with_budget(&reversed_frames, &empty_blobs, 1)?;
+        assert!(iso_merged.rejected_object_ids.is_empty());
+        assert!(iso_merged.deferred_object_ids.is_empty());
+        assert_eq!(iso_merged.report.applied_frames, 2);
+        assert_eq!(peer_iso.get_item(&shared_item_id)?.title, "Shared Secret");
+    }
     Ok(())
 }

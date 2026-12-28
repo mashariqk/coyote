@@ -1149,3 +1149,235 @@ fn cli_add_after_checkpoint_failure_does_not_duplicate_on_retry() {
     }
     server.stop();
 }
+
+#[test]
+fn cli_self_spawned_archive_worker_streams_1pux_attachments_via_symlink_without_coyoted() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let runtime = temp.path().join("runtime");
+    let isolated_bin_dir = temp.path().join("isolated-cargo-bin");
+    std::fs::create_dir_all(&isolated_bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&isolated_bin_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+
+    let coyote_name = if cfg!(windows) {
+        "coyote.exe"
+    } else {
+        "coyote"
+    };
+    let isolated_coyote = isolated_bin_dir.join(coyote_name);
+    std::fs::copy(binary(), &isolated_coyote).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&isolated_coyote, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    let invoked_coyote = {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let symlink_dir = temp.path().join("usr-local-bin");
+        std::fs::create_dir_all(&symlink_dir).unwrap();
+        std::fs::set_permissions(&symlink_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = symlink_dir.join("coyote");
+        symlink(&isolated_coyote, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let invoked_coyote = isolated_coyote.clone();
+
+    // Build a minimal valid `.1pux` ZIP archive in pure Rust (uncompressed stored ZIP entries with
+    // standard IEEE CRC-32) containing one Login item and one raw binary attachment.
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = u32::try_from(out.len()).unwrap();
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).unwrap();
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).unwrap();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(central.len()).unwrap();
+        let count = u16::try_from(entries.len()).unwrap();
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let raw_attachment: Vec<u8> = vec![0x00, 0xff, 0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let attrs_json = br#"{"version":3}"#;
+    let export_data = format!(
+        r#"{{
+  "accounts": [{{
+    "attrs": {{ "name": "Standalone Account" }},
+    "vaults": [{{
+      "attrs": {{ "name": "Ops", "type": "P" }},
+      "items": [{{
+        "uuid": "itemuuid0001",
+        "favIndex": 1,
+        "createdAt": 1700000000,
+        "updatedAt": 1700000100,
+        "state": "active",
+        "categoryUuid": "001",
+        "overview": {{
+          "title": "Self Worker Login",
+          "url": "https://selfworker.example",
+          "ainfo": "ops@selfworker.example"
+        }},
+        "details": {{
+          "loginFields": [
+            {{ "value": "ops@selfworker.example", "designation": "username", "fieldType": "T" }},
+            {{ "value": "SelfWorkerSecret!42", "designation": "password", "fieldType": "P" }}
+          ],
+          "sections": [{{
+            "title": "Files",
+            "name": "sec_files",
+            "fields": [{{
+              "title": "badge",
+              "id": "f1",
+              "value": {{
+                "file": {{
+                  "fileName": "badge.bin",
+                  "documentId": "doc1",
+                  "decryptedSize": {}
+                }}
+              }}
+            }}]
+          }}]
+        }}
+      }}]
+    }}]
+  }}]
+}}"#,
+        raw_attachment.len()
+    );
+    let archive_path = temp.path().join("self-worker.1pux");
+    let zip_bytes = build_stored_zip(&[
+        ("export.attributes", attrs_json),
+        ("export.data", export_data.as_bytes()),
+        ("files/doc1__badge.bin", raw_attachment.as_slice()),
+    ]);
+    std::fs::write(&archive_path, zip_bytes).unwrap();
+
+    // 1. Pre-unlock `--dry-run` via symlinked standalone `coyote` (zero `coyoted` in directory and
+    //    `COYOTED_BIN` scrubbed) MUST canonicalize the symlink, self-spawn
+    //    `coyote --internal-parse-archive 1pux`, and succeed headlessly!
+    let dry_out = Command::new(&invoked_coyote)
+        .env_remove("COYOTED_BIN")
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("import-1pux")
+        .arg(&archive_path)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "standalone symlinked coyote --dry-run must self-spawn worker without coyoted: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+
+    // 2. Spawn `coyote --internal-parse-archive 1pux` directly in non-dry-run mode via
+    //    `parse_1pux_in_worker(Some(&isolated_coyote), ...)`, commit the streamed items + binary
+    //    attachment into a headless `Vault`, and verify byte-for-byte fidelity.
+    let (created_folders, entries, report) =
+        coyote_vault_daemon::archive_worker::parse_1pux_in_worker(
+            Some(&isolated_coyote),
+            Vec::new(),
+            archive_path,
+            coyote_vault_daemon::import_1pux::OnePuxImportOptions {
+                include_archived: true,
+                include_trashed: true,
+                create_vault_folders: true,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(report.imported_items, 1);
+    assert_eq!(report.imported_attachments, 1);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1.password, "SelfWorkerSecret!42");
+    assert_eq!(entries[0].2.len(), 1);
+    assert_eq!(entries[0].2[0].0, "badge.bin");
+    assert_eq!(entries[0].2[0].1.as_slice(), raw_attachment.as_slice());
+
+    let vault_db = temp.path().join("committed.vault");
+    let device_key = coyote_vault_core::memory::LockedKey::generate().unwrap();
+    let password = secrecy::SecretString::from("standalone-worker-passphrase!");
+    let mut vault = coyote_vault_core::storage::Vault::init_with_enrollment(
+        &vault_db,
+        coyote_vault_core::storage::NewSlotEnrollment {
+            label: "primary".into(),
+            master_password: &password,
+            keyfile_factor: &device_key,
+            yubikey: None,
+            kdf_params: coyote_vault_core::crypto::KdfParams::new_for_testing().unwrap(),
+        },
+    )
+    .unwrap();
+    let _ = vault
+        .import_prepared_entries_with_folders_and_summaries(&created_folders, &entries)
+        .unwrap();
+    let files = vault.list_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "badge.bin");
+    let loaded_file = vault.get_file(&files[0].id).unwrap();
+    assert_eq!(loaded_file.bytes.as_slice(), raw_attachment.as_slice());
+}

@@ -333,6 +333,8 @@ mod zeroizing_array32 {
     }
 }
 
+pub(crate) const MAX_SEALED_CAPSULE_BOX_BYTES: usize = 4_096;
+
 mod zeroizing_object_bytes {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
@@ -350,6 +352,9 @@ mod zeroizing_object_bytes {
     where
         S: Serializer,
     {
+        if value.len() != super::SYNC_OBJECT_BYTES {
+            return Err(serde::ser::Error::custom("invalid pending capsule length"));
+        }
         serializer.serialize_str(&STANDARD_NO_PAD.encode(value.as_slice()))
     }
 
@@ -400,38 +405,52 @@ impl BootstrapKdfProfile {
 }
 
 mod zeroizing_bytes {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
 
-    /// Serializes a `sealed_capsule_box` byte buffer as unpadded standard Base64 text.
+    /// Serializes a bounded (`1..=4,096` bytes) `sealed_capsule_box` byte buffer as unpadded Base64 text.
     ///
     /// # Arguments
     /// * `value` - `Zeroizing<Vec<u8>>` containing the sealed inner capsule box.
     /// * `serializer` - Serde [`Serializer`] destination.
     ///
     /// # Returns
-    /// Serialized Base64 string token or `S::Error`.
+    /// Serialized Base64 string token or `S::Error` if empty or exceeding `MAX_SEALED_CAPSULE_BOX_BYTES`.
     pub fn serialize<S>(value: &Zeroizing<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        super::zeroizing_object_bytes::serialize(value, serializer)
+        if value.is_empty() || value.len() > super::MAX_SEALED_CAPSULE_BOX_BYTES {
+            return Err(serde::ser::Error::custom(
+                "invalid sealed capsule box length",
+            ));
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(value.as_slice()))
     }
 
-    /// Deserializes a bounded (`<= 4,096` bytes) Base64 string into a `Zeroizing<Vec<u8>>` `sealed_capsule_box`.
+    /// Deserializes a bounded (`1..=4,096` bytes) Base64 string into a `Zeroizing<Vec<u8>>` `sealed_capsule_box`.
     ///
     /// # Arguments
     /// * `deserializer` - Serde [`Deserializer`] source.
     ///
     /// # Returns
-    /// Decoded `Zeroizing<Vec<u8>>`, or `D::Error` if the encoded box exceeds 4,096 decoded bytes or is malformed Base64.
+    /// Decoded `Zeroizing<Vec<u8>>`, or `D::Error` if empty, exceeding 4,096 decoded bytes, or malformed Base64.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let encoded = crate::pqc::deserialize_bounded_base64_str(deserializer, 4096)?;
-        crate::pqc::decode_base64_bounded(&encoded, 4096)
-            .map_err(|_| serde::de::Error::custom("invalid sealed capsule box"))
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            super::MAX_SEALED_CAPSULE_BOX_BYTES,
+        )?;
+        let decoded =
+            crate::pqc::decode_base64_bounded(&encoded, super::MAX_SEALED_CAPSULE_BOX_BYTES)
+                .map_err(|_| serde::de::Error::custom("invalid sealed capsule box"))?;
+        if decoded.is_empty() {
+            return Err(serde::de::Error::custom("empty sealed capsule box"));
+        }
+        Ok(decoded)
     }
 }
 
@@ -700,13 +719,223 @@ pub struct PendingSyncCapsule {
     pub sealed_capsule_box: Zeroizing<Vec<u8>>,
 }
 
-const MAX_PACKED_UUID_SET_BYTES: usize = MAX_CHECKPOINT_RECORDS * 16;
+/// Maximum aggregate dirty record count across the union of `Real` (`262,144`), `File` (`65,536`),
+/// `PersonalFolder` (`16,384`), and `SharedFolder` (`4,096`) record ceilings.
+pub const MAX_UNION_DIRTY_RECORDS: usize = MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096;
+const MAX_PACKED_UUID_SET_BYTES: usize = MAX_UNION_DIRTY_RECORDS * 16;
 const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
 const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
 const MAX_PACKED_CHANNEL_CHAFF_BYTES: usize = 512 * 16;
 const MAX_PACKED_SHARED_DIRTY_FOLDERS: usize = 4_096;
 pub(crate) const MAX_PACKED_FILE_BLOBS_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PACKED_PENDING_FILE_MANIFESTS_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PACKED_BLOBS_PER_FILE: usize = 256;
+const PENDING_FILE_HEADER_BYTES: usize = 16 + 4 + 32 + 20 + 48 + 2;
+
+/// Compact CAS transport descriptor for an unmaterialized `RecordKind::File` row already committed
+/// to `vault_items` whose `0x04` slice `.bin` objects have not yet arrived in `data_dir`.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct PendingFileManifest {
+    #[zeroize(skip)]
+    pub file_id: Uuid,
+    pub total_size: u32,
+    pub file_hmac: [u8; 32],
+    pub content_hlc: HlcTimestamp,
+    pub sha384: [u8; 48],
+    pub blob_ids: Vec<[u8; 16]>,
+}
+
+impl PendingFileManifest {
+    /// Projects a wire [`FileSyncManifest`] into its fixed-header [`PendingFileManifest`] entry
+    /// without duplicating the full `VaultRecord` already stored in `vault_items`.
+    ///
+    /// # Arguments
+    /// * `manifest` - Validated [`FileSyncManifest`] whose `0x04` CAS slices are still pending.
+    ///
+    /// # Returns
+    /// `Ok(PendingFileManifest)` carrying CAS slice IDs, HMAC, size, `content_hlc`, and `sha384`,
+    /// or [`VaultError::AuthenticationFailed`] if `manifest.record.file` is missing or inconsistent.
+    pub fn from_wire(manifest: &FileSyncManifest) -> Result<Self, VaultError> {
+        let meta = manifest
+            .record
+            .file
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if manifest.record.kind != crate::envelope::RecordKind::File
+            || meta.byte_len != manifest.total_size
+            || manifest.total_size as usize > crate::files::MAX_FILE_BYTES
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(Self {
+            file_id: manifest.file_id,
+            total_size: manifest.total_size,
+            file_hmac: manifest.file_hmac,
+            content_hlc: meta.content_hlc,
+            sha384: meta.sha384,
+            blob_ids: manifest.blob_ids.clone(),
+        })
+    }
+}
+
+mod packed_pending_file_manifests {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserializer, Serializer};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::PendingFileManifest;
+    use crate::sync::HlcTimestamp;
+
+    /// Packs `BTreeMap<Uuid, PendingFileManifest>` into one sorted binary-Base64 string
+    /// (`file_id[16] || total_size_u32_le[4] || file_hmac[32] || content_hlc_be[20] || sha384[48] || count_u16_le[2] || blob_ids[16 * count]`).
+    ///
+    /// # Arguments
+    /// * `value` - Ordered map of pending file [`Uuid`]s to [`PendingFileManifest`] descriptors.
+    /// * `serializer` - Serde [`Serializer`] destination.
+    ///
+    /// # Returns
+    /// Serialized Base64 string token or `S::Error` if byte or per-file slice bounds are exceeded.
+    pub fn serialize<S>(
+        value: &BTreeMap<Uuid, PendingFileManifest>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut raw = Zeroizing::new(Vec::new());
+        for (file_id, entry) in value {
+            if entry.file_id != *file_id
+                || entry.total_size as usize > crate::files::MAX_FILE_BYTES
+                || entry.blob_ids.len() > super::MAX_PACKED_BLOBS_PER_FILE
+            {
+                return Err(serde::ser::Error::custom(
+                    "invalid pending file manifest entry",
+                ));
+            }
+            let count = u16::try_from(entry.blob_ids.len()).map_err(serde::ser::Error::custom)?;
+            raw.extend_from_slice(file_id.as_bytes());
+            raw.extend_from_slice(&entry.total_size.to_le_bytes());
+            raw.extend_from_slice(&entry.file_hmac);
+            raw.extend_from_slice(&entry.content_hlc.to_bytes());
+            raw.extend_from_slice(&entry.sha384);
+            raw.extend_from_slice(&count.to_le_bytes());
+            for blob_id in &entry.blob_ids {
+                raw.extend_from_slice(blob_id);
+            }
+            if raw.len() > super::MAX_PACKED_PENDING_FILE_MANIFESTS_BYTES {
+                return Err(serde::ser::Error::custom(
+                    "packed pending file manifests exceed maximum byte budget",
+                ));
+            }
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(raw.as_slice()))
+    }
+
+    /// Deserializes a bounded binary-Base64 `pending_file_manifests` stream into a strictly
+    /// ascending, duplicate-free `BTreeMap<Uuid, PendingFileManifest>`.
+    ///
+    /// # Arguments
+    /// * `deserializer` - Serde [`Deserializer`] source.
+    ///
+    /// # Returns
+    /// Reconstructed `BTreeMap<Uuid, PendingFileManifest>`, or `D::Error` on oversized input,
+    /// truncated fields, out-of-range `total_size`/`blob_ids`, or non-ascending/duplicate `file_id`s.
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<Uuid, PendingFileManifest>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = crate::pqc::deserialize_bounded_base64_str(
+            deserializer,
+            super::MAX_PACKED_PENDING_FILE_MANIFESTS_BYTES,
+        )?;
+        if encoded.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let decoded = crate::pqc::decode_base64_bounded(
+            &encoded,
+            super::MAX_PACKED_PENDING_FILE_MANIFESTS_BYTES,
+        )
+        .map_err(|_| serde::de::Error::custom("invalid packed pending file manifests"))?;
+        let mut cursor = decoded.as_slice();
+        let mut out = BTreeMap::new();
+        let mut prev_id: Option<Uuid> = None;
+        while !cursor.is_empty() {
+            let (header, rest) = cursor
+                .split_at_checked(super::PENDING_FILE_HEADER_BYTES)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file header"))?;
+            let (id_bytes, header_rest) = header
+                .split_at_checked(16)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file ID"))?;
+            let (size_bytes, header_rest) = header_rest
+                .split_at_checked(4)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file size"))?;
+            let (hmac_bytes, header_rest) = header_rest
+                .split_at_checked(32)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file HMAC"))?;
+            let (hlc_bytes, header_rest) = header_rest
+                .split_at_checked(20)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file HLC"))?;
+            let (sha_bytes, count_bytes) = header_rest
+                .split_at_checked(48)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending file SHA-384"))?;
+            let id_array = <[u8; 16]>::try_from(id_bytes).map_err(serde::de::Error::custom)?;
+            let size_array = <[u8; 4]>::try_from(size_bytes).map_err(serde::de::Error::custom)?;
+            let file_hmac = <[u8; 32]>::try_from(hmac_bytes).map_err(serde::de::Error::custom)?;
+            let hlc_array = <[u8; 20]>::try_from(hlc_bytes).map_err(serde::de::Error::custom)?;
+            let sha384 = <[u8; 48]>::try_from(sha_bytes).map_err(serde::de::Error::custom)?;
+            let count_array = <[u8; 2]>::try_from(count_bytes).map_err(serde::de::Error::custom)?;
+
+            let file_id = Uuid::from_bytes(id_array);
+            if prev_id.is_some_and(|prev| file_id <= prev) {
+                return Err(serde::de::Error::custom(
+                    "unsorted or duplicate file ID in pending manifests",
+                ));
+            }
+            prev_id = Some(file_id);
+
+            let total_size = u32::from_le_bytes(size_array);
+            if total_size as usize > crate::files::MAX_FILE_BYTES {
+                return Err(serde::de::Error::custom(
+                    "pending file manifest exceeds MAX_FILE_BYTES",
+                ));
+            }
+            let count = usize::from(u16::from_le_bytes(count_array));
+            if count > super::MAX_PACKED_BLOBS_PER_FILE {
+                return Err(serde::de::Error::custom(
+                    "too many CAS blobs in pending file manifest",
+                ));
+            }
+            let blobs_byte_len = count
+                .checked_mul(16)
+                .ok_or_else(|| serde::de::Error::custom("pending CAS blob length overflow"))?;
+            let (blobs_bytes, rest) = rest
+                .split_at_checked(blobs_byte_len)
+                .ok_or_else(|| serde::de::Error::custom("truncated pending CAS blobs"))?;
+            let (chunks, remainder) = blobs_bytes.as_chunks::<16>();
+            if !remainder.is_empty() {
+                return Err(serde::de::Error::custom("misaligned pending CAS blobs"));
+            }
+            out.insert(
+                file_id,
+                PendingFileManifest {
+                    file_id,
+                    total_size,
+                    file_hmac,
+                    content_hlc: HlcTimestamp::from_bytes(&hlc_array),
+                    sha384,
+                    blob_ids: chunks.to_vec(),
+                },
+            );
+            cursor = rest;
+        }
+        Ok(out)
+    }
+}
 
 mod packed_uuid_set {
     use std::collections::BTreeSet;
@@ -1083,7 +1312,7 @@ mod packed_uuid_set_map {
             total_ids = total_ids
                 .checked_add(chunks.len())
                 .ok_or_else(|| serde::de::Error::custom("shared dirty UUID count overflow"))?;
-            if total_ids > super::MAX_CHECKPOINT_RECORDS {
+            if total_ids > super::MAX_UNION_DIRTY_RECORDS {
                 return Err(serde::de::Error::custom(
                     "too many dirty shared-folder records",
                 ));
@@ -1128,7 +1357,12 @@ pub struct CloudSyncState {
     pub ignored_object_ids: BTreeSet<[u8; 16]>,
     #[serde(default)]
     pub applied_delta_groups: u32,
-    pub pending_file_manifests: BTreeMap<Uuid, FileSyncManifest>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "packed_pending_file_manifests"
+    )]
+    pub pending_file_manifests: BTreeMap<Uuid, PendingFileManifest>,
     pub capsule_seq: u64,
     pub capsule_object_id: [u8; 16],
     #[serde(with = "zeroizing_bytes")]

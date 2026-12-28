@@ -573,9 +573,13 @@ pub const MAX_INDEX_PERSONAL_FOLDERS: usize = 16_384;
 /// Maximum number of file records tracked in `InMemoryRuntimeIndex`.
 pub const MAX_INDEX_FILES: usize = 65_536;
 /// Maximum aggregate number of shared-folder member record references tracked across all shared folders.
-pub const MAX_INDEX_SHARED_MEMBERS: usize = 262_144;
+pub const MAX_INDEX_SHARED_MEMBERS: usize = crate::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES;
 /// Maximum number of trashed item and file UUIDs tracked in `InMemoryRuntimeIndex`.
 pub const MAX_INDEX_TRASHED_RECORDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES;
+/// Maximum raw decoded byte budget for packed `personal_folder_members_base64` frames
+/// (`16,384` `20`-byte folder headers plus `262,144` `16`-byte member UUIDs).
+const MAX_PERSONAL_FOLDER_MEMBERS_RAW_BYTES: usize =
+    (MAX_INDEX_PERSONAL_FOLDERS * 20) + (crate::sync::MAX_CHECKPOINT_RECORDS * 16);
 
 /// Hydrated in-memory structural index mirrored inside `DEK`-encrypted `SlotsManifest.runtime_index`
 /// for `O(1)` counts, point lookups, chaff selection, trash purging, and HLC floor enforcement.
@@ -691,6 +695,122 @@ fn decode_uuid_set_base64(
         if id == INTEGRATION_SETTINGS_RECORD_ID || !out.insert(id) {
             return Err(VaultError::AuthenticationFailed);
         }
+    }
+    Ok(out)
+}
+
+/// Packs `personal_folder_members` into a single unpadded standard Base64 string encoding
+/// contiguous binary frames `[folder_id: 16B][member_count: u32_le][member_id: 16B * member_count]...`
+/// sorted strictly ascending by `folder_id` and `member_id`.
+///
+/// # Arguments
+/// * `folder_members` - Map of personal folder UUIDs to their sorted member item UUID sets.
+///
+/// # Returns
+/// Unpadded standard Base64 string (or empty `String` when no non-empty folder sets exist), or
+/// `Err(VaultError::Crypto)` if any member count exceeds `u32::MAX`.
+fn encode_personal_folder_members_base64(
+    folder_members: &std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
+) -> Result<String, VaultError> {
+    let raw_cap = folder_members
+        .values()
+        .filter(|members| !members.is_empty())
+        .fold(0usize, |acc, members| {
+            acc.saturating_add(20usize.saturating_add(members.len().saturating_mul(16)))
+        });
+    if raw_cap == 0 {
+        return Ok(String::new());
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(raw_cap));
+    for (folder_id, members) in folder_members {
+        if members.is_empty() {
+            continue;
+        }
+        let count = u32::try_from(members.len())
+            .map_err(|_| VaultError::Crypto("vault structural index capacity limit reached"))?;
+        raw.extend_from_slice(folder_id.as_bytes());
+        raw.extend_from_slice(&count.to_le_bytes());
+        for member_id in members {
+            raw.extend_from_slice(member_id.as_bytes());
+        }
+    }
+    Ok(STANDARD_NO_PAD.encode(raw.as_slice()))
+}
+
+/// Decodes and validates a packed binary `personal_folder_members_base64` frame stream, rejecting
+/// unsorted or duplicate `folder_id`s, `member_count == 0`, unsorted or duplicate `member_id`s,
+/// reserved singleton IDs, self-membership, capacity overflows, or trailing bytes.
+///
+/// # Arguments
+/// * `encoded` - Unpadded Base64 string produced by `encode_personal_folder_members_base64`.
+///
+/// # Returns
+/// Validated `BTreeMap<Uuid, BTreeSet<Uuid>>`, or `Err(VaultError::AuthenticationFailed)` if malformed.
+fn decode_personal_folder_members_base64(
+    encoded: &str,
+) -> Result<std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>, VaultError> {
+    if encoded.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let decoded = crate::pqc::decode_base64_bounded(encoded, MAX_PERSONAL_FOLDER_MEMBERS_RAW_BYTES)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if decoded.is_empty() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut rest = decoded.as_slice();
+    let mut out = std::collections::BTreeMap::new();
+    let mut prev_folder: Option<Uuid> = None;
+    let mut total_members = 0usize;
+    while !rest.is_empty() {
+        let (header, after_header) = rest
+            .split_at_checked(20)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let (fid_bytes, count_bytes) = header
+            .split_at_checked(16)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let folder_id = Uuid::from_bytes(bytes_to_array(fid_bytes)?);
+        if folder_id == INTEGRATION_SETTINGS_RECORD_ID
+            || prev_folder.is_some_and(|prev| folder_id <= prev)
+            || out.len() >= MAX_INDEX_PERSONAL_FOLDERS
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let member_count = u32::from_le_bytes(bytes_to_array(count_bytes)?) as usize;
+        if member_count == 0 || member_count > crate::sync::MAX_CHECKPOINT_RECORDS {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        total_members = total_members
+            .checked_add(member_count)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if total_members > crate::sync::MAX_CHECKPOINT_RECORDS {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let member_byte_len = member_count
+            .checked_mul(16)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let (member_bytes, tail) = after_header
+            .split_at_checked(member_byte_len)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let (chunks, rem) = member_bytes.as_chunks::<16>();
+        if !rem.is_empty() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut members = std::collections::BTreeSet::new();
+        let mut prev_member: Option<Uuid> = None;
+        for chunk in chunks {
+            let member_id = Uuid::from_bytes(*chunk);
+            if member_id == INTEGRATION_SETTINGS_RECORD_ID
+                || member_id == folder_id
+                || prev_member.is_some_and(|prev| member_id <= prev)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            prev_member = Some(member_id);
+            members.insert(member_id);
+        }
+        prev_folder = Some(folder_id);
+        out.insert(folder_id, members);
+        rest = tail;
     }
     Ok(out)
 }
@@ -812,9 +932,12 @@ impl InMemoryRuntimeIndex {
         let mut shared_folder_members = std::collections::BTreeMap::new();
         let mut total_members = 0usize;
         for (folder_id, encoded) in &persisted.shared_folder_members_base64 {
+            if !shared_folder_ids.contains(folder_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
             let members = decode_uuid_set_base64(encoded, MAX_INDEX_SHARED_MEMBERS)?;
             if members.is_empty() {
-                continue;
+                return Err(VaultError::AuthenticationFailed);
             }
             total_members = total_members
                 .checked_add(members.len())
@@ -824,27 +947,8 @@ impl InMemoryRuntimeIndex {
             }
             shared_folder_members.insert(*folder_id, members);
         }
-        if persisted.personal_folder_members_base64.len() > crate::sync::MAX_CHECKPOINT_RECORDS {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let mut personal_folder_members = std::collections::BTreeMap::new();
-        let mut total_personal_members = 0usize;
-        for (folder_id, encoded) in &persisted.personal_folder_members_base64 {
-            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            let members = decode_uuid_set_base64(encoded, crate::sync::MAX_CHECKPOINT_RECORDS)?;
-            if members.is_empty() {
-                continue;
-            }
-            total_personal_members = total_personal_members
-                .checked_add(members.len())
-                .ok_or(VaultError::AuthenticationFailed)?;
-            if total_personal_members > crate::sync::MAX_CHECKPOINT_RECORDS {
-                return Err(VaultError::AuthenticationFailed);
-            }
-            personal_folder_members.insert(*folder_id, members);
-        }
+        let personal_folder_members =
+            decode_personal_folder_members_base64(&persisted.personal_folder_members_base64)?;
         let trashed_record_ids = decode_uuid_set_base64(
             &persisted.trashed_record_ids_base64,
             MAX_INDEX_TRASHED_RECORDS,
@@ -897,13 +1001,28 @@ impl InMemoryRuntimeIndex {
             || self.personal_folder_ids.len() > MAX_INDEX_PERSONAL_FOLDERS
             || self.file_parents.len() > MAX_INDEX_FILES
             || self.shared_folder_members.len() > MAX_INDEX_SHARED_FOLDERS
-            || self.personal_folder_members.len() > crate::sync::MAX_CHECKPOINT_RECORDS
+            || self.personal_folder_members.len() > MAX_INDEX_PERSONAL_FOLDERS
             || self.trashed_record_ids.len() > MAX_INDEX_TRASHED_RECORDS
         {
             return Err(capacity_err());
         }
+        if self.chaff_entries.len() < MIN_CHAFF_RESERVE {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut seen_chaff = std::collections::BTreeSet::new();
+        for (id, revision) in &self.chaff_entries {
+            if *revision == 0 || *id == INTEGRATION_SETTINGS_RECORD_ID || !seen_chaff.insert(*id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
         let mut total_members = 0usize;
-        for members in self.shared_folder_members.values() {
+        let mut seen_shared_members = std::collections::BTreeSet::new();
+        for (folder_id, members) in &self.shared_folder_members {
+            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                || !self.shared_folder_ids.contains(folder_id)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
             if members.is_empty() {
                 continue;
             }
@@ -913,13 +1032,28 @@ impl InMemoryRuntimeIndex {
             if total_members > MAX_INDEX_SHARED_MEMBERS {
                 return Err(capacity_err());
             }
-            if members.contains(&INTEGRATION_SETTINGS_RECORD_ID) {
-                return Err(VaultError::AuthenticationFailed);
+            for member_id in members {
+                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || member_id == folder_id
+                    || seen_chaff.contains(member_id)
+                    || self.shared_folder_ids.contains(member_id)
+                    || self.personal_folder_ids.contains(member_id)
+                    || !seen_shared_members.insert(*member_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
             }
         }
         let mut total_personal_members = 0usize;
+        let mut seen_personal_members = std::collections::BTreeSet::new();
         for (folder_id, members) in &self.personal_folder_members {
-            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID {
+            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                || seen_chaff.contains(folder_id)
+                || self.shared_folder_ids.contains(folder_id)
+                || self.file_parents.contains_key(folder_id)
+                || seen_shared_members.contains(folder_id)
+                || self.trashed_record_ids.contains(folder_id)
+            {
                 return Err(VaultError::AuthenticationFailed);
             }
             if members.is_empty() {
@@ -931,17 +1065,22 @@ impl InMemoryRuntimeIndex {
             if total_personal_members > crate::sync::MAX_CHECKPOINT_RECORDS {
                 return Err(capacity_err());
             }
-            if members.contains(&INTEGRATION_SETTINGS_RECORD_ID) || members.contains(folder_id) {
+            if total_personal_members > self.total_real_items as usize {
                 return Err(VaultError::AuthenticationFailed);
             }
-        }
-        if self.chaff_entries.len() < MIN_CHAFF_RESERVE {
-            return Err(VaultError::AuthenticationFailed);
-        }
-        let mut seen_chaff = std::collections::BTreeSet::new();
-        for (id, revision) in &self.chaff_entries {
-            if *revision == 0 || *id == INTEGRATION_SETTINGS_RECORD_ID || !seen_chaff.insert(*id) {
-                return Err(VaultError::AuthenticationFailed);
+            for member_id in members {
+                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || member_id == folder_id
+                    || seen_chaff.contains(member_id)
+                    || self.shared_folder_ids.contains(member_id)
+                    || self.personal_folder_ids.contains(member_id)
+                    || self.personal_folder_members.contains_key(member_id)
+                    || self.file_parents.contains_key(member_id)
+                    || seen_shared_members.contains(member_id)
+                    || !seen_personal_members.insert(*member_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
             }
         }
         if self
@@ -1047,12 +1186,8 @@ impl InMemoryRuntimeIndex {
                 shared_folder_members_base64.insert(*folder_id, encode_uuid_set_base64(members));
             }
         }
-        let mut personal_folder_members_base64 = std::collections::BTreeMap::new();
-        for (folder_id, members) in &self.personal_folder_members {
-            if !members.is_empty() {
-                personal_folder_members_base64.insert(*folder_id, encode_uuid_set_base64(members));
-            }
-        }
+        let personal_folder_members_base64 =
+            encode_personal_folder_members_base64(&self.personal_folder_members)?;
         Ok(VaultRuntimeIndex {
             non_chaff_rows: self.non_chaff_rows,
             total_real_items: self.total_real_items,
@@ -1406,7 +1541,7 @@ impl CachedManifestState {
                     personal_folder_ids_base64: String::new(),
                     file_parents_base64: String::new(),
                     shared_folder_members_base64: std::collections::BTreeMap::new(),
-                    personal_folder_members_base64: std::collections::BTreeMap::new(),
+                    personal_folder_members_base64: String::new(),
                     trashed_record_ids_base64: String::new(),
                 },
             },
@@ -3805,8 +3940,11 @@ impl Vault {
         folder_id: &Uuid,
     ) -> Result<(), VaultError> {
         self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
-            let indexed = InMemoryRuntimeIndex::from_persisted(&manifest.runtime_index)?;
-            let changed = indexed.shared_folder_ids.contains(folder_id)
+            let shared_folder_ids = decode_uuid_set_base64(
+                &manifest.runtime_index.shared_folder_ids_base64,
+                MAX_INDEX_SHARED_FOLDERS,
+            )?;
+            let changed = shared_folder_ids.contains(folder_id)
                 && manifest
                     .sync_state
                     .full_shared_checkpoint_folders
@@ -3830,8 +3968,11 @@ impl Vault {
         receipt: &crate::sync::SharedFolderPushReceipt,
     ) -> Result<(), VaultError> {
         self.mutate_slots_manifest(|transaction, keys, manifest| {
-            let indexed = InMemoryRuntimeIndex::from_persisted(&manifest.runtime_index)?;
-            if !indexed.shared_folder_ids.contains(&receipt.folder_id) {
+            let shared_folder_ids = decode_uuid_set_base64(
+                &manifest.runtime_index.shared_folder_ids_base64,
+                MAX_INDEX_SHARED_FOLDERS,
+            )?;
+            if !shared_folder_ids.contains(&receipt.folder_id) {
                 manifest
                     .sync_state
                     .dirty_shared_records
@@ -3887,10 +4028,12 @@ impl Vault {
                                 && folder.revision == receipt.folder_revision
                                 && folder.max_hlc() == receipt.folder_hlc
                         });
-                let current_members = indexed
-                    .shared_folder_members
+                let current_members = manifest
+                    .runtime_index
+                    .shared_folder_members_base64
                     .get(&receipt.folder_id)
-                    .cloned()
+                    .map(|encoded| decode_uuid_set_base64(encoded, MAX_INDEX_SHARED_MEMBERS))
+                    .transpose()?
                     .unwrap_or_default();
                 let no_remaining_dirty = !manifest
                     .sync_state
@@ -4557,7 +4700,7 @@ impl Vault {
                 &mut scratch,
             )?;
             if record.kind == RecordKind::Chaff {
-                continue;
+                return Err(VaultError::AuthenticationFailed);
             }
             validate_wire_record(&item_id, &record)?;
             if let Some(candidate) = project_breach_candidate_from_record(
@@ -4635,6 +4778,23 @@ impl Vault {
         incident
             .exposed_items
             .truncate(crate::lookout::MAX_EXPOSED_ITEMS_PER_INCIDENT);
+        let sanitize_incident_title = |raw: &str| -> Option<String> {
+            let cleaned: String = raw
+                .chars()
+                .filter(|ch| !crate::envelope::is_bidi_control(*ch) && !ch.is_control())
+                .take(crate::envelope::MAX_ITEM_TITLE_CHARS)
+                .collect();
+            let trimmed = cleaned.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        incident.blocked_target_title = incident
+            .blocked_target_title
+            .as_deref()
+            .and_then(sanitize_incident_title);
+        for item in &mut incident.exposed_items {
+            item.title =
+                sanitize_incident_title(&item.title).unwrap_or_else(|| "Untitled".to_owned());
+        }
         self.mutate_security_state(|state| {
             state.harvest_incidents.push(incident);
             if state.harvest_incidents.len() > crate::lookout::MAX_RECORDED_HARVEST_INCIDENTS {
@@ -8789,7 +8949,7 @@ impl Vault {
                 return Err(VaultError::AuthenticationFailed);
             };
             if record.kind == RecordKind::Chaff {
-                continue;
+                return Err(VaultError::AuthenticationFailed);
             }
             validate_wire_record(&id, &record)?;
             if matches!(
@@ -12570,8 +12730,8 @@ fn valid_manifest_ciphertext(ciphertext: &[u8]) -> bool {
 }
 
 /// Checks pre-AEAD ciphertext framing for `SlotsManifest`: non-empty 512-byte padded payload plus
-/// 16-byte AES-256-GCM tag, bounded by `MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES` (`16 MiB + 16` B) to
-/// accommodate 50,000+-item `VaultRuntimeIndex` tables.
+/// 16-byte AES-256-GCM tag, bounded by `MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES` (`96 MiB + 512 B + 16 B`)
+/// to accommodate 100,000+-item composite `SlotsManifest` tables.
 ///
 /// # Arguments
 /// * `ciphertext` - Raw `wrapped_slots_manifest` blob read from `vault_header`.
@@ -13585,6 +13745,8 @@ fn folder_grant_aad(folder_id: Uuid, key_epoch: u64, object_bytes: u32) -> Vec<u
 fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
     if record.revision == 0
         || record.kind == RecordKind::Chaff
+        || ((*id == INTEGRATION_SETTINGS_RECORD_ID)
+            != (record.kind == RecordKind::IntegrationSettings))
         || (!matches!(record.kind, RecordKind::Real | RecordKind::File)
             && record.trashed_at_unix.is_some())
     {
@@ -13731,7 +13893,7 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
 /// # Returns
 /// Map `BTreeMap<Uuid, Zeroizing<Vec<u8>>>` of verified raw file contents keyed by `file_id`, or
 /// `Err(VaultError::AuthenticationFailed)` on duplicate IDs, hash mismatch, or missing payloads.
-fn decode_wire_files(
+pub(super) fn decode_wire_files(
     wire: &SyncWirePayload,
     allow_pending_files: bool,
 ) -> Result<std::collections::BTreeMap<Uuid, Zeroizing<Vec<u8>>>, VaultError> {
@@ -13920,8 +14082,11 @@ fn merge_record_row_indexed(
                 )?);
                 let cas_blobs = sync_engine::cas_blob_ids_for_bytes(&sync_state.channel, bytes)?;
                 sync_state.file_cas_blobs.insert(*id, cas_blobs);
+                sync_state.pending_file_manifests.remove(id);
                 blocks_mutated = true;
             }
+        } else {
+            sync_state.pending_file_manifests.remove(id);
         }
         write_record_row(conn, keys, id, &inserted, false)?;
         index.apply_record_transition(*id, None, Some(&inserted))?;
@@ -13997,7 +14162,22 @@ fn merge_record_row_indexed(
             blocks_mutated = true;
         }
     }
-    if merged.kind == RecordKind::Tombstone {
+    if merged.kind != RecordKind::File {
+        sync_state.pending_file_manifests.remove(id);
+    } else if let Some(merged_meta) = merged.file.as_ref() {
+        if merged_meta.local_storage.is_some()
+            || sync_state
+                .pending_file_manifests
+                .get(id)
+                .is_some_and(|existing| {
+                    existing.content_hlc != merged_meta.content_hlc
+                        || existing.total_size != merged_meta.byte_len
+                        || !bool::from(existing.sha384.ct_eq(&merged_meta.sha384))
+                })
+        {
+            sync_state.pending_file_manifests.remove(id);
+        }
+    } else {
         sync_state.pending_file_manifests.remove(id);
     }
     if merged.kind == RecordKind::Tombstone && local.kind == RecordKind::File {
@@ -14076,10 +14256,46 @@ fn validate_incoming_parent_relations_targeted(
     incoming_records: &[(Uuid, VaultRecord)],
     folder_scope: Option<Uuid>,
 ) -> Result<(), VaultError> {
-    let incoming_by_id = incoming_records
-        .iter()
-        .map(|(id, record)| (*id, record))
-        .collect::<std::collections::BTreeMap<_, _>>();
+    validate_incoming_parent_relations_with_mode(
+        conn,
+        record_key,
+        incoming_records,
+        folder_scope,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// Validates parent-child, personal-folder, and shared-folder references across `incoming_records`
+/// using targeted cached primary-key point lookups, optionally recording unhydrated personal-sync
+/// `SharedFolder` targets (`allow_missing_shared_folder = true`) while still rejecting cross-kind
+/// or self-referential parent IDs immediately.
+///
+/// # Arguments
+/// * `conn` - Active SQLite connection or transaction.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `incoming_records` - Slice of `(Uuid, VaultRecord)` entries about to be merged.
+/// * `folder_scope` - `Some(folder_id)` when merging a shared-folder bundle, or `None` for personal sync.
+/// * `allow_missing_shared_folder` - When `true` (and `folder_scope.is_none()`), tolerates `folder_id`
+///   values that are absent from both `incoming_records` and `vault_items` and reports `Ok(true)`.
+///
+/// # Returns
+/// `Ok(true)` if all parent relations are valid and at least one `SharedFolder` target is not yet
+/// present in SQLite, `Ok(false)` if all parent relations are valid and present, or
+/// `Err(VaultError::AuthenticationFailed)` on any invalid, self-referential, or cross-kind parent.
+pub(super) fn validate_incoming_parent_relations_with_mode(
+    conn: &Connection,
+    record_key: &LockedKey,
+    incoming_records: &[(Uuid, VaultRecord)],
+    folder_scope: Option<Uuid>,
+    allow_missing_shared_folder: bool,
+) -> Result<bool, VaultError> {
+    let mut incoming_by_id = std::collections::BTreeMap::new();
+    for (id, record) in incoming_records {
+        if incoming_by_id.insert(*id, record).is_some() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    }
     let mut cached_existing =
         std::collections::BTreeMap::<Uuid, Option<(RecordKind, Option<Uuid>)>>::new();
     let mut lookup_existing =
@@ -14099,28 +14315,64 @@ fn validate_incoming_parent_relations_targeted(
             cached_existing.insert(target_id, resolved);
             Ok(resolved)
         };
+    let mut saw_missing_shared = false;
+    let mut batch_shared_targets = std::collections::BTreeSet::new();
+    let mut batch_personal_targets = std::collections::BTreeSet::new();
+    let mut batch_file_parent_targets = std::collections::BTreeSet::new();
     for (record_id, record) in incoming_records {
+        if folder_scope.is_none()
+            && record.kind != RecordKind::SharedFolder
+            && let Some(shared_fid) = record.folder_id
+        {
+            if shared_fid == *record_id || shared_fid == INTEGRATION_SETTINGS_RECORD_ID {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            batch_shared_targets.insert(shared_fid);
+            if let Some(incoming_parent) = incoming_by_id.get(&shared_fid) {
+                if incoming_parent.kind != RecordKind::SharedFolder {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                if let Some((existing_kind, _)) = lookup_existing(shared_fid)?
+                    && existing_kind != RecordKind::SharedFolder
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            } else {
+                match lookup_existing(shared_fid)? {
+                    Some((RecordKind::SharedFolder, _)) => {}
+                    Some(_) => return Err(VaultError::AuthenticationFailed),
+                    None if allow_missing_shared_folder => {
+                        saw_missing_shared = true;
+                    }
+                    None => return Err(VaultError::AuthenticationFailed),
+                }
+            }
+        }
         if record.kind == RecordKind::Real {
             if record.folder_id.is_some() && record.personal_folder_id.is_some() {
                 return Err(VaultError::AuthenticationFailed);
             }
             if let Some(personal_folder_id) = record.personal_folder_id {
-                if folder_scope.is_some() || personal_folder_id == *record_id {
-                    return Err(VaultError::AuthenticationFailed);
-                }
-                if let Some(incoming_parent) = incoming_by_id.get(&personal_folder_id)
-                    && !matches!(
-                        incoming_parent.kind,
-                        RecordKind::PersonalFolder | RecordKind::Tombstone
-                    )
+                if folder_scope.is_some()
+                    || personal_folder_id == *record_id
+                    || personal_folder_id == INTEGRATION_SETTINGS_RECORD_ID
                 {
                     return Err(VaultError::AuthenticationFailed);
                 }
-                if let Some((existing_kind, _)) = lookup_existing(personal_folder_id)?
-                    && !matches!(
+                batch_personal_targets.insert(personal_folder_id);
+                if let Some(incoming_parent) = incoming_by_id.get(&personal_folder_id)
+                    && (!matches!(
+                        incoming_parent.kind,
+                        RecordKind::PersonalFolder | RecordKind::Tombstone
+                    ) || incoming_parent.folder_id.is_some())
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                if let Some((existing_kind, existing_folder)) = lookup_existing(personal_folder_id)?
+                    && (!matches!(
                         existing_kind,
                         RecordKind::PersonalFolder | RecordKind::Tombstone
-                    )
+                    ) || existing_folder.is_some())
                 {
                     return Err(VaultError::AuthenticationFailed);
                 }
@@ -14134,9 +14386,10 @@ fn validate_incoming_parent_relations_targeted(
         let Some(parent_id) = record.file.as_ref().and_then(|meta| meta.parent_id) else {
             continue;
         };
-        if parent_id == *file_id {
+        if parent_id == *file_id || parent_id == INTEGRATION_SETTINGS_RECORD_ID {
             return Err(VaultError::AuthenticationFailed);
         }
+        batch_file_parent_targets.insert(parent_id);
         if let Some(incoming_parent) = incoming_by_id.get(&parent_id) {
             if !matches!(
                 incoming_parent.kind,
@@ -14159,7 +14412,13 @@ fn validate_incoming_parent_relations_targeted(
             }
         }
     }
-    Ok(())
+    if !batch_shared_targets.is_disjoint(&batch_personal_targets)
+        || !batch_shared_targets.is_disjoint(&batch_file_parent_targets)
+        || !batch_personal_targets.is_disjoint(&batch_file_parent_targets)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(saw_missing_shared)
 }
 
 /// Computes a strictly greater deterministic [`HlcTimestamp`] successor to `base` without sampling

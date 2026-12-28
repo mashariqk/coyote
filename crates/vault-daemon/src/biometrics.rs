@@ -1628,27 +1628,86 @@ fn classify_pkcheck_status(code: Option<i32>) -> Result<(), VaultError> {
     }
 }
 
-/// Extracts a non-empty Apple Developer `TeamIdentifier` from `/usr/bin/codesign -dv` diagnostic
-/// output, returning `None` for ad-hoc or teamless signatures (`TeamIdentifier=not set`).
+/// Canonical `CFBundleIdentifier` required on the bundled macOS LocalAuthentication Touch ID helper.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyote.vault.touchid";
+
+/// Parsed code-signing `Identifier`, optional Apple Developer `TeamIdentifier`, and ad-hoc flag
+/// extracted from `/usr/bin/codesign -dv` diagnostic output.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodesignIdentityInfo {
+    /// Code-signing identifier (`CFBundleIdentifier` or Mach-O identifier) bound into the signature.
+    pub identifier: String,
+    /// Apple Developer `TeamIdentifier` (`None` for ad-hoc or teamless signatures).
+    pub team_identifier: Option<String>,
+    /// Whether `codesign -dv` reported an ad-hoc signature (`Signature=adhoc` or `(adhoc)` flags).
+    pub is_adhoc: bool,
+}
+
+/// Extracts and validates the signed bundle/binary `Identifier`, optional Apple Developer
+/// `TeamIdentifier`, and ad-hoc signature status from `/usr/bin/codesign -dv` diagnostic output,
+/// failing closed (`None`) on missing/duplicate `Identifier=` or `TeamIdentifier=` lines,
+/// control characters, non-alphanumeric team identifiers, or ad-hoc signatures claiming a team ID.
 ///
 /// # Arguments
-/// * `output` - Captured `stderr` (or combined `stderr`/`stdout`) bytes from `codesign -dv`.
+/// * `output` - Captured `stderr` (or `stdout`) bytes from `codesign -dv`.
 ///
 /// # Returns
-/// `Some(String)` containing the signing `TeamIdentifier` when present and set; `None` otherwise.
+/// `Some(CodesignIdentityInfo)` when exactly one valid `Identifier=` and one `TeamIdentifier=`
+/// line are present without ambiguity, or `None` otherwise.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_codesign_team_identifier(output: &[u8]) -> Option<String> {
+pub(crate) fn parse_codesign_identity_info(output: &[u8]) -> Option<CodesignIdentityInfo> {
     let text = String::from_utf8_lossy(output);
+    let mut identifier: Option<String> = None;
+    let mut team_identifier: Option<String> = None;
+    let mut saw_team_identifier = false;
+    let mut is_adhoc = false;
     for line in text.lines() {
-        if let Some(raw_team) = line.trim().strip_prefix("TeamIdentifier=") {
-            let trimmed = raw_team.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
-                return Some(trimmed.to_owned());
+        let trimmed_line = line.trim();
+        if let Some(raw_id) = trimmed_line.strip_prefix("Identifier=") {
+            if identifier.is_some() {
+                return None;
             }
-            return None;
+            let clean = raw_id.trim();
+            if clean.is_empty()
+                || clean.eq_ignore_ascii_case("not set")
+                || clean.bytes().any(|b| b.is_ascii_control())
+            {
+                return None;
+            }
+            identifier = Some(clean.to_owned());
+        } else if let Some(raw_team) = trimmed_line.strip_prefix("TeamIdentifier=") {
+            if saw_team_identifier {
+                return None;
+            }
+            saw_team_identifier = true;
+            let clean = raw_team.trim();
+            if clean.is_empty() {
+                return None;
+            }
+            if !clean.eq_ignore_ascii_case("not set") {
+                if clean.len() > 32 || !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                team_identifier = Some(clean.to_owned());
+            }
+        } else if let Some(raw_sig) = trimmed_line.strip_prefix("Signature=") {
+            if raw_sig.trim().eq_ignore_ascii_case("adhoc") {
+                is_adhoc = true;
+            }
+        } else if trimmed_line.starts_with("CodeDirectory ") && trimmed_line.contains("(adhoc)") {
+            is_adhoc = true;
         }
     }
-    None
+    if !saw_team_identifier || (is_adhoc && team_identifier.is_some()) {
+        return None;
+    }
+    identifier.map(|id| CodesignIdentityInfo {
+        identifier: id,
+        team_identifier,
+        is_adhoc,
+    })
 }
 
 /// macOS Touch ID LocalAuthentication helper and Keychain secret backend.
@@ -1987,6 +2046,14 @@ mod platform {
         expected_euid: u32,
     ) -> Option<PathBuf> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if exe_path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(*b, b'\n' | b'\r' | b'\0'))
+        {
+            return None;
+        }
         let (outer_app, contents_dir) = enclosing_macos_app_bundle(exe_path)?;
         let macos_dir = exe_path.parent()?;
         let helpers_dir = contents_dir.join("Helpers");
@@ -2107,16 +2174,26 @@ mod platform {
         std::sync::Mutex<Option<VerifiedBundledHelperStamp>>,
     > = std::sync::OnceLock::new();
 
-    /// Queries `/usr/bin/codesign -dv <target>` under `PROBE_TIMEOUT` and extracts any Apple
-    /// Developer `TeamIdentifier` (`None` for ad-hoc signatures).
+    /// Queries `/usr/bin/codesign -dv <target>` under `PROBE_TIMEOUT` and extracts the signed
+    /// `Identifier` and any Apple Developer `TeamIdentifier` (`None` for ad-hoc signatures).
     ///
     /// # Arguments
     /// * `target` - Mach-O executable or `.app` bundle path to inspect.
     ///
     /// # Returns
-    /// `Ok(Option<String>)` when `codesign -dv` succeeds, or `Err(VaultError::AuthenticationFailed)`
-    /// if `target` is unsigned or `codesign` fails.
-    fn query_codesign_team_identifier(target: &Path) -> Result<Option<String>, VaultError> {
+    /// `Ok(CodesignIdentityInfo)` when `codesign -dv` succeeds and reports a valid `Identifier`,
+    /// or `Err(VaultError::AuthenticationFailed)` if `target` is unsigned or `codesign` fails.
+    fn query_codesign_identity_info(
+        target: &Path,
+    ) -> Result<super::CodesignIdentityInfo, VaultError> {
+        if target
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(*b, b'\n' | b'\r' | b'\0'))
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let mut cmd = Command::new("/usr/bin/codesign");
         cmd.arg("-dv").arg("--").arg(target);
         let output = run_command_with_timeout(&mut cmd, None, PROBE_TIMEOUT)
@@ -2124,13 +2201,16 @@ mod platform {
         if !output.status.success() {
             return Err(VaultError::AuthenticationFailed);
         }
-        Ok(super::parse_codesign_team_identifier(&output.stderr)
-            .or_else(|| super::parse_codesign_team_identifier(&output.stdout)))
+        super::parse_codesign_identity_info(&output.stderr)
+            .or_else(|| super::parse_codesign_identity_info(&output.stdout))
+            .ok_or(VaultError::AuthenticationFailed)
     }
 
     /// Verifies directory/file ownership and permissions, `/usr/bin/codesign --verify --deep --strict`
-    /// cryptographic signature integrity, and `TeamIdentifier` parity between `exe_path` and its
-    /// sibling `Contents/Helpers/Coyote Vault Auth.app` bundle.
+    /// cryptographic signature integrity (anchored to `anchor apple generic` + leaf `subject.OU`
+    /// when a `TeamIdentifier` is present), `Identifier=com.coyote.vault.touchid` pinning,
+    /// `TeamIdentifier` parity between `exe_path` and `Contents/Helpers/Coyote Vault Auth.app`,
+    /// and constant-time `SHA-384` `HELPER_MACHO` / `HELPER_PLIST` parity on ad-hoc builds.
     ///
     /// # Arguments
     /// * `exe_path` - Canonical path of the running `coyoted` executable inside `Contents/MacOS`.
@@ -2193,39 +2273,67 @@ mod platform {
             return Ok(helper_bin);
         }
 
-        let mut verify_exe_cmd = Command::new("/usr/bin/codesign");
-        verify_exe_cmd
-            .args(["--verify", "--strict", "--"])
-            .arg(exe_path);
-        let verify_exe_out = run_command_with_timeout(&mut verify_exe_cmd, None, PROBE_TIMEOUT)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        if !verify_exe_out.status.success() {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = None;
+        let check_outcome = (|| -> Result<(), VaultError> {
+            let exe_info = query_codesign_identity_info(exe_path)?;
+            let helper_info = query_codesign_identity_info(helper_app)?;
+            if helper_info.identifier != super::EXPECTED_TOUCHID_HELPER_BUNDLE_ID
+                || exe_info.team_identifier != helper_info.team_identifier
+                || exe_info.is_adhoc != helper_info.is_adhoc
+            {
+                return Err(VaultError::AuthenticationFailed);
             }
-            return Err(VaultError::AuthenticationFailed);
-        }
 
-        let mut verify_cmd = Command::new("/usr/bin/codesign");
-        verify_cmd
-            .args(["--verify", "--deep", "--strict", "--"])
-            .arg(helper_app);
-        let verify_out = run_command_with_timeout(&mut verify_cmd, None, PROBE_TIMEOUT)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        if !verify_out.status.success() {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = None;
+            let mut verify_exe_cmd = Command::new("/usr/bin/codesign");
+            verify_exe_cmd.args(["--verify", "--strict"]);
+            if let Some(ref team_id) = exe_info.team_identifier {
+                if exe_info.is_adhoc
+                    || team_id.is_empty()
+                    || !team_id.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let exe_req = format!(
+                    "=anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\""
+                );
+                verify_exe_cmd.arg("-R").arg(exe_req);
             }
-            return Err(VaultError::AuthenticationFailed);
-        }
+            verify_exe_cmd.arg("--").arg(exe_path);
+            let verify_exe_out = run_command_with_timeout(&mut verify_exe_cmd, None, PROBE_TIMEOUT)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            if !verify_exe_out.status.success() {
+                return Err(VaultError::AuthenticationFailed);
+            }
 
-        let exe_team = query_codesign_team_identifier(exe_path)?;
-        let helper_team = query_codesign_team_identifier(helper_app)?;
-        if exe_team != helper_team {
+            let mut verify_cmd = Command::new("/usr/bin/codesign");
+            verify_cmd.args(["--verify", "--deep", "--strict"]);
+            if let Some(ref team_id) = helper_info.team_identifier {
+                let helper_req = format!(
+                    "=anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{team_id}\"",
+                    super::EXPECTED_TOUCHID_HELPER_BUNDLE_ID
+                );
+                verify_cmd.arg("-R").arg(helper_req);
+            }
+            verify_cmd.arg("--").arg(helper_app);
+            let verify_out = run_command_with_timeout(&mut verify_cmd, None, PROBE_TIMEOUT)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+            if !verify_out.status.success() {
+                return Err(VaultError::AuthenticationFailed);
+            }
+
+            if (exe_info.team_identifier.is_none() || helper_info.team_identifier.is_none())
+                && !(file_matches(&helper_bin, HELPER_MACHO)?
+                    && file_matches(&helper_plist, HELPER_PLIST)?)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = check_outcome {
             if let Ok(mut guard) = cache.lock() {
                 *guard = None;
             }
-            return Err(VaultError::AuthenticationFailed);
+            return Err(err);
         }
 
         if let Ok(mut guard) = cache.lock() {
@@ -3350,17 +3458,85 @@ mod tests {
     }
 
     #[test]
-    fn parses_codesign_team_identifier_strictly() {
-        let dev_id_stderr = b"Executable=/Applications/Coyote Vault.app/Contents/MacOS/coyoted\nIdentifier=com.coyotevault.coyoted\nTeamIdentifier=9A8B7C6D5E\n";
+    fn macos_codesign_parser_enforces_helper_bundle_identifier_and_team_parity() {
+        let dev_helper = b"Executable=/Applications/Coyote Vault.app/Contents/Helpers/Coyote Vault Auth.app/Contents/MacOS/Coyote Vault\nIdentifier=com.coyote.vault.touchid\nTeamIdentifier=ABCDE12345\n";
+        let parsed_dev = super::parse_codesign_identity_info(dev_helper)
+            .expect("expected valid Developer ID Touch ID helper metadata");
         assert_eq!(
-            super::parse_codesign_team_identifier(dev_id_stderr),
-            Some("9A8B7C6D5E".to_owned())
+            parsed_dev.identifier,
+            super::EXPECTED_TOUCHID_HELPER_BUNDLE_ID
         );
-        let adhoc_stderr = b"Executable=/tmp/Coyote Vault.app/Contents/MacOS/coyoted\nSignature=adhoc\nTeamIdentifier=not set\n";
-        assert_eq!(super::parse_codesign_team_identifier(adhoc_stderr), None);
+        assert_eq!(parsed_dev.team_identifier.as_deref(), Some("ABCDE12345"));
+        assert!(!parsed_dev.is_adhoc);
+
+        let wrong_id_same_team = b"Executable=/Applications/Coyote Vault.app/Contents/MacOS/coyote-desktop\nIdentifier=com.coyote.desktop\nTeamIdentifier=ABCDE12345\n";
+        let parsed_wrong = super::parse_codesign_identity_info(wrong_id_same_team)
+            .expect("expected parsed identity for wrong-identifier fixture");
+        assert_ne!(
+            parsed_wrong.identifier,
+            super::EXPECTED_TOUCHID_HELPER_BUNDLE_ID,
+            "same-team binary with non-Touch-ID bundle identifier must not match helper identifier"
+        );
+        assert_eq!(parsed_wrong.team_identifier, parsed_dev.team_identifier);
+
+        let adhoc_helper = b"Executable=/tmp/Coyote Vault.app/Contents/Helpers/Coyote Vault Auth.app/Contents/MacOS/Coyote Vault\nIdentifier=com.coyote.vault.touchid\nSignature=adhoc\nTeamIdentifier=not set\n";
+        let parsed_adhoc = super::parse_codesign_identity_info(adhoc_helper)
+            .expect("expected parsed ad-hoc helper metadata");
         assert_eq!(
-            super::parse_codesign_team_identifier(b"TeamIdentifier=   \n"),
+            parsed_adhoc.identifier,
+            super::EXPECTED_TOUCHID_HELPER_BUNDLE_ID
+        );
+        assert_eq!(parsed_adhoc.team_identifier, None);
+        assert!(parsed_adhoc.is_adhoc);
+        assert_eq!(
+            super::parse_codesign_identity_info(
+                b"Identifier=com.coyote.vault.touchid\nTeamIdentifier=   \n"
+            ),
             None
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(b"TeamIdentifier=ABCDE12345\n"),
+            None,
+            "missing Identifier= line must fail closed"
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(b"Identifier=not set\nTeamIdentifier=ABCDE12345\n"),
+            None
+        );
+        // Adversarial newline/duplicate line injection and ad-hoc + forged TeamIdentifier spoofing
+        // must all fail closed (`None`).
+        assert_eq!(
+            super::parse_codesign_identity_info(
+                b"Executable=/tmp/pwn\nTeamIdentifier=ABCDE12345\n/Coyote.app/Contents/MacOS/Coyote\nIdentifier=com.coyote.vault.touchid\nSignature=adhoc\nTeamIdentifier=not set\n"
+            ),
+            None,
+            "duplicate TeamIdentifier= injected via Executable= path newline must fail closed"
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(
+                b"Identifier=com.coyote.vault.touchid\nIdentifier=com.evil.spoof\nTeamIdentifier=ABCDE12345\n"
+            ),
+            None,
+            "duplicate Identifier= lines must fail closed"
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(
+                b"Identifier=com.coyote.vault.touchid\nSignature=adhoc\nTeamIdentifier=ABCDE12345\n"
+            ),
+            None,
+            "ad-hoc signature claiming a non-empty TeamIdentifier must fail closed"
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(
+                b"Identifier=com.coyote.vault.touchid\nTeamIdentifier=ABC\" or anchor apple\n"
+            ),
+            None,
+            "non-alphanumeric TeamIdentifier must fail closed against -R requirement injection"
+        );
+        assert_eq!(
+            super::parse_codesign_identity_info(b"Identifier=com.coyote.vault.touchid\n"),
+            None,
+            "missing TeamIdentifier= line must fail closed"
         );
     }
 
@@ -3479,6 +3655,60 @@ mod tests {
                 euid.wrapping_add(1)
             ),
             None
+        );
+
+        // Re-signing a bundle with a wrong `CFBundleIdentifier` (`com.coyote.desktop`) must fail
+        // closed even when `codesign --verify --deep --strict` and `TeamIdentifier` parity pass.
+        let wrong_id_plist = std::str::from_utf8(super::platform::HELPER_PLIST)
+            .unwrap()
+            .replace("com.coyote.vault.touchid", "com.coyote.desktop");
+        std::fs::write(&helper_plist, wrong_id_plist.as_bytes()).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&helper_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .is_err(),
+            "re-signed helper carrying wrong CFBundleIdentifier must be rejected"
+        );
+
+        // Restore valid `Info.plist`, substitute a different ad-hoc-signed Mach-O binary (`/usr/bin/true`)
+        // under `com.coyote.vault.touchid`, and verify ad-hoc `HELPER_MACHO` SHA-384 pinning rejects it.
+        std::fs::write(&helper_plist, super::platform::HELPER_PLIST).unwrap();
+        std::fs::copy("/usr/bin/true", &helper_bin).unwrap();
+        std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&helper_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .is_err(),
+            "substituted ad-hoc-signed Mach-O must fail HELPER_MACHO SHA-384 pinning"
+        );
+        std::fs::write(&helper_bin, super::platform::HELPER_MACHO).unwrap();
+        std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&helper_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            super::platform::resolve_touchid_helper_for_exe(&fake_daemon, euid, &state_dir)
+                .unwrap(),
+            helper_bin
         );
 
         // Post-sign tampering of `Info.plist` must invalidate the cached stamp, fail

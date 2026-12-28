@@ -252,6 +252,9 @@ impl ServerConfig {
 struct ServerInner {
     /// Serializes foreground and background sync/compaction operations (`sync_lock` -> `session`).
     sync_lock: Mutex<()>,
+    /// Tracks active `sync_lock` holders so hard-lock and Emergency Distress transitions can drain
+    /// local in-flight sync passes under a bounded deadline without hanging on offline network mounts.
+    sync_in_flight: (Mutex<usize>, Condvar),
     session: Mutex<Session>,
     /// Condition-variable notifier held outside `session` so long-polling `WatchVaultActivity`
     /// callers never block session access or extend inactivity auto-lock.
@@ -325,6 +328,37 @@ impl ServerInner {
     /// `()` after attempting the transient local wakeup connection.
     fn wake_accept_listener(&self) {
         wake_blocking_listener(&self.listener_endpoint);
+    }
+
+    /// Waits up to `max_wait` for any active `sync_lock` holders tracked in `sync_in_flight` to
+    /// drop their [`SyncLockGuard`], returning promptly once `active == 0` or `max_wait` elapses
+    /// so offline SMB/NFS `<data_dir>` mounts never stall coerced Distress or hard-lock replies.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state owning `sync_in_flight`.
+    /// * `max_wait` - Maximum wall-clock wait duration before returning without blocking further.
+    ///
+    /// # Returns
+    /// `()` once all in-flight sync passes have exited or `max_wait` has elapsed.
+    fn wait_for_inflight_sync_bounded(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        let (count_lock, cvar) = &self.sync_in_flight;
+        let mut active = count_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = cvar
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
     }
 
     /// Atomically increments `vault_generation` and wakes any `WatchVaultActivity` long-pollers
@@ -515,6 +549,7 @@ impl DaemonServer {
         session.set_activity_notifier(Arc::clone(&activity_notifier));
         let inner = Arc::new(ServerInner {
             sync_lock: Mutex::new(()),
+            sync_in_flight: (Mutex::new(0), Condvar::new()),
             session: Mutex::new(session),
             activity_notifier,
             shutdown: AtomicBool::new(false),
@@ -2379,7 +2414,7 @@ fn process_request_inner(
             inner.breach_coordinator.request_cancel();
             let state = lock_session(inner)?.lock(hard, now);
             if hard {
-                drop(lock_sync(inner));
+                inner.wait_for_inflight_sync_bounded(Duration::from_millis(500));
             }
             Ok(DaemonResponse::Locked { state })
         }
@@ -2393,7 +2428,7 @@ fn process_request_inner(
             if let Some(pid) = locked_pid {
                 persist_forced_password_profiles(&inner.state_dir, &[pid]);
             }
-            drop(lock_sync(inner));
+            inner.wait_for_inflight_sync_bounded(Duration::from_millis(500));
             Ok(DaemonResponse::Locked { state })
         }
         DaemonRequest::ReverifyMasterPassword { ref current } => {
@@ -3567,7 +3602,7 @@ fn process_request_inner(
             }
             let failpoint_path = input_path.clone();
             let worker_folders = std::mem::take(&mut existing_folders.0);
-            let (created_raw, entries, report) = crate::archive_worker::parse_1pux_in_worker(
+            let (created_raw, entries_raw, report) = crate::archive_worker::parse_1pux_in_worker(
                 inner.archive_worker_path.as_deref(),
                 worker_folders,
                 input_path,
@@ -3578,11 +3613,12 @@ fn process_request_inner(
                     dry_run,
                 },
             )?;
+            let created_folders = ZeroizeFolderList(created_raw);
+            let entries = crate::archive_worker::ZeroizePreparedGuard(entries_raw);
             coyote_vault_core::failpoints::check(
                 &failpoint_path,
                 coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
             )?;
-            let created_folders = ZeroizeFolderList(created_raw);
             if !dry_run {
                 let post_now = Instant::now().max(now);
                 let mut session = lock_session(inner)?;
@@ -3594,7 +3630,7 @@ fn process_request_inner(
                     |vault| {
                         vault.import_prepared_entries_with_folders_and_summaries(
                             &created_folders.0,
-                            &entries,
+                            &entries.0,
                         )
                     },
                 )?;
@@ -3640,7 +3676,7 @@ fn process_request_inner(
             };
             let failpoint_path = input_path.clone();
             let worker_folders = std::mem::take(&mut existing_folders.0);
-            let (created_raw, entries, report) = crate::archive_worker::parse_kdbx_in_worker(
+            let (created_raw, entries_raw, report) = crate::archive_worker::parse_kdbx_in_worker(
                 inner.archive_worker_path.as_deref(),
                 worker_folders,
                 input_path,
@@ -3652,11 +3688,12 @@ fn process_request_inner(
                     dry_run,
                 },
             )?;
+            let created_folders = ZeroizeFolderList(created_raw);
+            let entries = crate::archive_worker::ZeroizePreparedGuard(entries_raw);
             coyote_vault_core::failpoints::check(
                 &failpoint_path,
                 coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
             )?;
-            let created_folders = ZeroizeFolderList(created_raw);
             if !dry_run {
                 let post_now = Instant::now().max(now);
                 let mut session = lock_session(inner)?;
@@ -3668,7 +3705,7 @@ fn process_request_inner(
                     |vault| {
                         vault.import_prepared_entries_with_folders_and_summaries(
                             &created_folders.0,
-                            &entries,
+                            &entries.0,
                         )
                     },
                 )?;
@@ -3928,11 +3965,10 @@ fn self_heal_profile_channel(
 }
 
 /// Executes local Emergency Distress PIN destruction once `verify_distress_candidate` matches:
-/// immediately pauses watchers, cold-locks `Session` (dropping `session` before acquiring
-/// `sync_lock`), destroys local credentials and SQLite cache headers without waiting on a stalled
-/// `sync_lock` holder, then synchronizes on `sync_lock` (ignoring `inner.shutdown` and mutex
-/// poison) so any in-flight `coyoted-autosync` pass aborts and zeroizes before returning opaque
-/// `VaultError::AuthenticationFailed`.
+/// immediately pauses watchers, cold-locks `Session` and advances `distress_epoch`, destroys local
+/// credentials and SQLite cache headers without waiting on a stalled `sync_lock` holder, then
+/// drains active sync workers under a bounded `250 ms` deadline via `wait_for_inflight_sync_bounded`
+/// before returning opaque `VaultError::AuthenticationFailed`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state owning `sync_lock`, `session`, and runtime/state roots.
@@ -3944,7 +3980,7 @@ fn self_heal_profile_channel(
 ///
 /// # Returns
 /// Opaque [`VaultError::AuthenticationFailed`] after completing two-stage Distress destruction and
-/// background sync synchronization.
+/// bounded background sync draining.
 fn execute_matched_distress(
     inner: &ServerInner,
     matched: &distress::VerifiedDistressMatch,
@@ -3968,6 +4004,7 @@ fn execute_matched_distress(
         let pending = session.take_pending_forced_password_profiles();
         (paths, pending)
     };
+    inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
     if !pending_forced.is_empty() {
         persist_forced_password_profiles(&inner.state_dir, &pending_forced);
     }
@@ -3988,12 +4025,7 @@ fn execute_matched_distress(
         keyfile_paths,
         effective_default_key,
     );
-    let _sync_guard = inner
-        .sync_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    drop(_sync_guard);
-    inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
+    inner.wait_for_inflight_sync_bounded(Duration::from_millis(250));
     VaultError::AuthenticationFailed
 }
 
@@ -5663,12 +5695,23 @@ fn add_unlock_slot(
             return Err(VaultError::Crypto("generated keyfile path already exists"));
         }
     }
-    distress::reject_distress_password(
-        &inner.state_dir,
-        inner.keychain.as_ref(),
-        &active_profile.cache_vault_path,
-        current.master_password.as_str(),
-    )?;
+    if let Some(slot) = yubikey_slot
+        && !matches!(slot, 1 | 2)
+    {
+        return Err(VaultError::Crypto(
+            "YubiKey challenge-response slot must be 1 or 2",
+        ));
+    }
+    let default_key = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
+    if active_keyfiles.is_empty() && default_key.is_file() {
+        active_keyfiles.push(default_key);
+    }
+    // Screen for Emergency Distress PIN and verify human Step-Up credentials BEFORE enrolling any
+    // hardware FIDO2 credential so coercion never leaks Distress enrollment or stalls behind touch.
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
+    if verified.profile_id != active_profile.profile_id || verified.unlock_epoch != precheck_epoch {
+        return Err(VaultError::AuthenticationFailed);
+    }
     let new_pin = new_fido2_pin
         .as_ref()
         .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
@@ -5679,14 +5722,6 @@ fn add_unlock_slot(
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let default_key = default_profile_key_path(&inner.state_dir, &active_profile.profile_id);
-    if active_keyfiles.is_empty() && default_key.is_file() {
-        active_keyfiles.push(default_key);
-    }
-    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
-    if verified.profile_id != active_profile.profile_id || verified.unlock_epoch != precheck_epoch {
-        return Err(VaultError::AuthenticationFailed);
-    }
     let verified_slot = verified.slot;
     let keychain_material = match verified.keyfile_source {
         VerifiedKeyfileSource::Keychain(material) => Some(material),
@@ -6222,6 +6257,14 @@ fn enroll_biometric(
         return Err(VaultError::Crypto("biometric unlock is unavailable"));
     }
     validate_biometric_device_label(device_label)?;
+    if let Some(slot) = yubikey_slot
+        && !matches!(slot, 1 | 2)
+    {
+        return Err(VaultError::Crypto(
+            "YubiKey challenge-response slot must be 1 or 2",
+        ));
+    }
+    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     let new_pin = new_fido2_pin
         .as_ref()
         .map(|pin| Zeroizing::new(pin.as_str().to_owned()));
@@ -6232,7 +6275,6 @@ fn enroll_biometric(
         yubikey_slot,
         yubikey_fido2,
     )?;
-    let verified = verify_human_credentials_for_security_op(inner, current, now)?;
     // Interactive biometric presence prompt runs OUTSIDE `Session`'s mutex so status/ping calls
     // never stall while the user touches the fingerprint sensor.
     inner
@@ -7109,6 +7151,7 @@ fn rotate_recovery_kit(
         vault.prepare_recovery_kit_rotation(prepared_creds.factors(Some(slot_id))?, kdf_profile)
     })?;
     let object_bytes = prepared.channel_secrets.object_bytes;
+    let rotated_at_unix = current_unix_seconds()?;
     let transport = BlindSyncPool::new(data_dir)?;
 
     // Stage 2: Publish and quantize `<data_dir>/<new_channel>/` while `<old_channel>/` stays intact.
@@ -7137,18 +7180,24 @@ fn rotate_recovery_kit(
         new_structured.extend(prepared.checkpoint.token.object_ids.iter().copied());
         new_structured.extend(prepared.checkpoint.blobs.iter().map(|b| b.frame.id));
         ensure_sync_write_allowed(inner, binding)?;
-        transport.ensure_pool_quantized(
+        transport.ensure_pool_quantized_with_hook_guarded(
             &prepared.new_channel_id_hex,
             &new_structured,
             &BTreeSet::new(),
             object_bytes,
+            |_| Ok(()),
+            || ensure_sync_write_allowed(inner, binding),
         )
     })();
     let maintenance = match publish_outcome {
         Ok(maintenance) => maintenance,
         Err(error) => {
-            if prepared.new_channel_id_hex != prepared.old_channel_id_hex {
-                let _ = transport.purge_channel(&prepared.new_channel_id_hex);
+            if prepared.new_channel_id_hex != prepared.old_channel_id_hex
+                && ensure_sync_write_allowed(inner, binding).is_ok()
+            {
+                let _ = transport.purge_channel_guarded(&prepared.new_channel_id_hex, || {
+                    ensure_sync_write_allowed(inner, binding)
+                });
             }
             return Err(error);
         }
@@ -7158,14 +7207,17 @@ fn rotate_recovery_kit(
     // published chaff IDs).
     let new_channel_id_hex = prepared.new_channel_id_hex.clone();
     let old_channel_id_hex = prepared.old_channel_id_hex.clone();
-    let rotated_at_unix = current_unix_seconds()?;
     let recovery_qr = match sync_write(inner, Instant::now().max(now), binding, |vault| {
         vault.commit_recovery_kit_rotation(prepared, &maintenance.created)
     }) {
         Ok(qr) => qr,
         Err(error) => {
-            if new_channel_id_hex != old_channel_id_hex {
-                let _ = transport.purge_channel(&new_channel_id_hex);
+            if new_channel_id_hex != old_channel_id_hex
+                && ensure_sync_write_allowed(inner, binding).is_ok()
+            {
+                let _ = transport.purge_channel_guarded(&new_channel_id_hex, || {
+                    ensure_sync_write_allowed(inner, binding)
+                });
             }
             return Err(error);
         }
@@ -7300,7 +7352,9 @@ fn finalize_recovery_kit_rotation(
             false,
         )?;
         let transport = BlindSyncPool::new(data_dir)?;
-        if let Err(error) = transport.purge_channel(&pending.previous_channel_id) {
+        if let Err(error) = transport.purge_channel_guarded(&pending.previous_channel_id, || {
+            ensure_sync_write_allowed(inner, binding)
+        }) {
             if let Ok(mut slot) = inner.last_sync_error.lock() {
                 *slot = Some(SYNC_WARNING_PURGE_PENDING.to_owned());
             }
@@ -8039,7 +8093,9 @@ fn sync_shared_pool(
                     || (was_grantless && merged_epoch <= bundle.key_epoch)
                 {
                     ensure_sync_write_allowed(inner, binding)?;
-                    let _ = transport.delete_objects(&channel, &ids)?;
+                    let _ = transport.delete_objects_guarded(&channel, &ids, || {
+                        ensure_sync_write_allowed(inner, binding)
+                    })?;
                 }
             }
         }
@@ -8063,7 +8119,7 @@ fn sync_shared_pool(
             vault.sync_local_chaff_ids(&channel)
         })?;
         ensure_sync_write_allowed(inner, binding)?;
-        let maintenance = transport.ensure_pool_quantized_with_hook(
+        let maintenance = transport.ensure_pool_quantized_with_hook_guarded(
             &channel,
             &remaining_shared,
             &local_chaff,
@@ -8073,6 +8129,7 @@ fn sync_shared_pool(
                     vault.record_sync_pool_maintenance(&channel, planned, &[])
                 })
             },
+            || ensure_sync_write_allowed(inner, binding),
         )?;
         if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
             sync_write(inner, now, binding, |vault| {
@@ -8170,7 +8227,7 @@ fn flush_sync_capsule(
     let transport = BlindSyncPool::new(data_dir)?;
     ensure_sync_write_allowed(inner, binding)?;
     let maintenance = transport
-        .rotate_capsule_write_first_with_commit_hook(
+        .rotate_capsule_write_first_with_commit_hook_guarded(
             &channel_hex,
             previous,
             &capsule,
@@ -8187,6 +8244,7 @@ fn flush_sync_capsule(
                     vault.commit_rotated_sync_capsule(&capsule, previous)
                 })
             },
+            || ensure_sync_write_allowed(inner, binding),
         )
         .map_err(|error| sync_io_stage(error, "rotate sync capsule"))?;
     sync_write(inner, now, binding, |vault| {
@@ -8388,7 +8446,7 @@ fn sync_pool(
     structured.extend(in_flight_peer_shard_ids);
     ensure_sync_write_allowed(inner, binding)?;
     let maintenance = transport
-        .ensure_pool_quantized_with_hook(
+        .ensure_pool_quantized_with_hook_guarded(
             &channel_id,
             &structured,
             &local_chaff,
@@ -8398,6 +8456,7 @@ fn sync_pool(
                     vault.record_sync_pool_maintenance(&channel_id, planned, &[])
                 })
             },
+            || ensure_sync_write_allowed(inner, binding),
         )
         .map_err(|error| sync_io_stage(error, "quantize personal sync pool"))?;
     if !maintenance.created.is_empty() || !maintenance.removed.is_empty() {
@@ -8578,14 +8637,21 @@ fn compact_pool(
 
     // Step 3: Delete superseded shards, previous Setup Capsule .bin, 2 old decoys, and orphaned CAS blobs.
     ensure_sync_write_allowed(inner, binding)?;
-    let compacted_groups = transport.delete_objects(&channel_hex, &superseded_shards)?;
+    let compacted_groups =
+        transport.delete_objects_guarded(&channel_hex, &superseded_shards, || {
+            ensure_sync_write_allowed(inner, binding)
+        })?;
     if let Some(prev_capsule) = capsule.previous_object_id.or(Some(old_capsule_id))
         && prev_capsule != capsule.object_id
     {
-        transport.delete_objects(&channel_hex, &[prev_capsule])?;
+        transport.delete_objects_guarded(&channel_hex, &[prev_capsule], || {
+            ensure_sync_write_allowed(inner, binding)
+        })?;
     }
     if !old_chaff_victims.is_empty() {
-        transport.delete_objects(&channel_hex, &old_chaff_victims)?;
+        transport.delete_objects_guarded(&channel_hex, &old_chaff_victims, || {
+            ensure_sync_write_allowed(inner, binding)
+        })?;
         maintenance
             .removed
             .extend(old_chaff_victims.iter().copied());
@@ -8605,6 +8671,7 @@ fn compact_pool(
         {
             continue;
         }
+        ensure_sync_write_allowed(inner, binding)?;
         let obj_path = transport
             .channel_path(&channel_hex)?
             .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(id)));
@@ -8621,11 +8688,12 @@ fn compact_pool(
             orphaned_cas_ids.insert(*id);
         }
     }
-    let reclaimed_blobs = transport.garbage_collect_blobs(
+    let reclaimed_blobs = transport.garbage_collect_blobs_guarded(
         &channel_hex,
         &orphaned_cas_ids,
         &protected_ids,
         inner.sync_blob_gc_grace,
+        || ensure_sync_write_allowed(inner, binding),
     )?;
 
     // Step 4: Re-quantize directory to exact multiple of 8 (>= 3 decoys), trimming only own chaff.
@@ -8636,7 +8704,7 @@ fn compact_pool(
     }
     ensure_sync_write_allowed(inner, binding)?;
     let requantized = transport
-        .ensure_pool_quantized_with_hook(
+        .ensure_pool_quantized_with_hook_guarded(
             &channel_hex,
             &protected_ids,
             &own_chaff,
@@ -8646,6 +8714,7 @@ fn compact_pool(
                     vault.record_sync_pool_maintenance(&channel_hex, planned, &[])
                 })
             },
+            || ensure_sync_write_allowed(inner, binding),
         )
         .map_err(|error| sync_io_stage(error, "quantize compacted pool"))?;
     maintenance.absorb(requantized);
@@ -8736,7 +8805,7 @@ fn run_auto_sync(
     if inner.watcher_paused.load(Ordering::SeqCst) {
         return (None, Ok(()));
     }
-    let Ok(_sync_guard) = inner.sync_lock.try_lock() else {
+    let Some(_sync_guard) = try_lock_sync(inner) else {
         return (None, Ok(()));
     };
     if inner.outbound_dirty.load(Ordering::SeqCst) && outbound_debounce_remaining_ms(inner) > 0 {
@@ -8999,7 +9068,9 @@ fn retry_acknowledged_recovery_purge(
             return;
         };
         if transport
-            .purge_channel(&pending.previous_channel_id)
+            .purge_channel_guarded(&pending.previous_channel_id, || {
+                ensure_sync_write_allowed(inner, binding)
+            })
             .is_err()
         {
             record_sync_warning(inner, SYNC_WARNING_PURGE_PENDING);
@@ -9132,16 +9203,66 @@ fn derive_optional_keyfiles(paths: &[PathBuf]) -> Result<Option<LockedKey>, Vaul
     derive_keyfiles_factor(&paths).map(Some)
 }
 
-/// Acquires `inner.sync_lock` (the outer mutex in the `sync_lock` -> `session` lock hierarchy)
-/// and checks `inner.shutdown` while holding the guard.
+/// RAII wrapper around `ServerInner::sync_lock` that increments `sync_in_flight` on acquisition and
+/// decrements + notifies `sync_in_flight` immediately after releasing the underlying mutex guard.
+struct SyncLockGuard<'a> {
+    inner: &'a ServerInner,
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl<'a> SyncLockGuard<'a> {
+    /// Wraps an acquired `sync_lock` guard and increments `inner.sync_in_flight` atomically.
+    ///
+    /// # Arguments
+    /// * `inner` - Shared `ServerInner` state owning `sync_in_flight`.
+    /// * `guard` - Live `MutexGuard` held on `inner.sync_lock`.
+    ///
+    /// # Returns
+    /// A [`SyncLockGuard`] tracking the active sync critical section until drop.
+    fn new(inner: &'a ServerInner, guard: std::sync::MutexGuard<'a, ()>) -> Self {
+        let (count_lock, _) = &inner.sync_in_flight;
+        let mut active = count_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_add(1);
+        drop(active);
+        Self {
+            inner,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for SyncLockGuard<'_> {
+    /// Releases the underlying `sync_lock` guard first, then decrements `sync_in_flight` and wakes
+    /// any bounded lock/Distress waiters on `sync_in_flight.1`.
+    ///
+    /// # Arguments
+    /// * `&mut self` - [`SyncLockGuard`] leaving scope.
+    ///
+    /// # Returns
+    /// `()` after unlocking `sync_lock` and notifying `sync_in_flight` waiters.
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let (count_lock, cvar) = &self.inner.sync_in_flight;
+        let mut active = count_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+/// Acquires `inner.sync_lock` (the outer mutex in the `sync_lock` -> `session` lock hierarchy),
+/// checks `inner.shutdown` while holding the guard, and tracks active execution in `sync_in_flight`.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
 ///
 /// # Returns
-/// `Ok(MutexGuard<'_, ()>)` serializing foreground and background sync operations, or a
+/// `Ok(SyncLockGuard<'_>)` serializing foreground and background sync operations, or a
 /// `VaultError` if the mutex is poisoned or `coyoted` is shutting down.
-fn lock_sync(inner: &Arc<ServerInner>) -> Result<std::sync::MutexGuard<'_, ()>, VaultError> {
+fn lock_sync(inner: &Arc<ServerInner>) -> Result<SyncLockGuard<'_>, VaultError> {
     let guard = inner
         .sync_lock
         .lock()
@@ -9149,7 +9270,24 @@ fn lock_sync(inner: &Arc<ServerInner>) -> Result<std::sync::MutexGuard<'_, ()>, 
     if inner.shutdown.load(Ordering::SeqCst) {
         return Err(VaultError::AuthenticationFailed);
     }
-    Ok(guard)
+    Ok(SyncLockGuard::new(inner, guard))
+}
+
+/// Attempts a non-blocking acquisition of `inner.sync_lock` for background `coyoted-autosync`
+/// passes, returning a [`SyncLockGuard`] tracked in `sync_in_flight` when uncontended.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+///
+/// # Returns
+/// `Some(SyncLockGuard<'_>)` when `sync_lock` was uncontended and `coyoted` is not shutting down;
+/// `None` otherwise.
+fn try_lock_sync(inner: &Arc<ServerInner>) -> Option<SyncLockGuard<'_>> {
+    let guard = inner.sync_lock.try_lock().ok()?;
+    if inner.shutdown.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(SyncLockGuard::new(inner, guard))
 }
 
 /// Acquires `inner.session` and verifies while holding the mutex that `inner.shutdown` has not

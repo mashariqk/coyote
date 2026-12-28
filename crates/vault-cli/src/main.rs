@@ -867,6 +867,47 @@ struct Session {
 /// Entry point for the `coyote` binary: suppresses core dumps, parses CLI flags, dispatches the
 /// requested command, and formats anti-harvesting cold-lock or format-upgrade alerts on error.
 ///
+/// Checks `std::env::args_os()` before Clap parsing for a short-lived, zero-`DEK`
+/// `--internal-parse-archive <1pux|kdbx>` invocation so standalone `cargo install coyote-vault-cli`
+/// installs can spawn `coyote` itself as an isolated archive-worker subprocess without requiring
+/// `coyoted` on disk.
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// `Some(Ok(()))` or `Some(Err(...))` when `--internal-parse-archive` was requested and handled,
+/// or `None` for normal interactive/CLI subcommand execution.
+fn maybe_run_internal_archive_worker_from_args() -> Option<anyhow::Result<()>> {
+    let args = std::env::args_os().collect::<Vec<_>>();
+    let first = args.get(1).and_then(|arg| arg.to_str())?;
+    if first == "--internal-parse-archive" {
+        if args.len() != 3 {
+            return Some(Err(anyhow!("unsupported internal archive parser format")));
+        }
+        let Some(kind) = args.get(2).and_then(|arg| arg.to_str()) else {
+            return Some(Err(anyhow!("unsupported internal archive parser format")));
+        };
+        return Some(
+            coyote_vault_daemon::archive_worker::run_archive_worker_stdio(kind)
+                .map_err(|msg| anyhow!(msg)),
+        );
+    }
+    if let Some(kind) = first.strip_prefix("--internal-parse-archive=") {
+        if args.len() != 2 {
+            return Some(Err(anyhow!("unsupported internal archive parser format")));
+        }
+        return Some(
+            coyote_vault_daemon::archive_worker::run_archive_worker_stdio(kind)
+                .map_err(|msg| anyhow!(msg)),
+        );
+    }
+    None
+}
+
+/// Binary entry point for `coyote`: suppresses core dumps, handles isolated self-spawned archive
+/// worker invocations (`--internal-parse-archive`), parses CLI arguments, and dispatches `run_cli`.
+///
 /// # Arguments
 /// * None.
 ///
@@ -875,6 +916,9 @@ struct Session {
 /// required security or upgrade banner to `stderr`) when execution fails.
 fn main() -> anyhow::Result<()> {
     disable_core_dumps()?;
+    if let Some(worker_result) = maybe_run_internal_archive_worker_from_args() {
+        return worker_result;
+    }
     let cli = Cli::parse();
     if let Err(error) = run_cli(&cli) {
         if error
@@ -2079,6 +2123,12 @@ fn validate_daemon_executable(path: &Path) -> anyhow::Result<()> {
 /// missing or fails executable permission checks.
 fn locate_coyoted() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("COYOTED_BIN").map(PathBuf::from) {
+        if !path.is_absolute() {
+            bail!(
+                "COYOTED_BIN must be an absolute path to a trusted coyoted binary: {}",
+                path.display()
+            );
+        }
         validate_daemon_executable(&path)?;
         return Ok(path);
     }
@@ -2088,16 +2138,27 @@ fn locate_coyoted() -> anyhow::Result<PathBuf> {
     } else {
         "coyoted"
     };
-    let sibling = executable
-        .parent()
-        .map(|parent| parent.join(name))
-        .context("cannot locate executable directory")?;
-    if sibling.symlink_metadata().is_ok() {
-        validate_daemon_executable(&sibling)?;
-        Ok(sibling)
-    } else {
-        bail!("coyoted binary not found next to coyote; set COYOTED_BIN for development")
+    let mut exe_candidates = vec![executable.clone()];
+    if let Ok(canonical) = fs::canonicalize(&executable)
+        && canonical != executable
+    {
+        exe_candidates.push(canonical);
     }
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate in &exe_candidates {
+        if let Some(sibling) = candidate.parent().map(|parent| parent.join(name))
+            && sibling.symlink_metadata().is_ok()
+        {
+            match validate_daemon_executable(&sibling) {
+                Ok(()) => return Ok(sibling),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    bail!("coyoted binary not found next to coyote; set COYOTED_BIN for development")
 }
 
 /// Executes `coyote file` subcommands (`add`, `list`, `info`, `save`, `update`, `replace`,
@@ -7566,7 +7627,7 @@ fn import_kdbx_cli(
             // Parse the untrusted `.kdbx` archive inside an isolated `coyoted --internal-parse-archive`
             // subprocess BEFORE unlocking `Vault` so zero vault DEK material exists in process RAM
             // during archive parsing.
-            let (created_raw, mut entries, mut report) =
+            let (created_raw, entries_raw, mut report) =
                 coyote_vault_daemon::archive_worker::parse_kdbx_in_worker(
                     None,
                     Vec::new(),
@@ -7580,6 +7641,8 @@ fn import_kdbx_cli(
                     },
                 )?;
             let created_folders = ZeroizeCliFolderList(created_raw);
+            let mut entries =
+                coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(entries_raw);
             if !dry_run {
                 let mut session = unlock_session(cli)?;
                 let existing_by_lower = ZeroizeCliNameMap(
@@ -7602,7 +7665,7 @@ fn import_kdbx_cli(
                 }
                 let net_new_folders = ZeroizeCliFolderList(net_new_raw);
                 if !remap.is_empty() {
-                    for (_, record, _) in &mut entries {
+                    for (_, record, _) in &mut entries.0 {
                         if let Some(pid) = record.personal_folder_id
                             && let Some(&mapped) = remap.get(&pid)
                         {
@@ -7613,7 +7676,7 @@ fn import_kdbx_cli(
                 report.created_folders = net_new_folders.0.len();
                 let _ = session
                     .vault
-                    .import_prepared_entries_with_folders(&net_new_folders.0, &entries)?;
+                    .import_prepared_entries_with_folders(&net_new_folders.0, &entries.0)?;
                 flush_cli_mutation_to_data_dir(&mut session)?;
             }
             report
@@ -7882,7 +7945,7 @@ fn import_1pux_cli(
                 "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct 1PUX cache import"
             );
         }
-        let (created_raw, mut entries, mut report) =
+        let (created_raw, entries_raw, mut report) =
             coyote_vault_daemon::archive_worker::parse_1pux_in_worker(
                 None,
                 Vec::new(),
@@ -7895,6 +7958,7 @@ fn import_1pux_cli(
                 },
             )?;
         let created_folders = ZeroizeCliFolderList(created_raw);
+        let mut entries = coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(entries_raw);
         if !dry_run {
             let mut session = unlock_session(cli)?;
             let existing_by_lower = ZeroizeCliNameMap(
@@ -7917,7 +7981,7 @@ fn import_1pux_cli(
             }
             let net_new_folders = ZeroizeCliFolderList(net_new_raw);
             if !remap.is_empty() {
-                for (_, record, _) in &mut entries {
+                for (_, record, _) in &mut entries.0 {
                     if let Some(pid) = record.personal_folder_id
                         && let Some(&mapped) = remap.get(&pid)
                     {
@@ -7928,7 +7992,7 @@ fn import_1pux_cli(
             report.created_folders = net_new_folders.0.len();
             let _ = session
                 .vault
-                .import_prepared_entries_with_folders(&net_new_folders.0, &entries)?;
+                .import_prepared_entries_with_folders(&net_new_folders.0, &entries.0)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
         }
         report

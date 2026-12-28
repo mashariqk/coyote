@@ -446,6 +446,51 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-daemon/src/sync_transport.rs: Zone-2 blind pool must not strip NTFS/0600 local-secret DACLs"
         )
 
+    envelope_txt = (root / "crates/vault-core/src/envelope.rs").read_text()
+    if "MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 96 * 1024 * 1024;" not in envelope_txt:
+        errors.append(
+            "crates/vault-core/src/envelope.rs: MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES must remain >= 96 MiB for composite sum-of-caps manifests"
+        )
+
+    sync_bin_txt = (root / "crates/vault-core/src/sync/binary.rs").read_text()
+    if 'with = "packed_pending_file_manifests"' not in sync_bin_txt:
+        errors.append(
+            "crates/vault-core/src/sync/binary.rs: pending_file_manifests must use bounded binary-Base64 packed_pending_file_manifests"
+        )
+
+    crypto_txt = (root / "crates/vault-core/src/crypto.rs").read_text()
+    if "pub personal_folder_members_base64: String," not in crypto_txt:
+        errors.append(
+            "crates/vault-core/src/crypto.rs: personal_folder_members_base64 must stay a single packed String (never per-folder JSON BTreeMap)"
+        )
+
+    worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text()
+    if (
+        "fn read_worker_multipart_stream(" not in worker_txt
+        or "run_command_with_timeout_bounded(" in worker_txt
+        or "fs::canonicalize(" not in worker_txt
+        or "out_rx.recv_timeout(Duration::from_secs(1))" in worker_txt
+    ):
+        errors.append(
+            "crates/vault-daemon/src/archive_worker.rs: must stream multi-part stdout directly with remaining-timeout drain budget and canonicalize current_exe()"
+        )
+
+    cli_main_txt = (root / "crates/vault-cli/src/main.rs").read_text()
+    if "maybe_run_internal_archive_worker_from_args()" not in cli_main_txt:
+        errors.append(
+            "crates/vault-cli/src/main.rs: must dispatch --internal-parse-archive before Cli::parse() for standalone installs"
+        )
+
+    bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text()
+    if (
+        'EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyote.vault.touchid"' not in bio_txt
+        or "fn parse_codesign_identity_info(" not in bio_txt
+        or "anchor apple generic" not in bio_txt
+    ):
+        errors.append(
+            "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyote.vault.touchid"
+        )
+
     ipc_lines = (root / "crates/vault-daemon/src/ipc.rs").read_text().splitlines()
     cfg_test = find_cfg_test_lines(ipc_lines)
     i = 0
@@ -493,6 +538,12 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `get_breach_audit_status` must not run O(N) `collect_breach_audit_candidates`"
             )
+        if fn_name == "execute_matched_distress" and (
+            "lock_sync(" in body or ".sync_lock" in body
+        ):
+            errors.append(
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `execute_matched_distress` must use bounded `wait_for_inflight_sync_bounded`, never unbounded `sync_lock`"
+            )
         i = j + 1
 
 
@@ -509,21 +560,41 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             errors.append(
                 f"{rel}: SHA-256 checkout hardening mismatch (inits={inits}, cred_helper={creds}, file_allow_never={no_file})"
             )
-        for step_match in re.finditer(r"- name:[^\n]+\n(?:  [a-zA-Z0-9_-]+:.*\n)+", txt):
-            step_start = step_match.end()
-            next_step = txt.find("\n      - name:", step_match.start() + 1)
-            step_block = txt[step_match.start() : next_step if next_step != -1 else len(txt)]
-            if ("$GITHUB_ENV" in step_block or "$GITHUB_OUTPUT" in step_block) and (
-                "shell: bash" not in step_block
-            ):
-                line_no = txt[: step_match.start()].count("\n") + 1
+        runs_windows = "windows-latest" in txt
+        for step_match in re.finditer(
+            r"(?m)^(?P<indent>[ ]*)- (?:name|run|uses):[^\n]*(?:\n(?P=indent)  (?!- ).*)*",
+            txt,
+        ):
+            step_block = step_match.group(0)
+            line_no = txt[: step_match.start()].count("\n") + 1
+            if (
+                "$GITHUB_ENV" in step_block
+                or "$GITHUB_OUTPUT" in step_block
+                or "$GITHUB_PATH" in step_block
+            ) and "shell: bash" not in step_block:
                 errors.append(
-                    f"{rel}:{line_no}: step uses `$GITHUB_ENV`/`$GITHUB_OUTPUT` without explicit `shell: bash`"
+                    f"{rel}:{line_no}: step uses `$GITHUB_ENV`/`$GITHUB_OUTPUT`/`$GITHUB_PATH` without explicit `shell: bash`"
+                )
+            if (
+                runs_windows
+                and "run: |" in step_block
+                and step_block.count("cargo ") >= 2
+                and "if: runner.os == 'Linux'" not in step_block
+                and "shell: bash" not in step_block
+                and "shell: pwsh" not in step_block
+            ):
+                errors.append(
+                    f"{rel}:{line_no}: multi-command `cargo` `run: |` step on Windows-capable job must declare `shell: bash` + `set -euo pipefail`"
                 )
 
     for sh_rel in ("scripts/package-macos-dmg.sh", "scripts/package-linux-deb.sh"):
         if "umask 022" not in (root / sh_rel).read_text():
             errors.append(f"{sh_rel}: missing `umask 022`")
+    dmg_txt = (root / "scripts/package-macos-dmg.sh").read_text()
+    if "CoyoteVaultTouchId" not in dmg_txt or "TOUCHID_HELPER_PNG" not in dmg_txt:
+        errors.append(
+            "scripts/package-macos-dmg.sh: Touch ID helper staging must match build.rs (`CoyoteVaultTouchId` + `TOUCHID_HELPER_PNG`) for ad-hoc SHA-384 parity"
+        )
     ps1_txt = (root / "scripts/package-windows-installer.ps1").read_text()
     if "taskkill.exe" not in ps1_txt or "coyoted.exe" not in ps1_txt:
         errors.append(

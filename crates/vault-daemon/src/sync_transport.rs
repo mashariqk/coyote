@@ -1546,8 +1546,28 @@ impl BlindSyncPool {
     /// # Returns
     /// * `Ok(usize)` count of `.bin` files actually unlinked on this device, or `Err(VaultError)`.
     pub fn delete_objects(&self, channel: &str, ids: &[[u8; 16]]) -> Result<usize, VaultError> {
+        self.delete_objects_guarded(channel, ids, || Ok(()))
+    }
+
+    /// Variant of [`Self::delete_objects`] invoking `check_allowed` immediately before each
+    /// `.bin` unlink so bounded lock/Distress drains abort stalled background deletes pre-unlink.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `ids` - Slice of 16-byte object IDs to unlink from `<data_dir>/<channel>/`.
+    /// * `check_allowed` - Pre-unlink epoch/pause guard evaluated before each filesystem delete.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` count of `.bin` files actually unlinked on this device, or `Err(VaultError)`.
+    pub fn delete_objects_guarded(
+        &self,
+        channel: &str,
+        ids: &[[u8; 16]],
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
+    ) -> Result<usize, VaultError> {
         let mut deleted = 0usize;
         for id in ids {
+            check_allowed()?;
             if unlink_ciphertext(&self.object_path(channel, id)?)? {
                 deleted = deleted.saturating_add(1);
             }
@@ -1617,13 +1637,47 @@ impl BlindSyncPool {
         structured_ids: &BTreeSet<[u8; 16]>,
         local_chaff: &BTreeSet<[u8; 16]>,
         object_bytes: u32,
+        before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+    ) -> Result<PoolMaintenance, VaultError> {
+        self.ensure_pool_quantized_with_hook_guarded(
+            channel,
+            structured_ids,
+            local_chaff,
+            object_bytes,
+            before_create,
+            || Ok(()),
+        )
+    }
+
+    /// Variant of [`Self::ensure_pool_quantized_with_hook`] verifying `check_allowed` before
+    /// directory creation, before each `512 KiB` chaff write, and before each excess-chaff unlink.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `structured_ids` - Known real (non-chaff) object IDs for this channel.
+    /// * `local_chaff` - Decoy chaff IDs provably minted by this local device.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Callback invoked with planned decoy IDs prior to writing `.bin` files.
+    /// * `check_allowed` - Pre-mutation epoch/pause guard evaluated before every disk write or unlink.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` listing created and removed local chaff IDs, or `Err(VaultError)`.
+    pub fn ensure_pool_quantized_with_hook_guarded(
+        &self,
+        channel: &str,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        local_chaff: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
         mut before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
     ) -> Result<PoolMaintenance, VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
+        check_allowed()?;
         self.prepare_channel(channel)?;
         let mut outcome = PoolMaintenance::default();
         let mut own_chaff = local_chaff.clone();
         for _ in 0..8 {
+            check_allowed()?;
             let on_disk = self
                 .object_paths_for_bytes(channel, object_bytes)?
                 .iter()
@@ -1665,6 +1719,7 @@ impl BlindSyncPool {
                 let planned_ids = planned.iter().map(|frame| frame.id).collect::<Vec<_>>();
                 before_create(&planned_ids)?;
                 for chaff in planned {
+                    check_allowed()?;
                     if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
                         own_chaff.insert(chaff.id);
                         outcome.absorb(PoolMaintenance {
@@ -1676,7 +1731,7 @@ impl BlindSyncPool {
             } else {
                 let excess = own_on_disk.len() - target_own;
                 let victims = own_on_disk.into_iter().take(excess).collect::<Vec<_>>();
-                self.delete_objects(channel, &victims)?;
+                self.delete_objects_guarded(channel, &victims, &mut check_allowed)?;
                 for id in victims {
                     own_chaff.remove(&id);
                     outcome.absorb(PoolMaintenance {
@@ -1863,8 +1918,50 @@ impl BlindSyncPool {
         structured_ids: &BTreeSet<[u8; 16]>,
         local_chaff: &BTreeSet<[u8; 16]>,
         object_bytes: u32,
+        before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+        commit_capsule: impl FnOnce() -> Result<(), VaultError>,
+    ) -> Result<PoolMaintenance, VaultError> {
+        self.rotate_capsule_write_first_with_commit_hook_guarded(
+            channel,
+            previous_id,
+            capsule,
+            structured_ids,
+            local_chaff,
+            object_bytes,
+            before_create,
+            commit_capsule,
+            || Ok(()),
+        )
+    }
+
+    /// Variant of [`Self::rotate_capsule_write_first_with_commit_hook`] evaluating `check_allowed`
+    /// immediately before every `.bin` creation and unlink across all 4 rotation steps.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `previous_id` - Optional superseded Setup Capsule object ID (must differ from `capsule.object_id`).
+    /// * `capsule` - Newly sealed [`PendingSyncCapsule`] (`sequence > 0`).
+    /// * `structured_ids` - Active structured object IDs prior to rotation.
+    /// * `local_chaff` - Locally minted decoy chaff IDs prior to rotation.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Pre-write hook persisting planned chaff/capsule IDs in SQLite.
+    /// * `commit_capsule` - Post-write, pre-unlink hook promoting `capsule` in SQLite.
+    /// * `check_allowed` - Pre-mutation epoch/pause guard evaluated before each disk write or unlink.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` summarizing created and removed IDs after re-quantization, or `Err(VaultError)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_capsule_write_first_with_commit_hook_guarded(
+        &self,
+        channel: &str,
+        previous_id: Option<[u8; 16]>,
+        capsule: &PendingSyncCapsule,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        local_chaff: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
         mut before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
         commit_capsule: impl FnOnce() -> Result<(), VaultError>,
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
     ) -> Result<PoolMaintenance, VaultError> {
         ensure_supported_object_bytes(object_bytes)?;
         if capsule.bytes.len() != object_bytes as usize || capsule.sequence == 0 {
@@ -1881,6 +1978,7 @@ impl BlindSyncPool {
         }
         next_structured.insert(capsule.object_id);
 
+        check_allowed()?;
         let before_ids = self.object_ids(channel)?;
         let old_chaff_victims = before_ids
             .intersection(local_chaff)
@@ -1907,9 +2005,11 @@ impl BlindSyncPool {
             id: capsule.object_id,
             bytes: capsule.bytes.clone(),
         };
+        check_allowed()?;
         self.write_object_for_bytes(channel, &frame, object_bytes)?;
         let mut outcome = PoolMaintenance::default();
         for chaff in planned_churn {
+            check_allowed()?;
             if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
                 outcome.created.push(chaff.id);
             }
@@ -1925,24 +2025,25 @@ impl BlindSyncPool {
         own.extend(outcome.created.iter().copied());
         if let Some(prev) = previous_id {
             own.insert(prev);
-            self.delete_objects(channel, &[prev])?;
+            self.delete_objects_guarded(channel, &[prev], &mut check_allowed)?;
             own.remove(&prev);
             outcome.removed.push(prev);
         }
         if !old_chaff_victims.is_empty() {
-            self.delete_objects(channel, &old_chaff_victims)?;
+            self.delete_objects_guarded(channel, &old_chaff_victims, &mut check_allowed)?;
             for id in &old_chaff_victims {
                 own.remove(id);
             }
             outcome.removed.extend(old_chaff_victims.iter().copied());
         }
 
-        let requantized = self.ensure_pool_quantized_with_hook(
+        let requantized = self.ensure_pool_quantized_with_hook_guarded(
             channel,
             &next_structured,
             &own,
             object_bytes,
             &mut before_create,
+            &mut check_allowed,
         )?;
         outcome.absorb(requantized);
         Ok(outcome)
@@ -1965,11 +2066,35 @@ impl BlindSyncPool {
         protected: &BTreeSet<[u8; 16]>,
         grace: Duration,
     ) -> Result<usize, VaultError> {
+        self.garbage_collect_blobs_guarded(channel, candidate_blob_ids, protected, grace, || Ok(()))
+    }
+
+    /// Variant of [`Self::garbage_collect_blobs`] evaluating `check_allowed` immediately before
+    /// unlinking each aged unreferenced CAS `.bin` file.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `candidate_blob_ids` - Known CAS object IDs eligible for garbage collection if unreferenced.
+    /// * `protected` - Referenced or structured object IDs that must not be unlinked.
+    /// * `grace` - Minimum modification age required before unlinking an unreferenced CAS slice.
+    /// * `check_allowed` - Pre-unlink epoch/pause guard evaluated before each filesystem delete.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` count of unlinked CAS `.bin` objects, or `Err(VaultError)` on I/O or epoch failure.
+    pub fn garbage_collect_blobs_guarded(
+        &self,
+        channel: &str,
+        candidate_blob_ids: &BTreeSet<[u8; 16]>,
+        protected: &BTreeSet<[u8; 16]>,
+        grace: Duration,
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
+    ) -> Result<usize, VaultError> {
         let mut reclaimed = 0usize;
         for id in candidate_blob_ids {
             if protected.contains(id) {
                 continue;
             }
+            check_allowed()?;
             let path = self.object_path(channel, id)?;
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
@@ -1984,6 +2109,7 @@ impl BlindSyncPool {
             {
                 continue;
             }
+            check_allowed()?;
             if unlink_ciphertext(&path)? {
                 reclaimed = reclaimed.saturating_add(1);
             }
@@ -2002,6 +2128,24 @@ impl BlindSyncPool {
     /// # Returns
     /// * `Ok(())` once `<data_dir>/<channel>/` and its flat contents are removed (or already absent), or `Err(VaultError)`.
     pub fn purge_channel(&self, channel: &str) -> Result<(), VaultError> {
+        self.purge_channel_guarded(channel, || Ok(()))
+    }
+
+    /// Variant of [`Self::purge_channel`] invoking `check_allowed` before directory inspection and
+    /// before every file/directory removal so lock or Distress events abort in-flight purges immediately.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier of the superseded channel.
+    /// * `check_allowed` - Pre-unlink epoch/pause guard evaluated before each filesystem delete.
+    ///
+    /// # Returns
+    /// * `Ok(())` once `<data_dir>/<channel>/` and its flat contents are removed (or already absent), or `Err(VaultError)`.
+    pub fn purge_channel_guarded(
+        &self,
+        channel: &str,
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        check_allowed()?;
         let directory = self.channel_path(channel)?;
         let dir_meta = match retry_transient_io(|| fs::symlink_metadata(&directory)) {
             Ok(metadata) => metadata,
@@ -2013,12 +2157,14 @@ impl BlindSyncPool {
         }
         check_before_channel_purge(&directory)?;
         for entry in retry_transient_io(|| fs::read_dir(&directory))? {
+            check_allowed()?;
             let path = entry?.path();
             let metadata = match retry_transient_io(|| fs::symlink_metadata(&path)) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(VaultError::Io(error)),
             };
+            check_allowed()?;
             if metadata.file_type().is_symlink() {
                 match retry_transient_io(|| fs::remove_file(&path)) {
                     Ok(()) => {}
@@ -2044,6 +2190,7 @@ impl BlindSyncPool {
                 return Err(VaultError::Crypto("invalid sync channel contents"));
             }
         }
+        check_allowed()?;
         match retry_transient_io(|| fs::remove_dir(&directory)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
