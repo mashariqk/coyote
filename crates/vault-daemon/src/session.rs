@@ -1008,7 +1008,7 @@ impl SystemIdleProvider for OsSystemIdleProvider {
     /// * None.
     ///
     /// # Returns
-    /// * `()` after dropping any active [`WindowsIdleWorker`] and clearing cached samples.
+    /// * `()` after dropping any active `WindowsIdleWorker` and clearing cached samples.
     fn on_session_locked(&self) {
         let mut guard = match self.windows_worker.lock() {
             Ok(guard) => guard,

@@ -2359,24 +2359,53 @@ fn process_request_inner(
         }),
         DaemonRequest::Status => {
             let now_unix = current_unix_seconds()?;
-            let (mut status, unlocked_snapshot) = {
+            let (mut status, unlocked_snapshot, pending_forced) = {
                 let mut session = lock_session(inner)?;
-                let base_status = session.status_without_item_scan(now);
+                let mut base_status = session.status_without_item_scan(now);
                 let snapshot = if base_status.state == SessionState::Unlocked {
-                    let (_, unlock_epoch) = session
-                        .unlocked_profile_with_epoch_background(now)
-                        .ok_or(VaultError::AuthenticationFailed)?;
-                    let (posture, actual_channel) = session
-                        .with_vault_background(now, |vault| {
-                            Ok((vault.status_posture()?, vault.sync_channel_id_hex()?))
-                        })?;
-                    let vault_path = session.current_vault_path(now)?;
-                    Some((unlock_epoch, posture, actual_channel, vault_path))
+                    match session.unlocked_profile_with_epoch_background(now) {
+                        Some((_, unlock_epoch)) => {
+                            match session.with_vault_background(now, |vault| {
+                                Ok((vault.status_posture()?, vault.sync_channel_id_hex()?))
+                            }) {
+                                Ok((posture, actual_channel)) => {
+                                    match session.current_vault_path(now) {
+                                        Ok(vault_path) => Some((
+                                            unlock_epoch,
+                                            posture,
+                                            actual_channel,
+                                            vault_path,
+                                        )),
+                                        Err(_) if session.state() != SessionState::Unlocked => {
+                                            base_status = session.status_without_item_scan(now);
+                                            None
+                                        }
+                                        Err(error) => return Err(RequestError::Vault(error)),
+                                    }
+                                }
+                                Err(VaultError::AuthenticationFailed)
+                                    if session.state() != SessionState::Unlocked =>
+                                {
+                                    base_status = session.status_without_item_scan(now);
+                                    None
+                                }
+                                Err(error) => return Err(RequestError::Vault(error)),
+                            }
+                        }
+                        None => {
+                            base_status = session.status_without_item_scan(now);
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
-                (base_status, snapshot)
+                let pending = session.take_pending_forced_password_profiles();
+                (base_status, snapshot, pending)
             };
+            if !pending_forced.is_empty() {
+                persist_forced_password_profiles(inner, &pending_forced);
+            }
             status.relay_helper_available = crate::sync_transport::locate_verified_relay_helper(
                 inner.relay_helper_path.as_deref(),
             )

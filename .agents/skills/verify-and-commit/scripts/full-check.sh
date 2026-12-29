@@ -101,9 +101,27 @@ cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 echo "==> [6/10] Isolated Tauri desktop release tests"
 cargo test --manifest-path "${TAURI_MANIFEST}" --locked --release
 
-echo "==> [7/10] Rustdoc zero-warning gates (public + private items + doctests)"
+echo "==> [7/10] Rustdoc zero-warning gates (host + cross-target Windows/Linux/x86_64 macOS public + private items + doctests)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items --locked
+for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+  if [ "${cross_target}" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "${cross_target}"; then
+    echo "    -> Documenting workspace target ${cross_target}"
+    if [ "${cross_target}" = "x86_64-unknown-linux-gnu" ]; then
+      CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+      CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
+      LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+      RUSTDOCFLAGS="-D warnings" \
+        cargo doc --workspace --no-deps --document-private-items --target "${cross_target}" --locked
+    else
+      CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+      CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
+      LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+      RUSTDOCFLAGS="-D warnings" \
+        cargo doc --workspace --no-deps --all-features --document-private-items --target "${cross_target}" --locked
+    fi
+  fi
+done
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "${TAURI_MANIFEST}" --no-deps --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "${TAURI_MANIFEST}" --no-deps --document-private-items --locked
 cargo test --doc --workspace --locked
