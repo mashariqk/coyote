@@ -464,6 +464,7 @@ fn validate_created_folders_pre_lock(
 /// * `entries` - Deserialized `WirePreparedEntry` items received from the isolated child worker.
 /// * `reader` - Stream supplying `[raw_attachment_len: u32_le][raw_bytes]...` chunks.
 /// * `seen_ids` - Mutable UUID set pre-seeded with `created_folders` UUIDs to reject collisions.
+/// * `allowed_folder_ids` - Optional set of valid personal-folder UUIDs (`created_folders ∪ existing_folders`).
 /// * `out` - Destination buffer receiving validated `(Uuid, VaultRecord, attachments)` tuples.
 ///
 /// # Returns
@@ -474,6 +475,7 @@ fn decode_entries_from_reader_into(
     mut entries: Vec<WirePreparedEntry>,
     reader: &mut impl Read,
     seen_ids: &mut std::collections::BTreeSet<Uuid>,
+    allowed_folder_ids: Option<&std::collections::BTreeSet<Uuid>>,
     out: &mut Vec<PreparedImportEntry>,
 ) -> Result<(), VaultError> {
     if entries.len() > crate::import_1pux::MAX_1PUX_ITEMS {
@@ -531,6 +533,9 @@ fn decode_entries_from_reader_into(
             || record.personal_folder_id
                 == Some(coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID)
             || record.personal_folder_id == Some(entry.id)
+            || record.personal_folder_id.is_some_and(|pfid| {
+                allowed_folder_ids.is_some_and(|allowed| !allowed.contains(&pfid))
+            })
         {
             record.zeroize();
             zeroize_prepared_entries(out);
@@ -548,6 +553,12 @@ fn decode_entries_from_reader_into(
         }
         let mut attachments = Vec::with_capacity(entry.attachments.len());
         for attachment in &entry.attachments {
+            if let Err(error) = coyote_vault_core::files::validate_filename(&attachment.filename) {
+                record.zeroize();
+                scrub_partial_attachments(&mut attachments);
+                zeroize_prepared_entries(out);
+                return Err(error);
+            }
             if (attachment.byte_len as usize) > coyote_vault_core::files::MAX_FILE_BYTES {
                 record.zeroize();
                 scrub_partial_attachments(&mut attachments);
@@ -629,17 +640,18 @@ fn decode_entries_into(
 ) -> Result<(), VaultError> {
     let mut cursor = raw_tail;
     let mut seen_ids = std::collections::BTreeSet::new();
-    decode_entries_from_reader_into(entries, &mut cursor, &mut seen_ids, out)
+    decode_entries_from_reader_into(entries, &mut cursor, &mut seen_ids, None, out)
 }
 
 /// Decodes and validates a batch of `WirePreparedEntry` values and their binary attachment stream
 /// directly from `reader` under a drop-safe zeroizing guard, enforcing UUID uniqueness against
-/// `seen_ids`.
+/// `seen_ids` and optional personal-folder membership against `allowed_folder_ids`.
 ///
 /// # Arguments
 /// * `entries` - Wire entries returned by the isolated archive parser worker.
 /// * `reader` - Stream supplying `[raw_attachment_len: u32_le][raw_bytes]...` chunks.
 /// * `seen_ids` - Mutable UUID set pre-seeded with `created_folders` UUIDs.
+/// * `allowed_folder_ids` - Optional set of valid personal-folder UUIDs (`created_folders ∪ existing_folders`).
 ///
 /// # Returns
 /// `Ok(Vec<PreparedImportEntry>)` containing validated records and zeroizing attachment buffers, or
@@ -648,9 +660,10 @@ fn decode_entries_from_reader(
     entries: Vec<WirePreparedEntry>,
     reader: &mut impl Read,
     seen_ids: &mut std::collections::BTreeSet<Uuid>,
+    allowed_folder_ids: Option<&std::collections::BTreeSet<Uuid>>,
 ) -> Result<Vec<PreparedImportEntry>, VaultError> {
     let mut guard = ZeroizePreparedGuard(Vec::with_capacity(entries.len()));
-    decode_entries_from_reader_into(entries, reader, seen_ids, &mut guard.0)?;
+    decode_entries_from_reader_into(entries, reader, seen_ids, allowed_folder_ids, &mut guard.0)?;
     Ok(std::mem::take(&mut guard.0))
 }
 
@@ -671,7 +684,7 @@ fn decode_entries(
 ) -> Result<Vec<PreparedImportEntry>, VaultError> {
     let mut cursor = raw_tail;
     let mut seen_ids = std::collections::BTreeSet::new();
-    decode_entries_from_reader(entries, &mut cursor, &mut seen_ids)
+    decode_entries_from_reader(entries, &mut cursor, &mut seen_ids, None)
 }
 
 /// Serializes `value` as a 4-byte little-endian length-prefixed JSON frame inside a `Zeroizing`
@@ -1303,7 +1316,8 @@ enum WorkerStreamError {
 /// # Arguments
 /// * `reader` - Child `stdout` pipe supplying the binary multi-part worker response.
 /// * `expected_kind` - Expected format tag (`"1pux"` or `"kdbx"`).
-/// * `dry_run` - Whether `dry_run` was requested (requiring zero entries and zero attachment bytes).
+/// * `dry_run` - Whether `dry_run` was requested (requiring zero folders, zero entries, and zero attachment bytes).
+/// * `existing_folder_ids` - Pre-existing personal-folder UUIDs authorized alongside newly created folder UUIDs.
 ///
 /// # Returns
 /// `Ok(StreamedWorkerOutput)` when the header, records, and attachment stream validate cleanly, or
@@ -1312,6 +1326,7 @@ fn read_worker_multipart_stream(
     reader: &mut impl Read,
     expected_kind: &'static str,
     dry_run: bool,
+    existing_folder_ids: &std::collections::BTreeSet<Uuid>,
 ) -> Result<StreamedWorkerOutput, WorkerStreamError> {
     let mut prefix = [0u8; 4];
     let read_prefix = read_up_to_full(reader, &mut prefix).map_err(|_| {
@@ -1378,7 +1393,7 @@ fn read_worker_multipart_stream(
                 return Err(WorkerStreamError::Vault(error));
             }
             if dry_run {
-                if !raw_entries.is_empty() || ensure_eof(reader).is_err() {
+                if !folders.is_empty() || !raw_entries.is_empty() || ensure_eof(reader).is_err() {
                     for (_, name) in &mut folders {
                         name.zeroize();
                     }
@@ -1392,7 +1407,14 @@ fn read_worker_multipart_stream(
                     report: report_out,
                 })
             } else {
-                match decode_entries_from_reader(raw_entries, reader, &mut seen_ids) {
+                let mut allowed_folders = existing_folder_ids.clone();
+                allowed_folders.extend(seen_ids.iter().copied());
+                match decode_entries_from_reader(
+                    raw_entries,
+                    reader,
+                    &mut seen_ids,
+                    Some(&allowed_folders),
+                ) {
                     Ok(decoded) => Ok(StreamedWorkerOutput::OnePux {
                         folders,
                         entries: decoded,
@@ -1425,7 +1447,7 @@ fn read_worker_multipart_stream(
                 return Err(WorkerStreamError::Vault(error));
             }
             if dry_run {
-                if !raw_entries.is_empty() || ensure_eof(reader).is_err() {
+                if !folders.is_empty() || !raw_entries.is_empty() || ensure_eof(reader).is_err() {
                     for (_, name) in &mut folders {
                         name.zeroize();
                     }
@@ -1439,7 +1461,14 @@ fn read_worker_multipart_stream(
                     report: report_out,
                 })
             } else {
-                match decode_entries_from_reader(raw_entries, reader, &mut seen_ids) {
+                let mut allowed_folders = existing_folder_ids.clone();
+                allowed_folders.extend(seen_ids.iter().copied());
+                match decode_entries_from_reader(
+                    raw_entries,
+                    reader,
+                    &mut seen_ids,
+                    Some(&allowed_folders),
+                ) {
                     Ok(decoded) => Ok(StreamedWorkerOutput::Kdbx {
                         folders,
                         entries: decoded,
@@ -1578,13 +1607,26 @@ fn invoke_archive_worker_streaming(
         return Err(VaultError::Io(err));
     }
 
+    let existing_folder_ids: std::collections::BTreeSet<Uuid> = match request {
+        ArchiveWorkerRequest::OnePux {
+            existing_folders, ..
+        }
+        | ArchiveWorkerRequest::Kdbx {
+            existing_folders, ..
+        } => existing_folders.iter().map(|(id, _)| *id).collect(),
+    };
     let out_overflow = Arc::clone(&overflow);
     let out_abort = Arc::clone(&stream_abort);
     let (out_tx, out_rx) = mpsc::sync_channel::<Result<StreamedWorkerOutput, WorkerStreamError>>(1);
     if let Err(err) = thread::Builder::new()
         .name("coyote-aw-out".into())
         .spawn(move || {
-            let res = read_worker_multipart_stream(&mut child_stdout, kind, dry_run);
+            let res = read_worker_multipart_stream(
+                &mut child_stdout,
+                kind,
+                dry_run,
+                &existing_folder_ids,
+            );
             drop(child_stdout);
             match &res {
                 Err(WorkerStreamError::Oversized) => {
@@ -2006,8 +2048,9 @@ mod tests {
         )
         .unwrap();
 
+        let empty_existing = std::collections::BTreeSet::new();
         let mut reader_slice = wire_pipe.as_slice();
-        match read_worker_multipart_stream(&mut reader_slice, "1pux", false) {
+        match read_worker_multipart_stream(&mut reader_slice, "1pux", false, &empty_existing) {
             Ok(super::StreamedWorkerOutput::OnePux {
                 ref folders,
                 ref entries,
@@ -2029,7 +2072,9 @@ mod tests {
         let mut with_trailing = wire_pipe;
         with_trailing.push(0xaa);
         let mut bad_reader = with_trailing.as_slice();
-        assert!(read_worker_multipart_stream(&mut bad_reader, "1pux", false).is_err());
+        assert!(
+            read_worker_multipart_stream(&mut bad_reader, "1pux", false, &empty_existing).is_err()
+        );
 
         // Pre-unlock worker response decoder must reject non-`Real` record kinds, shared `folder_id`
         // injections, `> MAX_ATTACHMENTS_PER_ITEM`, and `> MAX_FILE_BYTES` chunks.
@@ -2175,6 +2220,7 @@ mod tests {
             pipe
         };
 
+        let empty_existing = std::collections::BTreeSet::new();
         let reserved_folder_pipe = encode_onepux(
             vec![(INTEGRATION_SETTINGS_RECORD_ID, " Ops ".trim().to_owned())],
             Vec::new(),
@@ -2183,10 +2229,22 @@ mod tests {
         for dry_run in [false, true] {
             let mut slice = reserved_folder_pipe.as_slice();
             assert!(
-                read_worker_multipart_stream(&mut slice, "1pux", dry_run).is_err(),
+                read_worker_multipart_stream(&mut slice, "1pux", dry_run, &empty_existing).is_err(),
                 "reserved singleton UUID in created_folders must fail closed (dry_run={dry_run})"
             );
         }
+
+        let dry_run_nonempty_folder_pipe = encode_onepux(
+            vec![(Uuid::new_v4(), "Unexpected DryRun Folder".to_owned())],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut dry_run_folder_slice = dry_run_nonempty_folder_pipe.as_slice();
+        assert!(
+            read_worker_multipart_stream(&mut dry_run_folder_slice, "1pux", true, &empty_existing)
+                .is_err(),
+            "dry_run worker response must reject non-empty created_folders"
+        );
 
         let dup_folder_id = Uuid::new_v4();
         let dup_folder_pipe = encode_onepux(
@@ -2199,8 +2257,27 @@ mod tests {
         );
         let mut dup_folder_slice = dup_folder_pipe.as_slice();
         assert!(
-            read_worker_multipart_stream(&mut dup_folder_slice, "1pux", false).is_err(),
+            read_worker_multipart_stream(&mut dup_folder_slice, "1pux", false, &empty_existing)
+                .is_err(),
             "duplicate folder UUIDs in created_folders must fail closed"
+        );
+
+        let mut unknown_pf_rec = sample_real_record("Unknown PF Entry", "SecretUnknownPf!777");
+        unknown_pf_rec.personal_folder_id = Some(Uuid::new_v4());
+        let unknown_pf_pipe = encode_onepux(
+            Vec::new(),
+            vec![WirePreparedEntry {
+                id: Uuid::new_v4(),
+                record: unknown_pf_rec,
+                attachments: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        let mut unknown_pf_slice = unknown_pf_pipe.as_slice();
+        assert!(
+            read_worker_multipart_stream(&mut unknown_pf_slice, "1pux", false, &empty_existing)
+                .is_err(),
+            "worker record referencing personal_folder_id outside created ∪ existing must fail closed pre-lock"
         );
 
         let colliding_id = Uuid::new_v4();
@@ -2225,7 +2302,7 @@ mod tests {
         );
         let mut cross_slice = cross_collision_pipe.as_slice();
         assert!(
-            read_worker_multipart_stream(&mut cross_slice, "1pux", false).is_err(),
+            read_worker_multipart_stream(&mut cross_slice, "1pux", false, &empty_existing).is_err(),
             "entry UUID colliding with created_folders UUID must fail closed pre-lock"
         );
     }

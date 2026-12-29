@@ -1240,7 +1240,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         );
         let name = path.file_name().and_then(|value| value.to_str()).unwrap();
         rule_names.push(name.to_owned());
-        let rule = read_context_markdown(&path, 23_999);
+        let rule = read_context_markdown(&path, 11_999);
         let frontmatter = context_frontmatter(&rule);
         assert!(
             frontmatter
@@ -1971,4 +1971,53 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             && crypto_src.contains("pub fn aead_open_in_place_with_subkey("),
         "crypto.rs must seal and open SlotsManifest envelopes in place without multi-buffer duplication"
     );
+
+    // ADR-034 structural invariants: O(1) `unresolved_personal_folder_members_base64` replacing the
+    // `scan_items_matching_inner` fallback in `merge_records_atomic`, selective `items_mutation_epoch`
+    // preservation across no-op merges and `compact_tombstones`, pre-unlink `Session` cold-lock +
+    // bounded sync draining, hot-path AST scan gate in `self-audit.py`, and reclaimed context budgets.
+    assert!(
+        crypto_src.contains("pub unresolved_personal_folder_members_base64: String,"),
+        "VaultRuntimeIndex must persist unresolved_personal_folder_members_base64 for O(1) out-of-order folder reconciliation"
+    );
+    assert!(
+        !storage_src.contains("had_preexisting_unindexed_real")
+            && !storage_src.contains("newly_activated_personal_folders")
+            && !storage_src.contains("unindexed_folder_tombstones")
+            && storage_src.contains("fn take_mutation_cache_probe_without_epoch(")
+            && storage_src.contains("fn finish_local_mutation_with_manifest_scoped("),
+        "storage.rs must reconcile out-of-order personal folders in O(1) without scan_items_matching_inner fallbacks and preserve warm items_mutation_epoch on 0-change merges and tombstone GC"
+    );
+    let self_audit_src =
+        fs::read_to_string(root.join(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"))
+            .unwrap();
+    assert!(
+        self_audit_src.contains("HOT_STORAGE_O1_FNS")
+            && self_audit_src.contains("FORBIDDEN_FULL_VAULT_SCAN_CALLS")
+            && self_audit_src
+                .contains("cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)"),
+        "self-audit.py must enforce O(1) hot-path scan bans and pre-unlink handle quiescing"
+    );
+    let agents_bytes = fs::metadata(root.join("AGENTS.md")).unwrap().len();
+    assert!(
+        (4_000..=7_300).contains(&agents_bytes),
+        "AGENTS.md byte size {agents_bytes} must stay within [4000, 7300]"
+    );
+    let skills_dir = root.join(".agents/skills");
+    for skill_name in [
+        "adversarial-implementation",
+        "pre-commit-self-audit",
+        "verify-and-commit",
+        "update-architecture-state",
+        "security-audit",
+        "performance-engineering",
+    ] {
+        let skill_bytes = fs::metadata(skills_dir.join(skill_name).join("SKILL.md"))
+            .unwrap()
+            .len();
+        assert!(
+            skill_bytes <= 10_500,
+            "{skill_name}/SKILL.md byte size {skill_bytes} exceeds 10,500-byte headroom ceiling"
+        );
+    }
 }

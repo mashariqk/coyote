@@ -45,6 +45,7 @@ use coyote_vault_core::{
     storage::{NewSlotEnrollment, UnlockFactors, Vault},
 };
 use secrecy::SecretString;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -610,6 +611,53 @@ pub fn enroll_biometric_slot(
     )
 }
 
+/// Pre-staged split-secret biometric enrollment material generated outside `Session`'s mutex so
+/// disk creation, key derivation, and zero-wipe rollback I/O never stall daemon status/ping calls.
+pub(crate) struct PreparedBiometricEnrollment {
+    pub(crate) temporary_path: PathBuf,
+    pub(crate) keyfile_factor: LockedKey,
+    pub(crate) bio_secret_os: LockedKey,
+    pub(crate) master_password: SecretString,
+}
+
+/// Validates `device_label`, writes a private `0600` temporary `.bio` split-key file under
+/// `<state_dir>/biometrics/`, derives its `keyfile_factor`, and generates the page-locked OS half
+/// of the biometric split secret outside `Session`'s mutex.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `device_label` - Human-readable biometric device label.
+///
+/// # Returns
+/// `Ok(PreparedBiometricEnrollment)` ready for `Vault::add_slot`, or `Err(VaultError)` after
+/// zero-wiping any partial temporary `.bio` file.
+pub(crate) fn stage_biometric_slot_material(
+    state_dir: &Path,
+    device_label: &str,
+) -> Result<PreparedBiometricEnrollment, VaultError> {
+    validate_biometric_device_label(device_label)?;
+    let directory = biometric_directory(state_dir);
+    create_private_directory(&directory)?;
+    let temporary_id = random_uuid()?;
+    let temporary_path = directory.join(format!("{temporary_id}.{BIOMETRIC_SUFFIX}"));
+    write_new_private_file(&temporary_path, generate_keyfile_bytes()?.as_bytes())?;
+    let staged = (|| -> Result<PreparedBiometricEnrollment, VaultError> {
+        let keyfile_factor = derive_keyfiles_factor(&[&temporary_path])?;
+        let bio_secret_os = LockedKey::generate()?;
+        let master_password = SecretString::from(STANDARD_NO_PAD.encode(bio_secret_os.expose()));
+        Ok(PreparedBiometricEnrollment {
+            temporary_path: temporary_path.clone(),
+            keyfile_factor,
+            bio_secret_os,
+            master_password,
+        })
+    })();
+    if staged.is_err() {
+        let _ = zero_wipe_and_remove_file(&temporary_path);
+    }
+    staged
+}
+
 /// Enrolls a split-secret biometric unlock slot after the caller has already completed the initial
 /// biometric presence verification, rolling back both the SQLite slot and `.bio` file on failure.
 ///
@@ -633,40 +681,57 @@ pub(crate) fn enroll_biometric_slot_preverified(
     yubikey: Option<(&YubiKeyConfig, &dyn HardwareKeyProvider)>,
     kdf_params: KdfParams,
 ) -> Result<Uuid, VaultError> {
-    validate_biometric_device_label(device_label)?;
-    let directory = biometric_directory(state_dir);
-    create_private_directory(&directory)?;
-    let temporary_id = random_uuid()?;
-    let temporary_path = directory.join(format!("{temporary_id}.{BIOMETRIC_SUFFIX}"));
-    write_new_private_file(&temporary_path, generate_keyfile_bytes()?.as_bytes())?;
+    let staged = stage_biometric_slot_material(state_dir, device_label)?;
+    let temporary_path = staged.temporary_path.clone();
     let outcome = (|| {
-        let keyfile_factor = derive_keyfiles_factor(&[&temporary_path])?;
-        let bio_secret_os = LockedKey::generate()?;
-        let master_password = SecretString::from(STANDARD_NO_PAD.encode(bio_secret_os.expose()));
         let current_copy = copy_factors(&current_factors);
         let slot_id = vault.add_slot(
             current_factors,
             NewSlotEnrollment {
                 label: format!("biometric:{device_label}"),
-                master_password: &master_password,
-                keyfile_factor: &keyfile_factor,
+                master_password: &staged.master_password,
+                keyfile_factor: &staged.keyfile_factor,
                 yubikey,
                 kdf_params,
             },
         )?;
+        let (committed_commitment, committed_stamp) =
+            match vault.authenticated_slot_dek_stamp(&slot_id) {
+                Ok(authenticated) => authenticated,
+                Err(error) => {
+                    rollback_slot(vault, current_copy, &slot_id);
+                    return Err(error);
+                }
+            };
         let final_path = biometric_file(state_dir, &slot_id);
         if final_path.symlink_metadata().is_ok() {
             rollback_slot(vault, current_copy, &slot_id);
             return Err(VaultError::AuthenticationFailed);
         }
-        if let Err(error) = fs::rename(&temporary_path, &final_path) {
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary_path, &final_path) {
             rollback_slot(vault, current_copy, &slot_id);
             return Err(VaultError::Io(error));
         }
-        if let Err(error) = biometric.store_biometric_secret(&slot_id, bio_secret_os.expose()) {
+        if let Err(error) =
+            biometric.store_biometric_secret(&slot_id, staged.bio_secret_os.expose())
+        {
             rollback_slot(vault, current_copy, &slot_id);
             let _ = zero_wipe_and_remove_file(&final_path);
             return Err(error);
+        }
+        let post_store_valid =
+            vault
+                .authenticated_slot_dek_stamp(&slot_id)
+                .is_ok_and(|(post_commit, post_stamp)| {
+                    bool::from(post_commit.ct_eq(&committed_commitment))
+                        && bool::from(post_stamp.0.ct_eq(&committed_stamp.0))
+                        && bool::from(post_stamp.1.ct_eq(&committed_stamp.1))
+                        && bool::from(post_stamp.2.ct_eq(&committed_stamp.2))
+                });
+        if !post_store_valid {
+            let _ = biometric.delete_biometric_secret(&slot_id);
+            let _ = zero_wipe_and_remove_file(&final_path);
+            return Err(VaultError::AuthenticationFailed);
         }
         Ok(slot_id)
     })();
@@ -1398,25 +1463,80 @@ pub(crate) fn restrict_windows_path_to_current_user(
     Ok(())
 }
 
-/// Overwrites small regular non-symlink secret files (`<= 64 KiB`) with zeros, `fsync`s the zeroed
-/// blocks to storage, and removes `path`.
+/// Streams a `64 KiB` zero buffer across regular non-symlink files (up to `4 GiB`), `fsync`s
+/// best-effort without skipping removal on `ENOSPC`/`EIO`, clears read-only flags, and removes
+/// `path` (retrying transient Windows sharing violations).
 ///
 /// # Arguments
-/// * `path` - Filesystem path to zero-wipe (when a small regular file) and unlink.
+/// * `path` - Filesystem path to zero-wipe (when a regular non-symlink file) and unlink.
 ///
 /// # Returns
-/// `Ok(())` once overwritten and removed, or a `VaultError` if metadata, write/sync, or removal
-/// fails.
+/// `Ok(())` once removed, or a `VaultError` if metadata inspection or final removal fails.
 pub(crate) fn zero_wipe_and_remove_file(path: &Path) -> Result<(), VaultError> {
+    const MAX_WIPE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_symlink() && metadata.is_file() && metadata.len() <= 65_536 {
-        let length = usize::try_from(metadata.len()).map_err(|_| VaultError::Serialization)?;
-        let zeros = Zeroizing::new(vec![0u8; length]);
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.write_all(&zeros)?;
-        file.sync_all()?;
+    if !metadata.file_type().is_symlink() {
+        #[cfg(not(unix))]
+        {
+            let mut perms = metadata.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        if metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_WIPE_BYTES {
+            let chunk_cap = usize::try_from(metadata.len().min(65_536)).unwrap_or(65_536);
+            let zeros = Zeroizing::new(vec![0u8; chunk_cap]);
+            let mut opened = None;
+            for attempt in 0..20u8 {
+                match OpenOptions::new().write(true).open(path) {
+                    Ok(handle) => {
+                        opened = Some(handle);
+                        break;
+                    }
+                    Err(_err) if cfg!(windows) && attempt < 19 => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(mut file) = opened {
+                let mut remaining = metadata.len();
+                while remaining > 0 {
+                    let step = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+                    let Some(slice) = zeros.get(..step) else {
+                        break;
+                    };
+                    if file.write_all(slice).is_err() {
+                        break;
+                    }
+                    remaining -= step as u64;
+                }
+                let _ = file.sync_all();
+            }
+        }
     }
-    fs::remove_file(path)?;
+    for attempt in 0..20u8 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 19
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 303))) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(VaultError::Io(err)),
+        }
+    }
     Ok(())
 }
 

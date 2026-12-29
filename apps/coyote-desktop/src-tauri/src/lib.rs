@@ -2834,6 +2834,7 @@ async fn copy_secret(
     secret: SensitiveString,
 ) -> Result<ClipboardCountdownView, String> {
     desktop_command!(state, {
+        require_unlocked_session(&state)?;
         if secret.as_str().len() > MAX_SECRET_BYTES {
             return Err("secret exceeds the size boundary".into());
         }
@@ -3602,6 +3603,7 @@ async fn load_public_key(
 ) -> Result<RecipientKeyBundle, String> {
     let state = state.inner().clone();
     run_blocking(move || {
+        require_unlocked_session(&state)?;
         let path = validate_external_read_path(&state, path, "public-key input")?;
         let metadata = std::fs::metadata(&path).map_err(command_error)?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4 * 1024 * 1024 {
@@ -5294,6 +5296,7 @@ async fn create_vault(
                     },
                 );
             }
+            state.clear_approved_reveal_paths();
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
             set_onboarding_backup_keyfile(&state, keyfile_path.clone());
@@ -5356,7 +5359,7 @@ async fn connect_vault_data_folder(
             }
             candidate
         };
-        let response = send(
+        let response = match send(
             &state,
             DaemonRequest::ConnectVaultDataFolder {
                 display_name,
@@ -5367,7 +5370,13 @@ async fn connect_vault_data_folder(
                 keyfile_path,
                 enroll_biometric,
             },
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                scrub_if_session_ended(&state);
+                return Err(error);
+            }
+        };
         if let DaemonResponse::VaultConnected {
             profile,
             biometric_enrolled,
@@ -5389,6 +5398,7 @@ async fn connect_vault_data_folder(
                     },
                 );
             }
+            state.clear_approved_reveal_paths();
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
             set_onboarding_backup_keyfile(&state, None);
@@ -5467,6 +5477,7 @@ async fn unlock_vault(
             ..
         } = &response
         {
+            state.clear_approved_reveal_paths();
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             set_onboarding_backup_keyfile(&state, None);
@@ -5520,6 +5531,7 @@ async fn unlock_biometric(
             },
         )?;
         if let DaemonResponse::Unlocked { ref profile, .. } = response {
+            state.clear_approved_reveal_paths();
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, None);
             set_onboarding_backup_keyfile(&state, None);
@@ -8476,6 +8488,7 @@ async fn read_private_key_file(
 ) -> Result<SensitiveString, String> {
     let state = state.inner().clone();
     run_blocking(move || {
+        require_unlocked_session(&state)?;
         let key_path = validate_private_key_path(&state, key_path)?;
         let metadata = std::fs::metadata(&key_path).map_err(command_error)?;
         if metadata.len() == 0 || !metadata.is_file() || metadata.len() > 131_072 {
@@ -8527,6 +8540,10 @@ async fn decode_totp_qr_image_file(
     state: State<'_, DesktopState>,
     image_path: PathBuf,
 ) -> Result<SensitiveString, String> {
+    {
+        let inner_state = state.inner().clone();
+        run_blocking(move || require_unlocked_session(&inner_state)).await?;
+    }
     let decoded = decode_raw_qr_image_file(state, image_path).await?;
     decoded
         .as_str()

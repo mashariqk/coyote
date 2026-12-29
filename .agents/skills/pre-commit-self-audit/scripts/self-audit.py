@@ -46,6 +46,86 @@ EPOCH_GUARD_TOKENS = (
     "with_vault_monitored_file_bound",
 )
 
+HOT_STORAGE_O1_FNS = {
+    "add_item",
+    "update_item",
+    "get_item",
+    "get_item_summary",
+    "set_item_favorite",
+    "set_item_favorite_with_summary",
+    "trash_item",
+    "trash_item_with_summary",
+    "restore_item",
+    "restore_item_with_summary",
+    "delete_item",
+    "add_file",
+    "replace_file",
+    "update_file_metadata",
+    "list_files",
+    "file_count",
+    "trash_file",
+    "restore_file",
+    "delete_file",
+    "delete_personal_folder",
+    "merge_records_atomic",
+    "merge_shared_folder_bundle",
+    "commit_shared_folder_push",
+    "mark_shared_folder_full_checkpoint_needed",
+    "has_pending_outbound_sync",
+    "pending_shared_folder_pushes",
+    "collect_breach_candidates_for_ids",
+    "item_count",
+    "status_posture",
+    "breach_cache_meta",
+    "insert_covered",
+    "update_covered",
+    "change_trash_state",
+    "empty_trash",
+    "empty_trash_entries",
+    "export_sync_delta",
+    "prepare_sync_delta_batch",
+    "sync_structured_object_ids",
+    "merge_sync_frames",
+    "merge_sync_frames_isolated",
+    "merge_sync_frames_isolated_with_budget",
+    "retry_pending_files",
+    "retry_pending_files_isolated",
+    "retry_pending_files_inner",
+    "reconcile_post_merge_personal_folders_targeted",
+    "reconcile_post_merge_attachments_targeted",
+}
+
+HOT_SESSION_O1_FNS = {
+    "project_breach_audit_status_background",
+    "status",
+    "status_without_item_scan",
+    "poll_external_sqlite_mutation_background",
+}
+
+HOT_IPC_O1_FNS = {
+    "get_breach_audit_status",
+    "list_profiles",
+    "inspect_profile",
+    "sync_pool",
+    "sync_shared_pool",
+    "run_auto_sync",
+    "flush_profile_before_switch",
+}
+
+FORBIDDEN_FULL_VAULT_SCAN_CALLS = (
+    "scan_metadata(",
+    "scan_items_matching_inner(",
+    "scan_items_filtered(",
+    "scan_items_filtered_inner(",
+    "list_summaries(",
+    "collect_breach_audit_candidates(",
+    "audit_lookout(",
+    "run_full_lookout_scan(",
+    "stream_blocks_row_tags(",
+    "verify_block_pool_partition(",
+    "verify_blocks_manifest_with_tags(",
+)
+
 FORBIDDEN_UI_SUBSTRINGS = (
     "innerHTML",
     "outerHTML",
@@ -116,7 +196,144 @@ def rust_files_under(base: pathlib.Path) -> list[pathlib.Path]:
     return results
 
 
-def find_cfg_test_lines(lines: list[str]) -> set[int]:
+def strip_rust_non_code_lines(text: str) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                break
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        if ch in ("r", "b", "c") and not (
+            i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            prefix_end = i
+            if text[prefix_end] in ("b", "c") and prefix_end + 1 < n and text[prefix_end + 1] == "r":
+                prefix_end += 2
+            elif text[prefix_end] == "r":
+                prefix_end += 1
+            else:
+                prefix_end = -1
+            if prefix_end != -1 and prefix_end < n:
+                hashes = 0
+                while prefix_end + hashes < n and text[prefix_end + hashes] == "#":
+                    hashes += 1
+                if prefix_end + hashes < n and text[prefix_end + hashes] == '"':
+                    quote_open = prefix_end + hashes
+                    out.append(" " * (quote_open - i + 1))
+                    i = quote_open + 1
+                    closer = '"' + ("#" * hashes)
+                    while i < n:
+                        if text.startswith(closer, i):
+                            out.append(" " * len(closer))
+                            i += len(closer)
+                            break
+                        out.append("\n" if text[i] == "\n" else " ")
+                        i += 1
+                    continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    if i + 1 < n:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                        i += 2
+                    else:
+                        out.append(" ")
+                        i += 1
+                    continue
+                if text[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and text[i + 1] == "\\" and text[i + 2] != "\n":
+                end_q = i + 3
+                while end_q < n and text[end_q] != "\n" and text[end_q] != "'":
+                    end_q += 1
+                if end_q < n and text[end_q] == "'":
+                    out.append(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append("   ")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out).splitlines()
+
+
+def scan_rust_item_end(code_lines: list[str], start_line: int) -> int:
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    saw_open = False
+    n = len(code_lines)
+    scan = start_line
+    while scan < n:
+        for ch in code_lines[scan]:
+            if ch == "{":
+                brace_depth += 1
+                saw_open = True
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif (
+                ch == ";"
+                and not saw_open
+                and brace_depth == 0
+                and paren_depth == 0
+                and bracket_depth == 0
+            ):
+                return scan
+        if saw_open and brace_depth == 0:
+            return scan
+        scan += 1
+    return n - 1
+
+
+def find_cfg_test_lines(lines: list[str], code_lines: list[str] | None = None) -> set[int]:
+    if code_lines is None:
+        code_lines = strip_rust_non_code_lines("\n".join(lines))
     test_lines: set[int] = set()
     index = 0
     n = len(lines)
@@ -134,29 +351,9 @@ def find_cfg_test_lines(lines: list[str]) -> set[int]:
             if cursor >= n:
                 test_lines.add(start)
                 break
-            depth = 0
-            saw_open = False
-            scan = cursor
-            while scan < n:
-                code_part = lines[scan].split("//", 1)[0]
-                for ch in code_part:
-                    if ch == "{":
-                        depth += 1
-                        saw_open = True
-                    elif ch == "}":
-                        depth -= 1
-                if saw_open and depth <= 0:
-                    test_lines.update(range(start, scan + 1))
-                    index = scan + 1
-                    break
-                if not saw_open and ";" in code_part:
-                    test_lines.update(range(start, scan + 1))
-                    index = scan + 1
-                    break
-                scan += 1
-            else:
-                test_lines.update(range(start, n))
-                break
+            end_line = scan_rust_item_end(code_lines, cursor)
+            test_lines.update(range(start, end_line + 1))
+            index = end_line + 1
             continue
         index += 1
     return test_lines
@@ -248,22 +445,29 @@ def gate_1_context_budgets(root: pathlib.Path, errors: list[str]) -> None:
 
     agents_md = root / "AGENTS.md"
     size = agents_md.stat().st_size
-    if not (4_000 <= size <= 7_500):
+    if not (4_000 <= size <= 7_300):
         errors.append(
-            f"AGENTS.md byte size {size} outside recommended [4000, 7500] budget"
+            f"AGENTS.md byte size {size} outside enforced [4000, 7300] budget"
         )
     if "@[" in agents_md.read_text():
         errors.append("AGENTS.md contains forbidden `@[` inline expansion link")
 
-    for md_path in sorted((root / ".agents/rules").glob("*.md")) + sorted(
-        (root / ".agents/skills").glob("*/SKILL.md")
-    ):
+    for md_path in sorted((root / ".agents/rules").glob("*.md")):
         rel = md_path.relative_to(root).as_posix()
         b_len = md_path.stat().st_size
         if b_len >= 12_000:
             errors.append(f"{rel} byte size {b_len} exceeds 12,000-byte ceiling")
-        txt = md_path.read_text()
-        if "@[" in txt:
+        if "@[" in md_path.read_text():
+            errors.append(f"{rel} contains forbidden `@[` inline expansion link")
+
+    for md_path in sorted((root / ".agents/skills").glob("*/SKILL.md")):
+        rel = md_path.relative_to(root).as_posix()
+        b_len = md_path.stat().st_size
+        if b_len > 10_500:
+            errors.append(
+                f"{rel} byte size {b_len} exceeds 10,500-byte headroom ceiling"
+            )
+        if "@[" in md_path.read_text():
             errors.append(f"{rel} contains forbidden `@[` inline expansion link")
 
 
@@ -324,11 +528,12 @@ def gate_2_and_3_rust_headers_safety_and_docs(
         if not check_fns:
             continue
 
-        cfg_test = find_cfg_test_lines(lines)
+        code_lines = strip_rust_non_code_lines(text)
+        cfg_test = find_cfg_test_lines(lines, code_lines)
         for idx, line in enumerate(lines):
             if idx in cfg_test:
                 continue
-            code = line.split("//", 1)[0]
+            code = code_lines[idx] if idx < len(code_lines) else ""
             if re.search(r"\bunsafe\s*\{", code) and rel not in approved_unsafe_files:
                 errors.append(f"{rel}:{idx + 1}: unauthorized `unsafe` block")
             if rel in SANCTIONED_CREATE_NEW_FILES:
@@ -338,7 +543,7 @@ def gate_2_and_3_rust_headers_safety_and_docs(
                     f"{rel}:{idx + 1}: raw `.create_new(` outside sanctioned Zone-1/2/3 helpers"
                 )
 
-            fn_name = extract_rust_fn_name(line)
+            fn_name = extract_rust_fn_name(code)
             if not fn_name:
                 continue
             checked_fns += 1
@@ -469,21 +674,72 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
     crypto_txt = (root / "crates/vault-core/src/crypto.rs").read_text()
     if (
         "pub personal_folder_members_base64: String," not in crypto_txt
+        or "pub unresolved_personal_folder_members_base64: String," not in crypto_txt
         or "pub fn aead_seal_owned_with_subkey(" not in crypto_txt
         or "pub fn aead_open_in_place_with_subkey(" not in crypto_txt
     ):
         errors.append(
-            "crates/vault-core/src/crypto.rs: SlotsManifest must keep packed personal_folder_members_base64 and in-place AES-256-GCM helpers"
+            "crates/vault-core/src/crypto.rs: SlotsManifest must keep packed resolved/unresolved personal_folder_members_base64 and in-place AES-256-GCM helpers"
         )
 
     storage_txt = (root / "crates/vault-core/src/storage.rs").read_text()
     if (
         "!self.shared_folder_ids.contains(folder_id)" not in storage_txt
         or "!self.personal_folder_ids.contains(folder_id)" not in storage_txt
+        or storage_txt.count("MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES") < 3
     ):
         errors.append(
-            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks on both shared and personal folder members"
+            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks and Stage-1/2 shredders must size wrapped_slots_manifest up to MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES"
         )
+
+    for hot_rels, hot_fn_set in (
+        (
+            (
+                "crates/vault-core/src/storage.rs",
+                "crates/vault-core/src/storage/sync_engine.rs",
+            ),
+            HOT_STORAGE_O1_FNS,
+        ),
+        (("crates/vault-daemon/src/session.rs",), HOT_SESSION_O1_FNS),
+        (("crates/vault-daemon/src/ipc.rs",), HOT_IPC_O1_FNS),
+    ):
+        seen_hot_fns: set[str] = set()
+        for hot_rel in hot_rels:
+            hot_text = (root / hot_rel).read_text()
+            hot_lines = hot_text.splitlines()
+            hot_code_lines = strip_rust_non_code_lines(hot_text)
+            hot_cfg_test = find_cfg_test_lines(hot_lines, hot_code_lines)
+            ci = 0
+            cn = len(hot_code_lines)
+            while ci < cn:
+                if ci in hot_cfg_test:
+                    ci += 1
+                    continue
+                cfn = extract_rust_fn_name(hot_code_lines[ci])
+                if not cfn:
+                    ci += 1
+                    continue
+                cstart = ci
+                cend = scan_rust_item_end(hot_code_lines, ci)
+                if cfn in hot_fn_set:
+                    seen_hot_fns.add(cfn)
+                    cbody = "\n".join(hot_code_lines[cstart : cend + 1])
+                    for scan_tok in FORBIDDEN_FULL_VAULT_SCAN_CALLS:
+                        if scan_tok in cbody:
+                            errors.append(
+                                f"{hot_rel}:{cstart + 1}: O(1)/O(|affected|) hot-path fn `{cfn}` must not invoke full-vault scan `{scan_tok})`"
+                            )
+                    raw_slice = "\n".join(hot_lines[cstart : cend + 1])
+                    if "SELECT COUNT(*) FROM vault_blocks" in raw_slice:
+                        errors.append(
+                            f"{hot_rel}:{cstart + 1}: O(1)/O(|affected|) hot-path fn `{cfn}` must not scan `SELECT COUNT(*) FROM vault_blocks`"
+                        )
+                ci = cend + 1
+        missing_hot = sorted(hot_fn_set - seen_hot_fns)
+        if missing_hot:
+            errors.append(
+                f"{', '.join(hot_rels)}: HOT_*_O1_FNS symbol(s) not found during scan gate: {', '.join(missing_hot)}"
+            )
 
     worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text()
     if (
@@ -523,40 +779,29 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         "profile_sync_locks:" not in ipc_full
         or "sync_lock: Mutex<()>" in ipc_full
         or "auto_sync_exited:" not in ipc_full
+        or "distress_artifact_lock:" not in ipc_full
         or ".merge_sync_frames(" in ipc_full
         or ".retry_pending_files(" in ipc_full
     ):
         errors.append(
-            "crates/vault-daemon/src/ipc.rs: ServerInner must isolate sync locks per profile_id, bound auto_sync_thread join, and use isolated sync merge/retry"
+            "crates/vault-daemon/src/ipc.rs: ServerInner must isolate sync locks per profile_id, serialize Distress artifact mutations via distress_artifact_lock, bound auto_sync_thread join, and use isolated sync merge/retry"
         )
     ipc_lines = ipc_full.splitlines()
-    cfg_test = find_cfg_test_lines(ipc_lines)
+    ipc_code_lines = strip_rust_non_code_lines(ipc_full)
+    cfg_test = find_cfg_test_lines(ipc_lines, ipc_code_lines)
     i = 0
-    n = len(ipc_lines)
+    n = len(ipc_code_lines)
     while i < n:
         if i in cfg_test:
             i += 1
             continue
-        fn_name = extract_rust_fn_name(ipc_lines[i])
+        fn_name = extract_rust_fn_name(ipc_code_lines[i])
         if not fn_name:
             i += 1
             continue
         start = i
-        depth = 0
-        saw = False
-        j = i
-        while j < n:
-            code = ipc_lines[j].split("//", 1)[0]
-            for ch in code:
-                if ch == "{":
-                    depth += 1
-                    saw = True
-                elif ch == "}":
-                    depth -= 1
-            if saw and depth <= 0:
-                break
-            j += 1
-        body = "\n".join(line.split("//", 1)[0] for line in ipc_lines[start : j + 1])
+        j = scan_rust_item_end(ipc_code_lines, i)
+        body = "\n".join(ipc_code_lines[start : j + 1])
         if (
             "lock_sync" in body
             and "verify_human_credentials_for_security_op(" in body
@@ -573,6 +818,39 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 errors.append(
                     f"crates/vault-daemon/src/ipc.rs:{start + 1}: `flush_profile_before_switch` must inspect `unlocked_profile_with_epoch_background` before acquiring any per-profile sync lock"
                 )
+        if fn_name == "connect_vault_data_folder":
+            lock_pos = body.find("session.lock(true")
+            drain_pos = body.find("wait_for_inflight_sync_bounded(")
+            forced_pos = body.find("take_pending_forced_password_profiles(")
+            unlink_pos = body.find(
+                "cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)"
+            )
+            if (
+                lock_pos == -1
+                or drain_pos == -1
+                or forced_pos == -1
+                or unlink_pos == -1
+                or not (lock_pos < drain_pos < unlink_pos and forced_pos < unlink_pos)
+            ):
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `connect_vault_data_folder` must cold-lock `Session`, persist pending forced-password flags, and call `wait_for_inflight_sync_bounded` before `cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)`"
+                )
+        if fn_name == "create_vault":
+            err_idx = body.find("if outcome.is_err()")
+            if err_idx != -1:
+                err_tail = body[err_idx:]
+                c_lock = err_tail.find("session.lock(true")
+                c_drain = err_tail.find("wait_for_inflight_sync_bounded(")
+                c_unlink = err_tail.find("cleanup_vault_cache_and_sidecars(&vault_path)")
+                if (
+                    c_lock == -1
+                    or c_drain == -1
+                    or c_unlink == -1
+                    or not (c_lock < c_drain < c_unlink)
+                ):
+                    errors.append(
+                        f"crates/vault-daemon/src/ipc.rs:{start + 1}: `create_vault` error rollback must cold-lock `Session` and drain in-flight sync before `cleanup_vault_cache_and_sidecars(&vault_path)`"
+                    )
         lock_count = len(re.findall(r"\block_session\s*\(", body))
         if lock_count >= 2 and fn_name not in SESSION_CREATION_IPC_FNS:
             if not any(tok in body for tok in EPOCH_GUARD_TOKENS):
@@ -588,6 +866,45 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         ):
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `execute_matched_distress` must use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
+            )
+        if fn_name == "revoke_slot":
+            v_pos = body.find("verify_human_credentials_for_security_op(")
+            l_pos = body.find("lock_session(")
+            s_pos = body.find("list_slots(")
+            if (
+                v_pos == -1
+                or l_pos == -1
+                or s_pos == -1
+                or not (v_pos < l_pos < s_pos)
+                or "revoke_biometric_slot(" in body
+            ):
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `revoke_slot` must run `verify_human_credentials_for_security_op` before `lock_session` / `list_slots` and delete OS biometric/keychain secrets after `drop(session)`"
+                )
+        if fn_name in {"set_distress_pin", "clear_distress_pin"} and (
+            "ensure_bound_manifest_intact_for_distress_mutation(" not in body
+        ):
+            errors.append(
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must verify on-disk `SlotsManifest` integrity under `distress_artifact_lock` via `ensure_bound_manifest_intact_for_distress_mutation`"
+            )
+        if fn_name == "verify_distress_pin" and (
+            body.count("list_slots(") < 2
+            or "cold_lock_if_cache_manifest_shredded(" not in body
+        ):
+            errors.append(
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `verify_distress_pin` must verify `SlotsManifest` integrity pre- and post-KDF and cold-lock if Stage-1 shredded"
+            )
+        if ".save(&inner.state_dir)" in body and "profile_registry_lock" not in body:
+            errors.append(
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` writes `VaultProfileRegistry::save(&inner.state_dir)` without acquiring `profile_registry_lock`"
+            )
+        if (
+            "VaultProfileRegistry::load(" in body
+            and ".unwrap_or_default()" in body
+            and ".save(" in body
+        ):
+            errors.append(
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` pairs `VaultProfileRegistry::load(...).unwrap_or_default()` with `.save(...)`, risking wiping `profiles.json` on transient load error"
             )
         i = j + 1
 

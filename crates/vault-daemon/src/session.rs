@@ -2187,13 +2187,15 @@ impl Session {
         self.lock_on_screen_lock
     }
 
-    /// Updates the cached `master_password_due_at_unix` deadline on the active session when bound
-    /// to `(expected_profile_id, expected_unlock_epoch)`.
+    /// Updates the in-memory periodic Master Password due timestamp for the bound unlocked session
+    /// and clears forced-password / biometric lockout flags strictly when `human_password_verified`
+    /// is `true`.
     ///
     /// # Arguments
-    /// * `expected_profile_id` - Profile UUID verified during human Step-Up authentication.
-    /// * `expected_unlock_epoch` - Unlock epoch verified during human Step-Up authentication.
+    /// * `expected_profile_id` - Active Vault Profile [`Uuid`] bound to the verified request.
+    /// * `expected_unlock_epoch` - Unlock epoch verified during Step-Up or session authorization.
     /// * `due_at_unix` - Next Unix timestamp (seconds) when Master Password re-verification becomes mandatory.
+    /// * `human_password_verified` - Whether a non-biometric human Master Password was cryptographically verified on this request.
     ///
     /// # Returns
     /// * `()` after refreshing the matching `Unlocked` profile state.
@@ -2202,7 +2204,9 @@ impl Session {
         expected_profile_id: Uuid,
         expected_unlock_epoch: u64,
         due_at_unix: i64,
+        human_password_verified: bool,
     ) {
+        let mut matched = false;
         if let State::Unlocked {
             profile,
             unlock_epoch,
@@ -2214,35 +2218,43 @@ impl Session {
         {
             *master_password_due_at_unix = due_at_unix;
             profile.master_password_due_at_unix = Some(due_at_unix);
-            profile.force_master_password_unlock = false;
+            if human_password_verified {
+                profile.force_master_password_unlock = false;
+            }
+            matched = true;
+        }
+        if matched && human_password_verified {
+            self.clear_master_password_lockout(expected_profile_id);
         }
     }
 
-    /// Updates the cached `master_password_due_at_unix` deadline on the active session.
+    /// Reports whether `profile_id` is currently flagged in memory to require a non-biometric human
+    /// Master Password on its next cold unlock.
     ///
     /// # Arguments
-    /// * `due_at_unix` - Next Unix timestamp (seconds) when Master Password re-verification becomes mandatory.
+    /// * `profile_id` - Vault Profile [`Uuid`] to inspect.
     ///
     /// # Returns
-    /// * `()` after refreshing the active `Unlocked` or `SoftLocked` profile state.
-    pub fn update_active_master_password_due(&mut self, due_at_unix: i64) {
-        match &mut self.state {
-            State::Unlocked {
-                profile,
-                master_password_due_at_unix,
-                ..
-            }
-            | State::SoftLocked {
-                profile,
-                master_password_due_at_unix,
-                ..
-            } => {
-                *master_password_due_at_unix = due_at_unix;
-                profile.master_password_due_at_unix = Some(due_at_unix);
-                profile.force_master_password_unlock = false;
-            }
-            State::ColdLocked => {}
-        }
+    /// * `true` if `profile_id` is present in `biometric_locked_profiles` or
+    ///   `pending_forced_password_profiles`; `false` otherwise.
+    pub fn is_profile_forced_master_password(&self, profile_id: Uuid) -> bool {
+        self.biometric_locked_profiles.contains(&profile_id)
+            || self.pending_forced_password_profiles.contains(&profile_id)
+    }
+
+    /// Clears in-memory biometric lockout, pending forced-password persistence flags, and cold
+    /// biometric failure counters for `profile_id` once a human Master Password verification or
+    /// `CYQ1` bootstrap succeeds.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Vault Profile [`Uuid`] whose human Master Password was just verified.
+    ///
+    /// # Returns
+    /// * `()` after removing `profile_id` from in-memory lockout and failure maps.
+    pub fn clear_master_password_lockout(&mut self, profile_id: Uuid) {
+        self.biometric_locked_profiles.remove(&profile_id);
+        self.pending_forced_password_profiles.remove(&profile_id);
+        self.biometric_cold_failures.remove(&profile_id);
     }
 
     /// Drains profile IDs that transitioned to mandatory-Master-Password mode during timeout checks
@@ -3066,6 +3078,9 @@ impl Session {
         let stamp = SessionStamp::capture_fresh(now);
         self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
         let next_epoch = self.unlock_epoch_counter;
+        if !profile.force_master_password_unlock {
+            self.clear_master_password_lockout(profile.profile_id);
+        }
         self.last_lock_reason = None;
         self.state = State::Unlocked {
             vault: Box::new(vault),
@@ -4347,8 +4362,6 @@ impl Session {
                 findings: cached.findings.clone(),
             });
         }
-        const TARGETED_BREACH_PROJECTION_MAX_IDS: usize = 4_096;
-
         // Extract positive findings and release `manifest_cache`'s `RefCell` borrow BEFORE calling
         // any `Vault` methods (`collect_breach_candidates_for_ids` -> `ensure_pool_verified`).
         let (checked_at_unix, positive_entries) =
@@ -4397,11 +4410,7 @@ impl Session {
         }
 
         let positive_ids: Vec<Uuid> = positive_entries.iter().map(|entry| entry.item_id).collect();
-        let candidates = if positive_ids.len() <= TARGETED_BREACH_PROJECTION_MAX_IDS {
-            vault.collect_breach_candidates_for_ids(&positive_ids)?
-        } else {
-            vault.collect_breach_audit_candidates()?
-        };
+        let candidates = vault.collect_breach_candidates_for_ids(&positive_ids)?;
 
         let post_items_epoch = vault.items_mutation_epoch();
         let post_dv = vault.current_sqlite_data_version()?;

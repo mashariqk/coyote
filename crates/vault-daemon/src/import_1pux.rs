@@ -321,6 +321,40 @@ struct ZipArchive {
     by_name: BTreeMap<String, usize>,
 }
 
+impl Drop for ZipArchive {
+    /// Zeroizes central-directory entry filename keys in `by_name` when `ZipArchive` drops.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing every `String` key in `self.by_name`.
+    fn drop(&mut self) {
+        for (mut key, _) in std::mem::take(&mut self.by_name) {
+            key.zeroize();
+        }
+    }
+}
+
+/// Drop guard zeroizing per-item `(filename, bytes)` attachment buffers if item conversion aborts mid-entry.
+struct ZeroizeOnePuxAttachments(Vec<(String, Zeroizing<Vec<u8>>)>);
+
+impl Drop for ZeroizeOnePuxAttachments {
+    /// Zeroizes every attachment filename and byte buffer remaining inside the guard on drop.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `()` after scrubbing attachment filenames and buffers.
+    fn drop(&mut self) {
+        for (name, bytes) in &mut self.0 {
+            name.zeroize();
+            bytes.zeroize();
+        }
+    }
+}
+
 impl ZipArchive {
     /// Verifies `path` is a non-symlink regular file within [`MAX_1PUX_ARCHIVE_BYTES`] (`>= 22` bytes),
     /// confirms `(dev, ino)` consistency on the opened handle, reads at most `MAX_1PUX_ARCHIVE_BYTES + 1`
@@ -1974,7 +2008,7 @@ fn convert_item(
             .unwrap_or_default(),
         details,
     );
-    let mut attachments = Vec::new();
+    let mut attachments = ZeroizeOnePuxAttachments(Vec::new());
     let mut item_attachment_count = 0usize;
     for (key, value) in details
         .get("fields")
@@ -1997,7 +2031,7 @@ fn convert_item(
             field_obj,
             None,
             &consumed,
-            &mut attachments,
+            &mut attachments.0,
             &mut item_attachment_count,
         )?;
     }
@@ -2028,7 +2062,7 @@ fn convert_item(
             field_obj,
             None,
             &consumed,
-            &mut attachments,
+            &mut attachments.0,
             &mut item_attachment_count,
         )?;
     }
@@ -2049,7 +2083,7 @@ fn convert_item(
                     field,
                     section_title,
                     &consumed,
-                    &mut attachments,
+                    &mut attachments.0,
                     &mut item_attachment_count,
                 )?;
             }
@@ -2059,14 +2093,14 @@ fn convert_item(
         attach_document(
             conversion,
             attributes,
-            &mut attachments,
+            &mut attachments.0,
             &mut item_attachment_count,
         )?;
     }
     preserve_passkeys(item, &mut record, conversion.report);
     finish_custom_fields(&mut record, conversion.report);
     record.validate_real_payload()?;
-    Ok((id, record, attachments))
+    Ok((id, record, std::mem::take(&mut attachments.0)))
 }
 
 /// Maps `.1pux` vault indices to resolved/planned Personal Folder UUIDs alongside newly created `(Uuid, name)` pairs.
@@ -2315,7 +2349,7 @@ pub fn prepare_1pux_from_path(
             attachment_bytes: 0,
             dry_run: options.dry_run,
         };
-        let mut entries = Vec::new();
+        let mut entries = crate::archive_worker::ZeroizePreparedGuard(Vec::new());
         let mut imported_items = 0usize;
         for (vault_index, vault_entry) in vault_entries.iter().enumerate() {
             let vault_uuid = vault_entry
@@ -2349,18 +2383,23 @@ pub fn prepare_1pux_from_path(
                     converted.1.validate_real_payload()?;
                     imported_items += 1;
                     if !options.dry_run {
-                        entries.push(converted);
+                        entries.0.push(converted);
                     }
                 }
             }
         }
-        (entries, imported_items)
+        (std::mem::take(&mut entries.0), imported_items)
     };
+    let mut entries = crate::archive_worker::ZeroizePreparedGuard(entries);
     report.imported_items = imported_items;
     if options.dry_run {
         Ok((Vec::new(), Vec::new(), report))
     } else {
-        Ok((std::mem::take(&mut folders.create), entries, report))
+        Ok((
+            std::mem::take(&mut folders.create),
+            std::mem::take(&mut entries.0),
+            report,
+        ))
     }
 }
 
@@ -2385,10 +2424,11 @@ pub fn import_1pux_from_path(
             .map(|folder| (folder.folder_id, folder.name.clone()))
             .collect::<Vec<_>>(),
     );
-    let (created_raw, entries, report) = prepare_1pux_from_path(&existing.0, path, options)?;
+    let (created_raw, entries_raw, report) = prepare_1pux_from_path(&existing.0, path, options)?;
     let created_folders = ZeroizeOnePuxFolders(created_raw);
+    let entries = crate::archive_worker::ZeroizePreparedGuard(entries_raw);
     if !options.dry_run {
-        vault.import_prepared_entries_with_folders(&created_folders.0, &entries)?;
+        vault.import_prepared_entries_with_folders(&created_folders.0, &entries.0)?;
     }
     Ok(report)
 }

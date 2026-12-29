@@ -79,14 +79,14 @@ mod imp {
         },
         files::{MAX_ATTACHMENTS_PER_ITEM, MAX_FILE_BYTES, sanitize_imported_filename},
         ssh::inspect_openssh_key,
-        storage::{PreparedImportEntry, Vault, validate_personal_folder_name},
+        storage::{Vault, validate_personal_folder_name},
         sync::HlcTimestamp,
         totp::TotpConfig,
     };
     use keepass::{Database, DatabaseKey, db::Value as KpValue};
     use secrecy::ExposeSecret;
     use uuid::Uuid;
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::{KdbxImportOptions, KdbxImportReport, MAX_KDBX_BYTES, PreparedKdbxOutput};
 
@@ -239,13 +239,32 @@ mod imp {
 
     /// Mutable traversal state accumulating converted items, planned folders, attachment byte totals, and report counters.
     struct ImportAccumulator {
-        entries: Vec<PreparedImportEntry>,
+        entries: crate::archive_worker::ZeroizePreparedGuard,
         imported_items_count: usize,
         folders: FolderState,
         options: KdbxImportOptions,
         report: KdbxImportReport,
         total_attachment_bytes: usize,
         updated_at_unix: i64,
+    }
+
+    /// Drop guard zeroizing per-entry `(filename, bytes)` attachment buffers if `.kdbx` conversion errors mid-item.
+    struct ZeroizeKdbxAttachments(Vec<(String, Zeroizing<Vec<u8>>)>);
+
+    impl Drop for ZeroizeKdbxAttachments {
+        /// Zeroizes every attachment filename and byte buffer remaining inside the guard on drop.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// * `()` after scrubbing attachment filenames and buffers.
+        fn drop(&mut self) {
+            for (name, bytes) in &mut self.0 {
+                name.zeroize();
+                bytes.zeroize();
+            }
+        }
     }
 
     /// Pre-validates regular non-symlink `.kdbx` archive and optional keyfile bounds plus outer
@@ -329,7 +348,7 @@ mod imp {
             db.meta.recyclebin_uuid
         };
         let mut acc = ImportAccumulator {
-            entries: Vec::new(),
+            entries: crate::archive_worker::ZeroizePreparedGuard(Vec::new()),
             imported_items_count: 0,
             folders: FolderState::from_existing(existing_folders),
             options,
@@ -348,7 +367,7 @@ mod imp {
         } else {
             Ok((
                 std::mem::take(&mut acc.folders.create),
-                acc.entries,
+                std::mem::take(&mut acc.entries.0),
                 acc.report,
             ))
         }
@@ -380,11 +399,12 @@ mod imp {
                 .map(|folder| (folder.folder_id, folder.name.clone()))
                 .collect::<Vec<_>>(),
         );
-        let (created_raw, entries, report) =
+        let (created_raw, entries_raw, report) =
             prepare_import(&existing.0, kdbx_path, kdbx_password, kdbx_keyfile, options)?;
         let created_folders = ZeroizeKdbxFolders(created_raw);
+        let entries = crate::archive_worker::ZeroizePreparedGuard(entries_raw);
         if !options.dry_run {
-            vault.import_prepared_entries_with_folders(&created_folders.0, &entries)?;
+            vault.import_prepared_entries_with_folders(&created_folders.0, &entries.0)?;
         }
         Ok(report)
     }
@@ -912,7 +932,7 @@ mod imp {
             if is_recycle_group {
                 acc.report.trashed_items = acc.report.trashed_items.saturating_add(1);
             }
-            let mut entry_attachments = Vec::new();
+            let mut entry_attachments = ZeroizeKdbxAttachments(Vec::new());
             let mut entry_attachment_count = 0usize;
             for (name, attachment) in entry.attachments_named() {
                 let bytes = attachment.data.get().as_slice();
@@ -933,7 +953,7 @@ mod imp {
                     acc.total_attachment_bytes = next_total;
                     entry_attachment_count = entry_attachment_count.saturating_add(1);
                     if !acc.options.dry_run {
-                        entry_attachments.push((
+                        entry_attachments.0.push((
                             sanitize_imported_filename(name),
                             Zeroizing::new(bytes.to_vec()),
                         ));
@@ -955,8 +975,11 @@ mod imp {
             }
             acc.imported_items_count = acc.imported_items_count.saturating_add(1);
             if !acc.options.dry_run {
-                acc.entries
-                    .push((Uuid::new_v4(), record, entry_attachments));
+                acc.entries.0.push((
+                    Uuid::new_v4(),
+                    record,
+                    std::mem::take(&mut entry_attachments.0),
+                ));
             }
         }
 

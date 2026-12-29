@@ -104,6 +104,7 @@ struct DistressEnrollment {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct VerifiedDistressMatch {
     locator_id: String,
+    identity_commitment: [u8; 48],
     #[zeroize(skip)]
     known_slot_ids: Vec<Uuid>,
     #[zeroize(skip)]
@@ -417,15 +418,15 @@ fn normalize_tracked_distress_targets(slots: &mut Vec<Uuid>, paths: &mut Vec<Pat
 /// * `enrollment` - `DistressEnrollment` record to serialize and encrypt.
 ///
 /// # Returns
-/// `Ok((temporary_path, destination_path))` ready for atomic commit, or a `VaultError` if
-/// directory creation, symlink rejection, bounds validation, serialization, AEAD sealing, or file
-/// creation fails.
+/// `Ok((temporary_path, destination_path, serialized_envelope_bytes))` ready for atomic commit, or
+/// a `VaultError` if directory creation, symlink rejection, bounds validation, serialization, AEAD
+/// sealing, or file creation fails.
 fn stage_enrollment_temp_file(
     state_dir: &Path,
     locator_id: &str,
     pepper: &LockedKey,
     enrollment: &DistressEnrollment,
-) -> Result<(PathBuf, PathBuf), VaultError> {
+) -> Result<(PathBuf, PathBuf, Zeroizing<Vec<u8>>), VaultError> {
     validate_enrollment_bounds(enrollment, &enrollment.identity_commitment, true)?;
     let destination = enrollment_path(state_dir, locator_id)?;
     let directory = destination
@@ -456,16 +457,35 @@ fn stage_enrollment_temp_file(
         let _ = remove_secret_file(&temporary);
         return Err(error);
     }
-    Ok((temporary, destination))
+    Ok((temporary, destination, bytes))
+}
+
+type PreviousDistressArtifacts = (Option<Zeroizing<Vec<u8>>>, Option<Zeroizing<[u8; 32]>>);
+
+/// Checks whether `vault_path` still carries an unshredded `vault_header` whose pre-authentication
+/// `identity_commitment` matches `expected_commitment` in constant time.
+///
+/// # Arguments
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `expected_commitment` - 48-byte vault identity commitment captured prior to artifact staging.
+///
+/// # Returns
+/// `true` when `vault_path` remains intact with matching `identity_commitment`, or `false` if the
+/// header was shredded or replaced.
+fn vault_identity_intact(vault_path: &Path, expected_commitment: &[u8; 48]) -> bool {
+    Vault::inspect_preauth_identity_commitment(vault_path)
+        .is_ok_and(|current| bool::from(current.ct_eq(expected_commitment)))
 }
 
 /// Commits a staged Distress enrollment file and its new OS-keychain `new_pepper` transactionally,
 /// rolling back to any previous enrollment and pepper if atomic file replacement or read-back
-/// verification fails.
+/// verification fails (unless `vault_path` was shredded concurrently, in which case all verifier
+/// artifacts self-destruct), and returning any superseded artifacts for post-commit epoch rollback.
 ///
 /// # Arguments
 /// * `state_dir` - Daemon private state root directory.
 /// * `keychain` - Active `KeychainProvider` storing `new_pepper`.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file checked for concurrent Distress shred.
 /// * `locator_id` - 32-character lowercase hex Distress enrollment locator.
 /// * `identity_commitment` - 48-byte vault identity commitment verified during read-back.
 /// * `new_pepper` - Newly generated 32-byte Distress PIN pepper bytes.
@@ -473,20 +493,30 @@ fn stage_enrollment_temp_file(
 /// * `destination` - Final `state_dir/distress/<locator_id>.bin` destination path.
 ///
 /// # Returns
-/// `Ok(())` once both `new_pepper` and `destination` are committed and round-trip verified via
-/// `read_enrollment`, or a `VaultError` after restoring prior enrollment state.
+/// `Ok((previous_file_bytes, previous_pepper))` once both `new_pepper` and `destination` are
+/// committed and round-trip verified via `read_enrollment`, or a `VaultError` after restoring or
+/// scrubbing enrollment state.
+#[allow(clippy::too_many_arguments)]
 fn commit_staged_enrollment(
     state_dir: &Path,
     keychain: &dyn KeychainProvider,
+    vault_path: &Path,
     locator_id: &str,
     identity_commitment: &[u8; 48],
     new_pepper: &[u8; 32],
     temporary: &Path,
     destination: &Path,
-) -> Result<(), VaultError> {
+) -> Result<PreviousDistressArtifacts, VaultError> {
     let previous_file = match fs::symlink_metadata(destination) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            Some(Zeroizing::new(fs::read(destination)?))
+            match fs::read(destination) {
+                Ok(bytes) => Some(Zeroizing::new(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    let _ = remove_secret_file(temporary);
+                    return Err(VaultError::Io(error));
+                }
+            }
         }
         Ok(_) => {
             let _ = remove_secret_file(temporary);
@@ -503,6 +533,10 @@ fn commit_staged_enrollment(
     } else {
         None
     };
+    if !vault_identity_intact(vault_path, identity_commitment) {
+        let _ = remove_secret_file(temporary);
+        return Err(VaultError::AuthenticationFailed);
+    }
 
     if let Err(error) = store_pepper(state_dir, keychain, locator_id, new_pepper) {
         let _ = remove_secret_file(temporary);
@@ -510,6 +544,11 @@ fn commit_staged_enrollment(
     }
 
     let restore_previous = || {
+        if !vault_identity_intact(vault_path, identity_commitment) {
+            let _ = delete_pepper(state_dir, keychain, locator_id);
+            let _ = remove_secret_file(destination);
+            return;
+        }
         if let Some(prev_pepper) = &previous_pepper {
             let _ = store_pepper(state_dir, keychain, locator_id, prev_pepper);
             if let Some(prev_bytes) = &previous_file
@@ -522,8 +561,28 @@ fn commit_staged_enrollment(
                     let _ = remove_secret_file(&rollback_tmp);
                 }
             }
-        } else if previous_file.is_none() {
+            if !vault_identity_intact(vault_path, identity_commitment) {
+                let _ = delete_pepper(state_dir, keychain, locator_id);
+                let _ = remove_secret_file(destination);
+            }
+        } else {
             let _ = delete_pepper(state_dir, keychain, locator_id);
+            if let Some(prev_bytes) = &previous_file
+                && let Some(dir) = destination.parent()
+                && vault_identity_intact(vault_path, identity_commitment)
+            {
+                let rollback_tmp = dir.join(format!(".{locator_id}.{}.rollback", Uuid::new_v4()));
+                if crate::ipc::write_new_private_file(&rollback_tmp, prev_bytes).is_ok()
+                    && crate::atomic_fs::replace_file(&rollback_tmp, destination).is_err()
+                {
+                    let _ = remove_secret_file(&rollback_tmp);
+                }
+                if !vault_identity_intact(vault_path, identity_commitment) {
+                    let _ = remove_secret_file(destination);
+                }
+            } else {
+                let _ = remove_secret_file(destination);
+            }
         }
     };
 
@@ -534,7 +593,14 @@ fn commit_staged_enrollment(
     }
 
     match read_enrollment(state_dir, keychain, identity_commitment) {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(_)) => {
+            if !vault_identity_intact(vault_path, identity_commitment) {
+                let _ = delete_pepper(state_dir, keychain, locator_id);
+                let _ = remove_secret_file(destination);
+                return Err(VaultError::AuthenticationFailed);
+            }
+            Ok((previous_file, previous_pepper))
+        }
         Ok(None) => {
             restore_previous();
             Err(VaultError::Crypto(
@@ -819,6 +885,102 @@ pub fn set_distress_pin(
     known_slot_ids: Vec<Uuid>,
     known_keyfile_paths: Vec<PathBuf>,
 ) -> Result<(), VaultError> {
+    set_distress_pin_authorized(
+        state_dir,
+        keychain,
+        vault_path,
+        current_master_password,
+        distress_pin,
+        kdf_params,
+        known_slot_ids,
+        known_keyfile_paths,
+        || Ok(()),
+    )
+}
+
+/// Derives a one-way peppered Argon2id + `HKDF-SHA384` Emergency Distress PIN verifier and commits
+/// it to `keychain` and `<state_dir>/distress/<locator_id>.bin` strictly if `authorize_commit`
+/// confirms the bound `(profile_id, unlock_epoch, distress_epoch)` is still active both before and
+/// after commit (rolling back all artifacts if a lock or Distress wipe raced mid-KDF).
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` receiving the fresh 256-bit `distress_pepper`.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `current_master_password` - Verified human Master Password (enforced distinct from `distress_pin`).
+/// * `distress_pin` - Candidate Emergency Distress PIN to enroll.
+/// * `kdf_params` - Production Argon2id parameters used to derive the one-way verifier.
+/// * `known_slot_ids` - Enrolled unlock slot UUIDs recorded for Distress cleanup.
+/// * `known_keyfile_paths` - Local `.key` paths recorded for zero-wipe removal on trigger.
+/// * `authorize_commit` - Closure verifying session and `distress_epoch` continuity pre- and post-commit.
+///
+/// # Returns
+/// `Ok(())` once committed under a still-valid epoch, or `Err(VaultError)` after rolling back on race or error.
+#[allow(clippy::too_many_arguments)]
+pub fn set_distress_pin_authorized<F>(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    current_master_password: &str,
+    distress_pin: &str,
+    kdf_params: KdfParams,
+    known_slot_ids: Vec<Uuid>,
+    known_keyfile_paths: Vec<PathBuf>,
+    authorize_commit: F,
+) -> Result<(), VaultError>
+where
+    F: FnMut() -> Result<(), VaultError>,
+{
+    let local_lock = std::sync::Mutex::new(());
+    set_distress_pin_authorized_locked(
+        state_dir,
+        keychain,
+        vault_path,
+        current_master_password,
+        distress_pin,
+        kdf_params,
+        known_slot_ids,
+        known_keyfile_paths,
+        &local_lock,
+        authorize_commit,
+    )
+}
+
+/// Derives a one-way peppered Argon2id + `HKDF-SHA384` Emergency Distress PIN verifier lock-free,
+/// then acquires `artifact_lock` strictly around the sub-millisecond pre-check, atomic file/pepper
+/// commit, and post-commit epoch verification so concurrent `execute_matched_distress` runs can
+/// neither block on Argon2id nor race Stage-2 self-destruct against enrollment writes or rollbacks.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `keychain` - Active `KeychainProvider` receiving the fresh 256-bit `distress_pepper`.
+/// * `vault_path` - Path to the local SQLite `.vault` cache file.
+/// * `current_master_password` - Verified human Master Password (enforced distinct from `distress_pin`).
+/// * `distress_pin` - Candidate Emergency Distress PIN to enroll.
+/// * `kdf_params` - Production Argon2id parameters used to derive the one-way verifier.
+/// * `known_slot_ids` - Enrolled unlock slot UUIDs recorded for Distress cleanup.
+/// * `known_keyfile_paths` - Local `.key` paths recorded for zero-wipe removal on trigger.
+/// * `artifact_lock` - Daemon-wide mutex serializing sub-millisecond Distress artifact mutations against Stage-2 self-destruct.
+/// * `authorize_commit` - Closure verifying session and `distress_epoch` continuity pre- and post-commit.
+///
+/// # Returns
+/// `Ok(())` once committed under a still-valid epoch, or `Err(VaultError)` after rolling back or scrubbing on race/error.
+#[allow(clippy::too_many_arguments)]
+pub fn set_distress_pin_authorized_locked<F>(
+    state_dir: &Path,
+    keychain: &dyn KeychainProvider,
+    vault_path: &Path,
+    current_master_password: &str,
+    distress_pin: &str,
+    kdf_params: KdfParams,
+    known_slot_ids: Vec<Uuid>,
+    known_keyfile_paths: Vec<PathBuf>,
+    artifact_lock: &std::sync::Mutex<()>,
+    mut authorize_commit: F,
+) -> Result<(), VaultError>
+where
+    F: FnMut() -> Result<(), VaultError>,
+{
     validate_pin(distress_pin)?;
     ensure_pin_distinct_from_master_password(distress_pin, current_master_password)?;
     let identity_commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
@@ -838,17 +1000,66 @@ pub fn set_distress_pin(
         known_slot_ids,
         known_keyfile_paths,
     };
-    let (temporary, destination) =
+    let _artifact_guard = artifact_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    authorize_commit()?;
+    if !vault_identity_intact(vault_path, &identity_commitment) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let (temporary, destination, staged_bytes) =
         stage_enrollment_temp_file(state_dir, &locator_id, &pepper, &enrollment)?;
-    commit_staged_enrollment(
+    let (previous_file, previous_pepper) = commit_staged_enrollment(
         state_dir,
         keychain,
+        vault_path,
         &locator_id,
         &identity_commitment,
         pepper.expose(),
         &temporary,
         &destination,
-    )
+    )?;
+    if let Err(err) = authorize_commit() {
+        if !vault_identity_intact(vault_path, &identity_commitment) {
+            let _ = delete_pepper(state_dir, keychain, &locator_id);
+            let _ = remove_secret_file(&destination);
+            return Err(err);
+        }
+        let on_disk_matches_ours = fs::symlink_metadata(&destination)
+            .ok()
+            .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            .and_then(|_| fs::read(&destination).ok())
+            .is_some_and(|disk_bytes| {
+                bool::from(disk_bytes.as_slice().ct_eq(staged_bytes.as_slice()))
+            })
+            && load_pepper(state_dir, keychain, &locator_id)
+                .is_ok_and(|live_pepper| bool::from(live_pepper.as_slice().ct_eq(pepper.expose())));
+        if on_disk_matches_ours {
+            if vault_identity_intact(vault_path, &identity_commitment)
+                && let (Some(prev_bytes), Some(prev_pepper)) = (&previous_file, &previous_pepper)
+            {
+                let _ = store_pepper(state_dir, keychain, &locator_id, prev_pepper);
+                if let Some(dir) = destination.parent() {
+                    let rollback_tmp =
+                        dir.join(format!(".{locator_id}.{}.rollback", Uuid::new_v4()));
+                    if crate::ipc::write_new_private_file(&rollback_tmp, prev_bytes).is_ok()
+                        && crate::atomic_fs::replace_file(&rollback_tmp, &destination).is_err()
+                    {
+                        let _ = remove_secret_file(&rollback_tmp);
+                    }
+                }
+                if !vault_identity_intact(vault_path, &identity_commitment) {
+                    let _ = delete_pepper(state_dir, keychain, &locator_id);
+                    let _ = remove_secret_file(&destination);
+                }
+            } else {
+                let _ = delete_pepper(state_dir, keychain, &locator_id);
+                let _ = remove_secret_file(&destination);
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Non-destructively verifies whether `candidate_pin` matches the enrolled Distress PIN for
@@ -969,12 +1180,21 @@ pub fn register_enrolled_slot_and_paths(
         &mut enrollment.known_slot_ids,
         &mut enrollment.known_keyfile_paths,
     );
-    if let Ok((temporary, destination)) =
+    if let Ok((temporary, destination, _)) =
         stage_enrollment_temp_file(state_dir, &locator_id, &pepper, &enrollment)
     {
+        if !vault_identity_intact(vault_path, &identity_commitment) {
+            let _ = remove_secret_file(&temporary);
+            return;
+        }
         let previous = fs::read(&destination).ok().map(Zeroizing::new);
         if crate::atomic_fs::replace_file(&temporary, &destination).is_err() {
             let _ = remove_secret_file(&temporary);
+            return;
+        }
+        if !vault_identity_intact(vault_path, &identity_commitment) {
+            let _ = delete_pepper(state_dir, keychain, &locator_id);
+            let _ = remove_secret_file(&destination);
             return;
         }
         if read_enrollment(state_dir, keychain, &identity_commitment)
@@ -983,12 +1203,17 @@ pub fn register_enrolled_slot_and_paths(
             .is_none()
             && let Some(prev_bytes) = previous
             && let Some(dir) = destination.parent()
+            && vault_identity_intact(vault_path, &identity_commitment)
         {
             let rollback_tmp = dir.join(format!(".{locator_id}.{}.rollback", Uuid::new_v4()));
             if crate::ipc::write_new_private_file(&rollback_tmp, &prev_bytes).is_ok()
                 && crate::atomic_fs::replace_file(&rollback_tmp, &destination).is_err()
             {
                 let _ = remove_secret_file(&rollback_tmp);
+            }
+            if !vault_identity_intact(vault_path, &identity_commitment) {
+                let _ = delete_pepper(state_dir, keychain, &locator_id);
+                let _ = remove_secret_file(&destination);
             }
         }
     }
@@ -1030,11 +1255,21 @@ pub fn unregister_revoked_slot(
     if enrollment.known_slot_ids.is_empty() || enrollment.known_slot_ids.len() == before {
         return;
     }
-    if let Ok((temporary, destination)) =
+    if let Ok((temporary, destination, _)) =
         stage_enrollment_temp_file(state_dir, &locator_id, &pepper, &enrollment)
-        && crate::atomic_fs::replace_file(&temporary, &destination).is_err()
     {
-        let _ = remove_secret_file(&temporary);
+        if !vault_identity_intact(vault_path, &identity_commitment) {
+            let _ = remove_secret_file(&temporary);
+            return;
+        }
+        if crate::atomic_fs::replace_file(&temporary, &destination).is_err() {
+            let _ = remove_secret_file(&temporary);
+            return;
+        }
+        if !vault_identity_intact(vault_path, &identity_commitment) {
+            let _ = delete_pepper(state_dir, keychain, &locator_id);
+            let _ = remove_secret_file(&destination);
+        }
     }
 }
 
@@ -1365,6 +1600,7 @@ pub fn verify_distress_candidate(
     }
     Ok(Some(VerifiedDistressMatch {
         locator_id,
+        identity_commitment,
         known_slot_ids: enrollment.known_slot_ids.clone(),
         known_keyfile_paths: enrollment.known_keyfile_paths.clone(),
     }))
@@ -1407,12 +1643,31 @@ pub fn execute_verified_distress(
         .external_runtime_dir
         .is_none_or(neutralize_external_daemon);
 
+    // 1b. Run Stage 1 SQLite slot-key and manifest shredding immediately after external-daemon
+    //     neutralization (preserving `identity_commitment` for retry/re-read while immediately
+    //     rotating `dek_salt`/`dek_nonce` in `vault_key_slots` so any racing out-of-lock
+    //     `add_unlock_slot` detects Stage 1 and aborts before Stage 2 completes).
+    let stage1_shredded = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
+
+    // Re-read `<locator_id>.bin` under `distress_artifact_lock` so any slot IDs or external `.key`
+    // paths appended during lock-free Argon2id verification are included in credential destruction.
+    let latest_enrollment = read_enrollment(
+        runtime.state_dir,
+        runtime.keychain,
+        &matched.identity_commitment,
+    )
+    .ok()
+    .flatten();
+
     // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files.
     let mut slot_ids = matched
         .known_slot_ids
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
+    if let Some((_, ref enrolled, _)) = latest_enrollment {
+        slot_ids.extend(enrolled.known_slot_ids.iter().copied());
+    }
     if let Ok(slots) = Vault::inspect_preauth_slots(vault_path) {
         slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
     }
@@ -1428,6 +1683,9 @@ pub fn execute_verified_distress(
     // 3. Zero-wipe and unlink local .key files while strictly protecting all Vault Data Folders.
     let registry = VaultProfileRegistry::load(runtime.state_dir).unwrap_or_default();
     let mut paths = matched.known_keyfile_paths.clone();
+    if let Some((_, ref enrolled, _)) = latest_enrollment {
+        paths.extend(enrolled.known_keyfile_paths.iter().cloned());
+    }
     paths.extend(active_paths);
     paths.extend_from_slice(requested_keyfile_paths);
     if let Some(path) = default_keyfile_path {
@@ -1460,22 +1718,11 @@ pub fn execute_verified_distress(
     // 4. Clear local relay bearer tokens.
     let _ = clear_relay_token(runtime.keychain);
 
-    // 5. Two-stage SQLite cache header shredding (`PRAGMA secure_delete = ON` + WAL truncation):
-    //    - Stage 1 (`shred_slot_keys_and_manifests_at_path`) unconditionally destroys every
-    //      `vault_key_slots.wrapped_dek` and both header manifests on disk immediately, while
-    //      preserving `identity_commitment` so retry attempts can still locate `<locator_id>.bin`
-    //      if an external `coyoted` instance on `external_runtime_dir` was temporarily unreachable.
-    //    - Stage 2 (`shred_unlock_headers_at_path`) randomizes `dek_commitment`,
-    //      `wrapped_identity_seed`, and `identity_commitment` and self-destructs `distress_pepper`
-    //      + `<locator_id>.bin` strictly once `stage1_shredded && daemon_neutralized` are proven
-    //      (so an undeletable MDM keychain item cannot leave forensic proof of Distress enrollment
-    //      after the local SQLite cache and live daemon are provably bricked).
-    let stage1_shredded = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
+    // 5. Finalize Stage 2 header shredding (`dek_commitment`, `wrapped_identity_seed`, and
+    //    `identity_commitment`) and self-destruct `distress_pepper` + `<locator_id>.bin` strictly
+    //    once Stage 1 shredding and external daemon neutralization are both proven; otherwise retain
+    //    `<locator_id>.bin` + `pepper` so the next Distress PIN entry retries.
     let ready_to_finalize = stage1_shredded && daemon_neutralized;
-
-    // 6. Finalize full header shred and self-destruct distress pepper + verifier only once both
-    //    the local SQLite cache and any live external daemon session are provably neutralized;
-    //    otherwise retain `<locator_id>.bin` + `pepper` so the next Distress PIN entry retries.
     if ready_to_finalize && Vault::shred_unlock_headers_at_path(vault_path).is_ok() {
         let _ = delete_pepper(runtime.state_dir, runtime.keychain, &matched.locator_id);
         let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &matched.locator_id)?);
@@ -1543,4 +1790,158 @@ pub fn check_and_execute_distress(
         requested_keyfile_paths,
         default_keyfile_path,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::keychain::SimulatedKeychainProvider;
+    use coyote_vault_core::{keyfile::derive_keyfile_slices_factor, storage::NewSlotEnrollment};
+
+    #[test]
+    fn set_distress_pin_authorized_preserves_prior_enrollment_on_lock_and_scrubs_fallback_on_shred()
+    {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let vault_path = dir.path().join("vault.db");
+        let factor = derive_keyfile_slices_factor(&[&[0x55u8; 64]]).unwrap();
+        let kdf = KdfParams::new_for_testing().unwrap();
+        let master_pw = secrecy::SecretString::from("PrimaryMasterPass!2026".to_owned());
+        let vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "primary".to_owned(),
+                master_password: &master_pw,
+                keyfile_factor: &factor,
+                yubikey: None,
+                kdf_params: kdf,
+            },
+        )
+        .unwrap();
+        let slot_id = vault.unlocked_via_slot_id();
+        drop(vault);
+
+        let commitment = Vault::inspect_preauth_identity_commitment(&vault_path).unwrap();
+        let locator_id = distress_locator_id(&commitment).unwrap();
+        let keychain = SimulatedKeychainProvider::new();
+        keychain.set_available(false);
+
+        // 1. Aborted initial enrollment on post-commit `authorize_commit` scrubs both `<locator_id>.bin`
+        //    and the headless `0600` fallback pepper file.
+        let mut call_count = 0u8;
+        let res = set_distress_pin_authorized(
+            &state_dir,
+            &keychain,
+            &vault_path,
+            "PrimaryMasterPass!2026",
+            "FirstDistressPin#9911",
+            KdfParams::new_for_testing().unwrap(),
+            vec![slot_id],
+            Vec::new(),
+            || {
+                call_count += 1;
+                if call_count == 1 {
+                    Ok(())
+                } else {
+                    Err(VaultError::AuthenticationFailed)
+                }
+            },
+        );
+        assert!(matches!(res, Err(VaultError::AuthenticationFailed)));
+        assert!(!enrollment_path(&state_dir, &locator_id).unwrap().exists());
+        assert!(load_pepper(&state_dir, &keychain, &locator_id).is_err());
+
+        // 2. Commit a valid initial Distress PIN, then simulate a normal lock mid-rotation
+        //    (second `authorize_commit` fails while `vault_path` remains intact): the prior
+        //    Distress PIN must be restored rather than leaving the vault unprotected.
+        set_distress_pin(
+            &state_dir,
+            &keychain,
+            &vault_path,
+            "PrimaryMasterPass!2026",
+            "FirstDistressPin#9911",
+            KdfParams::new_for_testing().unwrap(),
+            vec![slot_id],
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            verify_remembered_distress_pin(
+                &state_dir,
+                &keychain,
+                &vault_path,
+                "FirstDistressPin#9911",
+            )
+            .unwrap()
+        );
+
+        let mut rotate_calls = 0u8;
+        let rot_res = set_distress_pin_authorized(
+            &state_dir,
+            &keychain,
+            &vault_path,
+            "PrimaryMasterPass!2026",
+            "RotatedDistressPin#8822",
+            KdfParams::new_for_testing().unwrap(),
+            vec![slot_id],
+            Vec::new(),
+            || {
+                rotate_calls += 1;
+                if rotate_calls == 1 {
+                    Ok(())
+                } else {
+                    Err(VaultError::AuthenticationFailed)
+                }
+            },
+        );
+        assert!(matches!(rot_res, Err(VaultError::AuthenticationFailed)));
+        assert!(
+            verify_remembered_distress_pin(
+                &state_dir,
+                &keychain,
+                &vault_path,
+                "FirstDistressPin#9911",
+            )
+            .unwrap(),
+            "prior Distress PIN must remain active when rotation aborts on normal session lock"
+        );
+        assert!(
+            !verify_remembered_distress_pin(
+                &state_dir,
+                &keychain,
+                &vault_path,
+                "RotatedDistressPin#8822",
+            )
+            .unwrap()
+        );
+
+        // 3. If Stage-2 Distress shredded `vault_path` before post-commit `authorize_commit` runs,
+        //    both `<locator_id>.bin` and the fallback pepper must be self-destructed.
+        let mut shred_calls = 0u8;
+        let shred_res = set_distress_pin_authorized(
+            &state_dir,
+            &keychain,
+            &vault_path,
+            "PrimaryMasterPass!2026",
+            "ShredRaceDistressPin#7733",
+            KdfParams::new_for_testing().unwrap(),
+            vec![slot_id],
+            Vec::new(),
+            || {
+                shred_calls += 1;
+                if shred_calls == 1 {
+                    Ok(())
+                } else {
+                    Vault::shred_unlock_headers_at_path(&vault_path).unwrap();
+                    Err(VaultError::AuthenticationFailed)
+                }
+            },
+        );
+        assert!(matches!(shred_res, Err(VaultError::AuthenticationFailed)));
+        assert!(!enrollment_path(&state_dir, &locator_id).unwrap().exists());
+        assert!(load_pepper(&state_dir, &keychain, &locator_id).is_err());
+    }
 }

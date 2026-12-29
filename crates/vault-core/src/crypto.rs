@@ -1399,6 +1399,8 @@ pub struct VaultRuntimeIndex {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub personal_folder_members_base64: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unresolved_personal_folder_members_base64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trashed_record_ids_base64: String,
 }
 
@@ -1429,6 +1431,7 @@ impl Zeroize for VaultRuntimeIndex {
             members.zeroize();
         }
         self.personal_folder_members_base64.zeroize();
+        self.unresolved_personal_folder_members_base64.zeroize();
         self.trashed_record_ids_base64.zeroize();
     }
 }

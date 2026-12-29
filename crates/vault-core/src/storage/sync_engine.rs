@@ -2055,7 +2055,8 @@ impl Vault {
         {
             let rt_index = self.runtime_index.borrow();
             for (id, record) in &wire.records {
-                if rt_index.personal_folder_members.contains_key(id)
+                if (rt_index.personal_folder_members.contains_key(id)
+                    || rt_index.unresolved_personal_folder_members.contains_key(id))
                     && (!matches!(
                         record.kind,
                         RecordKind::PersonalFolder | RecordKind::Tombstone
@@ -2071,6 +2072,9 @@ impl Vault {
                 if record.kind != RecordKind::SharedFolder
                     && let Some(fid) = record.folder_id
                     && (rt_index.personal_folder_members.contains_key(&fid)
+                        || rt_index
+                            .unresolved_personal_folder_members
+                            .contains_key(&fid)
                         || rt_index.files_by_parent.contains_key(&fid)
                         || rt_index.personal_folder_ids.contains(&fid)
                         || rt_index.file_parents.contains_key(&fid)
@@ -2089,6 +2093,9 @@ impl Vault {
                 if record.kind == RecordKind::File
                     && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
                     && (rt_index.personal_folder_members.contains_key(&pid)
+                        || rt_index
+                            .unresolved_personal_folder_members
+                            .contains_key(&pid)
                         || rt_index.personal_folder_ids.contains(&pid)
                         || rt_index.shared_folder_ids.contains(&pid)
                         || rt_index.file_parents.contains_key(&pid))

@@ -4662,9 +4662,12 @@ byId("copy-item-id").addEventListener("click", async () => {
  * @returns {Promise<boolean>} Resolves to `true` when copied, or `false` if empty or rejected.
  */
 async function copy_secret(value, label) {
+  if (sessionState !== "unlocked") return false;
   if (!value) { notify("There is no secret to copy."); return false; }
+  const epoch = workspaceEpoch;
   try {
     const countdown = await invoke("copy_secret", { secret: value });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return false;
     startClipboardCountdown(countdown);
     notify(label);
     return true;
@@ -4760,7 +4763,9 @@ byId("scan-totp-qr").addEventListener("click", async () => {
     try {
       value = await invoke("decode_totp_qr_image_file", { imagePath });
     } catch (_nativeError) {
+      if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
       const dataUrl = await invoke("read_qr_image_data_url", { imagePath });
+      if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
       value = await detectTotpDataUrl(dataUrl);
     }
     if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
@@ -4781,6 +4786,7 @@ byId("import-private-key").addEventListener("click", async () => {
     const keyPath = await invoke("choose_file", { prompt: "Import an SSH private key" });
     if (!keyPath || epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const value = await invoke("read_private_key_file", { keyPath });
+    if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     const inspected = await invoke("inspect_ssh_key", { publicKey: null, privateKey: value });
     if (epoch !== workspaceEpoch || generation !== detailGeneration || sessionState !== "unlocked" || byId("item-form").hidden) return;
     byId("ssh-key-type").value = inspected.key_type;
@@ -5319,6 +5325,7 @@ function scrubRecoveryQr() {
  * @returns {void} Draws the QR matrix onto `#recovery-qr-canvas` and stores `currentRecoveryQr`.
  */
 function renderRecoveryQr(qr) {
+  if (sessionState !== "unlocked") return;
   currentRecoveryQr = qr;
   byId("recovery-vault-name").textContent = activeProfileTitle();
   byId("recovery-created").textContent = `Viewed ${new Date().toLocaleDateString()}`;
@@ -5367,7 +5374,9 @@ byId("recovery-qr-generate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!byId("recovery-tradeoff-ack").checked) return;
   await runForm(event.target, "Preparing CYQ1 Kit…", async () => {
+    const epoch = workspaceEpoch;
     const response = await invoke("generate_recovery_qr", currentAuthArgs());
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     const qr = response.qr;
     closeModal(true);
     openModal("recovery-qr-preview-modal");
@@ -7122,8 +7131,11 @@ function hideClipboardCountdown() {
  * @returns {Promise<void>} Resolves once the live 2FA code is copied or an error toast is displayed.
  */
 async function copyTotpFor(id) {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   try {
     const snapshot = await invoke("generate_totp", { id });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     await copy_secret(snapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
     checkVelocityAfterSecretAccess();
   } catch (error) { notify(friendlyError(error), true); }
@@ -8084,13 +8096,16 @@ async function executeLookoutScan(useBiometric) {
         useBiometric: false,
         ...currentAuthArgs()
       };
+  const epoch = workspaceEpoch;
   const response = await invoke("audit_lookout", authPayload);
+  if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   lookoutReport = response.report;
   lookoutRenderLimit = LOOKOUT_PAGE_SIZE;
   closeModal();
   if (currentView !== "lookout") showView("lookout", true);
   renderLookout();
   await refreshStatus();
+  if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   if (pendingBreachCheckAfterLookout) {
     pendingBreachCheckAfterLookout = false;
     await triggerLookoutBreachCheck();
@@ -8599,6 +8614,7 @@ async function executeVaultExport(useBiometric) {
         useBiometric: false,
         ...currentAuthArgs()
       };
+  const epoch = workspaceEpoch;
   const response = await invoke("export_vault", {
     ...authPayload,
     format: exportApiFormat(uiFormat),
@@ -8606,9 +8622,11 @@ async function executeVaultExport(useBiometric) {
     kdbxPassword,
     includeTrashed: byId("export-include-trashed").checked
   });
+  if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   const report = response.report;
   closeModal();
   await refreshStatus();
+  if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   if (report.encrypted) {
     notify(`Encrypted KDBX 4.0 export saved (${report.exported_items} item(s), ${report.exported_files} file(s)).`);
   } else if (report.format === "csv") {
@@ -10814,6 +10832,7 @@ function startBreachAuditPolling() {
  */
 async function triggerLookoutBreachCheck() {
   if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
   try {
     const response = await invoke("start_breach_audit", {
       requireStepUp: false,
@@ -10825,6 +10844,7 @@ async function triggerLookoutBreachCheck() {
       fido2Pin: null,
       forceRefresh: true
     });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     if (response?.status) {
       breachAuditStatus = response.status;
       renderLookout();
@@ -12332,6 +12352,7 @@ async function validateConnectRecoveryKey() {
  * @returns {void} Renders `qr` and opens `#recovery-qr-preview-modal`.
  */
 function showRecoveryKit(qr) {
+  if (sessionState !== "unlocked") return;
   renderRecoveryQr(qr);
   openModal("recovery-qr-preview-modal");
 }
@@ -12810,10 +12831,12 @@ byId("recovery-view-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const pendingMode = retrievingPendingRotatedKit || Boolean(currentStatus?.pending_recovery_kit_rotation);
   await runForm(event.target, "Verifying…", async () => {
+    const epoch = workspaceEpoch;
     const response = await invoke(
       pendingMode ? "retrieve_pending_recovery_kit" : "generate_recovery_qr",
       currentAuthArgs()
     );
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     closeModal(true);
     pendingRotatedKitNeedsFinalize = pendingMode;
     showRecoveryKit(response.qr);
@@ -12825,10 +12848,13 @@ byId("rotate-recovery-kit-open").addEventListener("click", () => {
 byId("recovery-rotate-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   await runForm(event.target, "Rotating CYQ1 Kit…", async () => {
+    const epoch = workspaceEpoch;
     const response = await invoke("rotate_recovery_kit", { ...currentAuthArgs() });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     closeModal(true);
     pendingRotatedKitNeedsFinalize = true;
     await Promise.all([refreshProfiles(), refreshStatus()]);
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     showRecoveryKit(response.qr);
   });
 });

@@ -599,6 +599,8 @@ pub(super) struct InMemoryRuntimeIndex {
         std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
     pub(super) personal_folder_members:
         std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
+    pub(super) unresolved_personal_folder_members:
+        std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
     pub(super) trashed_record_ids: std::collections::BTreeSet<Uuid>,
 }
 
@@ -628,6 +630,7 @@ impl Zeroize for InMemoryRuntimeIndex {
         self.files_by_parent.clear();
         self.shared_folder_members.clear();
         self.personal_folder_members.clear();
+        self.unresolved_personal_folder_members.clear();
         self.trashed_record_ids.clear();
     }
 }
@@ -949,6 +952,9 @@ impl InMemoryRuntimeIndex {
         }
         let personal_folder_members =
             decode_personal_folder_members_base64(&persisted.personal_folder_members_base64)?;
+        let unresolved_personal_folder_members = decode_personal_folder_members_base64(
+            &persisted.unresolved_personal_folder_members_base64,
+        )?;
         let trashed_record_ids = decode_uuid_set_base64(
             &persisted.trashed_record_ids_base64,
             MAX_INDEX_TRASHED_RECORDS,
@@ -966,6 +972,7 @@ impl InMemoryRuntimeIndex {
             files_by_parent,
             shared_folder_members,
             personal_folder_members,
+            unresolved_personal_folder_members,
             trashed_record_ids,
         };
         index.validate_structural_invariants(false)?;
@@ -1002,6 +1009,7 @@ impl InMemoryRuntimeIndex {
             || self.file_parents.len() > MAX_INDEX_FILES
             || self.shared_folder_members.len() > MAX_INDEX_SHARED_FOLDERS
             || self.personal_folder_members.len() > MAX_INDEX_PERSONAL_FOLDERS
+            || self.unresolved_personal_folder_members.len() > MAX_INDEX_PERSONAL_FOLDERS
             || self.trashed_record_ids.len() > MAX_INDEX_TRASHED_RECORDS
         {
             return Err(capacity_err());
@@ -1049,9 +1057,13 @@ impl InMemoryRuntimeIndex {
         for (folder_id, members) in &self.personal_folder_members {
             if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
                 || !self.personal_folder_ids.contains(folder_id)
+                || self
+                    .unresolved_personal_folder_members
+                    .contains_key(folder_id)
                 || seen_chaff.contains(folder_id)
                 || self.shared_folder_ids.contains(folder_id)
                 || self.file_parents.contains_key(folder_id)
+                || self.files_by_parent.contains_key(folder_id)
                 || seen_shared_members.contains(folder_id)
                 || self.trashed_record_ids.contains(folder_id)
             {
@@ -1076,6 +1088,52 @@ impl InMemoryRuntimeIndex {
                     || self.shared_folder_ids.contains(member_id)
                     || self.personal_folder_ids.contains(member_id)
                     || self.personal_folder_members.contains_key(member_id)
+                    || self
+                        .unresolved_personal_folder_members
+                        .contains_key(member_id)
+                    || self.file_parents.contains_key(member_id)
+                    || seen_shared_members.contains(member_id)
+                    || !seen_personal_members.insert(*member_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+        }
+        for (folder_id, members) in &self.unresolved_personal_folder_members {
+            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                || self.personal_folder_ids.contains(folder_id)
+                || self.personal_folder_members.contains_key(folder_id)
+                || seen_chaff.contains(folder_id)
+                || self.shared_folder_ids.contains(folder_id)
+                || self.file_parents.contains_key(folder_id)
+                || self.files_by_parent.contains_key(folder_id)
+                || seen_shared_members.contains(folder_id)
+                || self.trashed_record_ids.contains(folder_id)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if members.is_empty() {
+                continue;
+            }
+            total_personal_members = total_personal_members
+                .checked_add(members.len())
+                .ok_or_else(capacity_err)?;
+            if total_personal_members > crate::sync::MAX_CHECKPOINT_RECORDS {
+                return Err(capacity_err());
+            }
+            if total_personal_members > self.total_real_items as usize {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            for member_id in members {
+                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || member_id == folder_id
+                    || seen_chaff.contains(member_id)
+                    || self.shared_folder_ids.contains(member_id)
+                    || self.personal_folder_ids.contains(member_id)
+                    || self.personal_folder_members.contains_key(member_id)
+                    || self
+                        .unresolved_personal_folder_members
+                        .contains_key(member_id)
                     || self.file_parents.contains_key(member_id)
                     || seen_shared_members.contains(member_id)
                     || !seen_personal_members.insert(*member_id)
@@ -1097,9 +1155,18 @@ impl InMemoryRuntimeIndex {
             return Err(VaultError::AuthenticationFailed);
         }
         for (file_id, parent_id) in &self.file_parents {
-            if *file_id == INTEGRATION_SETTINGS_RECORD_ID
-                || *parent_id == Some(INTEGRATION_SETTINGS_RECORD_ID)
-                || *parent_id == Some(*file_id)
+            if *file_id == INTEGRATION_SETTINGS_RECORD_ID {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if let Some(pid) = parent_id
+                && (*pid == INTEGRATION_SETTINGS_RECORD_ID
+                    || pid == file_id
+                    || seen_chaff.contains(pid)
+                    || self.shared_folder_ids.contains(pid)
+                    || self.personal_folder_ids.contains(pid)
+                    || self.personal_folder_members.contains_key(pid)
+                    || self.unresolved_personal_folder_members.contains_key(pid)
+                    || self.file_parents.contains_key(pid))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -1189,6 +1256,8 @@ impl InMemoryRuntimeIndex {
         }
         let personal_folder_members_base64 =
             encode_personal_folder_members_base64(&self.personal_folder_members)?;
+        let unresolved_personal_folder_members_base64 =
+            encode_personal_folder_members_base64(&self.unresolved_personal_folder_members)?;
         Ok(VaultRuntimeIndex {
             non_chaff_rows: self.non_chaff_rows,
             total_real_items: self.total_real_items,
@@ -1201,6 +1270,7 @@ impl InMemoryRuntimeIndex {
             file_parents_base64: STANDARD_NO_PAD.encode(files_raw.as_slice()),
             shared_folder_members_base64,
             personal_folder_members_base64,
+            unresolved_personal_folder_members_base64,
             trashed_record_ids_base64: encode_uuid_set_base64(&self.trashed_record_ids),
         })
     }
@@ -1245,12 +1315,20 @@ impl InMemoryRuntimeIndex {
                     } else {
                         self.trashed_record_ids.remove(&id);
                     }
-                    if let Some(pfid) = prev.personal_folder_id
-                        && let Some(members) = self.personal_folder_members.get_mut(&pfid)
-                    {
-                        members.remove(&id);
-                        if members.is_empty() {
-                            self.personal_folder_members.remove(&pfid);
+                    if let Some(pfid) = prev.personal_folder_id {
+                        if let Some(members) = self.personal_folder_members.get_mut(&pfid) {
+                            members.remove(&id);
+                            if members.is_empty() {
+                                self.personal_folder_members.remove(&pfid);
+                            }
+                        }
+                        if let Some(waiting) =
+                            self.unresolved_personal_folder_members.get_mut(&pfid)
+                        {
+                            waiting.remove(&id);
+                            if waiting.is_empty() {
+                                self.unresolved_personal_folder_members.remove(&pfid);
+                            }
                         }
                     }
                 }
@@ -1317,13 +1395,18 @@ impl InMemoryRuntimeIndex {
                     } else {
                         self.trashed_record_ids.insert(id);
                     }
-                    if let Some(pfid) = curr.personal_folder_id
-                        && self.personal_folder_ids.contains(&pfid)
-                    {
-                        self.personal_folder_members
-                            .entry(pfid)
-                            .or_default()
-                            .insert(id);
+                    if let Some(pfid) = curr.personal_folder_id {
+                        if self.personal_folder_ids.contains(&pfid) {
+                            self.personal_folder_members
+                                .entry(pfid)
+                                .or_default()
+                                .insert(id);
+                        } else {
+                            self.unresolved_personal_folder_members
+                                .entry(pfid)
+                                .or_default()
+                                .insert(id);
+                        }
                     }
                 }
                 RecordKind::SharedFolder => {
@@ -1331,6 +1414,14 @@ impl InMemoryRuntimeIndex {
                 }
                 RecordKind::PersonalFolder => {
                     self.personal_folder_ids.insert(id);
+                    if let Some(waiting) = self.unresolved_personal_folder_members.remove(&id)
+                        && !waiting.is_empty()
+                    {
+                        self.personal_folder_members
+                            .entry(id)
+                            .or_default()
+                            .extend(waiting);
+                    }
                 }
                 RecordKind::File => {
                     let parent_id = curr.file.as_ref().and_then(|meta| meta.parent_id);
@@ -1545,6 +1636,7 @@ impl CachedManifestState {
                     file_parents_base64: String::new(),
                     shared_folder_members_base64: std::collections::BTreeMap::new(),
                     personal_folder_members_base64: String::new(),
+                    unresolved_personal_folder_members_base64: String::new(),
                     trashed_record_ids_base64: String::new(),
                 },
             },
@@ -1596,6 +1688,9 @@ impl Drop for CachedBlocksState {
         self.chaff_ids.clear();
     }
 }
+
+/// Pre-authentication `(kdf_salt, dek_salt, dek_nonce)` stamp of an unlock slot in `vault_key_slots`.
+pub type PreAuthSlotDekStamp = ([u8; 16], [u8; 32], [u8; 12]);
 
 /// Authenticated handle to an unlocked local `.vault` SQLite cache holding page-locked `DEK`,
 /// `BLAKE3` `SessionSubkeys`, hybrid `X25519` + `ML-KEM-1024` identity keys, `O(1)` runtime index,
@@ -1933,8 +2028,9 @@ impl Vault {
         )?;
         let mut slots_salt = random_header_bytes(32)?;
         let mut slots_nonce = random_header_bytes(12)?;
-        let mut slots = random_header_bytes(
+        let mut slots = random_header_bytes_bounded(
             usize::try_from(header_lengths.0).map_err(|_| VaultError::AuthenticationFailed)?,
+            MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES,
         )?;
         let mut blocks_salt = random_header_bytes(32)?;
         let mut blocks_nonce = random_header_bytes(12)?;
@@ -2004,8 +2100,9 @@ impl Vault {
         )?;
         let mut slots_salt = random_header_bytes(32)?;
         let mut slots_nonce = random_header_bytes(12)?;
-        let mut slots = random_header_bytes(
+        let mut slots = random_header_bytes_bounded(
             usize::try_from(header_lengths.1).map_err(|_| VaultError::AuthenticationFailed)?,
+            MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES,
         )?;
         let mut blocks_salt = random_header_bytes(32)?;
         let mut blocks_nonce = random_header_bytes(12)?;
@@ -2075,6 +2172,69 @@ impl Vault {
                 ),
             })
             .collect())
+    }
+
+    /// Reads the pre-authentication `(kdf_salt, dek_salt, dek_nonce)` stamp for `slot_id` from
+    /// `vault_key_slots` so out-of-lock callers can distinguish `RevokeSlot` (`None`),
+    /// `RotateMasterPassword` (`kdf_salt` and `dek_salt`/`dek_nonce` rotated together), and
+    /// Stage-1 Distress shredding (`dek_salt`/`dek_nonce` randomized while `kdf_salt` is unchanged).
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    /// * `slot_id` - Target unlock slot UUID to inspect.
+    ///
+    /// # Returns
+    /// `Ok(Some((kdf_salt, dek_salt, dek_nonce)))` if `slot_id` exists, `Ok(None)` if `slot_id` was
+    /// removed, or [`VaultError`] if the database header or slot rows are malformed.
+    pub fn inspect_preauth_slot_dek_stamp(
+        path: &Path,
+        slot_id: &Uuid,
+    ) -> Result<Option<PreAuthSlotDekStamp>, VaultError> {
+        let conn = open_readonly_query_connection(path)?;
+        let _header = read_header(&conn)?;
+        let slots = read_slots(&conn)?;
+        Ok(slots
+            .into_iter()
+            .find(|slot| &slot.slot_id == slot_id)
+            .map(|slot| {
+                (
+                    slot.params.salt,
+                    slot.wrapped_dek.salt,
+                    slot.wrapped_dek.nonce,
+                )
+            }))
+    }
+
+    /// Reads the `(kdf_salt, dek_salt, dek_nonce)` stamp of `slot_id` from `vault_key_slots` after
+    /// cryptographically verifying `SlotsManifest` under this session's `DEK` (failing closed with
+    /// [`VaultError::AuthenticationFailed`] if Stage-1 or Stage-2 Distress shredded the cache).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `slot_id` - Enrolled unlock slot UUID to authenticate.
+    ///
+    /// # Returns
+    /// Authenticated `(identity_commitment, PreAuthSlotDekStamp)` for `slot_id`, or [`VaultError`]
+    /// if `SlotsManifest` was shredded/tampered or `slot_id` is absent.
+    pub fn authenticated_slot_dek_stamp(
+        &self,
+        slot_id: &Uuid,
+    ) -> Result<([u8; 48], PreAuthSlotDekStamp), VaultError> {
+        let header = read_header(&self.conn)?;
+        let slots = read_slots(&self.conn)?;
+        let _manifest = verify_slots_manifest(&self.dek, &header, &slots)?;
+        let slot = slots
+            .into_iter()
+            .find(|entry| &entry.slot_id == slot_id)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        Ok((
+            header.identity_commitment(),
+            (
+                slot.params.salt,
+                slot.wrapped_dek.salt,
+                slot.wrapped_dek.nonce,
+            ),
+        ))
     }
 
     /// Checks read-only whether a specific unlock slot in `vault_key_slots` requires a YubiKey
@@ -4747,16 +4907,13 @@ impl Vault {
         mut entries: Vec<crate::lookout::PersistedBreachEntry>,
     ) -> Result<(), VaultError> {
         crate::lookout::sanitize_and_fit_breach_cache_entries(&mut entries);
-        let outcome = self.mutate_security_state(|state| {
+        self.breach_cache_mutation_epoch
+            .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        self.mutate_security_state(|state| {
             state.last_breach_audit_at_unix = Some(checked_at_unix);
             state.breach_cache = entries;
             Ok(())
-        });
-        if outcome.is_ok() {
-            self.breach_cache_mutation_epoch
-                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
-        }
-        outcome
+        })
     }
 
     /// Records the completion timestamp of an authorized full-vault export inside `SlotsManifest`.
@@ -5299,10 +5456,12 @@ impl Vault {
             .map(|pool| pool.rebalance_and_seal(&transaction, keys))
             .transpose()?;
         let purged_set: std::collections::BTreeSet<Uuid> = dirty_ids.iter().copied().collect();
+        let before_breach_len = manifest.security_state.breach_cache.len();
         manifest
             .security_state
             .breach_cache
             .retain(|entry| !purged_set.contains(&entry.item_id));
+        let breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -5311,6 +5470,10 @@ impl Vault {
             &next_index,
             (&dirty_ids, &dirty_ids),
         )?;
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
@@ -5387,6 +5550,7 @@ impl Vault {
             Some(&existing),
             Some(&tombstone),
         );
+        let before_breach_len = manifest.security_state.breach_cache.len();
         manifest
             .security_state
             .breach_cache
@@ -5467,6 +5631,7 @@ impl Vault {
             .security_state
             .breach_cache
             .retain(|entry| !purged_set.contains(&entry.item_id));
+        let breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
             &self.dek,
@@ -5475,6 +5640,10 @@ impl Vault {
             &next_index,
             (&dirty_ids, &dirty_ids),
         )?;
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
@@ -6121,6 +6290,23 @@ impl Vault {
         );
     }
 
+    /// Clears cached `PRAGMA data_version` verification watermarks and `manifest_cache` without
+    /// incrementing `items_mutation_epoch`, used before conditional CRDT merges and tombstone GC
+    /// where `items_mutation_epoch` advances strictly when user-visible records mutate.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle about to begin a conditional write transaction.
+    ///
+    /// # Returns
+    /// `()` after clearing cached verification watermarks.
+    fn clear_verified_versions_without_epoch(&self) {
+        self.items_verified_version.set(None);
+        self.blocks_verified_version.set(None);
+        self.index_data_version.set(None);
+        self.shared_folder_required_upgrade_bytes.set(None);
+        *self.manifest_cache.borrow_mut() = None;
+    }
+
     /// Increments `items_mutation_epoch` and clears cached `PRAGMA data_version` verification
     /// watermarks prior to executing a mutating SQLite transaction so a rolled-back or failed write
     /// forces full manifest re-verification on subsequent reads.
@@ -6133,11 +6319,7 @@ impl Vault {
     fn invalidate_verified_versions(&self) {
         self.items_mutation_epoch
             .set(self.items_mutation_epoch.get().saturating_add(1));
-        self.items_verified_version.set(None);
-        self.blocks_verified_version.set(None);
-        self.index_data_version.set(None);
-        self.shared_folder_required_upgrade_bytes.set(None);
-        *self.manifest_cache.borrow_mut() = None;
+        self.clear_verified_versions_without_epoch();
     }
 
     /// Extracts the prior verified `items_verified_version` watermark and `CachedManifestState`
@@ -6152,6 +6334,25 @@ impl Vault {
         let was_items_verified = self.items_verified_version.get();
         let prior_cache = self.manifest_cache.borrow_mut().take();
         self.invalidate_verified_versions();
+        (was_items_verified, prior_cache)
+    }
+
+    /// Extracts the prior verified `items_verified_version` watermark and `CachedManifestState`
+    /// snapshot while clearing `data_version` verification stamps without bumping
+    /// `items_mutation_epoch` upfront, allowing no-op sync merges and tombstone-to-chaff GC to
+    /// preserve warm `VaultSummaryIndex` and `CachedBreachProjection` caches.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle preparing a conditional merge or GC transaction.
+    ///
+    /// # Returns
+    /// `(was_items_verified, prior_cache)` tuple consumed by [`load_cached_transaction_state`].
+    fn take_mutation_cache_probe_without_epoch(
+        &self,
+    ) -> (Option<i64>, Option<CachedManifestState>) {
+        let was_items_verified = self.items_verified_version.get();
+        let prior_cache = self.manifest_cache.borrow_mut().take();
+        self.clear_verified_versions_without_epoch();
         (was_items_verified, prior_cache)
     }
 
@@ -6272,6 +6473,37 @@ impl Vault {
         manifest: SlotsManifest,
         tx_dv: i64,
     ) -> Result<(), VaultError> {
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)
+    }
+
+    /// Installs `next_index` and the newly sealed `(salt, nonce, slots_hash, SlotsManifest)` cache
+    /// entry after a committed local transaction, optionally incrementing `items_mutation_epoch`
+    /// strictly when user-visible records changed (`bump_items_epoch == true`).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle after `commit_tx_with_dv` succeeds.
+    /// * `next_index` - Committed `InMemoryRuntimeIndex` matching `manifest.runtime_index`.
+    /// * `stamp` - Newly persisted `(slots_manifest_salt, slots_manifest_nonce, slots_sha384)`.
+    /// * `manifest` - Committed `SlotsManifest` to retain in `manifest_cache`.
+    /// * `tx_dv` - SQLite `PRAGMA data_version` observed under `BEGIN IMMEDIATE` before commit.
+    /// * `bump_items_epoch` - `true` when user-visible records or attachment blocks changed in a
+    ///   transaction opened via [`Self::take_mutation_cache_probe_without_epoch`].
+    ///
+    /// # Returns
+    /// `Ok(())` after updating `items_mutation_epoch`, `runtime_index`, `manifest_cache`, WAL
+    /// status, and `data_version` stamps.
+    fn finish_local_mutation_with_manifest_scoped(
+        &self,
+        next_index: InMemoryRuntimeIndex,
+        stamp: ManifestCacheStamp,
+        manifest: SlotsManifest,
+        tx_dv: i64,
+        bump_items_epoch: bool,
+    ) -> Result<(), VaultError> {
+        if bump_items_epoch {
+            self.items_mutation_epoch
+                .set(self.items_mutation_epoch.get().saturating_add(1));
+        }
         self.observe_index_hlc_floors(&next_index);
         *self.runtime_index.borrow_mut() = next_index;
         self.checkpoint_post_commit();
@@ -6695,7 +6927,7 @@ impl Vault {
         self.ensure_blocks_verified_if_needed()?;
         let mut report = SyncMergeReport::default();
         let mut blocks_mutated = false;
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -6723,6 +6955,51 @@ impl Vault {
             &incoming.records,
             folder_scope,
         )?;
+        for (id, record) in &incoming.records {
+            if (next_index.personal_folder_members.contains_key(id)
+                || next_index
+                    .unresolved_personal_folder_members
+                    .contains_key(id))
+                && (!matches!(
+                    record.kind,
+                    RecordKind::PersonalFolder | RecordKind::Tombstone
+                ) || record.folder_id.is_some())
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if next_index.files_by_parent.contains_key(id)
+                && !matches!(record.kind, RecordKind::Real | RecordKind::Tombstone)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if record.kind != RecordKind::SharedFolder
+                && let Some(fid) = record.folder_id
+                && (next_index.personal_folder_members.contains_key(&fid)
+                    || next_index
+                        .unresolved_personal_folder_members
+                        .contains_key(&fid)
+                    || next_index.files_by_parent.contains_key(&fid))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if let Some(pfid) = record.personal_folder_id
+                && next_index.files_by_parent.contains_key(&pfid)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if record.kind == RecordKind::File
+                && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
+                && (next_index.personal_folder_ids.contains(&pid)
+                    || next_index.shared_folder_ids.contains(&pid)
+                    || next_index.personal_folder_members.contains_key(&pid)
+                    || next_index
+                        .unresolved_personal_folder_members
+                        .contains_key(&pid)
+                    || next_index.file_parents.contains_key(&pid))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
         let may_mutate_blocks = incoming.records.iter().any(|(id, record)| {
             record.kind == RecordKind::File
                 || (record.kind == RecordKind::Tombstone
@@ -6739,13 +7016,6 @@ impl Vault {
             None
         };
         let current_total = next_index.total_rows()? as usize;
-        let pre_batch_indexed_personal: usize = next_index
-            .personal_folder_members
-            .values()
-            .map(std::collections::BTreeSet::len)
-            .sum();
-        let had_preexisting_unindexed_real =
-            (next_index.total_real_items as usize) > pre_batch_indexed_personal;
         let mut ordered_incoming: Vec<&(Uuid, VaultRecord)> = incoming.records.iter().collect();
         ordered_incoming.sort_by_key(|(_, record)| match record.kind {
             RecordKind::SharedFolder | RecordKind::PersonalFolder => 0u8,
@@ -6756,12 +7026,9 @@ impl Vault {
         let mut incoming_ids = std::collections::BTreeSet::new();
         let mut incoming_filed_items = Vec::new();
         let mut potential_folder_tombstones = std::collections::BTreeMap::new();
-        let mut unindexed_folder_tombstones = std::collections::BTreeMap::new();
         let mut tombstoned_ids = std::collections::BTreeSet::new();
-        let mut newly_activated_personal_folders = std::collections::BTreeSet::new();
         for (id, remote) in ordered_incoming {
             incoming_ids.insert(*id);
-            let was_active_pf = next_index.personal_folder_ids.contains(id);
             let step = merge_record_row_indexed(
                 &transaction,
                 keys,
@@ -6772,9 +7039,6 @@ impl Vault {
                 staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
-            if !was_active_pf && step.final_record.kind == RecordKind::PersonalFolder {
-                newly_activated_personal_folders.insert(*id);
-            }
             if step.final_record.kind == RecordKind::Tombstone {
                 tombstoned_ids.insert(*id);
             }
@@ -6794,9 +7058,6 @@ impl Vault {
                     step.final_record.updated_at_unix,
                 );
                 potential_folder_tombstones.insert(*id, stamp);
-                if !was_active_pf && step.previous_kind.is_none() {
-                    unindexed_folder_tombstones.insert(*id, stamp);
-                }
             }
             match step.outcome {
                 MergeOutcome::Inserted => report.inserted += 1,
@@ -6837,46 +7098,6 @@ impl Vault {
             &mut next_index.chaff_entries,
             target_chaff,
         )?;
-        if folder_scope.is_none()
-            && had_preexisting_unindexed_real
-            && (!newly_activated_personal_folders.is_empty()
-                || !unindexed_folder_tombstones.is_empty())
-        {
-            let matched = scan_items_matching_inner(&transaction, keys, false, |item_id, rec| {
-                !incoming_ids.contains(item_id)
-                    && rec.kind == RecordKind::Real
-                    && rec.personal_folder_id.is_some_and(|pfid| {
-                        newly_activated_personal_folders.contains(&pfid)
-                            || unindexed_folder_tombstones.contains_key(&pfid)
-                    })
-            })?;
-            for (item_id, rec) in matched.into_records() {
-                if let Some(pfid) = rec.personal_folder_id {
-                    if newly_activated_personal_folders.contains(&pfid)
-                        && next_index.personal_folder_ids.contains(&pfid)
-                    {
-                        next_index
-                            .personal_folder_members
-                            .entry(pfid)
-                            .or_default()
-                            .insert(item_id);
-                    } else if let Some(&(tomb_clock, tomb_ts)) =
-                        unindexed_folder_tombstones.get(&pfid)
-                    {
-                        unfile_item_against_tombstone(
-                            &transaction,
-                            keys,
-                            &mut next_index,
-                            item_id,
-                            &rec,
-                            (tomb_clock, tomb_ts),
-                            &mut candidate_personal_clock,
-                        )?;
-                        post_merge_dirty_ids.push(item_id);
-                    }
-                }
-            }
-        }
         let committed_blocks = if let Some(pool) = staged_blocks {
             if blocks_mutated {
                 Some(pool.rebalance_and_seal(&transaction, keys)?)
@@ -6886,11 +7107,14 @@ impl Vault {
         } else {
             None
         };
+        let mut breach_cache_changed = false;
         if !tombstoned_ids.is_empty() {
+            let before_breach_len = manifest.security_state.breach_cache.len();
             manifest
                 .security_state
                 .breach_cache
                 .retain(|entry| !tombstoned_ids.contains(&entry.item_id));
+            breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
         }
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
@@ -6900,10 +7124,22 @@ impl Vault {
             &next_index,
             (&post_merge_dirty_ids, &[]),
         )?;
+        let bump_items_epoch = report.inserted > 0
+            || report.merged > 0
+            || !post_merge_dirty_ids.is_empty()
+            || blocks_mutated;
+        if bump_items_epoch {
+            self.items_mutation_epoch
+                .set(self.items_mutation_epoch.get().saturating_add(1));
+        }
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
-        self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
         if let Some(committed) = committed_blocks {
             self.install_committed_blocks_cache(committed, tx_dv);
         }
@@ -6925,7 +7161,7 @@ impl Vault {
         let now = current_wall_ms()?;
         let mut compacted = 0usize;
         self.ensure_blocks_verified_if_needed()?;
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -6979,11 +7215,14 @@ impl Vault {
                 compacted += 1;
             }
         }
+        let mut breach_cache_changed = false;
         let stamp = if compacted > 0 {
+            let before_breach_len = manifest.security_state.breach_cache.len();
             manifest
                 .security_state
                 .breach_cache
                 .retain(|entry| !compacted_ids.contains(&entry.item_id));
+            breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
             insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, compacted)?;
             commit_transaction_manifest_stamped(
                 &transaction,
@@ -7000,10 +7239,14 @@ impl Vault {
                 slots_sha384(&slots),
             )
         };
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
         if compacted > 0 {
             self.flush_deferred_wal_checkpoint();
         }
@@ -7839,6 +8082,7 @@ impl Vault {
             .map(|folder| folder.name.to_ascii_lowercase())
             .collect::<std::collections::BTreeSet<_>>();
         {
+            let pre_rt = self.runtime_index.borrow();
             let mut exists_stmt = self
                 .conn
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)")?;
@@ -7850,6 +8094,10 @@ impl Vault {
                 if !unique_ids.insert(*folder_id)
                     || *folder_id == INTEGRATION_SETTINGS_RECORD_ID
                     || collision
+                    || pre_rt
+                        .unresolved_personal_folder_members
+                        .contains_key(folder_id)
+                    || pre_rt.files_by_parent.contains_key(folder_id)
                 {
                     return Err(VaultError::Crypto("imported folder UUID collision"));
                 }
@@ -7865,6 +8113,10 @@ impl Vault {
                 if !unique_ids.insert(*item_id)
                     || *item_id == INTEGRATION_SETTINGS_RECORD_ID
                     || collision
+                    || pre_rt
+                        .unresolved_personal_folder_members
+                        .contains_key(item_id)
+                    || pre_rt.files_by_parent.contains_key(item_id)
                 {
                     return Err(VaultError::Crypto("imported item UUID collision"));
                 }
@@ -8058,6 +8310,20 @@ impl Vault {
                 .saturating_add(incoming_files),
         );
         for (id, record) in prepared_folders {
+            let row_key = canonical_record_row_id(&id);
+            let exists_now: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
+                params![row_key.as_ref()],
+                |row| row.get(0),
+            )?;
+            if exists_now
+                || next_index
+                    .unresolved_personal_folder_members
+                    .contains_key(&id)
+                || next_index.files_by_parent.contains_key(&id)
+            {
+                return Err(VaultError::Crypto("imported folder UUID collision"));
+            }
             write_record_row(&transaction, keys, &id, &record, false)?;
             next_index.apply_record_transition(id, None, Some(&record))?;
             record_shared_sync_transition(
@@ -8071,6 +8337,20 @@ impl Vault {
             dirty_ids.push(id);
         }
         for (id, record) in prepared_entries {
+            let row_key = canonical_record_row_id(&id);
+            let exists_now: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_items WHERE id = ?1)",
+                params![row_key.as_ref()],
+                |row| row.get(0),
+            )?;
+            if exists_now
+                || next_index
+                    .unresolved_personal_folder_members
+                    .contains_key(&id)
+                || next_index.files_by_parent.contains_key(&id)
+            {
+                return Err(VaultError::Crypto("imported item UUID collision"));
+            }
             if let Some(fid) = record.folder_id
                 && !next_index.shared_folder_ids.contains(&fid)
             {
@@ -8831,6 +9111,20 @@ impl Vault {
             return Err(VaultError::AuthenticationFailed);
         }
         let folder_id = grant.folder_id;
+        self.ensure_pool_verified()?;
+        {
+            let rt = self.runtime_index.borrow();
+            if rt.personal_folder_ids.contains(&folder_id)
+                || rt.personal_folder_members.contains_key(&folder_id)
+                || rt
+                    .unresolved_personal_folder_members
+                    .contains_key(&folder_id)
+                || rt.file_parents.contains_key(&folder_id)
+                || rt.files_by_parent.contains_key(&folder_id)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
         let existing_record =
             read_record_optional(&self.conn, &self.subkeys.record_key, &folder_id)?;
         let next_revision = if let Some(existing) = &existing_record {
@@ -9489,7 +9783,7 @@ impl Vault {
         }
         let mut report = SyncMergeReport::default();
         let mut blocks_mutated = false;
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -9517,6 +9811,40 @@ impl Vault {
             &wire.records,
             Some(bundle.folder_id),
         )?;
+        for (id, record) in &wire.records {
+            if next_index.personal_folder_ids.contains(id)
+                || next_index.shared_folder_ids.contains(id)
+                || next_index.personal_folder_members.contains_key(id)
+                || next_index
+                    .unresolved_personal_folder_members
+                    .contains_key(id)
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if let Some(children) = next_index.files_by_parent.get(id)
+                && (!matches!(record.kind, RecordKind::Real | RecordKind::Tombstone)
+                    || !children.iter().all(|cid| {
+                        next_index
+                            .shared_folder_members
+                            .get(&bundle.folder_id)
+                            .is_some_and(|members| members.contains(cid))
+                    }))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            if record.kind == RecordKind::File
+                && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
+                && (next_index.personal_folder_ids.contains(&pid)
+                    || next_index.shared_folder_ids.contains(&pid)
+                    || next_index.personal_folder_members.contains_key(&pid)
+                    || next_index
+                        .unresolved_personal_folder_members
+                        .contains_key(&pid)
+                    || next_index.file_parents.contains_key(&pid))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
         let folder_hlc = if folder_changed {
             let base = candidate_personal_clock.fork_with_same_node_id();
             let folder_clock = candidate_folder_clocks
@@ -9608,11 +9936,14 @@ impl Vault {
         } else {
             None
         };
+        let mut breach_cache_changed = false;
         if !tombstoned_ids.is_empty() {
+            let before_breach_len = manifest.security_state.breach_cache.len();
             manifest
                 .security_state
                 .breach_cache
                 .retain(|entry| !tombstoned_ids.contains(&entry.item_id));
+            breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
         }
         let stamp = commit_transaction_manifest_stamped(
             &transaction,
@@ -9622,10 +9953,20 @@ impl Vault {
             &next_index,
             (&[], &[]),
         )?;
+        let bump_items_epoch =
+            report.inserted > 0 || report.merged > 0 || folder_hlc.is_some() || blocks_mutated;
+        if bump_items_epoch {
+            self.items_mutation_epoch
+                .set(self.items_mutation_epoch.get().saturating_add(1));
+        }
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = candidate_personal_clock;
         *self.folder_clocks.borrow_mut() = candidate_folder_clocks;
-        self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
         if let Some(committed) = committed_blocks {
             self.install_committed_blocks_cache(committed, tx_dv);
         }
@@ -9757,6 +10098,8 @@ struct MetadataScan {
     folders: Vec<SharedFolderSummary>,
     personal_folders: Vec<PersonalFolderSummary>,
     personal_folder_members: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
+    unresolved_personal_folder_members:
+        std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
     chaff: Vec<(Uuid, u64)>,
@@ -10040,7 +10383,9 @@ fn verify_scan_matches_index(
     if scanned_shared_members != index.shared_folder_members {
         return Err(VaultError::AuthenticationFailed);
     }
-    if scanned.personal_folder_members != index.personal_folder_members {
+    if scanned.personal_folder_members != index.personal_folder_members
+        || scanned.unresolved_personal_folder_members != index.unresolved_personal_folder_members
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut scanned_files_by_parent =
@@ -11013,6 +11358,7 @@ fn scan_metadata(
         folders: Vec::new(),
         personal_folders: Vec::new(),
         personal_folder_members: std::collections::BTreeMap::new(),
+        unresolved_personal_folder_members: std::collections::BTreeMap::new(),
         tombstones: Vec::new(),
         index: Vec::new(),
         chaff: Vec::new(),
@@ -11070,9 +11416,19 @@ fn scan_metadata(
             &mut attachment_totals,
         )?;
     }
-    output
+    let unresolved_keys: Vec<Uuid> = output
         .personal_folder_members
-        .retain(|folder_id, _| personal_folder_ids.contains(folder_id));
+        .keys()
+        .filter(|folder_id| !personal_folder_ids.contains(*folder_id))
+        .copied()
+        .collect();
+    for folder_id in unresolved_keys {
+        if let Some(members) = output.personal_folder_members.remove(&folder_id) {
+            output
+                .unresolved_personal_folder_members
+                .insert(folder_id, members);
+        }
+    }
     for summary in &mut output.real {
         summary.personal_folder_id = summary
             .personal_folder_id
@@ -12288,7 +12644,24 @@ fn shred_key_slot_deks(transaction: &Transaction<'_>) -> Result<(), VaultError> 
 /// CSPRNG-filled `Zeroizing<Vec<u8>>` of `length` bytes, or [`VaultError::AuthenticationFailed`] /
 /// [`VaultError::Rng`] if `length` is out of bounds or RNG fails.
 fn random_header_bytes(length: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    if length == 0 || length > MAX_RECORD_CIPHERTEXT_BYTES {
+    random_header_bytes_bounded(length, MAX_RECORD_CIPHERTEXT_BYTES)
+}
+
+/// Allocates a bounded (`1..=max_length`) `Zeroizing<Vec<u8>>` buffer filled with OS CSPRNG bytes
+/// for in-place Distress header and composite `SlotsManifest` (`<= 96 MiB + 528 B`) overwriting.
+///
+/// # Arguments
+/// * `length` - Exact byte length matching the existing SQLite column blob to overwrite in place.
+/// * `max_length` - Maximum permitted byte length for the target column (`MAX_RECORD_CIPHERTEXT_BYTES` or `MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES`).
+///
+/// # Returns
+/// CSPRNG-filled `Zeroizing<Vec<u8>>` of `length` bytes, or [`VaultError::AuthenticationFailed`] /
+/// [`VaultError::Rng`] if `length == 0`, `length > max_length`, or RNG fails.
+fn random_header_bytes_bounded(
+    length: usize,
+    max_length: usize,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if length == 0 || length > max_length {
         return Err(VaultError::AuthenticationFailed);
     }
     let mut bytes = Zeroizing::new(vec![0u8; length]);
@@ -12412,6 +12785,7 @@ fn initialize_with_identity(
         files_by_parent: std::collections::BTreeMap::new(),
         shared_folder_members: std::collections::BTreeMap::new(),
         personal_folder_members: std::collections::BTreeMap::new(),
+        unresolved_personal_folder_members: std::collections::BTreeMap::new(),
         trashed_record_ids: std::collections::BTreeSet::new(),
     };
     let manifest = SlotsManifest {
@@ -14820,13 +15194,16 @@ fn reconcile_post_merge_personal_folders_targeted(
     }
     let mut existing_to_unfile = Vec::new();
     for (folder_id, &(tomb_clock, tomb_ts)) in potential_folder_tombstones {
-        let Some(member_ids) = index
-            .personal_folder_members
-            .get(folder_id)
-            .map(|members| members.iter().copied().collect::<Vec<_>>())
-        else {
+        let mut member_ids = Vec::new();
+        if let Some(members) = index.personal_folder_members.get(folder_id) {
+            member_ids.extend(members.iter().copied());
+        }
+        if let Some(waiting) = index.unresolved_personal_folder_members.get(folder_id) {
+            member_ids.extend(waiting.iter().copied());
+        }
+        if member_ids.is_empty() {
             continue;
-        };
+        }
         for item_id in member_ids {
             if unfiled_ids.contains(&item_id) {
                 continue;
@@ -14853,6 +15230,7 @@ fn reconcile_post_merge_personal_folders_targeted(
     }
     for folder_id in potential_folder_tombstones.keys() {
         index.personal_folder_members.remove(folder_id);
+        index.unresolved_personal_folder_members.remove(folder_id);
     }
     Ok(unfiled_ids.into_iter().collect())
 }
@@ -14901,17 +15279,20 @@ fn reconcile_post_merge_attachments_targeted(
     }
     let now = current_wall_ms()?;
     let mut mutated_file_ids = Vec::new();
-    let mut parent_cache = std::collections::BTreeMap::<Uuid, Option<Option<Uuid>>>::new();
+    let mut parent_cache =
+        std::collections::BTreeMap::<Uuid, Option<(RecordKind, Option<Uuid>)>>::new();
     for (file_id, parent_id) in candidate_files {
-        let parent_folder = if let Some(cached) = parent_cache.get(&parent_id) {
+        let parent_state = if let Some(cached) = parent_cache.get(&parent_id) {
             *cached
         } else {
-            let resolved = read_record_optional(conn, keys.record(), &parent_id)?
-                .and_then(|rec| (rec.kind == RecordKind::Real).then_some(rec.folder_id));
+            let resolved = read_record_optional(conn, keys.record(), &parent_id)?.and_then(|rec| {
+                matches!(rec.kind, RecordKind::Real | RecordKind::Tombstone)
+                    .then_some((rec.kind, rec.folder_id))
+            });
             parent_cache.insert(parent_id, resolved);
             resolved
         };
-        let Some(parent_folder) = parent_folder else {
+        let Some((parent_kind, parent_folder)) = parent_state else {
             continue;
         };
         let Some(before) = read_record_optional(conn, keys.record(), &file_id)? else {
@@ -14922,7 +15303,10 @@ fn reconcile_post_merge_attachments_targeted(
         }
         let mut file_record = before.clone();
         let mut clocks = FieldClocks::for_record(&file_record);
-        if let Some(fid) = parent_folder {
+        if before.folder_id.is_none()
+            && parent_kind == RecordKind::Real
+            && let Some(fid) = parent_folder
+        {
             let base = personal_clock.fork_with_same_node_id();
             let fc = folder_clocks.entry(fid).or_insert(base);
             fc.observe_local(&personal_clock.last());
@@ -14934,10 +15318,7 @@ fn reconcile_post_merge_attachments_targeted(
                 meta.parent_hlc = meta.parent_hlc.max(tick);
             }
             file_record.hlc = file_record.max_hlc().max(tick);
-        } else {
-            let fid = file_record
-                .folder_id
-                .ok_or(VaultError::AuthenticationFailed)?;
+        } else if let Some(fid) = file_record.folder_id {
             let base = personal_clock.fork_with_same_node_id();
             let fc = folder_clocks.entry(fid).or_insert(base);
             fc.observe_local(&file_record.max_hlc());
@@ -14948,6 +15329,8 @@ fn reconcile_post_merge_attachments_targeted(
             }
             clocks.folder = tick;
             file_record.hlc = file_record.max_hlc().max(tick);
+        } else {
+            continue;
         }
         file_record.revision = file_record
             .revision

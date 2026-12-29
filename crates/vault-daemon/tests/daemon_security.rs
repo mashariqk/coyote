@@ -14646,3 +14646,405 @@ fn stalled_sync_on_profile_a_never_blocks_hard_lock_or_unlocking_profile_b() {
     );
     drop(_fp_a);
 }
+
+#[test]
+fn noop_sync_merge_and_tombstone_compaction_preserve_warm_summary_and_breach_caches() {
+    use coyote_vault_core::{
+        envelope::ItemType,
+        failpoints::install_db_decrypt_counter,
+        lookout::PersistedBreachEntry,
+        storage::{UnlockFactors, Vault},
+    };
+    use coyote_vault_daemon::protocol::ItemQueryParams;
+    use secrecy::SecretString;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let runtime_dir = dir.path().join("runtime");
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let _server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let data_dir = dir.path().join("warm-epoch-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let key_path = dir.path().join("warm-epoch.key");
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Warm Epoch Preservation".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary".into(),
+            keyfile_path: Some(key_path.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => panic!("expected VaultCreated"),
+    };
+    let cache_vault_path = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+
+    let mut active_target_id = uuid::Uuid::nil();
+    let mut doomed_id = uuid::Uuid::nil();
+    for idx in 0..10usize {
+        let added = match client
+            .request(&DaemonRequest::AddItem {
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                title: format!("Warm Item #{idx:02}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("pw-warm-{idx:02}")),
+                url: Some("https://example.com".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded"),
+        };
+        if idx == 0 {
+            active_target_id = added;
+        } else if idx == 9 {
+            doomed_id = added;
+        }
+    }
+    // Create an expired tombstone by deleting `doomed_id`, then lock briefly to seed `breach_cache`.
+    client
+        .request(&DaemonRequest::DeleteItem { id: doomed_id })
+        .unwrap();
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    {
+        let key_factor =
+            coyote_vault_core::keyfile::derive_keyfiles_factor(&[key_path.as_path()]).unwrap();
+        let pw = SecretString::from(HUMAN_PASSWORD.to_owned());
+        let mut direct_vault = Vault::open_with_factors(
+            &cache_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &key_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let candidates = direct_vault.collect_breach_audit_candidates().unwrap();
+        let cand0 = candidates
+            .iter()
+            .find(|c| c.item_id == active_target_id)
+            .expect("active target candidate present");
+        direct_vault
+            .persist_breach_audit_cache(
+                1_700_600_000,
+                vec![PersistedBreachEntry {
+                    item_id: cand0.item_id,
+                    password_hmac_tag: cand0.password_hmac_tag,
+                    email_hmac_tag: cand0.email_hmac_tag,
+                    checked_at_unix: 1_700_600_000,
+                    pwned_count: 5,
+                    site_breach_names: vec!["Dropbox".into()],
+                    account_breach_names: Vec::new(),
+                }],
+            )
+            .unwrap();
+    }
+
+    let creds = FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![key_path],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: creds,
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    // Warm both `VaultSummaryIndex` (`QueryItems`) and `CachedBreachProjection` (`GetBreachAuditStatus`).
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => assert_eq!(page.total_matched, 9),
+        _ => panic!("expected QueriedItems"),
+    }
+    match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => {
+            assert_eq!(status.compromised_passwords, 1);
+            assert_eq!(status.findings.len(), 1);
+        }
+        _ => panic!("expected BreachAuditStatus"),
+    }
+
+    // Run a no-op `SyncDataDirectory` and `CompactTombstones { max_age_ms: 0 }` (which replaces the
+    // expired tombstone 1:1 with fresh chaff without mutating any live item/folder/file).
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    match client
+        .request(&DaemonRequest::CompactTombstones { max_age_ms: 0 })
+        .unwrap()
+    {
+        DaemonResponse::Compacted { count } => assert_eq!(count, 1),
+        _ => panic!("expected Compacted"),
+    }
+
+    // Install path-scoped decrypt counter AFTER compaction and assert `QueryItems` +
+    // `GetBreachAuditStatus` both reuse their warm caches with ZERO `vault_items` decrypts!
+    let post_gc_counter = install_db_decrypt_counter(cache_vault_path);
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => assert_eq!(page.total_matched, 9),
+        _ => panic!("expected QueriedItems"),
+    }
+    match client
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap()
+    {
+        DaemonResponse::BreachAuditStatus { ref status } => {
+            assert_eq!(status.compromised_passwords, 1);
+            assert_eq!(status.findings.len(), 1);
+            assert_eq!(status.findings[0].item_id, active_target_id);
+        }
+        _ => panic!("expected BreachAuditStatus"),
+    }
+    assert_eq!(
+        post_gc_counter.evaluations(),
+        0,
+        "post-compaction QueryItems and GetBreachAuditStatus must perform 0 vault_items decrypts"
+    );
+}
+
+#[test]
+fn reconnecting_active_profile_closes_session_handle_before_cache_unlink() {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::protocol::ItemQueryParams;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let runtime_dir = dir.path().join("runtime");
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    let _server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let data_dir = dir.path().join("reconnect-active-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let key_path_1 = dir.path().join("reconnect-1.key");
+    let (profile_id, recovery_code) = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Active Reconnect Profile".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "device-1".into(),
+            keyfile_path: Some(key_path_1),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            ref recovery_qr,
+            ..
+        } => (
+            profile.profile_id,
+            recovery_qr.grouped_code.as_str().to_owned(),
+        ),
+        _ => panic!("expected VaultCreated"),
+    };
+
+    let old_cache_path = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    assert!(old_cache_path.exists());
+
+    // Mutate and query while Profile A remains actively unlocked in `Session` (leaving SQLite + WAL open).
+    for idx in 0..3usize {
+        client
+            .request(&DaemonRequest::AddItem {
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                title: format!("Reconnect Item #{idx}"),
+                username: format!("user{idx}@example.com"),
+                password: SensitiveString::new(format!("reconnect-pw-{idx}")),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    // Force a Master-Password lockout before reconnecting so human-verified `ConnectVaultDataFolder`
+    // must clear both `force_master_password_unlock` in `profiles.json` and `biometric_locked_profiles`
+    // in `Session`, while still unlinking the previously open SQLite cache + sidecars cleanly.
+    let key_path_2 = dir.path().join("reconnect-2.key");
+    client
+        .request(&DaemonRequest::LockRequireMasterPassword)
+        .unwrap();
+    assert!(
+        VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .get(&profile_id)
+            .unwrap()
+            .force_master_password_unlock
+    );
+    // Re-unlock so `Session` actively holds an open SQLite + WAL connection at the moment `ConnectVaultDataFolder` runs.
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![dir.path().join("reconnect-1.key")],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    // Arm `biometric_locked_profiles` again on a second dummy profile and on `profile_id`, then test
+    // `ConnectVaultDataFolder` both while actively `Unlocked` AND after `LockRequireMasterPassword`.
+    let reconnected_profile = match client
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Active Reconnect Profile".into()),
+            data_dir: data_dir.clone(),
+            recovery_qr_code: SensitiveString::new(recovery_code.clone()),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_path: Some(key_path_2),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultConnected {
+            ref profile,
+            imported_items,
+            ..
+        } => {
+            assert_eq!(imported_items, 3);
+            profile.clone()
+        }
+        _ => panic!("expected VaultConnected"),
+    };
+    assert_eq!(reconnected_profile.profile_id, profile_id);
+
+    // Superseded SQLite cache and all WAL/SHM/journal sidecars must be unlinked cleanly.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut candidate = old_cache_path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate_path = std::path::PathBuf::from(candidate);
+        assert!(
+            !candidate_path.exists(),
+            "superseded cache artifact must be unlinked after session handle close: {candidate_path:?}"
+        );
+    }
+
+    let new_cache_path = VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .get(&profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    assert_ne!(new_cache_path, old_cache_path);
+    assert!(new_cache_path.exists());
+
+    // Newly adopted vault must be actively unlocked and queryable immediately.
+    match client
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::QueriedItems { ref page } => assert_eq!(page.total_matched, 3),
+        _ => panic!("expected QueriedItems on reconnected vault"),
+    }
+
+    // Also verify `LockRequireMasterPassword` followed by `ConnectVaultDataFolder(..., enroll_biometric: true)`
+    // clears `force_master_password_unlock` and `biometric_locked_profiles` so `UnlockWithBiometric` works.
+    client
+        .request(&DaemonRequest::LockRequireMasterPassword)
+        .unwrap();
+    let key_path_3 = dir.path().join("reconnect-3.key");
+    client
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Active Reconnect Profile".into()),
+            data_dir,
+            recovery_qr_code: SensitiveString::new(recovery_code),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_path: Some(key_path_3),
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+        .unwrap();
+    assert!(
+        !VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .get(&profile_id)
+            .unwrap()
+            .force_master_password_unlock
+    );
+    client
+        .request(&DaemonRequest::Lock { hard: false })
+        .unwrap();
+    match client
+        .request(&DaemonRequest::UnlockWithBiometric {
+            profile_id: Some(profile_id),
+            slot_id: None,
+            yubikey_serial: None,
+            fido2_pin: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Unlocked { ref profile, .. } => {
+            assert_eq!(profile.profile_id, profile_id);
+        }
+        _ => panic!("expected Unlocked after biometric unlock on reconnected profile"),
+    }
+}

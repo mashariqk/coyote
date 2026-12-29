@@ -1326,27 +1326,33 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     .map(|provider| provider as &dyn HardwareKeyProvider),
                 target_slot_id: Some(active),
             };
-            if target_is_biometric && state_dir.is_some() {
+            let biometric_os_secret_removed = if target_is_biometric && state_dir.is_some() {
                 let dir = state_dir.as_ref().ok_or_else(|| {
                     anyhow!("biometric state directory is unavailable for slot revocation")
                 })?;
+                let had_local_file =
+                    coyote_vault_daemon::biometrics::biometric_file(dir, slot_id).is_file();
                 let biometric = SystemBiometricProvider::new(dir.clone());
                 revoke_biometric_slot(&mut session.vault, factors, dir, &biometric, slot_id)?;
+                had_local_file || biometric.delete_biometric_secret(slot_id).is_ok()
             } else {
                 session.vault.revoke_slot(factors, slot_id)?;
-            }
-            if !target_is_biometric && let Ok(keychain) = system_keychain(cli) {
-                let _ = keychain.delete_slot_key(slot_id);
-            }
-            if let Some(ref dir) = state_dir
-                && let Ok(keychain) = system_keychain(cli)
-            {
-                coyote_vault_daemon::distress::unregister_revoked_slot(
-                    dir,
-                    &keychain,
-                    &session.profile.cache_vault_path,
-                    slot_id,
-                );
+                false
+            };
+            if let Ok(keychain) = system_keychain(cli) {
+                let os_secret_removed = if target_is_biometric {
+                    biometric_os_secret_removed
+                } else {
+                    keychain.delete_slot_key(slot_id).is_ok()
+                };
+                if os_secret_removed && let Some(ref dir) = state_dir {
+                    coyote_vault_daemon::distress::unregister_revoked_slot(
+                        dir,
+                        &keychain,
+                        &session.profile.cache_vault_path,
+                        slot_id,
+                    );
+                }
             }
             println!("Revoked unlock slot {slot_id}");
             Ok(())
@@ -1413,6 +1419,20 @@ fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
         })?
     };
     if let Some(cache_override) = cli.cache_path.as_ref() {
+        let Some(owner) = registry.find_by_cache_path(cache_override) else {
+            bail!(
+                "no registered vault profile matches cache path {}",
+                cache_override.display()
+            );
+        };
+        if owner.profile_id != entry.profile_id {
+            bail!(
+                "--cache-path {} belongs to registered profile '{}' and conflicts with --profile '{}'",
+                cache_override.display(),
+                sanitize_terminal_line(&owner.display_name),
+                sanitize_terminal_line(&entry.display_name)
+            );
+        }
         entry.cache_vault_path = resolve_with_existing_ancestor(cache_override)?;
     }
     Ok(entry)
@@ -1610,6 +1630,7 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
         }
         BiometricCommand::Unlock => {
             let profile = resolve_cli_profile(cli)?;
+            let pre_now_unix = ensure_cli_biometric_unlock_permitted(cli, &profile)?;
             let fido2_pin = if cli.fido2_pin_stdin {
                 read_cli_fido2_pin(cli)?.map(|pin| Zeroizing::new(pin.as_str().to_owned()))
             } else {
@@ -1623,6 +1644,7 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                 cli.target_slot_id,
                 Some(&provider),
             )?;
+            verify_cli_biometric_vault_not_overdue(&vault, &state_dir, &profile, pre_now_unix)?;
             println!("Unlocked slot: {}", vault.unlocked_via_slot_id());
             println!("Items: {}", vault.item_count()?);
             Ok(())
@@ -1642,6 +1664,8 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
             if slot_id == &active && !allow_active {
                 bail!("revoking the active slot requires --allow-active");
             }
+            let had_local_file =
+                coyote_vault_daemon::biometrics::biometric_file(&state_dir, slot_id).is_file();
             revoke_biometric_slot(
                 &mut session.vault,
                 UnlockFactors {
@@ -1657,7 +1681,9 @@ fn biometric_command(cli: &Cli, command: &BiometricCommand) -> anyhow::Result<()
                 &biometric,
                 slot_id,
             )?;
-            if let Ok(keychain) = system_keychain(cli) {
+            let os_secret_removed =
+                had_local_file || biometric.delete_biometric_secret(slot_id).is_ok();
+            if os_secret_removed && let Ok(keychain) = system_keychain(cli) {
                 coyote_vault_daemon::distress::unregister_revoked_slot(
                     &state_dir,
                     &keychain,
@@ -3061,12 +3087,13 @@ fn compact_cli_pool(
         .copied()
         .filter(|id| *id != state.capsule_object_id && state.applied_op_ids.contains(id))
         .collect::<Vec<_>>();
+    let mut superseded_seen: BTreeSet<[u8; 16]> = superseded_shards.iter().copied().collect();
     let mut superseded_for_payload = superseded_shards.clone();
     for id in &state.applied_op_ids {
         if superseded_for_payload.len() >= MAX_APPLIED_OP_IDS {
             break;
         }
-        if *id != state.capsule_object_id && !superseded_for_payload.contains(id) {
+        if *id != state.capsule_object_id && superseded_seen.insert(*id) {
             superseded_for_payload.push(*id);
         }
     }
@@ -3128,12 +3155,14 @@ fn compact_cli_pool(
     protected.extend(export.token.object_ids.iter().copied());
     protected.extend(referenced.iter().copied());
 
+    let superseded_shard_set: BTreeSet<[u8; 16]> = superseded_shards.iter().copied().collect();
+    let old_chaff_victim_set: BTreeSet<[u8; 16]> = old_chaff_victims.iter().copied().collect();
     let grace = Duration::from_secs(86_400);
     let mut orphaned_cas = BTreeSet::new();
     for id in &on_disk_before {
         if protected.contains(id)
-            || superseded_shards.contains(id)
-            || old_chaff_victims.contains(id)
+            || superseded_shard_set.contains(id)
+            || old_chaff_victim_set.contains(id)
             || *id == state.capsule_object_id
         {
             continue;
@@ -3322,9 +3351,11 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
         .cloned();
     if let Some(ref prev) = existing
-        && let Ok((_client, status)) =
+        && let Ok((client, status)) =
             DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2))
-        && status.active_profile_id == Some(prev.profile_id)
+        && (status.active_profile_id == Some(prev.profile_id)
+            || (status.active_profile_id.is_none()
+                && status.state == coyote_vault_daemon::protocol::SessionState::SoftLocked))
     {
         if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked {
             bail!(
@@ -3332,7 +3363,9 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
                 sanitize_terminal_line(&prev.display_name)
             );
         }
-        cold_lock_soft_locked_daemon_for_cli_profile(cli, prev.profile_id)?;
+        if status.state == coyote_vault_daemon::protocol::SessionState::SoftLocked {
+            let _ = client.request_detailed(&DaemonRequest::Lock { hard: true })?;
+        }
     }
     let profile_id = existing
         .as_ref()
@@ -3506,11 +3539,12 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
     };
 
     let new_slot_id = vault.unlocked_via_slot_id();
+    let mut vault_opt = Some(vault);
     let mut enrolled_in_keychain = false;
     let mut wrote_explicit_key = false;
     let mut wrote_default_key = false;
     let mut previous_default_key_backup: Option<Zeroizing<Vec<u8>>> = None;
-    let commit_result = (|| -> anyhow::Result<()> {
+    let commit_result = (|| -> anyhow::Result<Option<VaultProfileEntry>> {
         if use_keychain {
             keychain_provider.store_slot_key(&new_slot_id, generated.as_str())?;
             enrolled_in_keychain = true;
@@ -3528,7 +3562,11 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
             wrote_default_key = true;
         }
         let now_unix = current_unix_seconds()?;
-        let due_at = vault.record_master_password_verified(now_unix)?;
+        let due_at = vault_opt
+            .as_mut()
+            .ok_or_else(|| anyhow!("bootstrap vault handle missing"))?
+            .record_master_password_verified(now_unix)?;
+        drop(vault_opt.take());
         let entry = VaultProfileEntry {
             profile_id,
             display_name: display_name.clone(),
@@ -3540,39 +3578,75 @@ fn connect_cli(cli: &Cli, options: ConnectCliOptions<'_>) -> anyhow::Result<()> 
             force_master_password_unlock: false,
         };
         let mut latest_registry = VaultProfileRegistry::load(&state_dir)?;
-        latest_registry.upsert(entry);
-        latest_registry.save(&state_dir)?;
-        Ok(())
-    })();
-    if let Err(error) = commit_result {
-        if enrolled_in_keychain {
-            let _ = keychain_provider.delete_slot_key(&new_slot_id);
-        }
-        if wrote_explicit_key && let Some(explicit) = &explicit_key_path {
-            zero_wipe_and_remove(explicit);
-        } else if wrote_default_key && let Some(default_key) = &effective_key_path {
-            if let Some(prev_bytes) = &previous_default_key_backup {
-                let _ = overwrite_cli_private_key(default_key, prev_bytes.as_slice());
-            } else {
-                zero_wipe_and_remove(default_key);
+        let superseded_prev = latest_registry
+            .get(&profile_id)
+            .cloned()
+            .or_else(|| {
+                latest_registry
+                    .find_by_data_dir_and_channel(&entry.data_dir, &entry.blind_channel_id)
+                    .cloned()
+            })
+            .or_else(|| existing.clone());
+        if let Some(ref prev) = superseded_prev
+            && let Ok((client, status)) =
+                DaemonClient::probe_status(&runtime_dir, Duration::from_secs(2))
+            && (status.active_profile_id == Some(prev.profile_id)
+                || (status.active_profile_id.is_none()
+                    && status.state == coyote_vault_daemon::protocol::SessionState::SoftLocked))
+        {
+            if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked {
+                bail!(
+                    "coyoted currently has profile '{}' unlocked; lock coyoted first ('coyote daemon lock') or use 'coyote daemon connect'",
+                    sanitize_terminal_line(&prev.display_name)
+                );
+            }
+            if status.state == coyote_vault_daemon::protocol::SessionState::SoftLocked {
+                let _ = client.request_detailed(&DaemonRequest::Lock { hard: true })?;
             }
         }
-        drop(vault);
-        cleanup_cache_and_sidecars(&target_cache_path);
-        return Err(error);
-    }
-    if let Some(prev) = existing
-        && !paths_equal(&prev.cache_vault_path, &target_cache_path)
-    {
-        let biometric_provider = SystemBiometricProvider::new(state_dir.clone());
-        coyote_vault_daemon::distress::cleanup_superseded_cache_artifacts(
-            &state_dir,
-            &keychain_provider,
-            &biometric_provider,
-            &prev.cache_vault_path,
-            Some(new_slot_id),
-        );
-        cleanup_cache_and_sidecars(&prev.cache_vault_path);
+        latest_registry.upsert(entry);
+        latest_registry.save(&state_dir)?;
+        Ok(superseded_prev)
+    })();
+    let superseded_prev = match commit_result {
+        Ok(prev) => prev,
+        Err(error) => {
+            if enrolled_in_keychain {
+                let _ = keychain_provider.delete_slot_key(&new_slot_id);
+            }
+            if wrote_explicit_key && let Some(explicit) = &explicit_key_path {
+                zero_wipe_and_remove(explicit);
+            } else if wrote_default_key && let Some(default_key) = &effective_key_path {
+                if let Some(prev_bytes) = &previous_default_key_backup {
+                    let _ = overwrite_cli_private_key(default_key, prev_bytes.as_slice());
+                } else {
+                    zero_wipe_and_remove(default_key);
+                }
+            }
+            drop(vault_opt.take());
+            cleanup_cache_and_sidecars(&target_cache_path);
+            return Err(error);
+        }
+    };
+    if let Some(prev) = superseded_prev {
+        if !paths_equal(&prev.cache_vault_path, &target_cache_path) {
+            let biometric_provider = SystemBiometricProvider::new(state_dir.clone());
+            coyote_vault_daemon::distress::cleanup_superseded_cache_artifacts(
+                &state_dir,
+                &keychain_provider,
+                &biometric_provider,
+                &prev.cache_vault_path,
+                Some(new_slot_id),
+            );
+            cleanup_cache_and_sidecars(&prev.cache_vault_path);
+        }
+        let old_default_key = default_profile_key_path(&state_dir, &prev.profile_id);
+        let keep_old_default = effective_key_path
+            .as_deref()
+            .is_some_and(|active_key| paths_equal(active_key, &old_default_key));
+        if !keep_old_default && old_default_key.symlink_metadata().is_ok() {
+            zero_wipe_and_remove(&old_default_key);
+        }
     }
 
     println!(
@@ -4049,6 +4123,12 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
                 );
             }
             let mut session = unlock_session(cli)?;
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; use 'coyote folder sync-dir' or lock coyoted before importing a standalone shared bundle"
+                );
+            }
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
             let initial_rev = session
                 .vault
                 .shared_folder_record(&bundle.folder_id)
@@ -4222,10 +4302,12 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
     let mut generated_paths = Vec::new();
     let mut created_channel: Option<(BlindSyncPool, String)> = None;
     let mut enrolled_keychain_slot: Option<Uuid> = None;
+    let mut vault_opt: Option<Vault> = None;
 
     let outcome = (|| -> anyhow::Result<(
-        Vault,
         Vec<PathBuf>,
+        String,
+        Uuid,
         coyote_vault_core::recovery_qr::RecoveryQrBundle,
     )> {
         create_private_directory(&vaults_directory(&state_dir))?;
@@ -4273,7 +4355,10 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
                 .map(|config| (config, &provider as &dyn HardwareKeyProvider)),
             kdf_params,
         };
-        let mut vault = Vault::init_with_enrollment(&vault_path, enrollment)?;
+        vault_opt = Some(Vault::init_with_enrollment(&vault_path, enrollment)?);
+        let vault = vault_opt
+            .as_mut()
+            .ok_or_else(|| anyhow!("initialized vault handle missing"))?;
         let pending_capsule = vault
             .pending_sync_capsule()?
             .ok_or(VaultError::AuthenticationFailed)?;
@@ -4289,17 +4374,41 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
         vault.commit_pending_sync_capsule(&pending_capsule)?;
         let mut structured = BTreeSet::new();
         structured.insert(pending_capsule.object_id);
-        transport.quantize_pool_for_vault(&mut vault, &channel_hex, &structured, object_bytes)?;
+        transport.quantize_pool_for_vault(vault, &channel_hex, &structured, object_bytes)?;
 
+        let slot_id = vault.unlocked_via_slot_id();
         if let Some(material) = &keychain_material {
-            let slot_id = vault.unlocked_via_slot_id();
             keychain_provider.store_slot_key(&slot_id, material.as_str())?;
             enrolled_keychain_slot = Some(slot_id);
         }
 
         let recovery_qr = seal_recovery_seed(&vault.recovery_seed()?)?;
+        let short_fingerprint = vault.public_key().short_fingerprint();
         let now_unix = current_unix_seconds()?;
         let due_at = vault.record_master_password_verified(now_unix)?;
+        drop(vault_opt.take());
+
+        let mut latest_registry = VaultProfileRegistry::load(&state_dir)?;
+        if let Some(save_path) = options.save_kit {
+            reject_key_path_inside_data_dirs(
+                save_path,
+                Some(&canonical_data_dir),
+                &latest_registry,
+            )?;
+            validate_json_output(cli, save_path)?;
+            let qr = Zeroizing::new(render_qr_unicode(
+                &recovery_qr.qr_modules,
+                coyote_vault_core::recovery_qr::QR_V6_MODULES,
+            )?);
+            let kit = Zeroizing::new(format!(
+                "Coyote Immutable Recovery Kit (CYQ1)\n\n{}\n\n{}\nKeep this sheet separate from your device and Vault Data Folder.\n",
+                recovery_qr.grouped_code.as_str(),
+                qr.as_str()
+            ));
+            write_bytes_new(save_path, kit.as_bytes())?;
+            generated_paths.push(save_path.to_path_buf());
+        }
+
         let entry = VaultProfileEntry {
             profile_id,
             display_name: display_name.clone(),
@@ -4310,15 +4419,15 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
             master_password_due_at_unix: Some(due_at),
             force_master_password_unlock: false,
         };
-        let mut latest_registry = VaultProfileRegistry::load(&state_dir)?;
         latest_registry.upsert(entry);
         latest_registry.save(&state_dir)?;
-        Ok((vault, keyfile_paths, recovery_qr))
+        Ok((keyfile_paths, short_fingerprint, slot_id, recovery_qr))
     })();
 
-    let (vault, keyfile_paths, recovery_qr) = match outcome {
+    let (keyfile_paths, short_fingerprint, slot_id, recovery_qr) = match outcome {
         Ok(initialized) => initialized,
         Err(error) => {
+            drop(vault_opt.take());
             if let Some(slot_id) = enrolled_keychain_slot {
                 let _ = keychain_provider.delete_slot_key(&slot_id);
             }
@@ -4343,17 +4452,13 @@ fn init(cli: &Cli, options: InitCliOptions<'_>) -> anyhow::Result<()> {
     for path in &keyfile_paths {
         println!("Key file: {}", path.display());
     }
-    println!(
-        "Public key fingerprint: {}",
-        vault.public_key().short_fingerprint()
-    );
-    println!("Unlock slot: {}", vault.unlocked_via_slot_id());
-    display_recovery_kit(
-        cli,
-        Some(&canonical_data_dir),
-        &recovery_qr,
-        options.save_kit,
-    )?;
+    println!("Public key fingerprint: {short_fingerprint}");
+    println!("Unlock slot: {slot_id}");
+    if let Some(save_path) = options.save_kit {
+        println!("Saved Recovery Kit: {}", save_path.display());
+    } else {
+        display_recovery_kit(cli, Some(&canonical_data_dir), &recovery_qr, None)?;
+    }
     Ok(())
 }
 
@@ -4486,7 +4591,7 @@ fn unlock_session_with_password(
 ) -> anyhow::Result<Session> {
     let state_dir = cli_sync_state_dir(cli)?;
     let registry = VaultProfileRegistry::load(&state_dir)?;
-    let profile = resolve_cli_profile(cli)?;
+    let mut profile = resolve_cli_profile(cli)?;
     for path in &cli.key_file {
         reject_key_path_inside_data_dirs(path, Some(&profile.data_dir), &registry)?;
     }
@@ -4538,7 +4643,7 @@ fn unlock_session_with_password(
                 let Ok((factor, material)) = load_slot_locked_key(&keychain, &slot.slot_id) else {
                     continue;
                 };
-                let Ok(vault) = Vault::open_with_factors(
+                let Ok(mut vault) = Vault::open_with_factors(
                     &profile.cache_vault_path,
                     UnlockFactors {
                         master_password: &master_password,
@@ -4551,11 +4656,7 @@ fn unlock_session_with_password(
                 ) else {
                     continue;
                 };
-                if let Ok(now_unix) = current_unix_seconds() {
-                    let mut reg = VaultProfileRegistry::load(&state_dir).unwrap_or_default();
-                    reg.touch_opened(&profile.profile_id, now_unix);
-                    let _ = reg.save(&state_dir);
-                }
+                record_standalone_cli_password_verified(cli, &state_dir, &mut profile, &mut vault);
                 return Ok(Session {
                     vault,
                     profile,
@@ -4581,7 +4682,7 @@ fn unlock_session_with_password(
     let keyfile = explicit_keyfile
         .or(auto_keyfile)
         .ok_or(VaultError::AuthenticationFailed)?;
-    let vault = Vault::open_with_factors(
+    let mut vault = Vault::open_with_factors(
         &profile.cache_vault_path,
         UnlockFactors {
             master_password: &master_password,
@@ -4595,11 +4696,7 @@ fn unlock_session_with_password(
     if vault.unlocked_slot_requires_keyfile() && used_auto_keyfile {
         warn_if_insecure(&default_key_path)?;
     }
-    if let Ok(now_unix) = current_unix_seconds() {
-        let mut reg = VaultProfileRegistry::load(&state_dir).unwrap_or_default();
-        reg.touch_opened(&profile.profile_id, now_unix);
-        let _ = reg.save(&state_dir);
-    }
+    record_standalone_cli_password_verified(cli, &state_dir, &mut profile, &mut vault);
     Ok(Session {
         vault,
         profile,
@@ -4608,6 +4705,140 @@ fn unlock_session_with_password(
         raw_keyfile_material: None,
         hardware_provider,
     })
+}
+
+/// Updates `profiles.json` `last_opened_unix` (only when `VaultProfileRegistry::load` succeeds so a
+/// transient load error never wipes `profiles.json`), and whenever mandatory Master Password
+/// lockout or periodic cadence expiry was active on a standalone CLI unlock, records fresh Master
+/// Password verification in SQLite and clears `force_master_password_unlock` in `profiles.json`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `state_dir` - Private Coyote state directory containing `profiles.json`.
+/// * `profile` - Mutable resolved [`VaultProfileEntry`] updated in place on schedule refresh.
+/// * `vault` - Mutable unlocked [`Vault`] handle authenticated via human Master Password + `.key`.
+///
+/// # Returns
+/// `()` after best-effort metadata and cadence persistence.
+fn record_standalone_cli_password_verified(
+    cli: &Cli,
+    state_dir: &Path,
+    profile: &mut VaultProfileEntry,
+    vault: &mut Vault,
+) {
+    let Ok(now_unix) = current_unix_seconds() else {
+        return;
+    };
+    let daemon_holds_profile_unlocked = probe_unlocked_daemon_for_cli_profile(cli)
+        .ok()
+        .flatten()
+        .is_some();
+    let needs_schedule_refresh = !daemon_holds_profile_unlocked
+        && (profile.force_master_password_unlock
+            || profile
+                .master_password_due_at_unix
+                .is_some_and(|due| now_unix >= due)
+            || vault
+                .security_state()
+                .is_ok_and(|sec| sec.is_master_password_overdue(now_unix)));
+    let refreshed_due = if needs_schedule_refresh {
+        vault.record_master_password_verified(now_unix).ok()
+    } else {
+        None
+    };
+    if let Ok(mut reg) = VaultProfileRegistry::load(state_dir)
+        && reg.get(&profile.profile_id).is_some_and(|registered| {
+            paths_equal(&registered.cache_vault_path, &profile.cache_vault_path)
+        })
+    {
+        reg.touch_opened(&profile.profile_id, now_unix);
+        if let Some(due_at) = refreshed_due {
+            reg.set_master_password_schedule(&profile.profile_id, Some(due_at), false);
+            profile.master_password_due_at_unix = Some(due_at);
+            profile.force_master_password_unlock = false;
+        }
+        let _ = reg.save(state_dir);
+    }
+}
+
+/// Enforces pre-prompt mandatory Master Password lockout and periodic cadence deadlines before
+/// standalone CLI biometric authentication can run, consulting both `profiles.json` and any live
+/// `coyoted` status on the target profile.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `profile` - Target [`VaultProfileEntry`] being unlocked via biometrics.
+///
+/// # Returns
+/// `Ok(now_unix)` when biometric unlock is permitted, or `Err(anyhow::Error)` when human Master
+/// Password verification is currently mandatory.
+fn ensure_cli_biometric_unlock_permitted(
+    cli: &Cli,
+    profile: &VaultProfileEntry,
+) -> anyhow::Result<i64> {
+    let now_unix = current_unix_seconds()?;
+    if profile.force_master_password_unlock
+        || profile
+            .master_password_due_at_unix
+            .is_some_and(|due| now_unix >= due)
+    {
+        bail!(
+            "Master Password verification is required before biometric authentication can be used for this vault"
+        );
+    }
+    if let Ok(client) = connect_cli_daemon(cli)
+        && let Ok(DaemonResponse::VaultInspection { ref inspection }) =
+            client.request_detailed(&DaemonRequest::InspectProfile {
+                profile_id: Some(profile.profile_id),
+            })
+        && inspection.master_password_required
+    {
+        bail!(
+            "Master Password verification is required before biometric authentication can be used for this vault"
+        );
+    }
+    Ok(now_unix)
+}
+
+/// Verifies inside the `DEK`-authenticated `SlotsManifest.security_state` immediately after
+/// unwrapping a standalone CLI biometric slot that periodic Master Password verification is not
+/// overdue (persisting `force_master_password_unlock = true` to `profiles.json` if overdue).
+///
+/// # Arguments
+/// * `vault` - Newly opened [`Vault`] unwrapped via a biometric split-secret slot.
+/// * `state_dir` - Private Coyote state directory containing `profiles.json`.
+/// * `profile` - Target [`VaultProfileEntry`] whose cache path is verified before updating `profiles.json`.
+/// * `fallback_now_unix` - Pre-unlock Unix timestamp used if the system clock read fails.
+///
+/// # Returns
+/// `Ok(())` when the vault's periodic Master Password schedule is still valid, or
+/// `Err(anyhow::Error)` when overdue.
+fn verify_cli_biometric_vault_not_overdue(
+    vault: &Vault,
+    state_dir: &Path,
+    profile: &VaultProfileEntry,
+    fallback_now_unix: i64,
+) -> anyhow::Result<()> {
+    let now_unix = current_unix_seconds().unwrap_or(fallback_now_unix);
+    let sec_state = vault.security_state()?;
+    if sec_state.is_master_password_overdue(now_unix) {
+        if let Ok(mut reg) = VaultProfileRegistry::load(state_dir)
+            && reg.get(&profile.profile_id).is_some_and(|registered| {
+                paths_equal(&registered.cache_vault_path, &profile.cache_vault_path)
+            })
+        {
+            reg.set_master_password_schedule(
+                &profile.profile_id,
+                Some(sec_state.master_password_due_at_unix()),
+                true,
+            );
+            let _ = reg.save(state_dir);
+        }
+        bail!(
+            "periodic Master Password verification is overdue; unlock with your Master Password first"
+        );
+    }
+    Ok(())
 }
 
 /// Extracts and cryptographically verifies the raw 512-bit Device Key bytes backing `session`
@@ -5773,8 +6004,8 @@ fn warn_if_insecure(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Overwrites a regular file up to `64 MiB` in-place with zero bytes, flushes with `sync_all()`,
-/// and unlinks `path` on a best-effort basis.
+/// Overwrites a regular file up to `4 GiB` in-place with `64 KiB` zero chunks, flushes with
+/// `sync_all()`, and unlinks `path` on a best-effort basis (retrying transient Windows share locks).
 ///
 /// # Arguments
 /// * `path` - Filesystem path to scrub and unlink.
@@ -5784,25 +6015,66 @@ fn warn_if_insecure(path: &Path) -> anyhow::Result<()> {
 fn zero_wipe_and_remove(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.is_file()
-        && let Ok(len) = usize::try_from(meta.len())
-        && len <= 64 * 1024 * 1024
-        && let Ok(mut file) = OpenOptions::new().write(true).open(path)
     {
-        let zeros = vec![0u8; len.min(65_536)];
-        let mut remaining = len;
-        while remaining > 0 {
-            let chunk = remaining.min(zeros.len());
-            let Some(slice) = zeros.get(..chunk) else {
-                break;
-            };
-            if file.write_all(slice).is_err() {
-                break;
-            }
-            remaining -= chunk;
+        #[cfg(not(unix))]
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
         }
-        let _ = file.sync_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        let max_wipe: u64 = 4 * 1024 * 1024 * 1024;
+        if meta.len() <= max_wipe {
+            let mut opened = None;
+            for attempt in 0..20u8 {
+                match OpenOptions::new().write(true).open(path) {
+                    Ok(handle) => {
+                        opened = Some(handle);
+                        break;
+                    }
+                    Err(_) if cfg!(windows) && attempt < 19 => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(mut file) = opened {
+                let zeros = [0u8; 65_536];
+                let mut remaining = meta.len();
+                while remaining > 0 {
+                    let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+                    let Some(slice) = zeros.get(..chunk) else {
+                        break;
+                    };
+                    if file.write_all(slice).is_err() {
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(chunk as u64);
+                }
+                let _ = file.sync_all();
+            }
+        }
     }
-    let _ = fs::remove_file(path);
+    for attempt in 0..20u8 {
+        match fs::remove_file(path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error)
+                if cfg!(windows)
+                    && attempt < 19
+                    && (error.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32 | 303))) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Zero-wipes and removes every path in `paths` during rollback of failed multi-file operations.
@@ -7141,8 +7413,8 @@ fn inspect_daemon_profile_for_cli(
 }
 
 /// Checks whether `coyoted` is currently running with `SessionState::Unlocked` on the exact vault
-/// profile selected by `cli` (returning `Ok(None)` whenever `--cache-path` is overridden or the
-/// daemon is offline, locked, or unlocked on another profile).
+/// profile (and cache file) selected by `cli` (returning `Ok(None)` whenever `--cache-path` points
+/// to a different cache file or the daemon is offline, locked, or unlocked on another profile).
 ///
 /// # Arguments
 /// * `cli` - Parsed global CLI arguments.
@@ -7153,9 +7425,6 @@ fn inspect_daemon_profile_for_cli(
 fn probe_unlocked_daemon_for_cli_profile(
     cli: &Cli,
 ) -> anyhow::Result<Option<(DaemonClient, VaultProfileEntry)>> {
-    if cli.cache_path.is_some() {
-        return Ok(None);
-    }
     let runtime_dir = match cli
         .runtime_dir
         .clone()
@@ -7185,16 +7454,13 @@ fn probe_unlocked_daemon_for_cli_profile(
 /// Distress mutations never leave a stale `SoftCapsule` in daemon RAM.
 ///
 /// # Arguments
-/// * `cli` - Parsed global CLI arguments providing runtime and cache-override flags.
-/// * `profile_id` - UUID of the vault profile about to undergo a standalone security mutation.
+/// * `cli` - Parsed global CLI arguments providing runtime directory overrides.
+/// * `profile_id` - UUID of the vault profile about to undergo a standalone mutation.
 ///
 /// # Returns
 /// `Ok(())` when `coyoted` is offline, unaffected, or transitioned to `ColdLocked`, or an
 /// `anyhow::Error` if the hard-lock IPC request fails.
 fn cold_lock_soft_locked_daemon_for_cli_profile(cli: &Cli, profile_id: Uuid) -> anyhow::Result<()> {
-    if cli.cache_path.is_some() {
-        return Ok(());
-    }
     let runtime_dir = match cli
         .runtime_dir
         .clone()
@@ -7674,6 +7940,12 @@ fn import_kdbx_cli(
                 coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(entries_raw);
             if !dry_run {
                 let mut session = unlock_session(cli)?;
+                if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                    bail!(
+                        "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct KDBX cache import"
+                    );
+                }
+                cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
                 let existing_by_lower = ZeroizeCliNameMap(
                     session
                         .vault
@@ -7990,6 +8262,12 @@ fn import_1pux_cli(
         let mut entries = coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(entries_raw);
         if !dry_run {
             let mut session = unlock_session(cli)?;
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct 1PUX cache import"
+                );
+            }
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
             let existing_by_lower = ZeroizeCliNameMap(
                 session
                     .vault
@@ -8488,6 +8766,11 @@ fn collect_daemon_step_up_auth(
     let inspection = inspect_daemon_profile_for_cli(client, requested_profile_id)?;
 
     if biometric {
+        if inspection.master_password_required {
+            bail!(
+                "Master Password verification is required before biometric authentication can be used for this vault"
+            );
+        }
         let fido2_pin = if cli.fido2_pin_stdin || inspection.biometric_requires_fido2 {
             read_cli_fido2_pin(cli)?
         } else {
@@ -8667,6 +8950,7 @@ fn unlock_standalone_vault_with_step_up(
     if biometric {
         let state_dir = cli_sync_state_dir(cli)?;
         let profile = resolve_cli_profile(cli)?;
+        let pre_now_unix = ensure_cli_biometric_unlock_permitted(cli, &profile)?;
         let bio = SystemBiometricProvider::new(state_dir.clone());
         if !bio.is_available() {
             bail!("biometric authentication is unavailable on this device");
@@ -8679,14 +8963,15 @@ fn unlock_standalone_vault_with_step_up(
         let hardware = SystemHardwareProvider::with_fido2_pin(cli.yubikey_serial, fido2_pin);
         let hardware_ref: Option<&dyn HardwareKeyProvider> = Some(&hardware);
         let _ = reason;
-        return unlock_with_biometric_slot(
+        let vault = unlock_with_biometric_slot(
             &profile.cache_vault_path,
             &state_dir,
             &bio,
             cli.target_slot_id,
             hardware_ref,
-        )
-        .map_err(Into::into);
+        )?;
+        verify_cli_biometric_vault_not_overdue(&vault, &state_dir, &profile, pre_now_unix)?;
+        return Ok(vault);
     }
     Ok(unlock_session(cli)?.vault)
 }
@@ -8862,6 +9147,7 @@ fn validate_export_target(cli: &Cli, resolved_out: &Path, biometric: bool) -> an
             .ok_or_else(|| anyhow!("cache-path profile resolution failed"))?;
         require_existing_vault_file(&profile.cache_vault_path)?;
         if biometric {
+            let _ = ensure_cli_biometric_unlock_permitted(cli, profile)?;
             let provider = SystemBiometricProvider::new(cli_sync_state_dir(cli)?);
             if !provider.is_available() {
                 bail!("biometric authentication is unavailable on this device");
@@ -8895,6 +9181,11 @@ fn validate_export_target(cli: &Cli, resolved_out: &Path, biometric: bool) -> an
         if biometric && !(inspection.biometric_available && inspection.biometric_enrolled) {
             bail!("biometric unlock is unavailable or not enrolled for the selected vault");
         }
+        if biometric && inspection.master_password_required {
+            bail!(
+                "Master Password verification is required before biometric authentication can be used for this vault"
+            );
+        }
         if let Some(data_dir) = status.data_dir
             && path_overlaps_root(resolved_out, &data_dir)
         {
@@ -8909,6 +9200,7 @@ fn validate_export_target(cli: &Cli, resolved_out: &Path, biometric: bool) -> an
     };
     require_existing_vault_file(&profile.cache_vault_path)?;
     if biometric {
+        let _ = ensure_cli_biometric_unlock_permitted(cli, &profile)?;
         let provider = SystemBiometricProvider::new(cli_sync_state_dir(cli)?);
         if !provider.is_available() {
             bail!("biometric authentication is unavailable on this device");

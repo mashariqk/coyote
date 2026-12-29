@@ -8091,6 +8091,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         file_parents_base64: STANDARD_NO_PAD.encode(&max_files_raw),
         shared_folder_members_base64: Default::default(),
         personal_folder_members_base64: Default::default(),
+        unresolved_personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: STANDARD_NO_PAD.encode(&all_trashed_raw),
     };
     let roundtripped = validate_runtime_index_roundtrip(&valid_max_trash)?;
@@ -8116,6 +8117,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         file_parents_base64: String::new(),
         shared_folder_members_base64: Default::default(),
         personal_folder_members_base64: Default::default(),
+        unresolved_personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: String::new(),
     };
     assert_authentication_failed(validate_runtime_index_roundtrip(&over_shared));
@@ -9671,6 +9673,7 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         file_parents_base64: STANDARD_NO_PAD.encode(&file_raw),
         shared_folder_members_base64: base_shared_members,
         personal_folder_members_base64: encode_personal_frames(&[(pf1, &[item1]), (pf2, &[item2])]),
+        unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: String::new(),
     };
     let roundtripped = validate_runtime_index_roundtrip(&baseline)?;
@@ -9835,6 +9838,7 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         file_parents_base64: String::new(),
         shared_folder_members_base64: BTreeMap::new(),
         personal_folder_members_base64: encode_personal_frames(&folder_frame_refs),
+        unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: encode_uuids(&trashed_ids),
     };
     let verified_large_index = validate_runtime_index_roundtrip(&large_index)?;
@@ -9947,6 +9951,25 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         unwrapped.sync_state.pending_file_manifests.len(),
         composite_manifest.sync_state.pending_file_manifests.len()
     );
+
+    // 8b. Verify Stage-1 and Stage-2 Distress SQLite shredders handle `> 32 MiB` composite
+    //     `wrapped_slots_manifest` blobs (`<= MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES`) without failing closed.
+    {
+        let dir = TempDir::new().map_err(VaultError::Io)?;
+        let shred_large_path = dir.path().join("shred_32mib_manifest.vault");
+        let (vault, _) = init_result_vault(&shred_large_path, "shred-large-manifest-pass!")?;
+        drop(vault);
+        let conn = rusqlite::Connection::open(&shred_large_path)
+            .map_err(|_| VaultError::Crypto("open sqlite for large shred fixture failed"))?;
+        conn.execute(
+            "UPDATE vault_header SET wrapped_slots_manifest = ?1 WHERE id = 1",
+            rusqlite::params![wrapped.ciphertext.as_slice()],
+        )
+        .map_err(|_| VaultError::Crypto("inject 32 MiB manifest blob failed"))?;
+        drop(conn);
+        Vault::shred_slot_keys_and_manifests_at_path(&shred_large_path)?;
+        Vault::shred_unlock_headers_at_path(&shred_large_path)?;
+    }
 
     // 9. Verify out-of-order personal sync deltas where an item in `SharedFolder F` is presented
     //    ahead of the delta introducing `SharedFolder F` converge cleanly in a single call across
@@ -10077,6 +10100,7 @@ fn crdt_personal_folder_tombstone_unfiles_items_and_enforces_subset_invariant()
         file_parents_base64: String::new(),
         shared_folder_members_base64: BTreeMap::new(),
         personal_folder_members_base64: STANDARD_NO_PAD.encode(&bad_members_raw),
+        unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: String::new(),
     };
     assert_authentication_failed(validate_runtime_index_roundtrip(&crafted_orphan));
@@ -10356,5 +10380,308 @@ fn pending_cas_attachment_materializes_even_when_unrelated_delta_applies_in_same
         peer_strict.get_item(&login2_id)?.title,
         "Unrelated Login L2"
     );
+    Ok(())
+}
+
+#[test]
+fn crdt_new_folder_and_unseen_tombstone_merge_with_zero_full_table_scans() -> Result<(), VaultError>
+{
+    use std::collections::BTreeMap;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::{
+        crypto::VaultRuntimeIndex,
+        failpoints::install_db_decrypt_counter,
+        storage::{MIN_CHAFF_RESERVE, validate_runtime_index_roundtrip},
+        sync::HlcTimestamp,
+    };
+
+    // Structural invariant tamper checks on `unresolved_personal_folder_members_base64`:
+    // - Reject if an `unresolved_personal_folder_members` key already exists in `personal_folder_ids`.
+    // - Reject if a `member_id` appears in both `personal_folder_members` and `unresolved_personal_folder_members`.
+    let mut chaff_raw = Vec::with_capacity(61 * 24);
+    for idx in 1..=61u128 {
+        let cid = Uuid::from_u128(0x2200_0000 + idx);
+        chaff_raw.extend_from_slice(cid.as_bytes());
+        chaff_raw.extend_from_slice(&1u64.to_le_bytes());
+    }
+    const {
+        assert!(61 >= MIN_CHAFF_RESERVE);
+    }
+    let encode_frames = |entries: &[(Uuid, &[Uuid])]| -> String {
+        let mut raw = Vec::new();
+        for (fid, mids) in entries {
+            raw.extend_from_slice(fid.as_bytes());
+            raw.extend_from_slice(&(mids.len() as u32).to_le_bytes());
+            for mid in *mids {
+                raw.extend_from_slice(mid.as_bytes());
+            }
+        }
+        STANDARD_NO_PAD.encode(&raw)
+    };
+    let pf_resolved = Uuid::from_u128(0x3200_0001);
+    let pf_unresolved = Uuid::from_u128(0x3200_0002);
+    let item_1 = Uuid::from_u128(0x5200_0001);
+    let item_2 = Uuid::from_u128(0x5200_0002);
+    let valid_unresolved_idx = VaultRuntimeIndex {
+        non_chaff_rows: 3,
+        total_real_items: 2,
+        active_real_items: 2,
+        max_personal_hlc: HlcTimestamp::default(),
+        folder_hlc_floors: BTreeMap::new(),
+        chaff_entries_base64: STANDARD_NO_PAD.encode(&chaff_raw),
+        shared_folder_ids_base64: String::new(),
+        personal_folder_ids_base64: STANDARD_NO_PAD.encode(pf_resolved.as_bytes()),
+        file_parents_base64: String::new(),
+        shared_folder_members_base64: BTreeMap::new(),
+        personal_folder_members_base64: encode_frames(&[(pf_resolved, &[item_1])]),
+        unresolved_personal_folder_members_base64: encode_frames(&[(pf_unresolved, &[item_2])]),
+        trashed_record_ids_base64: String::new(),
+    };
+    assert!(validate_runtime_index_roundtrip(&valid_unresolved_idx)? == valid_unresolved_idx);
+
+    let mut overlapping_folder_key = valid_unresolved_idx.clone();
+    overlapping_folder_key.unresolved_personal_folder_members_base64 =
+        encode_frames(&[(pf_resolved, &[item_2])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&overlapping_folder_key));
+
+    let mut duplicate_member_across_maps = valid_unresolved_idx.clone();
+    duplicate_member_across_maps.unresolved_personal_folder_members_base64 =
+        encode_frames(&[(pf_unresolved, &[item_1])]);
+    assert_authentication_failed(validate_runtime_index_roundtrip(
+        &duplicate_member_across_maps,
+    ));
+
+    let mut self_parent_file_idx = valid_unresolved_idx;
+    let file_self = Uuid::from_u128(0x6200_0001);
+    let mut fp_raw = Vec::with_capacity(32);
+    fp_raw.extend_from_slice(file_self.as_bytes());
+    fp_raw.extend_from_slice(file_self.as_bytes());
+    self_parent_file_idx.non_chaff_rows = 4;
+    self_parent_file_idx.file_parents_base64 = STANDARD_NO_PAD.encode(&fp_raw);
+    assert_authentication_failed(validate_runtime_index_roundtrip(&self_parent_file_idx));
+
+    // Initialize Peer A with `200` unfiled login items (`personal_folder_id == None`) and `50`
+    // filed items so `total_real_items > indexed_personal` (`250 > 50`) holds throughout.
+    let directory = TempDir::new().map_err(VaultError::Io)?;
+    let path_a = directory.path().join("zero-scan-peer-a.vault");
+    let path_b = directory.path().join("zero-scan-peer-b.vault");
+    let path_c = directory.path().join("zero-scan-peer-c.vault");
+    let path_d = directory.path().join("zero-scan-peer-d.vault");
+    let (mut peer_a, key_a) = init_result_vault(&path_a, OLD_PASSWORD)?;
+    let pending_cap = peer_a
+        .pending_sync_capsule()?
+        .ok_or(VaultError::Crypto("expected initial pending sync capsule"))?;
+    let cap_frame = coyote_vault_core::sync::CloudSyncFrame {
+        id: pending_cap.object_id,
+        bytes: pending_cap.bytes.clone(),
+    };
+    peer_a.commit_pending_sync_capsule(&pending_cap)?;
+    let seed = peer_a.recovery_seed()?;
+
+    let base_folder_id = peer_a.create_personal_folder("Baseline Filed")?;
+    let mut seed_records = Vec::with_capacity(250);
+    for idx in 0..200usize {
+        seed_records.push(record(
+            &format!("Unfiled Login #{idx:03}"),
+            &format!("unfiled{idx}@example.com"),
+            &format!("unfiled-secret-{idx:03}"),
+        ));
+    }
+    for idx in 0..50usize {
+        let mut filed = record(
+            &format!("Filed Login #{idx:03}"),
+            &format!("filed{idx}@example.com"),
+            &format!("filed-secret-{idx:03}"),
+        );
+        filed.personal_folder_id = Some(base_folder_id);
+        seed_records.push(filed);
+    }
+    let seeded_ids = peer_a.import_items(&seed_records)?;
+    assert_eq!(seeded_ids.len(), 250);
+    let baseline_checkpoint = peer_a.export_sync_checkpoint(&[])?;
+    peer_a.commit_sync_checkpoint(&baseline_checkpoint)?;
+
+    let empty_blobs = BTreeMap::new();
+    let bootstrap_peer = |peer_path: &std::path::Path, tag: &[u8]| -> Result<Vault, VaultError> {
+        let factor = test_device_key(tag);
+        let mut peer = Vault::create_from_bootstrap_capsule_with_profile(
+            peer_path,
+            OLD_PASSWORD.as_bytes(),
+            &seed,
+            &cap_frame,
+            coyote_vault_core::storage::BootstrapOptions {
+                kdf_params: KdfParams::new_for_testing()?,
+                keyfile_factor: &factor,
+                profile: coyote_vault_core::sync::BootstrapKdfProfile::Testing,
+            },
+        )?;
+        peer.merge_sync_frames(&baseline_checkpoint.frames, &empty_blobs)?;
+        assert_eq!(peer.item_count()?, 250);
+        Ok(peer)
+    };
+    let mut peer_b = bootstrap_peer(&path_b, b"zero-scan-peer-b-key")?;
+    let mut peer_c = bootstrap_peer(&path_c, b"zero-scan-peer-c-key")?;
+    let mut peer_d = bootstrap_peer(&path_d, b"zero-scan-peer-d-key")?;
+
+    // 1. Remote delta from Peer B creating a brand-new `PersonalFolder` `"Taxes"`:
+    //    Peer A (`200` unfiled + `50` filed items) must merge in `O(1)` (`<= 4` decrypts, NOT `250+`).
+    let taxes_folder_id = peer_b.create_personal_folder("Taxes")?;
+    let delta_taxes = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected Taxes folder delta"))?;
+    peer_b.commit_sync_delta(&delta_taxes.token)?;
+
+    let counter_a1 = install_db_decrypt_counter(path_a.clone());
+    let report_a1 = peer_a.merge_sync_frames_isolated(&delta_taxes.frames, &empty_blobs)?;
+    assert_eq!(report_a1.report.inserted, 1);
+    assert!(
+        counter_a1.evaluations() <= 4,
+        "merging a new PersonalFolder on a 250-item vault with unfiled items must take <= 4 decrypts, got {}",
+        counter_a1.evaluations()
+    );
+    drop(counter_a1);
+    assert!(
+        peer_a
+            .list_personal_folders()?
+            .iter()
+            .any(|pf| pf.folder_id == taxes_folder_id && pf.name == "Taxes")
+    );
+
+    // 2. Remote delta from Peer B carrying a `RecordKind::Tombstone` for an unseen short-lived
+    //    login UUID (created & deleted on Peer B without Peer A ever seeing the creation delta):
+    //    Peer A must merge in `O(1)` (`<= 4` decrypts, NOT `250+`).
+    let unseen_login_id = peer_b.add_item(&record("Ephemeral Login", "temp", "temp-pw"))?;
+    let _unused_create = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected ephemeral create delta"))?;
+    peer_b.commit_sync_delta(&_unused_create.token)?;
+    peer_b.delete_item(&unseen_login_id)?;
+    let delta_unseen_tombstone = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected unseen tombstone delta"))?;
+    peer_b.commit_sync_delta(&delta_unseen_tombstone.token)?;
+
+    let counter_a2 = install_db_decrypt_counter(path_a.clone());
+    let report_a2 =
+        peer_a.merge_sync_frames_isolated(&delta_unseen_tombstone.frames, &empty_blobs)?;
+    assert_eq!(report_a2.report.inserted, 1);
+    assert!(
+        counter_a2.evaluations() <= 4,
+        "merging an unseen Tombstone on a 250-item vault with unfiled items must take <= 4 decrypts, got {}",
+        counter_a2.evaluations()
+    );
+    drop(counter_a2);
+
+    // Also verify a no-op sync merge (`0` user-visible changes) preserves `items_mutation_epoch`.
+    let epoch_before_noop = peer_a.items_mutation_epoch();
+    let noop_report = peer_a.merge_sync_frames_isolated(&[], &empty_blobs)?;
+    assert_eq!(noop_report.report.applied_frames, 0);
+    assert_eq!(peer_a.items_mutation_epoch(), epoch_before_noop);
+
+    // 3a. Out-of-order delayed folder arrival on Peer C (`200` unfiled + `50` filed items):
+    //     Item `I_delayed` referencing `F_delayed` arrives in delta 1, followed by
+    //     `PersonalFolder(F_delayed)` in delta 2 -> both deltas execute in `<= 4` decrypts!
+    let f_delayed = peer_b.create_personal_folder("Delayed Creation Folder")?;
+    let delta_f_delayed = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected F_delayed delta"))?;
+    peer_b.commit_sync_delta(&delta_f_delayed.token)?;
+
+    let mut delayed_rec = record("Delayed Folder Item", "carol", "delayed-secret");
+    delayed_rec.personal_folder_id = Some(f_delayed);
+    let i_delayed = peer_b.add_item(&delayed_rec)?;
+    let delta_i_delayed = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected I_delayed delta"))?;
+    peer_b.commit_sync_delta(&delta_i_delayed.token)?;
+
+    let counter_c1 = install_db_decrypt_counter(path_c.clone());
+    peer_c.merge_sync_frames_isolated(&delta_i_delayed.frames, &empty_blobs)?;
+    assert!(
+        counter_c1.evaluations() <= 4,
+        "out-of-order item delta 1 must take <= 4 decrypts, got {}",
+        counter_c1.evaluations()
+    );
+    drop(counter_c1);
+    assert_eq!(
+        peer_c.get_item(&i_delayed)?.personal_folder_id,
+        None,
+        "before F_delayed arrives, UI-normalized get_item hides unarrived personal_folder_id"
+    );
+
+    let counter_c2 = install_db_decrypt_counter(path_c.clone());
+    peer_c.merge_sync_frames_isolated(&delta_f_delayed.frames, &empty_blobs)?;
+    assert!(
+        counter_c2.evaluations() <= 4,
+        "delayed PersonalFolder arrival must self-heal in O(1) (<= 4 decrypts), got {}",
+        counter_c2.evaluations()
+    );
+    drop(counter_c2);
+    assert_eq!(
+        peer_c.get_item(&i_delayed)?.personal_folder_id,
+        Some(f_delayed),
+        "I_delayed must self-heal into personal_folder_members in O(1) once F_delayed arrives"
+    );
+    // `list_summaries()` runs `scan_metadata` + `verify_scan_matches_index`, proving
+    // `personal_folder_members` and `unresolved_personal_folder_members` match disk 100%!
+    assert_eq!(peer_c.list_summaries()?.len(), 251);
+
+    // 3b. Out-of-order delayed folder tombstone on Peer D (`200` unfiled + `50` filed items):
+    //     Item `I_delayed2` referencing `F_delayed2` arrives first, followed by `Tombstone(F_delayed2)`
+    //     without Peer D ever receiving `PersonalFolder(F_delayed2)` -> both deltas execute in `<= 4` decrypts!
+    let f_delayed2 = peer_a.create_personal_folder("Delayed Tombstone Folder")?;
+    let delta_f_delayed2_create = peer_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected F_delayed2 create delta"))?;
+    peer_a.commit_sync_delta(&delta_f_delayed2_create.token)?;
+    peer_b.merge_sync_frames_isolated(&delta_f_delayed2_create.frames, &empty_blobs)?;
+
+    let mut delayed_rec2 = record("Delayed Tombstone Item", "dave", "delayed-tomb-secret");
+    delayed_rec2.personal_folder_id = Some(f_delayed2);
+    let i_delayed2 = peer_b.add_item(&delayed_rec2)?;
+    let delta_i_delayed2 = peer_b
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected I_delayed2 delta"))?;
+    peer_b.commit_sync_delta(&delta_i_delayed2.token)?;
+
+    // Peer A deletes empty `f_delayed2`, exporting strictly `(f_delayed2, Tombstone)`.
+    assert!(peer_a.delete_personal_folder(&f_delayed2)?.is_empty());
+    let delta_f_delayed2_tomb = peer_a
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected F_delayed2 tombstone delta"))?;
+    peer_a.commit_sync_delta(&delta_f_delayed2_tomb.token)?;
+
+    let counter_d1 = install_db_decrypt_counter(path_d.clone());
+    peer_d.merge_sync_frames_isolated(&delta_i_delayed2.frames, &empty_blobs)?;
+    assert!(
+        counter_d1.evaluations() <= 4,
+        "out-of-order item delta 1 on Peer D must take <= 4 decrypts, got {}",
+        counter_d1.evaluations()
+    );
+    drop(counter_d1);
+    // Verify `verify_scan_matches_index` passes WHILE `f_delayed2` is in `unresolved_personal_folder_members`!
+    assert_eq!(peer_d.list_summaries()?.len(), 251);
+
+    let counter_d2 = install_db_decrypt_counter(path_d.clone());
+    peer_d.merge_sync_frames_isolated(&delta_f_delayed2_tomb.frames, &empty_blobs)?;
+    assert!(
+        counter_d2.evaluations() <= 4,
+        "out-of-order folder tombstone on Peer D must unfile via O(|affected|) point reads (<= 4 decrypts), got {}",
+        counter_d2.evaluations()
+    );
+    drop(counter_d2);
+
+    peer_d.set_item_favorite(&i_delayed2, true)?;
+    let delta_fav = peer_d
+        .export_sync_delta()?
+        .ok_or(VaultError::Crypto("expected favorite delta from Peer D"))?;
+    peer_d.commit_sync_delta(&delta_fav.token)?;
+    peer_a.merge_sync_frames_isolated(&delta_fav.frames, &empty_blobs)?;
+    assert!(peer_a.get_item(&i_delayed2)?.favorite);
+    assert_eq!(peer_a.get_item(&i_delayed2)?.personal_folder_id, None);
+    assert_eq!(peer_d.list_summaries()?.len(), 251);
+    let reopened_a = open_vault(&path_a, OLD_PASSWORD, &key_a)?;
+    assert_eq!(reopened_a.list_summaries()?.len(), 251);
     Ok(())
 }

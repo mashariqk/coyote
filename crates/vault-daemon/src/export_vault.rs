@@ -659,9 +659,12 @@ impl ZipFileBuilder {
         crc.update(data);
         let crc32 = crc.sum();
 
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(data).map_err(VaultError::Io)?;
-        let compressed = Zeroizing::new(encoder.finish().map_err(VaultError::Io)?);
+        let mut compressed = Zeroizing::new(Vec::new());
+        {
+            let mut encoder = DeflateEncoder::new(&mut *compressed, Compression::default());
+            encoder.write_all(data).map_err(VaultError::Io)?;
+            encoder.finish().map_err(VaultError::Io)?;
+        }
         let (method, payload): (u16, &[u8]) = if compressed.len() < data.len() {
             (8, compressed.as_slice())
         } else {
@@ -1800,11 +1803,14 @@ fn build_kdbx4_archive(
     drop(writer);
 
     // GZip-compress Inner Header + KeePassFile XML
-    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-    gz.write_all(inner_payload.as_slice())
-        .map_err(VaultError::Io)?;
+    let mut ciphertext = Zeroizing::new(Vec::new());
+    {
+        let mut gz = GzEncoder::new(&mut *ciphertext, Compression::default());
+        gz.write_all(inner_payload.as_slice())
+            .map_err(VaultError::Io)?;
+        gz.finish().map_err(VaultError::Io)?;
+    }
     drop(inner_payload);
-    let mut ciphertext = Zeroizing::new(gz.finish().map_err(VaultError::Io)?);
 
     // Build KDBX 4.0 Outer Header + VariantDictionary v1.0
     let kdf_dict = encode_kdbx4_argon2id_dict(&kdf_salt, m_cost_kib, t_cost, p_cost);
@@ -2537,8 +2543,7 @@ fn build_csv_export(
         }
     }
 
-    let mut bytes = Zeroizing::new(Vec::with_capacity(csv.len()));
-    bytes.extend_from_slice(csv.as_bytes());
+    let bytes = Zeroizing::new(std::mem::take(&mut *csv).into_bytes());
     drop(csv);
     Ok(EncodedExport {
         bytes,

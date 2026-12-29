@@ -98,6 +98,7 @@ jobs:
               exit 1
             fi
           done < <(git ls-files '*Cargo.toml')
+      - run: python3 .agents/skills/pre-commit-self-audit/scripts/self-audit.py
       - run: cargo fmt --all -- --check
       - run: cargo package --workspace --list --locked
 
@@ -245,6 +246,7 @@ jobs:
           set -euo pipefail
           node --check app.js
           node --check wordlist.js
+          node --check coyote-icon.js
           node --test ../tests/ui_smoke.test.mjs
           node --input-type=module --eval 'import { PASSPHRASE_WORDS } from "./wordlist.js"; if (PASSPHRASE_WORDS.length < 1024 || new Set(PASSPHRASE_WORDS).size !== PASSPHRASE_WORDS.length) throw new Error("wordlist must contain at least 1,024 unique words");'
       - run: cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
