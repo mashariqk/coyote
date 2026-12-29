@@ -2158,7 +2158,7 @@ impl Vault {
     /// [`VaultError::AuthenticationFailed`] / [`VaultError::Io`] if the header or slot rows are malformed.
     pub fn inspect_preauth_slots(path: &Path) -> Result<Vec<PreAuthSlotInfo>, VaultError> {
         let conn = open_readonly_query_connection(path)?;
-        let _header = read_header(&conn)?;
+        let _header = read_header_manifest_stamps(&conn)?;
         let slots = read_slots(&conn)?;
         Ok(slots
             .into_iter()
@@ -2172,6 +2172,35 @@ impl Vault {
                 ),
             })
             .collect())
+    }
+
+    /// Reads the inline Page-1 `identity_commitment` alongside the first enrolled unlock slot's
+    /// `(slot_id, PreAuthSlotDekStamp)` over a single read-only SQLite connection (`0` overflow-BLOB
+    /// reads) so daemon bootstrap guards can snapshot baseline cache integrity before KDF work.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    ///
+    /// # Returns
+    /// `Ok(Some((identity_commitment, slot_id, stamp)))` when at least one slot exists, `Ok(None)`
+    /// if no slots exist, or [`VaultError`] on malformed header/slot rows.
+    pub fn inspect_preauth_first_slot_dek_stamp(
+        path: &Path,
+    ) -> Result<Option<([u8; 48], Uuid, PreAuthSlotDekStamp)>, VaultError> {
+        let conn = open_readonly_query_connection(path)?;
+        let stamps = read_header_manifest_stamps(&conn)?;
+        let slots = read_slots(&conn)?;
+        Ok(slots.into_iter().next().map(|slot| {
+            (
+                stamps.identity_commitment(),
+                slot.slot_id,
+                (
+                    slot.params.salt,
+                    slot.wrapped_dek.salt,
+                    slot.wrapped_dek.nonce,
+                ),
+            )
+        }))
     }
 
     /// Reads the pre-authentication `(kdf_salt, dek_salt, dek_nonce)` stamp for `slot_id` from
@@ -2191,7 +2220,7 @@ impl Vault {
         slot_id: &Uuid,
     ) -> Result<Option<PreAuthSlotDekStamp>, VaultError> {
         let conn = open_readonly_query_connection(path)?;
-        let _header = read_header(&conn)?;
+        let _header = read_header_manifest_stamps(&conn)?;
         let slots = read_slots(&conn)?;
         Ok(slots
             .into_iter()
@@ -2237,6 +2266,40 @@ impl Vault {
         ))
     }
 
+    /// Reads the `(kdf_salt, dek_salt, dek_nonce)` stamp of `slot_id` from `vault_key_slots` after
+    /// verifying inline `vault_header` stamps and `PRAGMA data_version` against the warm
+    /// `DEK`-authenticated `CachedManifestState` (avoiding `wrapped_slots_manifest` overflow-BLOB
+    /// re-decryption on 100k-item vaults while failing closed on any external Stage-1/2 Distress shred).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `slot_id` - Enrolled unlock slot UUID to authenticate.
+    ///
+    /// # Returns
+    /// Authenticated `(identity_commitment, PreAuthSlotDekStamp)` for `slot_id`, or [`VaultError`]
+    /// if on-disk headers/manifests were shredded or `slot_id` is absent.
+    pub fn fast_authenticated_slot_dek_stamp(
+        &self,
+        slot_id: &Uuid,
+    ) -> Result<([u8; 48], PreAuthSlotDekStamp), VaultError> {
+        self.with_verified_manifest_and_slots(|_manifest, _seed, _channel, commitment, slots| {
+            slots
+                .iter()
+                .find(|entry| &entry.slot_id == slot_id)
+                .map(|slot| {
+                    (
+                        commitment,
+                        (
+                            slot.params.salt,
+                            slot.wrapped_dek.salt,
+                            slot.wrapped_dek.nonce,
+                        ),
+                    )
+                })
+                .ok_or(VaultError::AuthenticationFailed)
+        })?
+    }
+
     /// Checks read-only whether a specific unlock slot in `vault_key_slots` requires a YubiKey
     /// hardware factor (`FACTOR_YUBIKEY`).
     ///
@@ -2249,7 +2312,7 @@ impl Vault {
     /// without YubiKey, `Ok(None)` if `slot_id` is absent, or [`VaultError`] if the database is invalid.
     pub fn slot_requires_yubikey(path: &Path, slot_id: &Uuid) -> Result<Option<bool>, VaultError> {
         let conn = open_readonly_query_connection(path)?;
-        let _header = read_header(&conn)?;
+        let _header = read_header_manifest_stamps(&conn)?;
         let slots = read_slots(&conn)?;
         Ok(slots
             .iter()
@@ -3975,6 +4038,32 @@ impl Vault {
         &self,
         f: impl FnOnce(&SlotsManifest, &[u8; 32], &crate::sync::SyncChannelSecrets) -> R,
     ) -> Result<R, VaultError> {
+        self.with_verified_manifest_and_slots(|manifest, seed, channel, _commitment, _slots| {
+            f(manifest, seed, channel)
+        })
+    }
+
+    /// Borrows the verified [`SlotsManifest`], transient stack-reconstructed root secrets, and the
+    /// exact verified `(identity_commitment, &[KeySlot])` snapshot whose `slots_sha384` matched
+    /// `CachedManifestState` (or `verify_slots_manifest`), reading `0` SQLite overflow BLOB pages
+    /// on warm hits and eliminating any autocommit TOCTOU between manifest and slot-stamp reads.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `f` - Non-reentrant projection closure receiving `(&SlotsManifest, &[u8; 32], &SyncChannelSecrets, [u8; 48], &[KeySlot])`.
+    ///
+    /// # Returns
+    /// Output `R` returned by `f`, or [`VaultError::AuthenticationFailed`] on header/manifest tampering.
+    fn with_verified_manifest_and_slots<R>(
+        &self,
+        f: impl FnOnce(
+            &SlotsManifest,
+            &[u8; 32],
+            &crate::sync::SyncChannelSecrets,
+            [u8; 48],
+            &[KeySlot],
+        ) -> R,
+    ) -> Result<R, VaultError> {
         let current_dv = sqlite_data_version(&self.conn)?;
         let stamps = read_verified_header_manifest_stamps(&self.conn, &self.identity_commitment)?;
         let slots = read_slots(&self.conn)?;
@@ -3989,7 +4078,13 @@ impl Vault {
                 && cached.slots_hash == slots_hash
             {
                 let (seed, channel) = cached.root_secrets();
-                return Ok(f(&cached.scrubbed_manifest, &seed, &channel));
+                return Ok(f(
+                    &cached.scrubbed_manifest,
+                    &seed,
+                    &channel,
+                    self.identity_commitment,
+                    &slots,
+                ));
             }
         }
         let header = read_header(&self.conn)?;
@@ -4008,7 +4103,13 @@ impl Vault {
             manifest,
         )?;
         let (seed, channel) = cached.root_secrets();
-        let out = f(&cached.scrubbed_manifest, &seed, &channel);
+        let out = f(
+            &cached.scrubbed_manifest,
+            &seed,
+            &channel,
+            header_commitment,
+            &slots,
+        );
         *self.manifest_cache.borrow_mut() = Some(cached);
         Ok(out)
     }
@@ -14594,10 +14695,6 @@ pub(super) fn decode_wire_files(
 /// * `attachment_key` - Page-locked `coyote.file.v2\0` `XChaCha20-Poly1305` subkey.
 /// * `file_id` - UUID of the synced file record.
 /// * `meta` - Validated `FileMeta` describing expected `byte_len` and `sha384`.
-/// * `bytes` - Verified plaintext file content from `decode_wire_files` or CAS slice assembly.
-///
-/// # Returns
-/// `LocalFileStorage` containing Base64-encoded `vault_blocks` UUIDs, or
 /// * `bytes` - Verified raw plaintext file payload from the incoming sync frame.
 /// * `staged_blocks` - Active [`StagedBlockPool`] tracking inserted `BLAKE3` block row tags.
 ///

@@ -101,28 +101,51 @@ fn rules_lock() -> &'static Mutex<Vec<FailpointRule>> {
     RULES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Compares a failpoint rule's target path against a candidate SQLite database path, falling back
-/// to filesystem canonicalization so symlinked temporary directories (such as `/var` vs
-/// `/private/var` on macOS) match reliably.
+/// Canonicalizes `path` directly when it exists on disk, or canonicalizes its existing parent
+/// directory and re-attaches `path.file_name()` when `path` has not been created yet.
 ///
 /// # Arguments
 ///
-/// * `rule_target` - Target database path configured when the failpoint rule was installed.
+/// * `path` - Candidate file or directory path to normalize.
+///
+/// # Returns
+///
+/// Returns `Some(PathBuf)` with canonicalized ancestor components when `path` or its parent
+/// exists on disk, or `None` otherwise.
+fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let canon_parent = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(match path.file_name() {
+        Some(name) => canon_parent.join(name),
+        None => canon_parent,
+    })
+}
+
+/// Compares a failpoint rule's target file or directory path against a candidate SQLite database
+/// path, falling back to symmetric filesystem and parent-directory canonicalization so symlinked
+/// temporary directories (such as `/var` vs `/private/var` on macOS) match reliably even before
+/// either path is created on disk.
+///
+/// # Arguments
+///
+/// * `rule_target` - Target database file or parent directory path configured when the rule was installed.
 /// * `candidate` - Database path currently reaching a [`CoreFailpoint`] boundary.
 ///
 /// # Returns
 ///
-/// Returns `true` if `rule_target` equals `candidate` verbatim or after `std::fs::canonicalize`,
-/// and `false` otherwise.
+/// Returns `true` if `candidate` equals or resides under `rule_target` verbatim or after
+/// [`canonicalize_or_parent`], and `false` otherwise.
 fn paths_match(rule_target: &Path, candidate: &Path) -> bool {
-    if rule_target == candidate {
+    if rule_target == candidate || candidate.starts_with(rule_target) {
         return true;
     }
     match (
-        std::fs::canonicalize(rule_target),
-        std::fs::canonicalize(candidate),
+        canonicalize_or_parent(rule_target),
+        canonicalize_or_parent(candidate),
     ) {
-        (Ok(left), Ok(right)) => left == right,
+        (Some(left), Some(right)) => left == right || right.starts_with(&left),
         _ => false,
     }
 }

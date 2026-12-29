@@ -15048,3 +15048,1135 @@ fn reconnecting_active_profile_closes_session_handle_before_cache_unlink() {
         _ => panic!("expected Unlocked after biometric unlock on reconnected profile"),
     }
 }
+
+#[test]
+fn bootstrap_create_and_connect_abort_and_roll_back_on_concurrent_distress_and_validate_new_output_roots()
+ {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let runtime_dir = temp.path().join("rt");
+    let state_dir = temp.path().join("state");
+    let data_dir_a = temp.path().join("data-a");
+    let data_dir_b = temp.path().join("data-b");
+    let data_dir_c = temp.path().join("data-c");
+    fs::create_dir_all(&data_dir_a).unwrap();
+    fs::create_dir_all(&data_dir_b).unwrap();
+    fs::create_dir_all(&data_dir_c).unwrap();
+    let key_a = temp.path().join("profile-a.key");
+    let key_b = temp.path().join("profile-b.key");
+    let key_c = temp.path().join("profile-c.key");
+    let key_rec_fail = temp.path().join("recovered-a-aborted.key");
+    let key_rec_ok = temp.path().join("recovered-a-clean.key");
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let keychain = Arc::new(SimulatedKeychainProvider::new());
+    let biometric = Arc::new(SimulatedBiometricProvider::new());
+    let mut server = DaemonServer::start_with_all_providers(
+        cfg,
+        biometric,
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    // 1. Create Profile A, sync an item + file, enroll Distress PIN, and lock Profile A.
+    let (profile_a, kit_a) = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Profile A".into(),
+            data_dir: data_dir_a.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-a".into(),
+            keyfile_path: Some(key_a.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated {
+            ref profile,
+            ref recovery_qr,
+            ..
+        } => (
+            profile.clone(),
+            recovery_qr.grouped_code.as_str().to_owned(),
+        ),
+        _ => panic!("expected VaultCreated for Profile A"),
+    };
+    let synced_item_id = add_sync_item(&client, "Distress Epoch Bootstrap Survivor");
+    client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    let distress_pin_a = "DistressEpochA!7711";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin_a),
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // 2. Concurrent Emergency Distress mid-`CreateVault`: pause Thread 1 inside
+    // `BeforeRecoverySeedUnwrap` (after `Vault::init_with_enrollment` + Setup Capsule pool staging,
+    // immediately before keychain/disk `.key`, `profiles.json`, and `session.adopt_vault`), trigger
+    // Distress on Profile A from Client 2, then release Thread 1 and assert complete rollback.
+    let vaults_target_dir = state_dir.join("vaults");
+    fs::create_dir_all(&vaults_target_dir).unwrap();
+    {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        let _fp = install_failpoint(
+            Some(vaults_target_dir.clone()),
+            CoreFailpoint::BeforeRecoverySeedUnwrap,
+            FailpointAction::Custom(Arc::new(move || {
+                if !armed_hook.swap(false, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let (lock, cvar) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !state.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+                Ok(())
+            })),
+        );
+
+        let rt_clone = runtime_dir.clone();
+        let data_b_clone = data_dir_b.clone();
+        let key_b_clone = key_b.clone();
+        let create_handle = std::thread::spawn(move || {
+            let c = DaemonClient::connect(&rt_clone).unwrap();
+            c.request(&DaemonRequest::CreateVault {
+                display_name: "Aborted Profile B".into(),
+                data_dir: data_b_clone,
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                label: "primary-b".into(),
+                keyfile_path: Some(key_b_clone),
+                remember_in_keychain: false,
+                enroll_biometric: false,
+            })
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "CreateVault did not reach BeforeRecoverySeedUnwrap"
+                );
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+        }
+
+        // Concurrent IPC client triggers Emergency Distress on Profile A.
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(distress_pin_a),
+                keyfile_paths: vec![key_a.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        }));
+        assert!(!key_a.exists());
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        assert_authentication_failed(create_handle.join().unwrap());
+    }
+
+    assert!(
+        !key_b.exists(),
+        "aborted CreateVault must not persist or leave .key file"
+    );
+    assert_eq!(keychain.stored_count(), 0);
+    let reg_after_create_abort = VaultProfileRegistry::load(&state_dir).unwrap();
+    assert_eq!(
+        reg_after_create_abort.profiles.len(),
+        1,
+        "aborted CreateVault must not register Profile B in profiles.json"
+    );
+    assert_eq!(
+        fs::read_dir(&data_dir_b).unwrap().count(),
+        0,
+        "aborted CreateVault must purge its staged blind-pool channel"
+    );
+    match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected ColdLocked Status after aborted CreateVault"),
+    }
+
+    // 3. Legitimate sequential `CreateVault` AFTER a completed Distress wipe on the SAME daemon
+    // succeeds cleanly (proving completed post-Distress `watcher_paused` does not wedge recovery).
+    let profile_c = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Profile C".into(),
+            data_dir: data_dir_c.clone(),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-c".into(),
+            keyfile_path: Some(key_c.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.clone(),
+        _ => panic!("expected sequential post-Distress CreateVault to succeed"),
+    };
+    let distress_pin_c = "DistressEpochC!8822";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_c.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin_c),
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // 4a. Concurrent BENIGN failed `UnlockWithFactors` (which bumps `distress_epoch` for status-cache
+    // invalidation without triggering Emergency Distress) MUST NOT abort an in-flight
+    // `ConnectVaultDataFolder` or destroy any `.key` / `.vault` artifacts.
+    let key_c_benign_reconnect = temp.path().join("reconnect-c-benign.key");
+    let kit_c = {
+        client
+            .request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_c.profile_id),
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    keyfile_paths: vec![key_c.clone()],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+                target_slot_id: None,
+            })
+            .unwrap();
+        let code = match client
+            .request(&DaemonRequest::GenerateRecoveryQr {
+                current: FactorCredentials {
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    keyfile_paths: vec![key_c.clone()],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .unwrap()
+        {
+            DaemonResponse::RecoveryQrGenerated { ref qr } => qr.grouped_code.as_str().to_owned(),
+            _ => panic!("expected RecoveryQrGenerated"),
+        };
+        client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+        code
+    };
+    {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        let _fp = install_failpoint(
+            Some(vaults_target_dir.clone()),
+            CoreFailpoint::AfterSqliteCommit,
+            FailpointAction::Custom(Arc::new(move || {
+                if !armed_hook.swap(false, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let (lock, cvar) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !state.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+                Ok(())
+            })),
+        );
+
+        let rt_clone = runtime_dir.clone();
+        let data_c_clone = data_dir_c.clone();
+        let kit_c_clone = kit_c.clone();
+        let key_c_benign_clone = key_c_benign_reconnect.clone();
+        let benign_handle = std::thread::spawn(move || {
+            let c = DaemonClient::connect(&rt_clone).unwrap();
+            c.request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Profile C".into()),
+                data_dir: data_c_clone,
+                recovery_qr_code: SensitiveString::new(&kit_c_clone),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                remember_in_keychain: false,
+                keyfile_path: Some(key_c_benign_clone),
+                enroll_biometric: false,
+            })
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "benign ConnectVaultDataFolder did not reach AfterSqliteCommit"
+                );
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+        }
+
+        // Mistyped non-Distress password attempt bumps `distress_epoch` (status cache) but NOT `distress_wipe_epoch`.
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_c.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new("Mistyped-Non-Distress-Password!"),
+                keyfile_paths: vec![key_c.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        }));
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        assert!(matches!(
+            benign_handle.join().unwrap().unwrap(),
+            DaemonResponse::VaultConnected { .. }
+        ));
+    }
+    // Re-enroll Distress PIN on reconnected Profile C before Part 4b.
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_c_benign_reconnect.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin_c),
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    // 4b. Concurrent Emergency Distress mid-`ConnectVaultDataFolder`: pause Thread 2 after SQLite
+    // bootstrap commit, trigger Distress on Profile C from Client 2, release Thread 2, and assert
+    // rollback of keychain/disk `.key`, `profiles.json`, and staged `.vault` while leaving `data_dir_a` intact.
+    let collect_vault_bases = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("vault"))
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    let pre_connect_vault_bases = collect_vault_bases(&state_dir.join("vaults"));
+    {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        let _fp = install_failpoint(
+            Some(vaults_target_dir.clone()),
+            CoreFailpoint::AfterSqliteCommit,
+            FailpointAction::Custom(Arc::new(move || {
+                if !armed_hook.swap(false, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let (lock, cvar) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !state.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+                Ok(())
+            })),
+        );
+
+        let rt_clone = runtime_dir.clone();
+        let data_a_clone = data_dir_a.clone();
+        let kit_a_clone = kit_a.clone();
+        let key_rec_fail_clone = key_rec_fail.clone();
+        let connect_handle = std::thread::spawn(move || {
+            let c = DaemonClient::connect(&rt_clone).unwrap();
+            c.request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Aborted Recovery A".into()),
+                data_dir: data_a_clone,
+                recovery_qr_code: SensitiveString::new(&kit_a_clone),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                remember_in_keychain: false,
+                keyfile_path: Some(key_rec_fail_clone),
+                enroll_biometric: false,
+            })
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "ConnectVaultDataFolder did not reach AfterSqliteCommit"
+                );
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+        }
+
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_c.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(distress_pin_c),
+                keyfile_paths: vec![key_c_benign_reconnect.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        }));
+        assert!(!key_c_benign_reconnect.exists());
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        assert_authentication_failed(connect_handle.join().unwrap());
+    }
+
+    assert!(
+        !key_rec_fail.exists(),
+        "aborted ConnectVaultDataFolder must not leave a .key file on disk"
+    );
+    assert_eq!(keychain.stored_count(), 0);
+    let post_connect_vault_bases = collect_vault_bases(&state_dir.join("vaults"));
+    assert_eq!(
+        post_connect_vault_bases, pre_connect_vault_bases,
+        "aborted ConnectVaultDataFolder must clean up its staged .vault cache"
+    );
+    for entry in fs::read_dir(state_dir.join("vaults")).unwrap() {
+        let fname = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            pre_connect_vault_bases.iter().any(|base| fname == *base
+                || fname == format!("{base}-wal")
+                || fname == format!("{base}-shm")
+                || fname == format!("{base}-journal")),
+            "aborted ConnectVaultDataFolder left orphaned cache/sidecar file: {fname}"
+        );
+    }
+    match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected ColdLocked Status after aborted ConnectVaultDataFolder"),
+    }
+
+    // 5. Sequential post-Distress `ConnectVaultDataFolder` on the same daemon recovers Profile A,
+    // and `validate_new_output` (`SaveFileToPath`) rejects overlap with `state_dir`, `runtime_dir`,
+    // active `data_dir_a`, and registered sibling `data_dir_c` (including symlinked parent paths).
+    client
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Recovered Profile A".into()),
+            data_dir: data_dir_a.clone(),
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(key_rec_ok.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        client
+            .request(&DaemonRequest::GetItem {
+                id: synced_item_id,
+                reveal: false,
+            })
+            .unwrap(),
+        DaemonResponse::Item { ref item } if item.title == "Distress Epoch Bootstrap Survivor"
+    ));
+
+    let src_blob = temp.path().join("sample-input.txt");
+    fs::write(&src_blob, b"protected-root-output-check").unwrap();
+    let file_id = match client
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: src_blob,
+            filename: "sample.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => panic!("expected FileAdded"),
+    };
+
+    for forbidden_dest in [
+        state_dir.join("leaked-output.txt"),
+        runtime_dir.join("leaked-output.txt"),
+        data_dir_a.join("leaked-output.txt"),
+        data_dir_c.join("leaked-output.txt"),
+    ] {
+        assert!(
+            client
+                .request(&DaemonRequest::SaveFileToPath {
+                    file_id,
+                    dest_path: forbidden_dest.clone(),
+                })
+                .is_err(),
+            "validate_new_output must reject forbidden root destination: {}",
+            forbidden_dest.display()
+        );
+        assert!(!forbidden_dest.exists());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let links_dir = temp.path().join("ancestor-links");
+        fs::create_dir_all(&links_dir).unwrap();
+        let link_state = links_dir.join("to-state");
+        let link_runtime = links_dir.join("to-runtime");
+        let link_other_data = links_dir.join("to-data-c");
+        symlink(&state_dir, &link_state).unwrap();
+        symlink(&runtime_dir, &link_runtime).unwrap();
+        symlink(&data_dir_c, &link_other_data).unwrap();
+        for symlinked_dest in [
+            link_state.join("via-link.txt"),
+            link_runtime.join("via-link.txt"),
+            link_other_data.join("via-link.txt"),
+        ] {
+            assert!(
+                client
+                    .request(&DaemonRequest::SaveFileToPath {
+                        file_id,
+                        dest_path: symlinked_dest,
+                    })
+                    .is_err(),
+                "validate_new_output must reject ancestor-resolved symlink into protected root"
+            );
+        }
+    }
+
+    let safe_out = temp.path().join("safe-saved-output.txt");
+    client
+        .request(&DaemonRequest::SaveFileToPath {
+            file_id,
+            dest_path: safe_out.clone(),
+        })
+        .unwrap();
+    assert_eq!(fs::read(&safe_out).unwrap(), b"protected-root-output-check");
+
+    // 6. Same-profile reconnect (`superseded_previous` + default `.key` backup) interrupted by
+    // that profile's own Distress PIN must shred BOTH the superseded and staged `.vault` caches,
+    // wipe all default `.key` files (never restoring `previous_default_key_backup`), and render
+    // even an off-disk `.key` copy permanently unusable on the local cache.
+    let recovered_profile_a = match client.request(&DaemonRequest::ListProfiles).unwrap() {
+        DaemonResponse::Profiles { ref profiles } => profiles
+            .iter()
+            .find(|p| p.active)
+            .cloned()
+            .expect("expected active Recovered Profile A"),
+        _ => panic!("expected Profiles"),
+    };
+    let distress_pin_a = "7711-same-profile-reconnect-duress";
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_rec_ok.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin_a),
+        })
+        .unwrap();
+    // Re-connect Recovered Profile A once onto a default managed `.key` (`state/keys/<id>.key`)
+    // and re-enroll Distress PIN so `superseded_previous` has a managed default `.key` on disk.
+    client
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Recovered Profile A Managed Key".into()),
+            data_dir: data_dir_a.clone(),
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: None,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let default_key_a = state_dir
+        .join("keys")
+        .join(format!("{}.key", recovered_profile_a.profile_id));
+    assert!(default_key_a.is_file());
+    let off_disk_copy_bytes = fs::read(&default_key_a).unwrap();
+    client
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(distress_pin_a),
+        })
+        .unwrap();
+    client.request(&DaemonRequest::Lock { hard: true }).unwrap();
+
+    {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_hook = Arc::clone(&hits);
+        // Pause on `record_master_password_verified` (after bootstrap + ingest, right before
+        // `profiles.json` + `overwrite_private_key_file` commit) so BOTH `A_old.vault` and staged
+        // `A_new.vault` coexist on disk with identical `identity_commitment` when Distress fires.
+        let _fp = install_failpoint(
+            Some(vaults_target_dir.clone()),
+            CoreFailpoint::AfterSqliteCommit,
+            FailpointAction::Custom(Arc::new(move || {
+                // `create_from_bootstrap_capsule_with_profile` + sync ingest run >= 2 commits;
+                // pause once staged `target_cache_path` is initialized and matching `identity_commitment`.
+                if hits_hook.fetch_add(1, Ordering::SeqCst) != 1 {
+                    return Ok(());
+                }
+                let (lock, cvar) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !state.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+                Ok(())
+            })),
+        );
+
+        let rt_clone = runtime_dir.clone();
+        let data_a_clone = data_dir_a.clone();
+        let kit_a_clone = kit_a.clone();
+        let reconnect_handle = std::thread::spawn(move || {
+            let c = DaemonClient::connect(&rt_clone).unwrap();
+            c.request(&DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Aborted Same-Profile Reconnect A".into()),
+                data_dir: data_a_clone,
+                recovery_qr_code: SensitiveString::new(&kit_a_clone),
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                remember_in_keychain: false,
+                keyfile_path: None,
+                enroll_biometric: false,
+            })
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "same-profile ConnectVaultDataFolder did not reach commit window"
+                );
+                let (next, _) = cvar.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
+        }
+
+        assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(recovered_profile_a.profile_id),
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(distress_pin_a),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        }));
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+        assert_authentication_failed(reconnect_handle.join().unwrap());
+    }
+
+    assert!(
+        !default_key_a.exists(),
+        "default managed .key must remain wiped after same-profile reconnect Distress"
+    );
+    let usb_copy_key = temp.path().join("off-disk-usb-copy.key");
+    fs::write(&usb_copy_key, &off_disk_copy_bytes).unwrap();
+    assert_authentication_failed(client.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(recovered_profile_a.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![usb_copy_key],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    }));
+
+    server.stop();
+
+    // 7. Cross-process standalone CLI Distress (`check_and_execute_distress` with
+    // `external_runtime_dir: Some(&runtime_dir)`) during `ConnectVaultDataFolder`'s post-adopt
+    // `enroll_biometric` prompt must detect the on-disk cache shred even though external CLI
+    // neutralization only sent `Lock { hard: true }`, zero-wiping the new explicit `.key` file on
+    // disk and returning `AuthenticationFailed` instead of `Ok(VaultConnected)`.
+    struct GatedBiometric {
+        inner: SimulatedBiometricProvider,
+        armed: AtomicBool,
+        gate: Mutex<(bool, bool)>,
+        cvar: Condvar,
+    }
+    impl coyote_vault_daemon::biometrics::BiometricProvider for GatedBiometric {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn verify_presence(&self, reason: &str) -> Result<(), coyote_vault_core::VaultError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let mut st = self.gate.lock().unwrap();
+                st.0 = true;
+                self.cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !st.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = self.cvar.wait_timeout(st, rem).unwrap();
+                    st = next;
+                }
+            }
+            self.inner.verify_presence(reason)
+        }
+        fn store_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            secret: &[u8; 32],
+        ) -> Result<(), coyote_vault_core::VaultError> {
+            self.inner.store_biometric_secret(slot_id, secret)
+        }
+        fn load_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            reason: &str,
+        ) -> Result<coyote_vault_core::memory::LockedKey, coyote_vault_core::VaultError> {
+            self.inner.load_biometric_secret(slot_id, reason)
+        }
+        fn delete_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+        ) -> Result<(), coyote_vault_core::VaultError> {
+            self.inner.delete_biometric_secret(slot_id)
+        }
+    }
+
+    let gated_bio = Arc::new(GatedBiometric {
+        inner: SimulatedBiometricProvider::new(),
+        armed: AtomicBool::new(false),
+        gate: Mutex::new((false, false)),
+        cvar: Condvar::new(),
+    });
+    let mut cfg2 = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg2.set_kdf_costs(19_456, 3, 4).unwrap();
+    cfg2.auto_sync_interval = Duration::from_secs(3600);
+    let mut server2 = DaemonServer::start_with_all_providers(
+        cfg2,
+        gated_bio.clone(),
+        keychain.clone(),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client2 = DaemonClient::connect(&runtime_dir).unwrap();
+    let key_cli_base = temp.path().join("cli-race-base.key");
+    client2
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("CLI Race Base A".into()),
+            data_dir: data_dir_a.clone(),
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(key_cli_base.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let cli_distress_pin = "4411-external-cli-duress";
+    client2
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_cli_base.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(cli_distress_pin),
+        })
+        .unwrap();
+    client2
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    let base_a_entry = coyote_vault_daemon::profiles::VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| {
+            p.data_dir == fs::canonicalize(&data_dir_a).unwrap_or_else(|_| data_dir_a.clone())
+        })
+        .expect("expected CLI Race Base A entry in profiles.json");
+
+    let key_cli_explicit_new = temp.path().join("cli-race-explicit-new.key");
+    gated_bio.armed.store(true, Ordering::SeqCst);
+    let rt2_clone = runtime_dir.clone();
+    let data_a2_clone = data_dir_a.clone();
+    let kit_a2_clone = kit_a.clone();
+    let key_cli_new_clone = key_cli_explicit_new.clone();
+    let cli_connect_handle = std::thread::spawn(move || {
+        let c = DaemonClient::connect(&rt2_clone).unwrap();
+        c.request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("Aborted By External CLI Distress".into()),
+            data_dir: data_a2_clone,
+            recovery_qr_code: SensitiveString::new(&kit_a2_clone),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(key_cli_new_clone),
+            enroll_biometric: true,
+        })
+    });
+
+    {
+        let mut st = gated_bio.gate.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !st.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "ConnectVaultDataFolder did not reach enroll_biometric"
+            );
+            let (next, _) = gated_bio.cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+    }
+    assert!(
+        key_cli_explicit_new.is_file(),
+        "explicit .key should already be staged on disk when paused in enroll_biometric"
+    );
+
+    let mut standalone_cli_session = coyote_vault_daemon::session::Session::new(
+        state_dir.clone(),
+        gated_bio.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        false,
+    );
+    let standalone_runtime = coyote_vault_daemon::distress::DistressRuntime {
+        state_dir: &state_dir,
+        keychain: keychain.as_ref(),
+        biometric: gated_bio.as_ref(),
+        watcher_paused: None,
+        external_runtime_dir: Some(&runtime_dir),
+    };
+    assert_authentication_failed(coyote_vault_daemon::distress::check_and_execute_distress(
+        &standalone_runtime,
+        &mut standalone_cli_session,
+        &base_a_entry.cache_vault_path,
+        Some(&base_a_entry.data_dir),
+        Some(base_a_entry.profile_id),
+        cli_distress_pin,
+        &[],
+        None,
+        Instant::now(),
+    ));
+
+    {
+        let mut st = gated_bio.gate.lock().unwrap();
+        st.1 = true;
+        gated_bio.cvar.notify_all();
+    }
+    assert_authentication_failed(cli_connect_handle.join().unwrap());
+    assert!(
+        !key_cli_explicit_new.exists(),
+        "ConnectVaultDataFolder must zero-wipe its newly written explicit .key when external CLI Distress shreds the cache"
+    );
+    assert!(!key_cli_base.exists());
+    match client2.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected ColdLocked Status after external CLI Distress"),
+    }
+
+    // 8a. Resident ad-hoc `.key` held only in `coyoted`'s `Session.active_keyfile_paths` is wiped
+    // when standalone CLI Distress invokes `DaemonRequest::NeutralizeExternalDistress`.
+    let key_cli_base2 = temp.path().join("cli-race-base2.key");
+    let adhoc_copy_key = temp.path().join("adhoc-unlock-copy.key");
+    client2
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("CLI Race Base A2".into()),
+            data_dir: data_dir_a.clone(),
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(key_cli_base2.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    client2
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_cli_base2.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(cli_distress_pin),
+        })
+        .unwrap();
+    fs::copy(&key_cli_base2, &adhoc_copy_key).unwrap();
+    client2
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    client2
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: None,
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![adhoc_copy_key.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            target_slot_id: None,
+        })
+        .unwrap();
+    let base_a2_entry = coyote_vault_daemon::profiles::VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| {
+            p.data_dir == fs::canonicalize(&data_dir_a).unwrap_or_else(|_| data_dir_a.clone())
+        })
+        .expect("expected CLI Race Base A2 entry");
+    assert!(adhoc_copy_key.is_file());
+    assert_authentication_failed(coyote_vault_daemon::distress::check_and_execute_distress(
+        &standalone_runtime,
+        &mut standalone_cli_session,
+        &base_a2_entry.cache_vault_path,
+        Some(&base_a2_entry.data_dir),
+        Some(base_a2_entry.profile_id),
+        cli_distress_pin,
+        &[],
+        None,
+        Instant::now(),
+    ));
+    assert!(
+        !adhoc_copy_key.exists(),
+        "NeutralizeExternalDistress must wipe resident ad-hoc .key paths from Session"
+    );
+
+    // 8b. Cross-profile `CreateVault` (Profile D paused in `enroll_biometric`) is aborted and
+    // rolled back (wiping Profile D's explicit `.key` & removing its `profiles.json` entry) when
+    // standalone CLI Distress fires on Profile A3.
+    let key_cli_base3 = temp.path().join("cli-race-base3.key");
+    client2
+        .request(&DaemonRequest::ConnectVaultDataFolder {
+            display_name: Some("CLI Race Base A3".into()),
+            data_dir: data_dir_a.clone(),
+            recovery_qr_code: SensitiveString::new(&kit_a),
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            remember_in_keychain: false,
+            keyfile_path: Some(key_cli_base3.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    client2
+        .request(&DaemonRequest::SetDistressPin {
+            current: FactorCredentials {
+                master_password: SensitiveString::new(HUMAN_PASSWORD),
+                keyfile_paths: vec![key_cli_base3.clone()],
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+            distress_pin: SensitiveString::new(cli_distress_pin),
+        })
+        .unwrap();
+    client2
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    let base_a3_entry = coyote_vault_daemon::profiles::VaultProfileRegistry::load(&state_dir)
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| {
+            p.data_dir == fs::canonicalize(&data_dir_a).unwrap_or_else(|_| data_dir_a.clone())
+        })
+        .expect("expected CLI Race Base A3 entry");
+
+    let data_dir_d = temp.path().join("data-d");
+    fs::create_dir_all(&data_dir_d).unwrap();
+    let key_d_explicit = temp.path().join("cross-profile-d.key");
+    {
+        let mut st = gated_bio.gate.lock().unwrap();
+        *st = (false, false);
+    }
+    gated_bio.armed.store(true, Ordering::SeqCst);
+    let rt3_clone = runtime_dir.clone();
+    let data_d_clone = data_dir_d.clone();
+    let key_d_clone = key_d_explicit.clone();
+    let create_d_handle = std::thread::spawn(move || {
+        let c = DaemonClient::connect(&rt3_clone).unwrap();
+        c.request(&DaemonRequest::CreateVault {
+            display_name: "Cross Profile D Aborted By CLI".into(),
+            data_dir: data_d_clone,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "primary-d".into(),
+            keyfile_path: Some(key_d_clone),
+            remember_in_keychain: false,
+            enroll_biometric: true,
+        })
+    });
+    {
+        let mut st = gated_bio.gate.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !st.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "CreateVault D did not reach enroll_biometric"
+            );
+            let (next, _) = gated_bio.cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+    }
+    assert!(key_d_explicit.is_file());
+
+    assert_authentication_failed(coyote_vault_daemon::distress::check_and_execute_distress(
+        &standalone_runtime,
+        &mut standalone_cli_session,
+        &base_a3_entry.cache_vault_path,
+        Some(&base_a3_entry.data_dir),
+        Some(base_a3_entry.profile_id),
+        cli_distress_pin,
+        &[],
+        None,
+        Instant::now(),
+    ));
+    {
+        let mut st = gated_bio.gate.lock().unwrap();
+        st.1 = true;
+        gated_bio.cvar.notify_all();
+    }
+    assert_authentication_failed(create_d_handle.join().unwrap());
+    assert!(
+        !key_d_explicit.exists(),
+        "cross-profile CreateVault must roll back and wipe its explicit .key on external CLI Distress"
+    );
+    assert!(
+        !coyote_vault_daemon::profiles::VaultProfileRegistry::load(&state_dir)
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.display_name == "Cross Profile D Aborted By CLI"),
+        "aborted cross-profile CreateVault must remove its profiles.json entry"
+    );
+
+    server2.stop();
+}

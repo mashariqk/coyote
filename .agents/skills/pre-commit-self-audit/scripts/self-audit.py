@@ -183,7 +183,7 @@ ALLOWED_HTML_DOC_TAGS = {
 
 def repo_root() -> pathlib.Path:
     out = subprocess.check_output(
-        ["git", "rev-parse", "--show-toplevel"], text=True
+        ["git", "rev-parse", "--show-toplevel"], text=True, encoding="utf-8"
     ).strip()
     return pathlib.Path(out)
 
@@ -328,7 +328,7 @@ def scan_rust_item_end(code_lines: list[str], start_line: int) -> int:
         if saw_open and brace_depth == 0:
             return scan
         scan += 1
-    return n - 1
+    return max(start_line, n - 1)
 
 
 def find_cfg_test_lines(lines: list[str], code_lines: list[str] | None = None) -> set[int]:
@@ -449,7 +449,7 @@ def gate_1_context_budgets(root: pathlib.Path, errors: list[str]) -> None:
         errors.append(
             f"AGENTS.md byte size {size} outside enforced [4000, 7300] budget"
         )
-    if "@[" in agents_md.read_text():
+    if "@[" in agents_md.read_text(encoding="utf-8"):
         errors.append("AGENTS.md contains forbidden `@[` inline expansion link")
 
     for md_path in sorted((root / ".agents/rules").glob("*.md")):
@@ -457,7 +457,7 @@ def gate_1_context_budgets(root: pathlib.Path, errors: list[str]) -> None:
         b_len = md_path.stat().st_size
         if b_len >= 12_000:
             errors.append(f"{rel} byte size {b_len} exceeds 12,000-byte ceiling")
-        if "@[" in md_path.read_text():
+        if "@[" in md_path.read_text(encoding="utf-8"):
             errors.append(f"{rel} contains forbidden `@[` inline expansion link")
 
     for md_path in sorted((root / ".agents/skills").glob("*/SKILL.md")):
@@ -467,7 +467,7 @@ def gate_1_context_budgets(root: pathlib.Path, errors: list[str]) -> None:
             errors.append(
                 f"{rel} byte size {b_len} exceeds 10,500-byte headroom ceiling"
             )
-        if "@[" in md_path.read_text():
+        if "@[" in md_path.read_text(encoding="utf-8"):
             errors.append(f"{rel} contains forbidden `@[` inline expansion link")
 
 
@@ -504,7 +504,7 @@ def gate_2_and_3_rust_headers_safety_and_docs(
 
     for path, check_fns in all_targets:
         rel = path.relative_to(root).as_posix()
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
         if len(lines) < 2 or lines[0] != COPYRIGHT_LINE or lines[1] != SPDX_LINE:
             errors.append(f"{rel}:1: missing two-line Coyote Apache-2.0 SPDX header")
@@ -568,16 +568,15 @@ def gate_2_and_3_rust_headers_safety_and_docs(
                     f"{rel}:{idx + 1}: non-test fn `{fn_name}` missing `///` doc comment"
                 )
                 continue
-            blob = "\n".join(doc_lines)
             has_summary = any(
                 ln and not ln.startswith("# ") and not ln.startswith("- ")
                 for ln in doc_lines
             )
-            has_args = "# Arguments" in blob or "# Inputs" in blob
-            has_ret = "# Returns" in blob or "# Outputs" in blob
-            if not (has_summary and has_args and has_ret):
+            args_count = sum(1 for ln in doc_lines if ln in ("# Arguments", "# Inputs"))
+            ret_count = sum(1 for ln in doc_lines if ln in ("# Returns", "# Outputs"))
+            if not (has_summary and args_count == 1 and ret_count == 1):
                 errors.append(
-                    f"{rel}:{idx + 1}: fn `{fn_name}` doc comment needs summary, `# Arguments`, and `# Returns`"
+                    f"{rel}:{idx + 1}: fn `{fn_name}` doc comment needs summary and exactly one `# Arguments` and `# Returns` heading (got args={args_count}, ret={ret_count})"
                 )
     return checked_fns
 
@@ -588,7 +587,7 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
         if not p.is_file():
             continue
         rel = p.relative_to(root).as_posix()
-        txt = p.read_text()
+        txt = p.read_text(encoding="utf-8")
         for tok in FORBIDDEN_UI_SUBSTRINGS:
             if tok in txt:
                 errors.append(f"{rel}: contains forbidden WebView token `{tok}`")
@@ -597,7 +596,7 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
 
     app_js = ui_dir / "app.js"
     rel_js = app_js.relative_to(root).as_posix()
-    lines = app_js.read_text().splitlines()
+    lines = app_js.read_text(encoding="utf-8").splitlines()
     seen_fns: dict[str, int] = {}
     for idx, line in enumerate(lines):
         m = re.match(r"^(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", line)
@@ -641,37 +640,41 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
     if (root / "crates/vault-cli/src/import_kdbx.rs").exists():
         errors.append("crates/vault-cli/src/import_kdbx.rs must remain deleted")
 
-    cli_toml = (root / "crates/vault-cli/Cargo.toml").read_text()
+    cli_toml = (root / "crates/vault-cli/Cargo.toml").read_text(encoding="utf-8")
     deps_sec = cli_toml.split("[dependencies]", 1)[1].split("\n[", 1)[0]
     if "keepass" in deps_sec:
         errors.append("crates/vault-cli/Cargo.toml [dependencies] must not include `keepass`")
 
-    distress = (root / "crates/vault-daemon/src/distress.rs").read_text()
+    distress = (root / "crates/vault-daemon/src/distress.rs").read_text(encoding="utf-8")
     m_struct = re.search(r"struct\s+DistressEnrollment\s*\{([^}]*)\}", distress, re.S)
-    if not m_struct or "distress_pin" in m_struct.group(1):
+    if (
+        not m_struct
+        or "distress_pin" in m_struct.group(1)
+        or "fn collect_matching_distress_caches(" not in distress
+    ):
         errors.append(
-            "crates/vault-daemon/src/distress.rs: DistressEnrollment must store one-way verifier_hash only"
+            "crates/vault-daemon/src/distress.rs: DistressEnrollment must store one-way verifier_hash only and execute_verified_distress must shred all matching identity_commitment caches"
         )
 
-    sync_tr = (root / "crates/vault-daemon/src/sync_transport.rs").read_text()
+    sync_tr = (root / "crates/vault-daemon/src/sync_transport.rs").read_text(encoding="utf-8")
     if "write_new_private_file" in sync_tr or "create_new_private_file_sync" in sync_tr:
         errors.append(
             "crates/vault-daemon/src/sync_transport.rs: Zone-2 blind pool must not strip NTFS/0600 local-secret DACLs"
         )
 
-    envelope_txt = (root / "crates/vault-core/src/envelope.rs").read_text()
+    envelope_txt = (root / "crates/vault-core/src/envelope.rs").read_text(encoding="utf-8")
     if "MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES: usize = 96 * 1024 * 1024;" not in envelope_txt:
         errors.append(
             "crates/vault-core/src/envelope.rs: MAX_SLOTS_MANIFEST_PLAINTEXT_BYTES must remain >= 96 MiB for composite sum-of-caps manifests"
         )
 
-    sync_bin_txt = (root / "crates/vault-core/src/sync/binary.rs").read_text()
+    sync_bin_txt = (root / "crates/vault-core/src/sync/binary.rs").read_text(encoding="utf-8")
     if 'with = "packed_pending_file_manifests"' not in sync_bin_txt:
         errors.append(
             "crates/vault-core/src/sync/binary.rs: pending_file_manifests must use bounded binary-Base64 packed_pending_file_manifests"
         )
 
-    crypto_txt = (root / "crates/vault-core/src/crypto.rs").read_text()
+    crypto_txt = (root / "crates/vault-core/src/crypto.rs").read_text(encoding="utf-8")
     if (
         "pub personal_folder_members_base64: String," not in crypto_txt
         or "pub unresolved_personal_folder_members_base64: String," not in crypto_txt
@@ -682,7 +685,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-core/src/crypto.rs: SlotsManifest must keep packed resolved/unresolved personal_folder_members_base64 and in-place AES-256-GCM helpers"
         )
 
-    storage_txt = (root / "crates/vault-core/src/storage.rs").read_text()
+    storage_txt = (root / "crates/vault-core/src/storage.rs").read_text(encoding="utf-8")
     if (
         "!self.shared_folder_ids.contains(folder_id)" not in storage_txt
         or "!self.personal_folder_ids.contains(folder_id)" not in storage_txt
@@ -705,7 +708,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
     ):
         seen_hot_fns: set[str] = set()
         for hot_rel in hot_rels:
-            hot_text = (root / hot_rel).read_text()
+            hot_text = (root / hot_rel).read_text(encoding="utf-8")
             hot_lines = hot_text.splitlines()
             hot_code_lines = strip_rust_non_code_lines(hot_text)
             hot_cfg_test = find_cfg_test_lines(hot_lines, hot_code_lines)
@@ -721,9 +724,24 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                     continue
                 cstart = ci
                 cend = scan_rust_item_end(hot_code_lines, ci)
-                if cfn in hot_fn_set:
+                cbody = "\n".join(hot_code_lines[cstart : cend + 1])
+                if (
+                    "{" in cbody
+                    and hot_rel == "crates/vault-core/src/storage.rs"
+                    and cfn
+                    in {
+                        "inspect_preauth_slots",
+                        "inspect_preauth_slot_dek_stamp",
+                        "inspect_preauth_first_slot_dek_stamp",
+                        "slot_requires_yubikey",
+                    }
+                    and "read_header(" in cbody
+                ):
+                    errors.append(
+                        f"{hot_rel}:{cstart + 1}: `{cfn}` must use inline Page-1 `read_header_manifest_stamps` instead of overflow-BLOB `read_header`"
+                    )
+                if "{" in cbody and cfn in hot_fn_set:
                     seen_hot_fns.add(cfn)
-                    cbody = "\n".join(hot_code_lines[cstart : cend + 1])
                     for scan_tok in FORBIDDEN_FULL_VAULT_SCAN_CALLS:
                         if scan_tok in cbody:
                             errors.append(
@@ -734,14 +752,14 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                         errors.append(
                             f"{hot_rel}:{cstart + 1}: O(1)/O(|affected|) hot-path fn `{cfn}` must not scan `SELECT COUNT(*) FROM vault_blocks`"
                         )
-                ci = cend + 1
+                ci += 1
         missing_hot = sorted(hot_fn_set - seen_hot_fns)
         if missing_hot:
             errors.append(
                 f"{', '.join(hot_rels)}: HOT_*_O1_FNS symbol(s) not found during scan gate: {', '.join(missing_hot)}"
             )
 
-    worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text()
+    worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text(encoding="utf-8")
     if (
         "fn read_worker_multipart_stream(" not in worker_txt
         or "fn validate_created_folders_pre_lock(" not in worker_txt
@@ -753,7 +771,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-daemon/src/archive_worker.rs: must stream multi-part stdout with pre-lock UUID validation, remaining-timeout drain budget, and canonicalized current_exe()"
         )
 
-    cli_main_txt = (root / "crates/vault-cli/src/main.rs").read_text()
+    cli_main_txt = (root / "crates/vault-cli/src/main.rs").read_text(encoding="utf-8")
     if "maybe_run_internal_archive_worker_from_args()" not in cli_main_txt:
         errors.append(
             "crates/vault-cli/src/main.rs: must dispatch --internal-parse-archive before Cli::parse() for standalone installs"
@@ -763,7 +781,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-cli/src/main.rs: production CLI sync/connect flows must use merge_sync_frames_isolated and retry_pending_files_isolated"
         )
 
-    bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text()
+    bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text(encoding="utf-8")
     if (
         'EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyote.vault.touchid"' not in bio_txt
         or "fn parse_codesign_identity_info(" not in bio_txt
@@ -774,7 +792,36 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyote.vault.touchid and expose deterministic embedded staging"
         )
 
-    ipc_full = (root / "crates/vault-daemon/src/ipc.rs").read_text()
+    session_txt = (root / "crates/vault-daemon/src/session.rs").read_text(encoding="utf-8")
+    session_lines = session_txt.splitlines()
+    session_code = strip_rust_non_code_lines(session_txt)
+    session_test = find_cfg_test_lines(session_lines, session_code)
+    non_test_session = "\n".join(
+        ln for idx, ln in enumerate(session_code) if idx not in session_test
+    )
+    if (
+        "self.state =" in non_test_session
+        or non_test_session.count("std::mem::replace(&mut self.state") != 1
+    ):
+        errors.append(
+            "crates/vault-daemon/src/session.rs: all non-test `self.state` transitions must funnel through `Session::replace_state` so displaced keyfile paths/profiles are stashed during active Distress"
+        )
+
+    ipc_full = (root / "crates/vault-daemon/src/ipc.rs").read_text(encoding="utf-8")
+    if (
+        re.search(r"if\s+did_lock\s*\{\s*inner\.distress_epoch\.fetch_add", ipc_full)
+        or ipc_full.count("distress_epoch.fetch_add(") != 4
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ipc.rs: shredded-manifest `if did_lock` cold-locks must call `inner.bump_distress_wipe_epoch()` (leaving `distress_epoch.fetch_add` strictly to `bump_distress_wipe_epoch`, `if unlocks`, `set_distress_pin`, and `clear_distress_pin`)"
+        )
+    if (
+        "let displaced_inner = Arc::downgrade(&inner);" not in ipc_full
+        or "let lock_inner = Arc::downgrade(&inner);" not in ipc_full
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ipc.rs: `displaced_resident_hook` and `on_lock_hook` must capture `Weak<ServerInner>` via `Arc::downgrade(&inner)` so `ServerInner` drops and zeroizes cleanly"
+        )
     if (
         "profile_sync_locks:" not in ipc_full
         or "sync_lock: Mutex<()>" in ipc_full
@@ -802,6 +849,9 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         start = i
         j = scan_rust_item_end(ipc_code_lines, i)
         body = "\n".join(ipc_code_lines[start : j + 1])
+        if "{" not in body:
+            i += 1
+            continue
         if (
             "lock_sync" in body
             and "verify_human_credentials_for_security_op(" in body
@@ -861,11 +911,14 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `get_breach_audit_status` must not run O(N) `collect_breach_audit_candidates`"
             )
-        if fn_name == "execute_matched_distress" and (
-            "lock_sync" in body or ".sync_lock" in body or ".profile_sync_locks" in body
+        if fn_name in {"execute_matched_distress", "neutralize_external_distress"} and (
+            "lock_sync" in body
+            or ".sync_lock" in body
+            or ".profile_sync_locks" in body
+            or "ActiveDistressGuard(inner)" not in body
         ):
             errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `execute_matched_distress` must use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
+                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must bind `ActiveDistressGuard(inner)` and use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
             )
         if fn_name == "revoke_slot":
             v_pos = body.find("verify_human_credentials_for_security_op(")
@@ -894,6 +947,57 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `verify_distress_pin` must verify `SlotsManifest` integrity pre- and post-KDF and cold-lock if Stage-1 shredded"
             )
+        if fn_name in {"create_vault", "connect_vault_data_folder"}:
+            d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
+            d_prep = body.find("prepare_bootstrap_distress_guard(")
+            d_guard = body.find("ensure_bootstrap_distress_intact(")
+            d_post = body.find("bootstrap_interrupted_by_distress(")
+            k_pos = body.find(".store_slot_key(")
+            s_pos = body.find(".save(&inner.state_dir)")
+            a_pos = body.find("session.adopt_vault(")
+            if (
+                d_snap == -1
+                or d_prep == -1
+                or d_guard == -1
+                or d_post == -1
+                or k_pos == -1
+                or s_pos == -1
+                or a_pos == -1
+                or not (d_snap < d_prep < d_guard < k_pos < s_pos < a_pos < body.rfind("bootstrap_interrupted_by_distress("))
+                or "detect_external_cache_slot_shred(" not in body
+            ):
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at entry and verify both in-process and external CLI Distress intactness (`detect_external_cache_slot_shred`) before persisting keychain/disk keys, `profiles.json`, `session.adopt_vault`, and final return"
+                )
+        if fn_name in {"unlock_with_factors", "unlock_with_biometric"}:
+            d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
+            d_prep = body.find("prepare_bootstrap_distress_guard(")
+            d_guard = body.find("ensure_bootstrap_distress_intact(")
+            d_post = body.find("bootstrap_interrupted_by_distress(")
+            ok_ordering = (
+                d_snap != -1
+                and d_prep != -1
+                and d_guard != -1
+                and d_post != -1
+                and d_snap < d_prep < d_guard
+                and "detect_external_cache_slot_shred(" in body
+            )
+            if fn_name == "unlock_with_factors":
+                v_cand = body.find("verify_distress_candidate(")
+                ok_ordering = ok_ordering and v_cand != -1 and d_snap < v_cand < d_prep
+            if not ok_ordering:
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at handler entry (before `verify_distress_candidate`) and bind session adoption against `bootstrap_interrupted_by_distress`"
+                )
+        if fn_name in {"validate_export_output", "validate_new_output"}:
+            if (
+                "resolved_state" not in body
+                or "resolved_runtime" not in body
+                or "VaultProfileRegistry::load(&inner.state_dir)" not in body
+            ):
+                errors.append(
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must reject ancestor-resolved overlap with `resolved_state`, `resolved_runtime`, and every registered `profile.data_dir`"
+                )
         if ".save(&inner.state_dir)" in body and "profile_registry_lock" not in body:
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` writes `VaultProfileRegistry::save(&inner.state_dir)` without acquiring `profile_registry_lock`"
@@ -906,14 +1010,14 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` pairs `VaultProfileRegistry::load(...).unwrap_or_default()` with `.save(...)`, risking wiping `profiles.json` on transient load error"
             )
-        i = j + 1
+        i += 1
 
 
 def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> None:
     for wf_name in ("ci.yml", "release.yml", "codeql.yml"):
         wf_path = root / ".github/workflows" / wf_name
         rel = wf_path.relative_to(root).as_posix()
-        txt = wf_path.read_text()
+        txt = wf_path.read_text(encoding="utf-8")
         inits = txt.count("git init --object-format=sha256")
         creds = txt.count('credential.helper ""')
         traps = txt.count("http.https://github.com/.extraheader")
@@ -950,9 +1054,9 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
                 )
 
     for sh_rel in ("scripts/package-macos-dmg.sh", "scripts/package-linux-deb.sh"):
-        if "umask 022" not in (root / sh_rel).read_text():
+        if "umask 022" not in (root / sh_rel).read_text(encoding="utf-8"):
             errors.append(f"{sh_rel}: missing `umask 022`")
-    dmg_txt = (root / "scripts/package-macos-dmg.sh").read_text()
+    dmg_txt = (root / "scripts/package-macos-dmg.sh").read_text(encoding="utf-8")
     if (
         "--internal-stage-touchid-helper" not in dmg_txt
         or "touchid_helper.macho" not in dmg_txt
@@ -962,7 +1066,7 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             "scripts/package-macos-dmg.sh: must deterministically stage and subslice-verify the build.rs embedded Touch ID helper without recompiling via clang"
         )
-    ps1_txt = (root / "scripts/package-windows-installer.ps1").read_text()
+    ps1_txt = (root / "scripts/package-windows-installer.ps1").read_text(encoding="utf-8")
     if "taskkill.exe" not in ps1_txt or "coyoted.exe" not in ps1_txt:
         errors.append(
             "scripts/package-windows-installer.ps1: NSIS installer must terminate running `coyoted.exe` / `coyote-desktop.exe` before overwrite"
@@ -971,11 +1075,17 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
 
 def emit_delta_brief(root: pathlib.Path) -> None:
     diff_out = subprocess.check_output(
-        ["git", "diff", "HEAD", "--unified=0"], cwd=root, text=True
+        ["git", "diff", "HEAD", "--unified=0"],
+        cwd=root,
+        text=True,
+        encoding="utf-8",
     )
     if not diff_out.strip():
         diff_out = subprocess.check_output(
-            ["git", "diff", "HEAD~1", "HEAD", "--unified=0"], cwd=root, text=True
+            ["git", "diff", "HEAD~1", "HEAD", "--unified=0"],
+            cwd=root,
+            text=True,
+            encoding="utf-8",
         )
     changed_files: dict[str, set[int]] = {}
     current_file: str | None = None
@@ -998,14 +1108,18 @@ def emit_delta_brief(root: pathlib.Path) -> None:
         if not full.is_file() or not touched_lines:
             print(f"- {rel} (deleted or header-only)")
             continue
-        lines = full.read_text().splitlines()
+        full_text = full.read_text(encoding="utf-8")
+        lines = full_text.splitlines()
         fns_in_file: list[str] = []
         if rel.endswith(".rs"):
-            for idx, ln in enumerate(lines):
+            code_lines = strip_rust_non_code_lines(full_text)
+            for idx, ln in enumerate(code_lines):
                 fn = extract_rust_fn_name(ln)
                 if not fn:
                     continue
-                end = min(len(lines), idx + 120)
+                end = scan_rust_item_end(code_lines, idx) + 1
+                if not any("{" in code_lines[k] for k in range(idx, min(end, len(code_lines)))):
+                    continue
                 if any((k + 1) in touched_lines for k in range(idx, end)):
                     fns_in_file.append(f"{fn} (L{idx + 1})")
                     changed_symbols.append((fn, rel, idx + 1))
@@ -1014,7 +1128,13 @@ def emit_delta_brief(root: pathlib.Path) -> None:
                 m = re.match(r"^(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", ln)
                 if m:
                     fn = m.group(1)
-                    end = min(len(lines), idx + 90)
+                    if ln.rstrip().endswith("}"):
+                        end = idx + 1
+                    else:
+                        end = idx + 1
+                        while end < len(lines) and lines[end].rstrip() != "}":
+                            end += 1
+                        end = min(len(lines), end + 1)
                     if any((k + 1) in touched_lines for k in range(idx, end)):
                         fns_in_file.append(f"{fn} (L{idx + 1})")
                         changed_symbols.append((fn, rel, idx + 1))
@@ -1031,7 +1151,7 @@ def emit_delta_brief(root: pathlib.Path) -> None:
             + [root / "apps/coyote-desktop/ui/app.js"]
         )
         cached_texts = {
-            p.relative_to(root).as_posix(): p.read_text().splitlines()
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8").splitlines()
             for p in all_code_files
             if p.is_file()
         }

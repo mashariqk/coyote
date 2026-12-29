@@ -1098,6 +1098,9 @@ pub enum DaemonRequest {
     ClearDistressPin {
         current: FactorCredentials,
     },
+    NeutralizeExternalDistress {
+        active: bool,
+    },
     ExportDeviceKeyBackup {
         current: FactorCredentials,
         out_path: PathBuf,
@@ -1935,6 +1938,7 @@ impl Drop for DaemonRequest {
             | Self::InspectProfile { .. }
             | Self::Lock { .. }
             | Self::LockRequireMasterPassword
+            | Self::NeutralizeExternalDistress { .. }
             | Self::SetSoftLockPolicy { .. }
             | Self::SetSessionTimeouts { .. }
             | Self::Shutdown

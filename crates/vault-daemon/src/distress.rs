@@ -50,7 +50,8 @@ use crate::{
     biometrics::{BiometricProvider, biometric_file, create_private_directory},
     keychain::{KeychainProvider, provider_distress},
     profiles::{
-        VaultProfileRegistry, default_profile_key_path, is_path_inside_any_data_dir, keys_directory,
+        VaultProfileRegistry, default_profile_key_path, is_path_inside_any_data_dir,
+        keys_directory, vaults_directory,
     },
     session::Session,
     sync_transport::clear_relay_token,
@@ -1437,17 +1438,18 @@ fn remove_secret_file(path: &Path) -> Result<(), VaultError> {
     })
 }
 
-/// Connects to an external live `coyoted` instance (when Distress PIN is triggered from a
-/// standalone CLI command), forces `Lock { hard: true }` (dropping any open `Vault` and
-/// `SoftCapsule` in daemon RAM), and confirms `DaemonStatus.state == SessionState::ColdLocked`.
+/// Neutralizes any live external `coyoted` daemon on `runtime_dir` over authenticated local IPC via
+/// `DaemonRequest::NeutralizeExternalDistress { active }` (advancing `distress_wipe_epoch`,
+/// arming/releasing the bounded external Distress lease, cold-locking `Session`, and zero-wiping
+/// resident/displaced `.key` paths) and confirms `SessionState::ColdLocked`.
 ///
 /// # Arguments
-/// * `runtime_dir` - Runtime IPC directory of the external `coyoted` process to probe and lock.
+/// * `runtime_dir` - Daemon runtime directory containing `coyoted.auth` / IPC socket.
+/// * `active` - `true` at Step 1 to arm the external Distress lease; `false` at Step 5 to finalize and clear the lease.
 ///
 /// # Returns
-/// `true` when either no daemon endpoint exists in `runtime_dir` or `SessionState::ColdLocked` is
-/// confirmed; `false` if an endpoint or auth file exists and cold-lock could not be verified.
-fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
+/// `true` when no external daemon endpoint exists or the live daemon confirmed Distress neutralization and `ColdLocked`; `false` otherwise.
+fn neutralize_external_daemon(runtime_dir: &Path, active: bool) -> bool {
     let has_auth = crate::ipc::auth_file_path(runtime_dir)
         .symlink_metadata()
         .is_ok();
@@ -1468,15 +1470,24 @@ fn neutralize_external_daemon(runtime_dir: &Path) -> bool {
         return false;
     };
     if lock_channel
-        .send_request(0, &crate::protocol::DaemonRequest::Lock { hard: true })
+        .send_request(
+            0,
+            &crate::protocol::DaemonRequest::NeutralizeExternalDistress { active },
+        )
         .is_err()
     {
         return false;
     }
-    let _ = lock_channel.read_response(0);
+    let locked_ok = matches!(
+        lock_channel.read_response(0),
+        Ok(crate::protocol::DaemonResponse::Locked {
+            state: crate::protocol::SessionState::ColdLocked,
+        })
+    );
     drop(lock_channel);
-    crate::ipc::DaemonClient::probe_status(runtime_dir, timeout)
-        .is_ok_and(|(_, status)| status.state == crate::protocol::SessionState::ColdLocked)
+    locked_ok
+        && crate::ipc::DaemonClient::probe_status(runtime_dir, timeout)
+            .is_ok_and(|(_, status)| status.state == crate::protocol::SessionState::ColdLocked)
 }
 
 /// Checks whether `path` might still exist on disk, returning `true` unless `symlink_metadata`
@@ -1556,6 +1567,30 @@ fn wipe_distress_keyfile_candidate(
     secret_file_survives(path)
 }
 
+/// Zero-wipes and unlinks candidate local `.key` paths outside every active or registered Vault
+/// Data Folder when an in-flight daemon unlock detects a cross-process external CLI Distress shred.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state directory containing `profiles.json`.
+/// * `active_data_dir` - Optional active Vault Data Folder protected from `.key` deletion sweeps.
+/// * `paths` - Candidate local `.key` paths supplied to the interrupted unlock request.
+///
+/// # Returns
+/// `()` after best-effort isolated wiping of every candidate path outside Vault Data Folders.
+pub fn wipe_external_shred_keyfile_candidates(
+    state_dir: &Path,
+    active_data_dir: Option<&Path>,
+    paths: &[PathBuf],
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let registry = VaultProfileRegistry::load(state_dir).unwrap_or_default();
+    for path in paths {
+        let _ = wipe_distress_keyfile_candidate(path, active_data_dir, &registry);
+    }
+}
+
 /// Screens `candidate` against any enrolled Distress PIN in constant time **without** holding
 /// `Session`'s mutex so unauthenticated Argon2id evaluations never stall live daemon readers.
 ///
@@ -1606,6 +1641,115 @@ pub fn verify_distress_candidate(
     }))
 }
 
+/// Collects all local `.vault` SQLite cache paths matching `expected_commitment` in constant time
+/// across `primary_vault_path`, `registry.profiles`, and `<state_dir>/vaults/` so an in-flight
+/// `ConnectVaultDataFolder` staging cache and its superseded cache are both shredded before the
+/// shared Distress `<locator_id>.bin` verifier self-destructs.
+///
+/// # Arguments
+/// * `state_dir` - Private daemon state directory containing `vaults/` and `profiles.json`.
+/// * `primary_vault_path` - Primary `.vault` path targeted by the Distress PIN check.
+/// * `expected_commitment` - Verified 48-byte `identity_commitment` for the matched enrollment.
+/// * `registry` - Loaded `VaultProfileRegistry` listing registered profile `.vault` paths.
+///
+/// # Returns
+/// A deduplicated vector of regular non-symlink `.vault` cache paths matching
+/// `expected_commitment` (always retaining `primary_vault_path` when regular or as fallback).
+fn collect_matching_distress_caches(
+    state_dir: &Path,
+    primary_vault_path: &Path,
+    expected_commitment: &[u8; 48],
+    registry: &VaultProfileRegistry,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if fs::symlink_metadata(primary_vault_path)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    {
+        let key = fs::canonicalize(primary_vault_path)
+            .unwrap_or_else(|_| primary_vault_path.to_path_buf());
+        if seen.insert(key) {
+            out.push(primary_vault_path.to_path_buf());
+        }
+    }
+    for entry in &registry.profiles {
+        let candidate = &entry.cache_vault_path;
+        if !fs::symlink_metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        {
+            continue;
+        }
+        let key = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        if Vault::inspect_preauth_identity_commitment(candidate)
+            .is_ok_and(|cur| bool::from(cur.ct_eq(expected_commitment)))
+            && seen.insert(key)
+        {
+            out.push(candidate.clone());
+        }
+    }
+    if let Ok(entries) = fs::read_dir(vaults_directory(state_dir)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vault"))
+            {
+                continue;
+            }
+            if !fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            {
+                continue;
+            }
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            if Vault::inspect_preauth_identity_commitment(&path)
+                .is_ok_and(|cur| bool::from(cur.ct_eq(expected_commitment)))
+                && seen.insert(key)
+            {
+                out.push(path);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(primary_vault_path.to_path_buf());
+    }
+    out
+}
+
+/// Checks whether a secondary `.vault` cache and all of its SQLite WAL/SHM/journal sidecars are
+/// provably absent (`ErrorKind::NotFound`) after zero-wiping any orphaned sidecars when a concurrent
+/// `ConnectVaultDataFolder` rollback unlinked its staging cache mid-Distress.
+///
+/// # Arguments
+/// * `cache_path` - Local `.vault` SQLite cache path whose disappearance is being verified.
+///
+/// # Returns
+/// `true` strictly when `cache_path` and its `-wal`, `-shm`, and `-journal` sidecars are all
+/// `ErrorKind::NotFound`; `false` if any file or sidecar still exists or cannot be inspected.
+fn cache_and_sidecars_absent(cache_path: &Path) -> bool {
+    if secret_file_survives(cache_path) {
+        return false;
+    }
+    let mut all_absent = true;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut raw = cache_path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let sidecar = PathBuf::from(raw);
+        let _ = remove_secret_file(&sidecar);
+        if secret_file_survives(&sidecar) {
+            all_absent = false;
+        }
+    }
+    all_absent
+}
+
 /// Executes credential destruction and two-stage SQLite cache header shredding for a
 /// [`VerifiedDistressMatch`] after the caller has cold-locked `Session` and synchronized any
 /// background sync workers.
@@ -1639,15 +1783,42 @@ pub fn execute_verified_distress(
     if let Some(paused) = runtime.watcher_paused {
         paused.store(true, Ordering::SeqCst);
     }
-    let daemon_neutralized = runtime
+    let mut daemon_neutralized = runtime
         .external_runtime_dir
-        .is_none_or(neutralize_external_daemon);
+        .is_none_or(|dir| neutralize_external_daemon(dir, true));
+    let registry = VaultProfileRegistry::load(runtime.state_dir).unwrap_or_default();
+    let mut target_caches = collect_matching_distress_caches(
+        runtime.state_dir,
+        vault_path,
+        &matched.identity_commitment,
+        &registry,
+    );
+
+    let mut slot_ids = matched
+        .known_slot_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    for cache_path in &target_caches {
+        if let Ok(slots) = Vault::inspect_preauth_slots(cache_path) {
+            slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
+        }
+    }
 
     // 1b. Run Stage 1 SQLite slot-key and manifest shredding immediately after external-daemon
-    //     neutralization (preserving `identity_commitment` for retry/re-read while immediately
-    //     rotating `dek_salt`/`dek_nonce` in `vault_key_slots` so any racing out-of-lock
-    //     `add_unlock_slot` detects Stage 1 and aborts before Stage 2 completes).
-    let stage1_shredded = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
+    //     neutralization across every matching cache (preserving `identity_commitment` for retry
+    //     while immediately rotating `dek_salt`/`dek_nonce` in `vault_key_slots` so any racing
+    //     out-of-lock `add_unlock_slot` or `connect_vault_data_folder` detects Stage 1 and aborts).
+    let mut stage1_all_ok = !target_caches.is_empty();
+    let mut stage1_any_shredded = false;
+    for cache_path in &target_caches {
+        if Vault::shred_slot_keys_and_manifests_at_path(cache_path).is_ok() {
+            stage1_any_shredded = true;
+        } else if !cache_and_sidecars_absent(cache_path) {
+            stage1_all_ok = false;
+        }
+    }
+    let mut stage1_shredded = stage1_all_ok && stage1_any_shredded;
 
     // Re-read `<locator_id>.bin` under `distress_artifact_lock` so any slot IDs or external `.key`
     // paths appended during lock-free Argon2id verification are included in credential destruction.
@@ -1660,28 +1831,25 @@ pub fn execute_verified_distress(
     .flatten();
 
     // 2. Wipe all OS Keychain slot keys and biometric split-secrets/files.
-    let mut slot_ids = matched
-        .known_slot_ids
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
     if let Some((_, ref enrolled, _)) = latest_enrollment {
         slot_ids.extend(enrolled.known_slot_ids.iter().copied());
     }
-    if let Ok(slots) = Vault::inspect_preauth_slots(vault_path) {
-        slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
-    }
-    for slot_id in slot_ids {
-        if runtime.keychain.is_available() {
-            let _ = runtime.keychain.delete_slot_key(&slot_id);
+    for cache_path in &target_caches {
+        if let Ok(slots) = Vault::inspect_preauth_slots(cache_path) {
+            slot_ids.extend(slots.into_iter().map(|slot| slot.slot_id));
         }
-        let _ = runtime.biometric.delete_biometric_secret(&slot_id);
-        let bio_path = biometric_file(runtime.state_dir, &slot_id);
+    }
+    for slot_id in &slot_ids {
+        if runtime.keychain.is_available() {
+            let _ = runtime.keychain.delete_slot_key(slot_id);
+        }
+        let _ = runtime.biometric.delete_biometric_secret(slot_id);
+        let bio_path = biometric_file(runtime.state_dir, slot_id);
         let _ = remove_secret_file(&bio_path);
     }
 
-    // 3. Zero-wipe and unlink local .key files while strictly protecting all Vault Data Folders.
-    let registry = VaultProfileRegistry::load(runtime.state_dir).unwrap_or_default();
+    // 3. Zero-wipe and unlink local .key files (and `.key-*.tmp` staging files) while strictly
+    //    protecting all Vault Data Folders.
     let mut paths = matched.known_keyfile_paths.clone();
     if let Some((_, ref enrolled, _)) = latest_enrollment {
         paths.extend(enrolled.known_keyfile_paths.iter().cloned());
@@ -1694,19 +1862,25 @@ pub fn execute_verified_distress(
     if let Some(id) = profile_id {
         paths.push(default_profile_key_path(runtime.state_dir, &id));
     }
-    paths.push(vault_path.with_extension("key"));
-    if let Some(parent) = vault_path.parent() {
-        paths.push(parent.join("coyote.key"));
+    for cache_path in &target_caches {
+        paths.push(cache_path.with_extension("key"));
+        if let Some(parent) = cache_path.parent() {
+            paths.push(parent.join("coyote.key"));
+        }
     }
     paths.push(runtime.state_dir.join("coyote.key"));
     if let Ok(entries) = fs::read_dir(keys_directory(runtime.state_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
+            let is_key_or_staging = path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("key"))
-            {
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".key-") && name.ends_with(".tmp"));
+            if is_key_or_staging {
                 paths.push(path);
             }
         }
@@ -1718,14 +1892,61 @@ pub fn execute_verified_distress(
     // 4. Clear local relay bearer tokens.
     let _ = clear_relay_token(runtime.keychain);
 
-    // 5. Finalize Stage 2 header shredding (`dek_commitment`, `wrapped_identity_seed`, and
-    //    `identity_commitment`) and self-destruct `distress_pepper` + `<locator_id>.bin` strictly
-    //    once Stage 1 shredding and external daemon neutralization are both proven; otherwise retain
-    //    `<locator_id>.bin` + `pepper` so the next Distress PIN entry retries.
+    // 5. Re-sweep `<state_dir>/vaults/` for any staging `.vault` cache created concurrently during
+    //    cross-process CLI execution, then finalize Stage 2 header shredding (`dek_commitment`,
+    //    `wrapped_identity_seed`, and `identity_commitment`) across all matched caches and
+    //    self-destruct `distress_pepper` + `<locator_id>.bin` strictly once every matched cache is
+    //    bricked and external daemon neutralization is proven.
+    let late_registry = VaultProfileRegistry::load(runtime.state_dir).unwrap_or_default();
+    for late_cache in collect_matching_distress_caches(
+        runtime.state_dir,
+        vault_path,
+        &matched.identity_commitment,
+        &late_registry,
+    ) {
+        let late_key = fs::canonicalize(&late_cache).unwrap_or_else(|_| late_cache.clone());
+        let already_tracked = target_caches.iter().any(|existing| {
+            fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == late_key
+        });
+        if !already_tracked {
+            if let Ok(slots) = Vault::inspect_preauth_slots(&late_cache) {
+                for slot in slots {
+                    if runtime.keychain.is_available() {
+                        let _ = runtime.keychain.delete_slot_key(&slot.slot_id);
+                    }
+                    let _ = runtime.biometric.delete_biometric_secret(&slot.slot_id);
+                    let _ = remove_secret_file(&biometric_file(runtime.state_dir, &slot.slot_id));
+                }
+            }
+            if Vault::shred_slot_keys_and_manifests_at_path(&late_cache).is_ok() {
+                stage1_any_shredded = true;
+            } else if !cache_and_sidecars_absent(&late_cache) {
+                stage1_all_ok = false;
+            }
+            stage1_shredded = stage1_all_ok && stage1_any_shredded;
+            target_caches.push(late_cache);
+        }
+    }
+
+    if let Some(dir) = runtime.external_runtime_dir {
+        let post_neutralized = neutralize_external_daemon(dir, false);
+        daemon_neutralized = daemon_neutralized && post_neutralized;
+    }
     let ready_to_finalize = stage1_shredded && daemon_neutralized;
-    if ready_to_finalize && Vault::shred_unlock_headers_at_path(vault_path).is_ok() {
-        let _ = delete_pepper(runtime.state_dir, runtime.keychain, &matched.locator_id);
-        let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &matched.locator_id)?);
+    if ready_to_finalize {
+        let mut stage2_all_ok = !target_caches.is_empty();
+        let mut stage2_any_shredded = false;
+        for cache_path in &target_caches {
+            if Vault::shred_unlock_headers_at_path(cache_path).is_ok() {
+                stage2_any_shredded = true;
+            } else if !cache_and_sidecars_absent(cache_path) {
+                stage2_all_ok = false;
+            }
+        }
+        if stage2_all_ok && stage2_any_shredded {
+            let _ = delete_pepper(runtime.state_dir, runtime.keychain, &matched.locator_id);
+            let _ = remove_secret_file(&enrollment_path(runtime.state_dir, &matched.locator_id)?);
+        }
     }
 
     Err(VaultError::AuthenticationFailed)

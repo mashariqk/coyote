@@ -1828,6 +1828,7 @@ enum State {
     ColdLocked,
     SoftLocked {
         profile: VaultProfileEntry,
+        origin_unlock_epoch: u64,
         slot_id: Uuid,
         requires_yubikey: bool,
         yubikey_serial: Option<u32>,
@@ -1904,10 +1905,15 @@ impl Drop for CachedBreachProjection {
     }
 }
 
+/// Callback invoked immediately before `Session` overwrites or clears a resident `Unlocked` or
+/// `SoftLocked` state so concurrent Emergency Distress wipes never lose displaced keyfile paths or profile IDs.
+pub(crate) type DisplacedResidentHook = Arc<dyn Fn(Uuid, &[PathBuf]) + Send + Sync>;
+
 /// Thread-guarded daemon session state machine.
 pub struct Session {
     state: State,
     unlock_epoch_counter: u64,
+    displaced_resident_hook: Option<DisplacedResidentHook>,
     biometric: Arc<dyn BiometricProvider>,
     state_dir: PathBuf,
     idle_timeout: Duration,
@@ -2013,6 +2019,7 @@ impl Session {
         Self {
             state: State::ColdLocked,
             unlock_epoch_counter: 0,
+            displaced_resident_hook: None,
             biometric,
             state_dir,
             idle_timeout,
@@ -2079,6 +2086,46 @@ impl Session {
     /// * `Arc<VaultActivityNotifier>` shared with IPC activity watchers.
     pub fn activity_notifier(&self) -> Arc<VaultActivityNotifier> {
         Arc::clone(&self.activity_notifier)
+    }
+
+    /// Installs an observer invoked whenever a resident `Unlocked` or `SoftLocked` profile is
+    /// replaced or cleared inside `Session`.
+    ///
+    /// # Arguments
+    /// * `hook` - Shared `DisplacedResidentHook` receiving `(profile_id, active_keyfile_paths)`.
+    ///
+    /// # Returns
+    /// * `()` after storing `hook`.
+    pub(crate) fn set_displaced_resident_hook(&mut self, hook: DisplacedResidentHook) {
+        self.displaced_resident_hook = Some(hook);
+    }
+
+    /// Replaces `self.state` with `next`, notifying any installed `displaced_resident_hook` first
+    /// whenever a resident `Unlocked` or `SoftLocked` state is being displaced, and returning the
+    /// previous `State`.
+    ///
+    /// # Arguments
+    /// * `next` - Replacement `State` variant to install on `self`.
+    ///
+    /// # Returns
+    /// * Previous `State` variant that occupied `self.state`.
+    fn replace_state(&mut self, next: State) -> State {
+        if let Some(hook) = &self.displaced_resident_hook {
+            match &self.state {
+                State::SoftLocked {
+                    profile,
+                    active_keyfile_paths,
+                    ..
+                }
+                | State::Unlocked {
+                    profile,
+                    active_keyfile_paths,
+                    ..
+                } => hook(profile.profile_id, active_keyfile_paths),
+                State::ColdLocked => {}
+            }
+        }
+        std::mem::replace(&mut self.state, next)
     }
 
     /// Synchronizes `self.activity_notifier` to locked state whenever `self.state` is no longer `Unlocked`.
@@ -2347,7 +2394,7 @@ impl Session {
                 Some(expired_profile_id),
                 LockReasonView::MasterPasswordPeriodic,
             ));
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return;
         }
@@ -2369,7 +2416,7 @@ impl Session {
             }
         };
         if expired {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return;
         }
@@ -2501,7 +2548,7 @@ impl Session {
         if can_soft_lock {
             self.transition_to_soft_lock();
         } else {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
         }
         self.sync_notifier_locked_if_needed();
     }
@@ -2959,7 +3006,7 @@ impl Session {
                 Some(profile.profile_id),
                 LockReasonView::MasterPasswordPeriodic,
             ));
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
@@ -3082,7 +3129,7 @@ impl Session {
             self.clear_master_password_lockout(profile.profile_id);
         }
         self.last_lock_reason = None;
-        self.state = State::Unlocked {
+        let _ = self.replace_state(State::Unlocked {
             vault: Box::new(vault),
             profile,
             unlock_epoch: next_epoch,
@@ -3099,7 +3146,7 @@ impl Session {
             summary_index: None,
             breach_projection: None,
             last_observed_sqlite_data_version: initial_dv,
-        };
+        });
         self.activity_notifier.on_unlock();
         Ok((slot_id, item_count))
     }
@@ -3156,7 +3203,7 @@ impl Session {
                     )
             })
         {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
@@ -3168,13 +3215,13 @@ impl Session {
         {
             self.biometric_locked_profiles
                 .insert(profile_clone.profile_id);
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
         let enrolled_bio_ids = crate::biometrics::enrolled_biometric_slot_ids(&self.state_dir);
         let Ok(preauth_slots) = Vault::inspect_preauth_slots(&cache_vault_path) else {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         };
@@ -3206,7 +3253,7 @@ impl Session {
                 || has_default_profile_key
         };
         if !has_enrolled_biometric || !disk_keyfiles_intact || !backing_key_intact {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
@@ -3249,7 +3296,7 @@ impl Session {
                     )
             })
         {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(VaultError::AuthenticationFailed);
         }
@@ -3262,6 +3309,7 @@ impl Session {
         }
         let State::SoftLocked {
             mut profile,
+            origin_unlock_epoch,
             slot_id,
             requires_yubikey,
             yubikey_serial,
@@ -3272,7 +3320,7 @@ impl Session {
             hard_max_lifetime,
             master_password_due_at_unix,
             mut failed_biometric_attempts,
-        } = std::mem::replace(&mut self.state, State::ColdLocked)
+        } = self.replace_state(State::ColdLocked)
         else {
             return Err(VaultError::AuthenticationFailed);
         };
@@ -3287,8 +3335,9 @@ impl Session {
         if let Err(error) = presence_outcome {
             failed_biometric_attempts = failed_biometric_attempts.saturating_add(1);
             if failed_biometric_attempts < MAX_BIOMETRIC_RESUME_FAILURES {
-                self.state = State::SoftLocked {
+                let _ = self.replace_state(State::SoftLocked {
                     profile,
+                    origin_unlock_epoch,
                     slot_id,
                     requires_yubikey,
                     yubikey_serial,
@@ -3299,7 +3348,7 @@ impl Session {
                     hard_max_lifetime,
                     master_password_due_at_unix,
                     failed_biometric_attempts,
-                };
+                });
             } else {
                 self.biometric_locked_profiles.insert(profile_id);
                 self.pending_forced_password_profiles.insert(profile_id);
@@ -3382,7 +3431,7 @@ impl Session {
             self.unlock_epoch_counter = self.unlock_epoch_counter.saturating_add(1);
             let next_epoch = self.unlock_epoch_counter;
             self.last_lock_reason = None;
-            self.state = State::Unlocked {
+            let _ = self.replace_state(State::Unlocked {
                 vault: Box::new(vault),
                 profile,
                 unlock_epoch: next_epoch,
@@ -3399,7 +3448,7 @@ impl Session {
                 summary_index: None,
                 breach_projection: None,
                 last_observed_sqlite_data_version: initial_dv,
-            };
+            });
             Ok((slot_id, item_count))
         })();
         if outcome.is_ok() {
@@ -3407,7 +3456,7 @@ impl Session {
         } else {
             self.biometric_locked_profiles.insert(profile_id);
             self.pending_forced_password_profiles.insert(profile_id);
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
         }
         outcome
@@ -3459,7 +3508,7 @@ impl Session {
         self.allow_soft_biometric = allow_soft_lock;
         if !allow_soft_lock {
             if matches!(self.state, State::SoftLocked { .. }) {
-                self.state = State::ColdLocked;
+                let _ = self.replace_state(State::ColdLocked);
                 self.sync_notifier_locked_if_needed();
             } else {
                 self.clear_soft_capsule();
@@ -3780,10 +3829,10 @@ impl Session {
             ) {
                 self.transition_to_soft_lock();
             } else if !matches!(&self.state, State::SoftLocked { .. }) {
-                self.state = State::ColdLocked;
+                let _ = self.replace_state(State::ColdLocked);
             }
         } else {
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
         }
         self.sync_notifier_locked_if_needed();
         self.state()
@@ -3811,7 +3860,7 @@ impl Session {
             self.pending_forced_password_profiles.insert(pid);
         }
         self.last_lock_reason = Some((active_id, LockReasonView::MasterPasswordRequired));
-        self.state = State::ColdLocked;
+        let _ = self.replace_state(State::ColdLocked);
         self.sync_notifier_locked_if_needed();
         (self.state(), active_id)
     }
@@ -3869,7 +3918,7 @@ impl Session {
                     detected_at_unix: now_unix,
                 },
             ));
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(MonitoredAccessError::HarvestLocked);
         }
@@ -3961,7 +4010,7 @@ impl Session {
                     detected_at_unix: now_unix,
                 },
             ));
-            self.state = State::ColdLocked;
+            let _ = self.replace_state(State::ColdLocked);
             self.sync_notifier_locked_if_needed();
             return Err(MonitoredAccessError::HarvestLocked);
         }
@@ -4795,6 +4844,30 @@ impl Session {
         }
     }
 
+    /// Returns `(profile_id, resident_unlock_epoch)` for the currently resident `Unlocked` or
+    /// `SoftLocked` session without touching timeout or activity timestamps.
+    ///
+    /// # Arguments
+    /// * `&self` - Immutable [`Session`] reference.
+    ///
+    /// # Returns
+    /// * `Some((profile_id, unlock_epoch))` when `Unlocked` or `SoftLocked`; `None` when `ColdLocked`.
+    pub(crate) fn current_resident_epoch(&self) -> Option<(Uuid, u64)> {
+        match &self.state {
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } => Some((profile.profile_id, *unlock_epoch)),
+            State::SoftLocked {
+                profile,
+                origin_unlock_epoch,
+                ..
+            } => Some((profile.profile_id, *origin_unlock_epoch)),
+            State::ColdLocked => None,
+        }
+    }
+
     /// Returns the `cache_vault_path` of the currently `Unlocked` session strictly when it matches
     /// `(expected_profile_id, expected_unlock_epoch)`.
     ///
@@ -4919,24 +4992,26 @@ impl Session {
         let State::Unlocked {
             vault,
             profile,
+            unlock_epoch,
             active_keyfile_paths: _,
             unlocked_at,
             hard_max_lifetime,
             master_password_due_at_unix,
             soft_capsule,
             ..
-        } = std::mem::replace(&mut self.state, State::ColdLocked)
+        } = self.replace_state(State::ColdLocked)
         else {
             return;
         };
         drop(vault);
         if let Some(capsule) = soft_capsule {
-            self.state = capsule.into_soft_locked(
+            let _ = self.replace_state(capsule.into_soft_locked(
                 profile,
+                unlock_epoch,
                 unlocked_at,
                 hard_max_lifetime,
                 master_password_due_at_unix,
-            );
+            ));
         }
     }
 }
@@ -4946,6 +5021,7 @@ impl SoftCapsule {
     ///
     /// # Arguments
     /// * `profile` - Active [`VaultProfileEntry`] preserved across soft lock.
+    /// * `origin_unlock_epoch` - Monotonic `unlock_epoch` of the `Unlocked` session being soft-locked.
     /// * `unlocked_at` - Original [`SessionStamp`] when the session first unlocked (enforcing `hard_max_lifetime`).
     /// * `hard_max_lifetime` - Fixed session lifetime ceiling (`Duration::ZERO` if disabled).
     /// * `master_password_due_at_unix` - Periodic Master Password re-entry deadline in Unix seconds.
@@ -4955,12 +5031,14 @@ impl SoftCapsule {
     fn into_soft_locked(
         self,
         profile: VaultProfileEntry,
+        origin_unlock_epoch: u64,
         unlocked_at: SessionStamp,
         hard_max_lifetime: Duration,
         master_password_due_at_unix: i64,
     ) -> State {
         State::SoftLocked {
             profile,
+            origin_unlock_epoch,
             slot_id: self.slot_id,
             requires_yubikey: self.requires_yubikey,
             yubikey_serial: self.yubikey_serial,
