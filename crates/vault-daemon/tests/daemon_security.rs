@@ -17391,7 +17391,11 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     let active_chan_dir = owner_data_dir.join(&final_channel);
     let stashed_chan_dir = root.path().join("stashed-final-channel");
     fs::rename(&active_chan_dir, &stashed_chan_dir).unwrap();
-    // Place a regular file at `active_chan_dir` so `DisableEmergencyRecovery`'s sync attempt hits I/O failure.
+    // Place a regular file at `active_chan_dir` (exercises Windows `ERROR_PATH_NOT_FOUND` ->
+    // `ErrorKind::NotFound` on `<file>\<child>.bin`), disable emergency recovery, then remove the
+    // placeholder file and probe `SyncDataDirectory` while `active_chan_dir` is completely absent
+    // (`ErrorKind::NotFound` on unmounted drives across macOS/Linux/Windows) to confirm neither
+    // condition prematurely acknowledges `retired_emergency_capsule_ids`.
     fs::write(&active_chan_dir, b"offline-mount-placeholder").unwrap();
     rec3_cli
         .request(&DaemonRequest::DisableEmergencyRecovery {
@@ -17399,6 +17403,15 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         })
         .unwrap();
     fs::remove_file(&active_chan_dir).unwrap();
+    assert!(
+        rec3_cli
+            .request(&DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .is_err(),
+        "SyncDataDirectory while <data_dir>/<channel> is unmounted/absent must fail without clearing retired_emergency_capsule_ids"
+    );
     fs::rename(&stashed_chan_dir, &active_chan_dir).unwrap();
 
     // Now `<0x07>.bin` is still physically in `active_chan_dir`; running `SyncDataDirectory` MUST

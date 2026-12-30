@@ -1170,11 +1170,17 @@ fn cli_self_spawned_archive_worker_streams_1pux_attachments_via_symlink_without_
         "coyote"
     };
     let isolated_coyote = isolated_bin_dir.join(coyote_name);
-    std::fs::copy(binary(), &isolated_coyote).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&isolated_coyote, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Prefer `hard_link` so no `O_WRONLY` file descriptor is opened on the executable inode when
+    // sibling `cli_flows` threads call `fork()` (avoiding Linux `ETXTBSY` / `os error 26`); fall
+    // back to `copy` when `TMPDIR` sits on a separate filesystem (`EXDEV`).
+    if std::fs::hard_link(binary(), &isolated_coyote).is_err() {
+        std::fs::copy(binary(), &isolated_coyote).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&isolated_coyote, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -1317,17 +1323,30 @@ fn cli_self_spawned_archive_worker_streams_1pux_attachments_via_symlink_without_
     // 1. Pre-unlock `--dry-run` via symlinked standalone `coyote` (zero `coyoted` in directory and
     //    `COYOTED_BIN` scrubbed) MUST canonicalize the symlink, self-spawn
     //    `coyote --internal-parse-archive 1pux`, and succeed headlessly!
-    let dry_out = Command::new(&invoked_coyote)
-        .env_remove("COYOTED_BIN")
-        .arg("--state-dir")
-        .arg(&state)
-        .arg("--runtime-dir")
-        .arg(&runtime)
-        .arg("import-1pux")
-        .arg(&archive_path)
-        .arg("--dry-run")
-        .output()
-        .unwrap();
+    //    Retry transient Linux `ETXTBSY` (`os error 26`) if `TMPDIR` forced a cross-device `copy`
+    //    while a sibling test thread was between `fork()` and `execve()`.
+    let dry_out = {
+        let mut attempt = 0u8;
+        loop {
+            let res = Command::new(&invoked_coyote)
+                .env_remove("COYOTED_BIN")
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("--runtime-dir")
+                .arg(&runtime)
+                .arg("import-1pux")
+                .arg(&archive_path)
+                .arg("--dry-run")
+                .output();
+            match res {
+                Err(err) if err.raw_os_error() == Some(26) && attempt < 25 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other.unwrap(),
+            }
+        }
+    };
     assert!(
         dry_out.status.success(),
         "standalone symlinked coyote --dry-run must self-spawn worker without coyoted: {}",

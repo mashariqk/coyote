@@ -1706,6 +1706,27 @@ impl BlindSyncPool {
         self.delete_objects_guarded(channel, ids, || Ok(()))
     }
 
+    /// Verifies that `<data_dir>/<channel>` currently exists on disk as a live, readable,
+    /// non-symlink directory before treating `ErrorKind::NotFound` on child `.bin` objects as
+    /// confirmed removal (preventing unmounted shares or Windows `ERROR_PATH_NOT_FOUND` on
+    /// non-directory placeholders from prematurely acknowledging retired capsules).
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    ///
+    /// # Returns
+    /// * `Ok(())` when `<data_dir>/<channel>` is an existing readable non-symlink directory, or
+    ///   `Err(VaultError)` if missing, unmounted, unreadable, a symlink, or not a directory.
+    pub fn verify_existing_channel_directory(&self, channel: &str) -> Result<(), VaultError> {
+        let dir = self.channel_path(channel)?;
+        let meta = retry_transient_io(|| fs::symlink_metadata(&dir)).map_err(VaultError::Io)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(VaultError::Crypto("invalid blind channel directory"));
+        }
+        let _ = retry_transient_io(|| fs::read_dir(&dir)).map_err(VaultError::Io)?;
+        Ok(())
+    }
+
     /// Variant of [`Self::delete_objects`] invoking `check_allowed` immediately before each
     /// `.bin` unlink so bounded lock/Distress drains abort stalled background deletes pre-unlink.
     ///
@@ -1722,6 +1743,10 @@ impl BlindSyncPool {
         ids: &[[u8; 16]],
         mut check_allowed: impl FnMut() -> Result<(), VaultError>,
     ) -> Result<usize, VaultError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.verify_existing_channel_directory(channel)?;
         let mut deleted = 0usize;
         for id in ids {
             check_allowed()?;
