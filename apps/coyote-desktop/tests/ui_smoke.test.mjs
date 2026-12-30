@@ -2186,6 +2186,256 @@ function createTauriHarness(doc) {
           findings: state.breachAuditStatus?.findings || [],
         };
         return { status: state.breachAuditStatus };
+      case "get_emergency_recovery_status":
+        return {
+          status: state.emergencyStatus || {
+            active: false,
+            relationship_id: null,
+            owner_display_name: null,
+            policy_epoch: 0,
+            threshold: 2,
+            total_guardians: 3,
+            cooldown_hours: 48,
+            verification_question: null,
+            guardians: [],
+          },
+        };
+      case "export_contact_card":
+        return { path: args.outPath };
+      case "load_contact_card": {
+        const seq = (state.loadedContactSeq || 0) + 1;
+        state.loadedContactSeq = seq;
+        const hexDigit = String(seq % 10);
+        return {
+          label_hint: `Contact ${seq}`,
+          fingerprint: hexDigit.repeat(32),
+          public_key: {
+            suite: "coyote-hybrid-x25519-mlkem1024-v1",
+            max_supported_object_bytes: 524288,
+            x25519_public_key: `${hexDigit}${"A".repeat(42)}`,
+            mlkem1024_public_key: `${hexDigit}${"B".repeat(2090)}`,
+          },
+        };
+      }
+      case "configure_emergency_recovery": {
+        const guardians = (args.guardians || []).map((entry, idx) => ({
+          guardian_index: idx + 1,
+          label: entry.label,
+          fingerprint: String((idx + 1) % 10).repeat(32),
+          public_key: entry.public_key,
+        }));
+        const epoch = ((state.emergencyStatus?.policy_epoch) || 0) + 1;
+        state.emergencyStatus = {
+          active: true,
+          relationship_id: "12121212-3434-4567-89ab-cdef01234567",
+          owner_display_name: args.ownerDisplayName || "Personal Vault",
+          policy_epoch: epoch,
+          threshold: args.threshold,
+          total_guardians: guardians.length,
+          cooldown_hours: args.cooldownHours,
+          verification_question: args.verificationQuestion || null,
+          guardians,
+        };
+        const invites = guardians.map((g) => ({
+          guardian_index: g.guardian_index,
+          label: g.label,
+          fingerprint: g.fingerprint,
+          invite_token: `CYGI1-MOCKINVITE${g.guardian_index}${"X".repeat(32)}`,
+          saved_path: null,
+        }));
+        return { status: state.emergencyStatus, invites };
+      }
+      case "save_guardian_invite":
+        return { path: args.outPath };
+      case "disable_emergency_recovery":
+        state.emergencyStatus = {
+          active: false,
+          relationship_id: null,
+          owner_display_name: null,
+          policy_epoch: (state.emergencyStatus?.policy_epoch || 1) + 1,
+          threshold: 2,
+          total_guardians: 3,
+          cooldown_hours: 48,
+          verification_question: null,
+          guardians: [],
+        };
+        return { status: state.emergencyStatus };
+      case "accept_guardian_invite":
+      case "accept_guardian_invite_from_path": {
+        if (!state.guardianPasses) state.guardianPasses = [];
+        const pass = {
+          pass_id: `dededede-dede-4ede-8ede-${String(state.guardianPasses.length + 1).padStart(12, "0")}`,
+          relationship_id: "12121212-3434-4567-89ab-cdef01234567",
+          owner_display_name: "Jamie Vault",
+          guardian_index: 1,
+          guardian_fingerprint: "1".repeat(32),
+          threshold: 2,
+          total_guardians: 3,
+          cooldown_hours: state.nextGuardianCooldownHours ?? 48,
+          verification_question: "Where did we hike in 2024?",
+          accepted_at_unix: 1700002000,
+          active_claim: null,
+        };
+        state.guardianPasses.push(pass);
+        return { pass: { ...pass } };
+      }
+      case "list_guardian_passes":
+        return { passes: (state.guardianPasses || []).map((p) => ({ ...p })) };
+      case "delete_guardian_pass":
+        state.guardianPasses = (state.guardianPasses || []).filter((p) => p.pass_id !== args.passId);
+        return null;
+      case "inspect_emergency_recovery_request": {
+        const pass = (state.guardianPasses || []).find((p) => p.pass_id === args.passId) || null;
+        return {
+          inspection: {
+            pass_id: pass?.pass_id || null,
+            relationship_id: pass?.relationship_id || "12121212-3434-4567-89ab-cdef01234567",
+            owner_display_name: pass?.owner_display_name || "Jamie Vault",
+            guardian_index: pass?.guardian_index || 1,
+            threshold: pass?.threshold || 2,
+            total_guardians: pass?.total_guardians || 3,
+            cooldown_hours: pass?.cooldown_hours ?? 48,
+            verification_question: pass?.verification_question || null,
+            request_id_hex: "aa".repeat(48),
+            recovery_fingerprint: "f".repeat(32),
+            sas_words: ["amber", "coyote", "harbor", "velvet"],
+            requester_note: "Lost laptop in transit",
+            active_claim: pass?.active_claim || null,
+            matches_active_claim: Boolean(pass?.active_claim),
+          },
+        };
+      }
+      case "start_guardian_recovery_claim": {
+        const pass = (state.guardianPasses || []).find((p) => p.pass_id === args.passId);
+        if (!pass) throw new Error("guardian pass not found");
+        const nowUnix = Math.floor(Date.now() / 1000);
+        const waitSecs = Number(pass.cooldown_hours || 0) * 3600;
+        pass.active_claim = {
+          request_id_hex: "aa".repeat(48),
+          recovery_fingerprint: "f".repeat(32),
+          sas_words: ["amber", "coyote", "harbor", "velvet"],
+          requester_note: "Lost laptop in transit",
+          started_at_unix: nowUnix,
+          unlocks_at_unix: nowUnix + waitSecs,
+          remaining_seconds: waitSecs,
+          ready: waitSecs === 0,
+        };
+        return { pass: { ...pass } };
+      }
+      case "export_guardian_locator_token":
+        return { token: `CYEL1-MOCKLOCATOR${"L".repeat(40)}` };
+      case "approve_guardian_recovery_share":
+        return { token: `CYRS1-MOCKSHAREREPLY${"S".repeat(40)}` };
+      case "cancel_guardian_recovery_claim": {
+        const pass = (state.guardianPasses || []).find((p) => p.pass_id === args.passId);
+        if (pass) pass.active_claim = null;
+        return { pass: pass ? { ...pass } : null };
+      }
+      case "read_emergency_token_file":
+        return state.nextEmergencyTokenFromFile || `CYER1-MOCKREQUEST${"R".repeat(40)}`;
+      case "save_emergency_token_file":
+        return args.outPath;
+      case "begin_emergency_recovery_ceremony": {
+        const nowUnix = Math.floor(Date.now() / 1000);
+        state.emergencyCeremony = {
+          active: true,
+          data_dir: args.dataDir,
+          requester_note: args.requesterNote || null,
+          request_token: `CYER1-MOCKREQUEST${"R".repeat(40)}`,
+          recovery_fingerprint: "f".repeat(32),
+          sas_words: ["amber", "coyote", "harbor", "velvet"],
+          created_at_unix: nowUnix,
+          expires_at_unix: nowUnix + 7 * 86400,
+          locator_applied: false,
+          relationship_id: null,
+          policy_epoch: null,
+          threshold: null,
+          total_guardians: null,
+          cooldown_hours: null,
+          challenges: [],
+          collected_guardian_indices: [],
+          ready_to_complete: false,
+        };
+        return { ceremony: { ...state.emergencyCeremony } };
+      }
+      case "resume_emergency_recovery_ceremony":
+        return {
+          ceremony: state.emergencyCeremony
+            ? { ...state.emergencyCeremony }
+            : { active: false, challenges: [], collected_guardian_indices: [], ready_to_complete: false },
+        };
+      case "apply_emergency_locator_token": {
+        if (!state.emergencyCeremony) throw new Error("no active ceremony");
+        state.emergencyCeremony = {
+          ...state.emergencyCeremony,
+          locator_applied: true,
+          relationship_id: "12121212-3434-4567-89ab-cdef01234567",
+          policy_epoch: 1,
+          threshold: 2,
+          total_guardians: 3,
+          cooldown_hours: 48,
+          challenges: [
+            {
+              guardian_index: 1,
+              recipient_fingerprint: "1".repeat(32),
+              policy_cooldown_hours: 48,
+              challenge_token: `CYEC1-CHALLENGE1${"C".repeat(36)}`,
+              reply_received: false,
+            },
+            {
+              guardian_index: 2,
+              recipient_fingerprint: "2".repeat(32),
+              policy_cooldown_hours: 48,
+              challenge_token: `CYEC1-CHALLENGE2${"C".repeat(36)}`,
+              reply_received: false,
+            },
+            {
+              guardian_index: 3,
+              recipient_fingerprint: "3".repeat(32),
+              policy_cooldown_hours: 48,
+              challenge_token: `CYEC1-CHALLENGE3${"C".repeat(36)}`,
+              reply_received: false,
+            },
+          ],
+          collected_guardian_indices: [],
+          ready_to_complete: false,
+        };
+        return { ceremony: { ...state.emergencyCeremony } };
+      }
+      case "submit_emergency_share_reply": {
+        if (!state.emergencyCeremony) throw new Error("no active ceremony");
+        const nextIdx = (state.emergencyCeremony.collected_guardian_indices?.length || 0) + 1;
+        const collected = [...(state.emergencyCeremony.collected_guardian_indices || []), nextIdx];
+        const challenges = (state.emergencyCeremony.challenges || []).map((c) =>
+          collected.includes(c.guardian_index) ? { ...c, reply_received: true } : c
+        );
+        const ready = collected.length >= (state.emergencyCeremony.threshold || 2);
+        state.emergencyCeremony = {
+          ...state.emergencyCeremony,
+          challenges,
+          collected_guardian_indices: collected,
+          ready_to_complete: ready,
+        };
+        return { ceremony: { ...state.emergencyCeremony } };
+      }
+      case "complete_emergency_recovery": {
+        state.emergencyCeremony = null;
+        state.sessionState = "unlocked";
+        state.pendingRecoveryKitRotation = true;
+        return {
+          profile: state.profiles[0],
+          slot_id: state.slots[0].slot_id,
+          recovery_qr: recoveryQr(),
+          imported_items: 4,
+          imported_files: 1,
+          used_keychain: Boolean(args.rememberInKeychain),
+          keyfile_path: args.rememberInKeychain ? null : (args.keyfilePath || "/Users/test/.coyote/recovered.key"),
+          biometric_enrolled: Boolean(args.enrollBiometric),
+        };
+      }
+      case "cancel_emergency_recovery_ceremony":
+        state.emergencyCeremony = null;
+        return null;
       default:
         throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
     }
@@ -5306,5 +5556,242 @@ test("lookout_and_files_ui_paginate_large_result_sets_without_summary_cache_thra
     window.dispatchEvent(new DomEvent("focus"));
     await harness.flushAsync();
   }
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("trusted contact emergency recovery setup, guardian waiting timer, clean-device cutover, and lock scrubbing work end to end", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // Ensure unlocked workspace and open Preferences -> Sync & Recovery
+  if (harness.state.sessionState !== "unlocked") {
+    harness.state.sessionState = "unlocked";
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+  }
+  document.dispatchEvent(new DomEvent("keydown", { key: ",", metaKey: true }));
+  await harness.flushAsync();
+  document.querySelector('[data-pref-tab="sync"]').click();
+  await harness.flushAsync();
+
+  assert.equal(byId("emergency-owner-card").hidden, false);
+  assert.equal(byId("emergency-guardian-passes-card").hidden, false);
+  assert.equal(byId("emergency-status-badge").textContent, "Not configured");
+
+  // 1. Owner Setup Modal defaults to 2-of-3 contacts and 48-hour waiting period, and toggles cleanly to 1-of-1
+  byId("open-emergency-setup").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-setup-modal").hidden, false);
+  assert.equal(byId("emergency-mode-2of3").getAttribute("aria-selected"), "true");
+  assert.equal(byId("emergency-contact-slots").children.length, 3);
+  assert.equal(byId("emergency-cooldown-hours").value, "48");
+  const cooldownOptions = [...byId("emergency-cooldown-hours").querySelectorAll("option")].map((o) => o.value);
+  assert.deepEqual(cooldownOptions, ["0", "24", "48", "72"]);
+
+  // Toggle across 1-of-1, 3-of-5, Custom (M of N up to 8), and back to 2-of-3
+  byId("emergency-mode-1of1").click();
+  assert.equal(byId("emergency-mode-1of1").getAttribute("aria-selected"), "true");
+  assert.equal(byId("emergency-contact-slots").children.length, 1);
+  byId("emergency-mode-3of5").click();
+  assert.equal(byId("emergency-mode-3of5").getAttribute("aria-selected"), "true");
+  assert.equal(byId("emergency-contact-slots").children.length, 5);
+  byId("emergency-mode-custom").click();
+  assert.equal(byId("emergency-mode-custom").getAttribute("aria-selected"), "true");
+  assert.equal(byId("emergency-custom-quorum-row").hidden, false);
+  byId("emergency-custom-total").value = "6";
+  byId("emergency-custom-total").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("emergency-contact-slots").children.length, 6);
+  assert.equal(byId("emergency-custom-threshold").querySelectorAll("option").length, 6);
+  byId("emergency-mode-2of3").click();
+  assert.equal(byId("emergency-custom-quorum-row").hidden, true);
+  assert.equal(byId("emergency-contact-slots").children.length, 3);
+
+  // Load 3 distinct contact cards and verify fingerprint checkbox gating
+  harness.state.loadedContactSeq = 0;
+  for (let idx = 0; idx < 3; idx += 1) {
+    byId(`emergency-load-contact-${idx}`).click();
+    await harness.flushAsync();
+    assert.ok(byId(`emergency-contact-fp-${idx}`).textContent.includes("Fingerprint:"));
+  }
+  // Submitting before checking fingerprint boxes must block client-side
+  const configsBefore = harness.calls.filter((c) => c.cmd === "configure_emergency_recovery").length;
+  byId("current-password").value = "correct horse battery staple";
+  byId("emergency-setup-submit").click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "configure_emergency_recovery").length, configsBefore);
+  assert.equal(byId("emergency-setup-error").hidden, false);
+
+  for (let idx = 0; idx < 3; idx += 1) {
+    byId(`emergency-contact-verified-${idx}`).checked = true;
+    byId(`emergency-contact-verified-${idx}`).dispatchEvent(new DomEvent("change"));
+  }
+  byId("emergency-verification-question").value = "Where did we hike in 2024?";
+  byId("current-password").value = "correct horse battery staple";
+  byId("emergency-setup-submit").click();
+  await harness.flushAsync();
+
+  assert.equal(harness.calls.filter((c) => c.cmd === "configure_emergency_recovery").length, configsBefore + 1);
+  assert.equal(byId("emergency-invites-modal").hidden, false);
+  assert.equal(byId("emergency-issued-invites-list").children.length, 3);
+  assert.ok(byId("emergency-status-badge").textContent.includes("Active · 2 of 3 Contacts"));
+  byId("emergency-invites-done").click();
+  await harness.flushAsync();
+
+  // 2. Contact Pass Acceptance, 4-Word SAS Checkbox Gate, Live Countdown, 1-Click Cancel & Post-Timer Release
+  byId("open-paste-guardian-pass").click();
+  assert.equal(byId("accept-guardian-pass-modal").hidden, false);
+  byId("accept-guardian-token-input").value = `CYGI1-MOCKINVITE1${"X".repeat(32)}`;
+  byId("accept-guardian-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("guardian-pass-list").children.length, 1);
+
+  const reviewBtn = [...byId("guardian-pass-list").querySelectorAll("button")].find((b) =>
+    b.textContent.includes("Review Recovery Request")
+  );
+  assert.ok(reviewBtn);
+  reviewBtn.click();
+  assert.equal(byId("guardian-approval-modal").hidden, false);
+  assert.equal(byId("guardian-approval-threshold-badge").textContent, "2 of 3 Trusted Contacts");
+
+  byId("guardian-request-token").value = `CYER1-MOCKREQUEST${"R".repeat(40)}`;
+  byId("inspect-guardian-request-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("guardian-inspection-panel").hidden, false);
+  assert.equal(byId("guardian-sas-phrase").textContent, "amber · coyote · harbor · velvet");
+  // Submit button MUST stay disabled until live-call 4-word confirmation checkbox is checked
+  assert.equal(byId("guardian-action-submit").disabled, true);
+  byId("guardian-sas-confirmed").checked = true;
+  byId("guardian-sas-confirmed").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("guardian-action-submit").disabled, false);
+  assert.ok(byId("guardian-action-submit").textContent.includes("Start 48-Hour Waiting Timer"));
+
+  // Start the 48-hour waiting timer -> countdown active, release disabled, 1-click cancel visible
+  byId("current-password").value = "correct horse battery staple";
+  byId("guardian-action-submit").click();
+  await harness.flushAsync();
+  assert.ok(byId("guardian-timer-headline").textContent.startsWith("Ready in "));
+  assert.equal(byId("guardian-action-submit").disabled, true);
+  assert.equal(byId("cancel-guardian-claim-btn").hidden, false);
+
+  // Test 1-click Cancel Suspicious Request (zero password required)
+  byId("cancel-guardian-claim-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("cancel-guardian-claim-btn").hidden, true);
+  assert.ok(byId("guardian-action-submit").textContent.includes("Start 48-Hour Waiting Timer"));
+
+  // Restart timer, simulate 48h elapsed on the pass claim, and verify Step A (CYEL1) + Step B (CYRS1) with zero second wait
+  byId("current-password").value = "correct horse battery staple";
+  byId("guardian-action-submit").click();
+  await harness.flushAsync();
+  harness.state.guardianPasses[0].active_claim.unlocks_at_unix = Math.floor(Date.now() / 1000) - 5;
+  harness.state.guardianPasses[0].active_claim.remaining_seconds = 0;
+  harness.state.guardianPasses[0].active_claim.ready = true;
+  byId("guardian-sas-confirmed").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("guardian-release-tabs").hidden, false);
+  assert.ok(byId("guardian-action-submit").textContent.includes("Copy Locator Token (CYEL1)"));
+
+  byId("current-password").value = "correct horse battery staple";
+  byId("guardian-action-submit").click();
+  await harness.flushAsync();
+  assert.ok(byId("guardian-issued-token").value.startsWith("CYEL1-"));
+
+  byId("guardian-step-share-tab").click();
+  byId("guardian-challenge-token").value = `CYEC1-CHALLENGE1${"C".repeat(36)}`;
+  byId("guardian-challenge-token").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("guardian-action-submit").disabled, false);
+  byId("current-password").value = "correct horse battery staple";
+  byId("guardian-action-submit").click();
+  await harness.flushAsync();
+  assert.ok(byId("guardian-issued-token").value.startsWith("CYRS1-"));
+
+  // 3. Verify locking immediately scrubs all emergency tokens, rosters, and SAS phrases
+  byId("lock-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("guardian-issued-token").value, "");
+  assert.equal(byId("guardian-request-token").value, "");
+  assert.equal(byId("guardian-challenge-token").value, "");
+  assert.equal(byId("guardian-sas-phrase").textContent, "");
+  assert.equal(byId("guardian-pass-list").children.length, 0);
+  assert.equal(byId("emergency-guardian-roster").children.length, 0);
+  assert.equal(
+    byId("emergency-status-summary").textContent.includes("Where did we hike in 2024?"),
+    false,
+    "locking must scrub the decrypted verification_question from #emergency-status-summary"
+  );
+
+  // 4. Clean-Device Recovery Wizard from #connect-vault-modal -> 3 steps -> New CYQ1 rotation finalization
+  byId("unlock-connect-folder").click();
+  await harness.flushAsync();
+  assert.equal(byId("connect-vault-modal").hidden, false);
+  byId("open-emergency-recover-wizard").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-recover-modal").hidden, false);
+
+  byId("choose-emergency-recover-dir").click();
+  await harness.flushAsync();
+  byId("emergency-recover-note").value = "New clean MacBook";
+  byId("begin-emergency-ceremony-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("recover-sas-phrase").textContent, "amber · coyote · harbor · velvet");
+  assert.equal(byId("emergency-recover-step2-form").hidden, false);
+
+  // Close wizard, trigger auth-view refresh, and verify #emergency-resume-banner resumes in 1 click
+  byId("emergency-recover-modal").querySelector("[data-close-modal]").click();
+  window.dispatchEvent(new DomEvent("focus"));
+  await harness.flushAsync();
+  assert.equal(byId("emergency-resume-banner").hidden, false);
+  byId("resume-emergency-ceremony-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-recover-modal").hidden, false);
+  assert.equal(byId("recover-sas-phrase").textContent, "amber · coyote · harbor · velvet");
+
+  // Step 2: Apply CYEL1 Locator Token -> renders 3 per-contact CYEC1 challenge cards
+  byId("emergency-locator-input").value = `CYEL1-MOCKLOCATOR${"L".repeat(40)}`;
+  byId("apply-emergency-locator-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-challenge-cards").children.length, 3);
+  assert.equal(byId("emergency-recover-step3-panel").hidden, false);
+  assert.equal(byId("emergency-share-progress").textContent, "0 of 2 collected");
+  const copyPublicBefore = harness.calls.filter((c) => c.cmd === "copy_public_text").length;
+  const copyTicketBtn = byId("emergency-challenge-cards").querySelector("button.primary");
+  assert.ok(copyTicketBtn && copyTicketBtn.textContent.includes("Copy Ticket for Contact #1"));
+  copyTicketBtn.click();
+  await harness.flushAsync();
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "copy_public_text").length,
+    copyPublicBefore + 1,
+    "Step-2 Copy Ticket button must invoke copy_public_text while locked on clean-device recovery"
+  );
+
+  // Step 3: Submit 2 of 3 CYRS1 replies -> Set New Master Password -> Complete & finalize new CYQ1 kit
+  byId("emergency-share-reply-input").value = `CYRS1-MOCKSHARE1${"S".repeat(40)}`;
+  byId("submit-emergency-share-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-share-progress").textContent, "1 of 2 collected");
+  assert.equal(byId("complete-emergency-recovery-submit").disabled, true);
+
+  byId("emergency-share-reply-input").value = `CYRS1-MOCKSHARE2${"S".repeat(40)}`;
+  byId("submit-emergency-share-btn").click();
+  await harness.flushAsync();
+  assert.equal(byId("emergency-share-progress").textContent, "2 of 2 ready");
+
+  byId("emergency-new-password").value = "fresh post recovery passphrase";
+  byId("emergency-new-password").dispatchEvent(new DomEvent("input"));
+  byId("emergency-confirm-password").value = "fresh post recovery passphrase";
+  byId("emergency-confirm-password").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("complete-emergency-recovery-submit").disabled, false);
+
+  const finalizeBefore = harness.calls.filter((c) => c.cmd === "finalize_recovery_kit_rotation").length;
+  byId("complete-emergency-recovery-submit").click();
+  await harness.flushAsync();
+  assert.equal(byId("recovery-qr-preview-modal").hidden, false);
+  assert.equal(byId("emergency-new-password").value, "");
+
+  byId("finish-recovery-preview").click();
+  await harness.flushAsync();
+  assert.equal(
+    harness.calls.filter((c) => c.cmd === "finalize_recovery_kit_rotation").length,
+    finalizeBefore + 1,
+    "Closing the post-recovery CYQ1 preview must finalize rotation and purge the superseded sync channel"
+  );
   assert.deepEqual(unhandledRejections, []);
 });

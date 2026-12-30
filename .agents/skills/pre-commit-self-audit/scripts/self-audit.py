@@ -35,6 +35,7 @@ SESSION_CREATION_IPC_FNS = {
     "unlock_with_biometric",
     "create_vault",
     "connect_vault_data_folder",
+    "complete_emergency_recovery",
 }
 
 EPOCH_GUARD_TOKENS = (
@@ -93,6 +94,14 @@ HOT_STORAGE_O1_FNS = {
     "retry_pending_files_inner",
     "reconcile_post_merge_personal_folders_targeted",
     "reconcile_post_merge_attachments_targeted",
+    "emergency_policy",
+    "configure_emergency_recovery",
+    "disable_emergency_recovery",
+    "accept_guardian_invite",
+    "list_guardian_passes",
+    "get_guardian_pass",
+    "update_guardian_pass_claim",
+    "delete_guardian_pass",
 }
 
 HOT_SESSION_O1_FNS = {
@@ -110,6 +119,14 @@ HOT_IPC_O1_FNS = {
     "sync_shared_pool",
     "run_auto_sync",
     "flush_profile_before_switch",
+    "get_emergency_recovery_status",
+    "list_guardian_passes",
+    "delete_guardian_pass",
+    "inspect_emergency_recovery_request",
+    "start_guardian_recovery_claim",
+    "export_guardian_locator_token",
+    "approve_guardian_recovery_share",
+    "cancel_guardian_recovery_claim",
 }
 
 FORBIDDEN_FULL_VAULT_SCAN_CALLS = (
@@ -651,9 +668,23 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         not m_struct
         or "distress_pin" in m_struct.group(1)
         or "fn collect_matching_distress_caches(" not in distress
+        or "wipe_emergency_ceremony_artifacts(" not in distress
     ):
         errors.append(
-            "crates/vault-daemon/src/distress.rs: DistressEnrollment must store one-way verifier_hash only and execute_verified_distress must shred all matching identity_commitment caches"
+            "crates/vault-daemon/src/distress.rs: DistressEnrollment must store one-way verifier_hash only and execute_verified_distress must shred all matching identity_commitment caches and wipe emergency ceremony artifacts"
+        )
+
+    emg_txt = (root / "crates/vault-core/src/emergency.rs").read_text(encoding="utf-8")
+    m_chal = re.search(r"pub\s+struct\s+EmergencyShareChallenge\s*\{([^}]*)\}", emg_txt, re.S)
+    m_inv = re.search(r"pub\s+struct\s+GuardianInvitePayload\s*\{([^}]*)\}", emg_txt, re.S)
+    if (
+        not m_chal
+        or "sealed_bootstrap_box" in m_chal.group(1)
+        or not m_inv
+        or "sealed_locator_key: SealedShareEnvelope" not in m_inv.group(1)
+    ):
+        errors.append(
+            "crates/vault-core/src/emergency.rs: EmergencyShareChallenge (CYEC1) must omit sealed_bootstrap_box and GuardianInvitePayload (CYGI1) must hybrid-KEM-seal locator_key"
         )
 
     sync_tr = (root / "crates/vault-daemon/src/sync_transport.rs").read_text(encoding="utf-8")
@@ -690,9 +721,10 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         "!self.shared_folder_ids.contains(folder_id)" not in storage_txt
         or "!self.personal_folder_ids.contains(folder_id)" not in storage_txt
         or storage_txt.count("MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES") < 3
+        or "LockedBuffer<160>" not in storage_txt
     ):
         errors.append(
-            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks and Stage-1/2 shredders must size wrapped_slots_manifest up to MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES"
+            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks, Stage-1/2 shredders must size wrapped_slots_manifest up to MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, and CachedManifestState must pin locator_key in LockedBuffer<160>"
         )
 
     for hot_rels, hot_fn_set in (
@@ -868,7 +900,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 errors.append(
                     f"crates/vault-daemon/src/ipc.rs:{start + 1}: `flush_profile_before_switch` must inspect `unlocked_profile_with_epoch_background` before acquiring any per-profile sync lock"
                 )
-        if fn_name == "connect_vault_data_folder":
+        if fn_name in {"connect_vault_data_folder", "complete_emergency_recovery"}:
             lock_pos = body.find("session.lock(true")
             drain_pos = body.find("wait_for_inflight_sync_bounded(")
             forced_pos = body.find("take_pending_forced_password_profiles(")
@@ -883,7 +915,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 or not (lock_pos < drain_pos < unlink_pos and forced_pos < unlink_pos)
             ):
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `connect_vault_data_folder` must cold-lock `Session`, persist pending forced-password flags, and call `wait_for_inflight_sync_bounded` before `cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)`"
+                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must cold-lock `Session`, persist pending forced-password flags, and call `wait_for_inflight_sync_bounded` before `cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)`"
                 )
         if fn_name == "create_vault":
             err_idx = body.find("if outcome.is_err()")
@@ -947,7 +979,11 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             errors.append(
                 f"crates/vault-daemon/src/ipc.rs:{start + 1}: `verify_distress_pin` must verify `SlotsManifest` integrity pre- and post-KDF and cold-lock if Stage-1 shredded"
             )
-        if fn_name in {"create_vault", "connect_vault_data_folder"}:
+        if fn_name in {
+            "create_vault",
+            "connect_vault_data_folder",
+            "complete_emergency_recovery",
+        }:
             d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
             d_prep = body.find("prepare_bootstrap_distress_guard(")
             d_guard = body.find("ensure_bootstrap_distress_intact(")

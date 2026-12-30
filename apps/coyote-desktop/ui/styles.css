@@ -2262,6 +2262,32 @@ input.backup-code { color: var(--text-primary); }
 @keyframes coyote-spin { to { transform: rotate(360deg); } }
 .sl-verify-btn.is-spinning svg { animation: coyote-spin 0.85s linear infinite; }
 
+/* Trusted Contact Emergency Recovery */
+.modal.emergency-wide-modal { max-width: 640px; width: min(640px, 94vw); }
+.emergency-mode-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 4px; margin: 12px 0 14px; border-radius: 11px; border: var(--border-hairline); background: var(--bg-card-subtle); }
+.emergency-mode-tabs button { min-height: 36px; padding: 7px 11px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: 11.5px; font-weight: 500; text-align: center; line-height: 1.3; box-shadow: none; }
+.emergency-mode-tabs button.active { background: var(--bg-panel); border-color: var(--border-selected); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow-card); }
+.emergency-contact-slots { display: grid; gap: 10px; margin-bottom: 14px; }
+.emergency-contact-slot { padding: 13px 14px; border-radius: 11px; border: var(--border-hairline); background: var(--bg-card-subtle); display: grid; gap: 9px; }
+.emergency-slot-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.emergency-slot-header strong { font-size: 12.5px; color: var(--text-primary); }
+.emergency-fingerprint-pill { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; letter-spacing: 0.04em; padding: 7px 10px; border-radius: 8px; border: var(--border-hairline); background: var(--bg-panel); color: var(--text-secondary); word-break: break-all; }
+.emergency-fingerprint-pill.loaded { color: var(--accent); border-color: var(--border-selected); }
+.token-textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; resize: vertical; word-break: break-all; }
+.emergency-inspection-panel { display: grid; gap: 12px; margin: 12px 0 14px; padding-top: 12px; border-top: var(--border-hairline); }
+.sas-phrase-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border-selected); background: var(--accent-subtle); display: grid; gap: 5px; text-align: center; }
+.sas-phrase-words { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 17px; font-weight: 700; letter-spacing: 0.03em; color: var(--text-primary); }
+.sas-phrase-card small { font-size: 11px; color: var(--text-secondary); }
+.guardian-timer-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 11px; border: var(--border-hairline); background: var(--bg-card-subtle); }
+.guardian-timer-banner.counting { border-color: var(--callout-warn-border); background: var(--callout-warn-bg); }
+.guardian-timer-banner.counting strong, .guardian-timer-banner.counting p { color: var(--callout-warn-text); }
+.guardian-timer-banner.ready { border-color: var(--border-selected); background: var(--accent-subtle); }
+.guardian-timer-copy strong { display: block; font-size: 12.5px; color: var(--text-primary); margin-bottom: 2px; }
+.guardian-timer-copy p { margin: 0; font-size: 11.5px; }
+.issued-token-box { padding: 12px 14px; border-radius: 11px; border: 1px solid var(--border-selected); background: var(--bg-card-subtle); display: grid; gap: 8px; }
+.emergency-wizard-step { padding-top: 12px; margin-top: 12px; border-top: var(--border-hairline); display: grid; gap: 10px; }
+.emergency-wizard-step:first-of-type { margin-top: 8px; }
+
 /* Responsive & Print */
 @media (max-width: 1120px) {
   #workspace-main { padding-left: 16px; padding-right: 16px; }

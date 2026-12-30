@@ -1889,8 +1889,9 @@ pub fn execute_verified_distress(
         let _ = wipe_distress_keyfile_candidate(&path, active_data_dir, &registry);
     }
 
-    // 4. Clear local relay bearer tokens.
+    // 4. Clear local relay bearer tokens and any in-progress emergency recovery ceremony state.
     let _ = clear_relay_token(runtime.keychain);
+    wipe_emergency_ceremony_artifacts(runtime.state_dir, runtime.keychain);
 
     // 5. Re-sweep `<state_dir>/vaults/` for any staging `.vault` cache created concurrently during
     //    cross-process CLI execution, then finalize Stage 2 header shredding (`dek_commitment`,
@@ -2011,6 +2012,33 @@ pub fn check_and_execute_distress(
         requested_keyfile_paths,
         default_keyfile_path,
     )
+}
+
+/// Zero-wipes `<state_dir>/emergency-recovery/active.bin` (plus any staging `.tmp` siblings) and
+/// deletes the OS keychain / headless fallback `coyote-emergency-ceremony` sealing key.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory hosting `emergency-recovery/`.
+/// * `keychain` - Active [`KeychainProvider`] holding the ceremony sealing key.
+///
+/// # Returns
+/// `()` after best-effort zero-wiping ceremony files and deleting ceremony keychain credentials.
+pub fn wipe_emergency_ceremony_artifacts(state_dir: &Path, keychain: &dyn KeychainProvider) {
+    let ceremony_dir = state_dir.join("emergency-recovery");
+    let _ = remove_secret_file(&ceremony_dir.join("active.bin"));
+    if let Ok(entries) = fs::read_dir(&ceremony_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                let _ = fs::remove_file(&path);
+            } else {
+                let _ = remove_secret_file(&path);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&ceremony_dir);
+    let _ = keychain.delete_emergency_ceremony_key();
+    let _ = crate::keychain::provider_distress::ceremony_fallback_delete(state_dir);
 }
 
 #[cfg(test)]

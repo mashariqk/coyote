@@ -6837,6 +6837,8 @@ fn test_background_sync_surfaces_corrupt_objects_retries_transient_io_and_comple
                 tags: Vec::new(),
                 trashed_at_unix: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             },
         })
         .collect::<Vec<_>>();
@@ -10558,6 +10560,8 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             })
             .collect::<Vec<_>>();
         direct_vault.import_items(&batch).unwrap();
@@ -12478,6 +12482,8 @@ fn external_cli_write_while_daemon_unlocked_flushes_outbound_sync_and_advances_g
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         let id = external_vault.add_item(&rec).unwrap();
         assert!(external_vault.has_pending_outbound_sync().unwrap());
@@ -12806,6 +12812,8 @@ fn shared_folder_dirty_state_survives_daemon_restart_profile_switch_and_external
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         ext_vault.add_item(&rec).unwrap();
         assert!(!ext_vault.pending_shared_folder_pushes().unwrap().is_empty());
@@ -16179,4 +16187,2118 @@ fn bootstrap_create_and_connect_abort_and_roll_back_on_concurrent_distress_and_v
     );
 
     server2.stop();
+}
+
+#[test]
+fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_shared_folders() {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::{
+        protocol::{GuardianEnrollmentInput, StepUpAuth},
+        sync_transport::BlindSyncPool,
+    };
+
+    let root = TempDir::new().unwrap();
+    let owner_root = root.path().join("owner-orig");
+    let c1_root = root.path().join("contact-1");
+    let c2_root = root.path().join("contact-2");
+    let c3_root = root.path().join("contact-3");
+    let owner_data_dir = root.path().join("owner-synced-data");
+    let shared_sync_dir = root.path().join("team-shared-sync");
+    let exchange_dir = root.path().join("exchange");
+    fs::create_dir_all(&owner_data_dir).unwrap();
+    fs::create_dir_all(&shared_sync_dir).unwrap();
+    fs::create_dir_all(&exchange_dir).unwrap();
+
+    let start_node =
+        |node_root: &Path| -> (DaemonServer, DaemonClient, Arc<SimulatedKeychainProvider>) {
+            fs::create_dir_all(node_root).unwrap();
+            let mut cfg = sync_config(node_root);
+            cfg.auto_sync_interval = Duration::from_secs(3600);
+            let kc = Arc::new(SimulatedKeychainProvider::new());
+            let srv = DaemonServer::start_with_all_providers(
+                cfg,
+                Arc::new(SimulatedBiometricProvider::new()),
+                kc.clone(),
+                Arc::new(SimulatedHardwareFactory),
+            )
+            .unwrap();
+            let cli = crate::client(node_root);
+            (srv, cli, kc)
+        };
+
+    let (mut owner_srv, owner_cli, _) = start_node(&owner_root);
+    let (mut c1_srv, c1_cli, _) = start_node(&c1_root);
+    let (mut c2_srv, c2_cli, _) = start_node(&c2_root);
+    let (mut c3_srv, c3_cli, _) = start_node(&c3_root);
+
+    let owner_key = owner_root.join("owner.key");
+    let c1_key = c1_root.join("c1.key");
+    let c2_key = c2_root.join("c2.key");
+    let c3_key = c3_root.join("c3.key");
+
+    let (owner_profile, _, _) = initialize_in_data_dir(
+        &owner_cli,
+        &owner_root,
+        &owner_data_dir,
+        Some(owner_key.clone()),
+        false,
+    );
+    let (_, _, _) = initialize_in_data_dir(
+        &c1_cli,
+        &c1_root,
+        &c1_root.join("c1-data"),
+        Some(c1_key.clone()),
+        false,
+    );
+    let (_, _, _) = initialize_in_data_dir(
+        &c2_cli,
+        &c2_root,
+        &c2_root.join("c2-data"),
+        Some(c2_key.clone()),
+        false,
+    );
+    let (_, _, _) = initialize_in_data_dir(
+        &c3_cli,
+        &c3_root,
+        &c3_root.join("c3-data"),
+        Some(c3_key.clone()),
+        false,
+    );
+
+    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(pw),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Populate Owner's vault with personal items, a 64 KiB encrypted file attachment (`0x04` CAS),
+    // and a post-quantum SharedFolder synced with Contact #1.
+    let personal_item_id = match owner_cli
+        .request(&DaemonRequest::AddItem {
+            title: "Production Root Account".into(),
+            username: "root@coyote.internal".into(),
+            password: SensitiveString::new("Owner-Secret-Root-Passphrase-2026!"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://console.coyote.internal".into()),
+            notes: Some("Recovered personal note intact".into()),
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: vec!["infra".into()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let raw_file_bytes: Vec<u8> = (0..65_536usize)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+        .collect();
+    let src_file_path = exchange_dir.join("recovery-blueprint.bin");
+    fs::write(&src_file_path, &raw_file_bytes).unwrap();
+    let attached_file_id = match owner_cli
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: src_file_path,
+            filename: "recovery-blueprint.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: Some("64 KiB CAS attachment".into()),
+            folder_id: None,
+            parent_id: Some(personal_item_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    let shared_folder_id = match owner_cli
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Incident Response Shared".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+
+    // Export Contact Cards from Contacts #1, #2, #3.
+    let c1_card_path = exchange_dir.join("c1.coyote-contact");
+    let c2_card_path = exchange_dir.join("c2.coyote-contact");
+    let c3_card_path = exchange_dir.join("c3.coyote-contact");
+    c1_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c1_card_path.clone(),
+        })
+        .unwrap();
+    c2_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c2_card_path.clone(),
+        })
+        .unwrap();
+    c3_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c3_card_path.clone(),
+        })
+        .unwrap();
+
+    let load_bundle = |path: &Path| match owner_cli
+        .request(&DaemonRequest::LoadContactCardFromPath {
+            input_path: path.to_path_buf(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ContactCardLoaded { ref public_key, .. } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let c1_pk = load_bundle(&c1_card_path);
+    let c2_pk = load_bundle(&c2_card_path);
+    let c3_pk = load_bundle(&c3_card_path);
+
+    // Invite Contact #1 to the post-quantum SharedFolder and sync an item inside it so we prove
+    // emergency recovery restores `hybrid_identity_seed` and `SharedFolder` FEKs intact.
+    let folder_invite_path = exchange_dir.join("team-folder.invite");
+    owner_cli
+        .request(&DaemonRequest::InviteFolderMemberToPath {
+            folder_id: shared_folder_id,
+            member_label: "Contact 1".into(),
+            recipient: c1_pk.clone(),
+            out_path: folder_invite_path.clone(),
+            step_up_auth: Some(StepUpAuth::HumanCredentials {
+                credentials: make_creds(HUMAN_PASSWORD, &owner_key),
+            }),
+        })
+        .unwrap();
+    let shared_item_id = match owner_cli
+        .request(&DaemonRequest::AddItem {
+            title: "Shared PagerDuty Escalation".into(),
+            username: "oncall@coyote.internal".into(),
+            password: SensitiveString::new("Shared-Folder-Secret-Key-9922!"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: Some(shared_folder_id),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    owner_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(shared_folder_id),
+            shared_dir: Some(shared_sync_dir.clone()),
+        })
+        .unwrap();
+    c1_cli
+        .request(&DaemonRequest::AcceptFolderInviteFromPath {
+            input_path: folder_invite_path,
+        })
+        .unwrap();
+    c1_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(shared_folder_id),
+            shared_dir: Some(shared_sync_dir.clone()),
+        })
+        .unwrap();
+
+    // Configure 2-of-3 Trusted Contact Emergency Recovery (`cooldown_hours = 48`).
+    let invite_out_dir = exchange_dir.join("invites");
+    fs::create_dir_all(&invite_out_dir).unwrap();
+    let configured_invites = match owner_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Mashariq Primary Vault".into()),
+            threshold: 2,
+            cooldown_hours: 48,
+            verification_question: Some("Which glacier trail in 2024?".into()),
+            guardians: vec![
+                GuardianEnrollmentInput {
+                    label: "Alice Contact".into(),
+                    public_key: c1_pk.clone(),
+                },
+                GuardianEnrollmentInput {
+                    label: "Bob Contact".into(),
+                    public_key: c2_pk,
+                },
+                GuardianEnrollmentInput {
+                    label: "Carol Contact".into(),
+                    public_key: c3_pk,
+                },
+            ],
+            invite_out_dir: Some(invite_out_dir),
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured {
+            ref status,
+            ref invites,
+        } => {
+            assert!(status.active);
+            assert_eq!(status.threshold, 2);
+            assert_eq!(status.total_guardians, 3);
+            assert_eq!(status.cooldown_hours, 48);
+            assert_eq!(status.policy_epoch, 1);
+            assert_eq!(invites.len(), 3);
+            invites.clone()
+        }
+        _ => unreachable!(),
+    };
+
+    let accept_pass = |cli: &DaemonClient, tok: &str| -> Uuid {
+        match cli
+            .request(&DaemonRequest::AcceptGuardianInvite {
+                invite_token: SensitiveString::new(tok),
+            })
+            .unwrap()
+        {
+            DaemonResponse::GuardianPassAccepted { ref pass } => pass.pass_id,
+            _ => unreachable!(),
+        }
+    };
+    let c1_pass_id = accept_pass(&c1_cli, configured_invites[0].invite_token.as_str());
+    let c2_pass_id = accept_pass(&c2_cli, configured_invites[1].invite_token.as_str());
+    let c3_pass_id = accept_pass(&c3_cli, configured_invites[2].invite_token.as_str());
+
+    // Owner rotates Master Password AND rotates CYQ1 Recovery Kit (`<orig_channel> -> <rot_channel>`)
+    // WITHOUT re-issuing Guardian Invites!
+    let rotated_pw = "Owner-Rotated-Master-Password-Before-Loss!";
+    owner_cli
+        .request(&DaemonRequest::RotateMasterPassword {
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+            new_password: SensitiveString::new(rotated_pw),
+        })
+        .unwrap();
+    let rotated_owner_profile = match owner_cli
+        .request(&DaemonRequest::RotateRecoveryKit {
+            current: make_creds(rotated_pw, &owner_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::RecoveryKitRotated { ref profile, .. } => profile.clone(),
+        _ => unreachable!(),
+    };
+    assert_ne!(
+        rotated_owner_profile.blind_channel_id,
+        owner_profile.blind_channel_id
+    );
+    owner_cli
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
+    owner_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    let pre_loss_channel = rotated_owner_profile.blind_channel_id.clone();
+    assert!(owner_data_dir.join(&pre_loss_channel).is_dir());
+
+    // Simulate total loss: destroy owner's daemon + `state_dir` + `.key` + forgotten password + lost CYQ1!
+    owner_srv.stop();
+    fs::remove_dir_all(&owner_root).unwrap();
+
+    // Start clean-device recovery ceremony on `rec1_root`, then reboot `DaemonServer` mid-ceremony
+    // using the same simulated keychain to prove `<state_dir>/emergency-recovery/active.bin` survives reboot!
+    let rec1_root = root.path().join("clean-device-1");
+    fs::create_dir_all(&rec1_root).unwrap();
+    let rec1_kc = Arc::new(SimulatedKeychainProvider::new());
+    let start_rec1 = |kc: Arc<SimulatedKeychainProvider>| -> (DaemonServer, DaemonClient) {
+        let mut cfg = sync_config(&rec1_root);
+        cfg.auto_sync_interval = Duration::from_secs(3600);
+        let srv = DaemonServer::start_with_all_providers(
+            cfg,
+            Arc::new(SimulatedBiometricProvider::new()),
+            kc,
+            Arc::new(SimulatedHardwareFactory),
+        )
+        .unwrap();
+        let cli = crate::client(&rec1_root);
+        (srv, cli)
+    };
+    let (mut rec1_srv, rec1_cli) = start_rec1(rec1_kc.clone());
+
+    let begun = match rec1_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: Some("Clean MacBook recovery".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(begun.active);
+    let cyer1_token = begun.request_token.clone().unwrap();
+    let expected_sas = begun.sas_words.clone().unwrap();
+    let active_bin_path = rec1_root.join("state/emergency-recovery/active.bin");
+    assert!(active_bin_path.is_file());
+    let raw_active_bin = fs::read(&active_bin_path).unwrap();
+    assert_no_raw_leak(&raw_active_bin, b"Clean MacBook recovery");
+
+    // Reboot `DaemonServer` mid-ceremony and verify `ResumeEmergencyRecoveryCeremony`.
+    rec1_srv.stop();
+    let (mut rec1_srv, rec1_cli) = start_rec1(rec1_kc.clone());
+    let resumed = match rec1_cli
+        .request(&DaemonRequest::ResumeEmergencyRecoveryCeremony)
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(resumed.active);
+    assert_eq!(resumed.request_token.as_ref(), Some(&cyer1_token));
+    assert_eq!(resumed.sas_words.as_ref(), Some(&expected_sas));
+
+    // Contacts #1 and #3 inspect `CYER1` and start their 48-hour waiting timers.
+    for (cli, pass_id) in [(&c1_cli, c1_pass_id), (&c3_cli, c3_pass_id)] {
+        match cli
+            .request(&DaemonRequest::InspectEmergencyRecoveryRequest {
+                pass_id: Some(pass_id),
+                request_token: cyer1_token.clone(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::EmergencyRecoveryRequestInspected { ref inspection } => {
+                assert_eq!(inspection.pass_id, Some(pass_id));
+                assert_eq!(
+                    inspection.verification_question.as_deref(),
+                    Some("Which glacier trail in 2024?")
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c1_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+    c3_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c3_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .unwrap();
+
+    // Premature Step-1 Locator release before `+48h` MUST fail closed!
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ExportGuardianLocatorToken {
+                pass_id: c1_pass_id,
+                request_token: cyer1_token.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "ExportGuardianLocatorToken must reject claims before 48h waiting timer expires"
+    );
+
+    // Backward system-clock rollback (`-600s < -300s` tolerance) MUST fail closed!
+    c1_srv.set_simulated_clock_offset_for_testing(-600);
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ExportGuardianLocatorToken {
+                pass_id: c1_pass_id,
+                request_token: cyer1_token.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "backward clock rollback beyond 300s tolerance must be rejected"
+    );
+
+    // Simulate a `coyoted` restart on Contact #3 midway through the 48-hour wait (`+20h`), followed
+    // by two consecutive idempotent `StartGuardianRecoveryClaim` calls (`+20h` and `+20h + 15s`):
+    // must preserve the `20h` pre-restart progress (`remaining_seconds <= 28h`, NOT reset to `48h`)
+    // and never trigger a false-positive clock-rollback error on the second idempotent call!
+    c3_srv.stop();
+    let (mut c3_srv, c3_cli, _) = start_node(&c3_root);
+    c3_cli
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: None,
+            credentials: make_creds(HUMAN_PASSWORD, &c3_key),
+            target_slot_id: None,
+        })
+        .unwrap();
+    c3_srv.set_simulated_clock_offset_for_testing(20 * 3600);
+    let mid_pass_1 = match c3_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c3_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::GuardianPassUpdated { ref pass } => pass.clone(),
+        _ => unreachable!(),
+    };
+    let mid_claim_1 = mid_pass_1.active_claim.clone().unwrap();
+    assert!(!mid_claim_1.ready);
+    assert!(
+        mid_claim_1.remaining_seconds <= 28 * 3600 + 5,
+        "idempotent StartGuardianRecoveryClaim after daemon restart at +20h must preserve 20h progress (got {}s remaining)",
+        mid_claim_1.remaining_seconds
+    );
+    c3_srv.set_simulated_clock_offset_for_testing(20 * 3600 + 15);
+    c3_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c3_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .expect("consecutive idempotent StartGuardianRecoveryClaim after restart must not false-positive fail");
+
+    // Advance simulated clock `+48h + 15s` on Contacts #1 and #3.
+    let after_48h = 48 * 3600 + 15;
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h);
+    c3_srv.set_simulated_clock_offset_for_testing(after_48h);
+
+    let cyel1_token = match c1_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id: c1_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+
+    // Apply `CYEL1` on clean device -> probes `<owner_data_dir>/<pre_loss_channel>/*.bin`, opens the
+    // `policy_epoch == 2` refreshed `0x07` capsule, and extracts per-guardian `CYEC1` tickets.
+    let after_locator = match rec1_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: cyel1_token,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(after_locator.locator_applied);
+    assert_eq!(after_locator.policy_epoch, Some(2));
+    assert_eq!(after_locator.threshold, Some(2));
+    assert_eq!(after_locator.challenges.len(), 3);
+    for ch in &after_locator.challenges {
+        let tok = ch.challenge_token.as_str();
+        assert!(
+            tok.starts_with("CYEC1-") && tok.len() < 8_192,
+            "CYEC1 ticket must omit sealed_bootstrap_box and carry only that guardian's grant (len={})",
+            tok.len()
+        );
+        let decoded_chal = STANDARD_NO_PAD
+            .decode(tok.strip_prefix("CYEC1-").unwrap())
+            .unwrap();
+        assert_no_raw_leak(&decoded_chal, b"sealed_bootstrap_box");
+    }
+
+    // Contacts #1 and #3 immediately release `CYRS1` without a second 48h wait!
+    // Also verify Contact #2 (who did NOT start a 48h timer!) CANNOT bypass the 48h wait for `CYEC1`!
+    assert!(
+        c2_cli
+            .request_detailed(&DaemonRequest::ApproveGuardianRecoveryShare {
+                pass_id: c2_pass_id,
+                challenge_token: after_locator.challenges[1].challenge_token.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c2_key),
+            })
+            .is_err(),
+        "contact without an elapsed waiting claim must not release CYRS1"
+    );
+
+    let cyrs1_c1 = match c1_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id: c1_pass_id,
+            challenge_token: after_locator.challenges[0].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let cyrs1_c3 = match c3_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id: c3_pass_id,
+            challenge_token: after_locator.challenges[2].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+
+    // Submit 1st share (`1 of 2` collected -> premature `CompleteEmergencyRecovery` MUST fail!).
+    let after_one = match rec1_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: cyrs1_c1.clone(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(!after_one.ready_to_complete);
+    assert_eq!(after_one.collected_guardian_indices, vec![1]);
+    let rec1_key = rec1_root.join("recovered-1.key");
+    assert!(
+        rec1_cli
+            .request_detailed(&DaemonRequest::CompleteEmergencyRecovery {
+                display_name: Some("Recovered Primary".into()),
+                new_master_password: SensitiveString::new("Brand-New-Post-Recovery-Passphrase-1!"),
+                remember_in_keychain: false,
+                keyfile_path: Some(rec1_key.clone()),
+                enroll_biometric: false,
+            })
+            .is_err()
+    );
+
+    // Submit 2nd share (`Contacts #1 + #3`) and complete recovery + cutover!
+    let after_two = match rec1_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: cyrs1_c3.clone(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(after_two.ready_to_complete);
+    assert_eq!(after_two.collected_guardian_indices, vec![1, 3]);
+
+    let new_pw_1 = "Brand-New-Post-Recovery-Passphrase-1!";
+    let completed_1 = match rec1_cli
+        .request(&DaemonRequest::CompleteEmergencyRecovery {
+            display_name: Some("Recovered Primary".into()),
+            new_master_password: SensitiveString::new(new_pw_1),
+            remember_in_keychain: false,
+            keyfile_path: Some(rec1_key.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCompleted {
+            ref profile,
+            imported_items,
+            imported_files,
+            ..
+        } => {
+            assert_eq!(imported_items, 2);
+            assert_eq!(imported_files, 1);
+            profile.clone()
+        }
+        _ => unreachable!(),
+    };
+    assert!(
+        !active_bin_path.exists(),
+        "CompleteEmergencyRecovery must zero-wipe and unlink active.bin"
+    );
+    let cutover_channel_1 = completed_1.blind_channel_id.clone();
+    assert_ne!(cutover_channel_1, pre_loss_channel);
+
+    // Finalize new CYQ1 rotation -> purges `<pre_loss_channel>` from `<owner_data_dir>`!
+    rec1_cli
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
+    assert!(
+        !owner_data_dir.join(&pre_loss_channel).exists(),
+        "FinalizeRecoveryKitRotation after emergency cutover must purge the superseded blind channel"
+    );
+    assert!(owner_data_dir.join(&cutover_channel_1).is_dir());
+
+    // Verify personal item secret, 64 KiB file bytes, and SharedFolder item + ongoing PQ shared sync!
+    match rec1_cli
+        .request(&DaemonRequest::GetItem {
+            id: personal_item_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => {
+            assert_eq!(
+                item.password.as_ref().map(SensitiveString::as_str),
+                Some("Owner-Secret-Root-Passphrase-2026!")
+            );
+        }
+        _ => unreachable!(),
+    }
+    match rec1_cli
+        .request(&DaemonRequest::GetFileBytes {
+            file_id: attached_file_id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileBytes {
+            ref data_base64, ..
+        } => {
+            let decoded = STANDARD_NO_PAD.decode(data_base64.as_str()).unwrap();
+            assert_eq!(decoded, raw_file_bytes);
+        }
+        _ => unreachable!(),
+    }
+    rec1_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: Some(shared_folder_id),
+            shared_dir: Some(shared_sync_dir.clone()),
+        })
+        .unwrap();
+    match rec1_cli
+        .request(&DaemonRequest::GetItem {
+            id: shared_item_id,
+            reveal: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => {
+            assert_eq!(
+                item.password.as_ref().map(SensitiveString::as_str),
+                Some("Shared-Folder-Secret-Key-9922!")
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // Verify `<cutover_channel_1>` carries a refreshed `0x07` capsule (`policy_epoch == 3`) whose
+    // fresh Shamir secret `K_emg'` rejects old `CYRS1` tokens AND allows a second clean-device
+    // recovery by Contacts #2 and #3 WITHOUT re-inviting contacts!
+    rec1_srv.stop();
+    let rec2_root = root.path().join("clean-device-2");
+    let (mut rec2_srv, rec2_cli, _) = start_node(&rec2_root);
+    let begun_2 = match rec2_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: Some("Second disaster test".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    let cyer1_2 = begun_2.request_token.clone().unwrap();
+    let second_start_offset = 100 * 3600;
+    c2_srv.set_simulated_clock_offset_for_testing(second_start_offset);
+    c3_srv.set_simulated_clock_offset_for_testing(second_start_offset);
+    c2_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c2_pass_id,
+            request_token: cyer1_2.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c2_key),
+        })
+        .unwrap();
+    c3_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c3_pass_id,
+            request_token: cyer1_2.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .unwrap();
+    let second_ready_offset = second_start_offset + 48 * 3600 + 20;
+    c2_srv.set_simulated_clock_offset_for_testing(second_ready_offset);
+    c3_srv.set_simulated_clock_offset_for_testing(second_ready_offset);
+
+    let cyel1_2 = match c2_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id: c2_pass_id,
+            request_token: cyer1_2,
+            current: make_creds(HUMAN_PASSWORD, &c2_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let loc_2 = match rec2_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: cyel1_2,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(loc_2.policy_epoch, Some(3));
+    // Replaying old `CYRS1` tokens from ceremony #1 MUST fail closed!
+    assert!(
+        rec2_cli
+            .request_detailed(&DaemonRequest::SubmitEmergencyShareReply {
+                reply_token: cyrs1_c1,
+            })
+            .is_err(),
+        "old CYRS1 share replies from superseded ceremony/epoch must be rejected"
+    );
+
+    let cyrs1_2_c2 = match c2_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id: c2_pass_id,
+            challenge_token: loc_2.challenges[1].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c2_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let cyrs1_2_c3 = match c3_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id: c3_pass_id,
+            challenge_token: loc_2.challenges[2].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c3_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    rec2_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: cyrs1_2_c2,
+        })
+        .unwrap();
+    rec2_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: cyrs1_2_c3,
+        })
+        .unwrap();
+    let rec2_key = rec2_root.join("recovered-2.key");
+    let new_pw_2 = "Second-Recovery-Passphrase-Contacts-2-And-3!";
+    rec2_cli
+        .request(&DaemonRequest::CompleteEmergencyRecovery {
+            display_name: Some("Recovered Twice".into()),
+            new_master_password: SensitiveString::new(new_pw_2),
+            remember_in_keychain: false,
+            keyfile_path: Some(rec2_key.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap();
+    rec2_cli
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
+
+    // Reconfigure into `1-of-1` Spouse/Partner mode (`cooldown_hours = 24` first to verify
+    // `CancelGuardianRecoveryClaim` blocks release, then `cooldown_hours = 0` immediate recovery).
+    let one_of_one_24 = match rec2_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Partner Vault".into()),
+            threshold: 1,
+            cooldown_hours: 24,
+            verification_question: None,
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Spouse".into(),
+                public_key: c1_pk.clone(),
+            }],
+            invite_out_dir: None,
+            current: make_creds(new_pw_2, &rec2_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    let partner_pass_24 = accept_pass(&c1_cli, one_of_one_24[0].invite_token.as_str());
+
+    let rec3_root = root.path().join("clean-device-3");
+    let (mut rec3_srv, rec3_cli, _) = start_node(&rec3_root);
+    let cyer1_cancel = match rec3_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: partner_pass_24,
+            request_token: cyer1_cancel.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+    // Premature `ExportGuardianLocatorToken` at +12h must fail and never poison `last_observed_unix`.
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h + 12 * 3600);
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ExportGuardianLocatorToken {
+                pass_id: partner_pass_24,
+                request_token: cyer1_cancel.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "premature ExportGuardianLocatorToken at +12h of 24h wait must be rejected"
+    );
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h + 3600);
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: partner_pass_24,
+            request_token: cyer1_cancel.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .expect("premature rejected release poll must not ratchet last_observed_unix");
+    // Rolling the OS clock backward and attempting to replace `active_claim` with a brand-new
+    // `CYER1` (`request_id_2 != existing.request_id`) MUST fail closed instead of backdating `started_at_unix`.
+    let cyer1_replacement_backdate = match rec3_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: Some("Backdated replacement attempt".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h - 7200);
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::StartGuardianRecoveryClaim {
+                pass_id: partner_pass_24,
+                request_token: cyer1_replacement_backdate.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "replacing an active claim while OS clock is rolled backward must fail closed"
+    );
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h + 3600);
+    c1_cli
+        .request(&DaemonRequest::CancelGuardianRecoveryClaim {
+            pass_id: partner_pass_24,
+        })
+        .unwrap();
+    // Even after `CancelGuardianRecoveryClaim` sets `active_claim = None`, rolling the OS clock
+    // backward below the persisted causal floor MUST reject a fresh `StartGuardianRecoveryClaim`.
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h - 7200);
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::StartGuardianRecoveryClaim {
+                pass_id: partner_pass_24,
+                request_token: cyer1_replacement_backdate,
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "starting a fresh claim after cancel while OS clock is rolled backward must fail closed"
+    );
+    c1_srv.set_simulated_clock_offset_for_testing(after_48h + 48 * 3600);
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ExportGuardianLocatorToken {
+                pass_id: partner_pass_24,
+                request_token: cyer1_cancel,
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "CancelGuardianRecoveryClaim must block subsequent locator/share release even after timer window passes"
+    );
+    rec3_cli
+        .request(&DaemonRequest::CancelEmergencyRecoveryCeremony)
+        .unwrap();
+
+    // Switch partner policy to `1-of-1` with `cooldown_hours = 0` and verify immediate recovery.
+    let one_of_one_0 = match rec2_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Partner Vault Immediate".into()),
+            threshold: 1,
+            cooldown_hours: 0,
+            verification_question: None,
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Spouse".into(),
+                public_key: c1_pk.clone(),
+            }],
+            invite_out_dir: None,
+            current: make_creds(new_pw_2, &rec2_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    let partner_pass_0 = accept_pass(&c1_cli, one_of_one_0[0].invite_token.as_str());
+    rec2_srv.stop();
+
+    let cyer1_0 = match rec3_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: partner_pass_0,
+            request_token: cyer1_0.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+    let cyel1_0 = match c1_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id: partner_pass_0,
+            request_token: cyer1_0.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    // Over-capacity sibling `<64-hex>` channels (both lexicographically before and after the
+    // owner's personal channel) MUST NOT block `ApplyEmergencyLocatorToken` / `find_latest_emergency_capsule`.
+    let noisy_before_dir = owner_data_dir.join("0".repeat(64));
+    let noisy_after_dir = owner_data_dir.join("f".repeat(64));
+    fs::create_dir_all(&noisy_before_dir).unwrap();
+    fs::create_dir_all(&noisy_after_dir).unwrap();
+    let seed_512k = exchange_dir.join("seed-512k.bin");
+    fs::write(&seed_512k, vec![0xA5u8; 524_288]).unwrap();
+    for idx in 0..8_195u32 {
+        let fname = format!("{idx:032x}.bin");
+        fs::hard_link(&seed_512k, noisy_before_dir.join(&fname)).unwrap();
+        fs::hard_link(&seed_512k, noisy_after_dir.join(&fname)).unwrap();
+    }
+
+    let loc_0 = match rec3_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: cyel1_0,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    fs::remove_dir_all(&noisy_before_dir).unwrap();
+    fs::remove_dir_all(&noisy_after_dir).unwrap();
+    assert_eq!(loc_0.threshold, Some(1));
+    assert_eq!(loc_0.challenges.len(), 1);
+    // Even in `cooldown_hours = 0` mode, canceling the active claim MUST block `ApproveGuardianRecoveryShare`
+    // (requiring an explicit SAS-verified `StartGuardianRecoveryClaim` before releasing `CYRS1`)!
+    c1_cli
+        .request(&DaemonRequest::CancelGuardianRecoveryClaim {
+            pass_id: partner_pass_0,
+        })
+        .unwrap();
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ApproveGuardianRecoveryShare {
+                pass_id: partner_pass_0,
+                challenge_token: loc_0.challenges[0].challenge_token.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "ApproveGuardianRecoveryShare must fail closed when active_claim is None even in 0h cooldown mode"
+    );
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: partner_pass_0,
+            request_token: cyer1_0,
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+    let cyrs1_0 = match c1_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id: partner_pass_0,
+            challenge_token: loc_0.challenges[0].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let sub_0 = match rec3_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: cyrs1_0,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    assert!(sub_0.ready_to_complete);
+    let rec3_key = rec3_root.join("recovered-3.key");
+    let rec3_pw = "Partner-1of1-Recovered-Passphrase!";
+    let final_channel = match rec3_cli
+        .request(&DaemonRequest::CompleteEmergencyRecovery {
+            display_name: Some("Partner 1-of-1 Recovered".into()),
+            new_master_password: SensitiveString::new(rec3_pw),
+            remember_in_keychain: false,
+            keyfile_path: Some(rec3_key.clone()),
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCompleted { ref profile, .. } => {
+            profile.blind_channel_id.clone()
+        }
+        _ => unreachable!(),
+    };
+    rec3_cli
+        .request(&DaemonRequest::FinalizeRecoveryKitRotation)
+        .unwrap();
+
+    let pool = BlindSyncPool::new(owner_data_dir.clone()).unwrap();
+    let final_objs = pool.object_ids(&final_channel).unwrap();
+    assert_eq!(final_objs.len() % 8, 0);
+
+    // Offline `DisableEmergencyRecovery` MUST persist `retired_emergency_capsule_ids` so a
+    // subsequent `SyncDataDirectory` deterministically unlinks `<0x07>.bin` (never retaining it as
+    // decoy chaff!) and re-quantizes `<data_dir>/<final_channel>/` to `Quantum: 8`.
+    let disable_test_invites = match rec3_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Offline Disable Regression".into()),
+            threshold: 1,
+            cooldown_hours: 0,
+            verification_question: None,
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Spouse".into(),
+                public_key: c1_pk,
+            }],
+            invite_out_dir: None,
+            current: make_creds(rec3_pw, &rec3_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    let disable_pass_id = accept_pass(&c1_cli, disable_test_invites[0].invite_token.as_str());
+    let rec4_root = root.path().join("clean-device-4");
+    let (mut rec4_srv, rec4_cli, _) = start_node(&rec4_root);
+    let cyer1_dis = match rec4_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: disable_pass_id,
+            request_token: cyer1_dis.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+    let cyel1_dis = match c1_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id: disable_pass_id,
+            request_token: cyer1_dis,
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+
+    // Simulate `<data_dir>` being temporarily offline/unmounted during `DisableEmergencyRecovery`
+    // by moving `<final_channel>` aside so `DisableEmergencyRecovery` commits SQLite state without
+    // unlinking the existing `<0x07>.bin` copy yet, then restore `<final_channel>` with `<0x07>.bin`
+    // intact and verify `SyncDataDirectory` purges `<0x07>.bin` deterministically.
+    let active_chan_dir = owner_data_dir.join(&final_channel);
+    let stashed_chan_dir = root.path().join("stashed-final-channel");
+    fs::rename(&active_chan_dir, &stashed_chan_dir).unwrap();
+    // Place a regular file at `active_chan_dir` so `DisableEmergencyRecovery`'s sync attempt hits I/O failure.
+    fs::write(&active_chan_dir, b"offline-mount-placeholder").unwrap();
+    rec3_cli
+        .request(&DaemonRequest::DisableEmergencyRecovery {
+            current: make_creds(rec3_pw, &rec3_key),
+        })
+        .unwrap();
+    fs::remove_file(&active_chan_dir).unwrap();
+    fs::rename(&stashed_chan_dir, &active_chan_dir).unwrap();
+
+    // Now `<0x07>.bin` is still physically in `active_chan_dir`; running `SyncDataDirectory` MUST
+    // drain `retired_emergency_capsule_ids`, unlink `<0x07>.bin`, and re-quantize to `Quantum: 8`.
+    rec3_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+    assert_eq!(pool.object_ids(&final_channel).unwrap().len() % 8, 0);
+    assert!(
+        rec4_cli
+            .request_detailed(&DaemonRequest::ApplyEmergencyLocatorToken {
+                locator_token: cyel1_dis,
+            })
+            .is_err(),
+        "SyncDataDirectory after offline DisableEmergencyRecovery must deterministically unlink retired 0x07 capsule"
+    );
+
+    rec4_srv.stop();
+    rec3_srv.stop();
+    c1_srv.stop();
+    c2_srv.stop();
+    c3_srv.stop();
+}
+
+#[test]
+fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_manifest_secrets() {
+    use coyote_vault_core::{
+        envelope::ItemType,
+        failpoints::{
+            install_db_block_read_counter, install_db_decrypt_counter,
+            install_db_header_blob_read_counter,
+        },
+        storage::{UnlockFactors, Vault},
+    };
+    use coyote_vault_daemon::{
+        protocol::{ExportFormat, GuardianEnrollmentInput, ItemQueryParams, StepUpAuth},
+        sync_transport::BlindSyncPool,
+    };
+    use secrecy::SecretString;
+
+    let root = TempDir::new().unwrap();
+    let main_root = root.path().join("main-node");
+    let peer_root = root.path().join("peer-node");
+    let main_data = root.path().join("main-data");
+    let peer_data = root.path().join("peer-data");
+    let io_dir = root.path().join("io");
+    fs::create_dir_all(&main_root).unwrap();
+    fs::create_dir_all(&peer_root).unwrap();
+    fs::create_dir_all(&main_data).unwrap();
+    fs::create_dir_all(&peer_data).unwrap();
+    fs::create_dir_all(&io_dir).unwrap();
+
+    let mut main_cfg = sync_config(&main_root);
+    main_cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut main_srv =
+        DaemonServer::start(main_cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let main_cli = crate::client(&main_root);
+
+    let mut peer_cfg = sync_config(&peer_root);
+    peer_cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut peer_srv =
+        DaemonServer::start(peer_cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let peer_cli = crate::client(&peer_root);
+
+    let main_key = main_root.join("main.key");
+    let peer_key = peer_root.join("peer.key");
+    let (main_profile, _, _) = initialize_in_data_dir(
+        &main_cli,
+        &main_root,
+        &main_data,
+        Some(main_key.clone()),
+        false,
+    );
+    let (_, _, _) = initialize_in_data_dir(
+        &peer_cli,
+        &peer_root,
+        &peer_data,
+        Some(peer_key.clone()),
+        false,
+    );
+
+    let make_creds = |kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(HUMAN_PASSWORD),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Exchange Contact Cards and enroll BOTH an EmergencyPolicy on `main` AND a GuardianPass on `main`!
+    let main_card = io_dir.join("main.coyote-contact");
+    let peer_card = io_dir.join("peer.coyote-contact");
+    main_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: main_card.clone(),
+        })
+        .unwrap();
+    peer_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: peer_card.clone(),
+        })
+        .unwrap();
+
+    let peer_pk = match main_cli
+        .request(&DaemonRequest::LoadContactCardFromPath {
+            input_path: peer_card,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ContactCardLoaded { ref public_key, .. } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let main_pk = match peer_cli
+        .request(&DaemonRequest::LoadContactCardFromPath {
+            input_path: main_card,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ContactCardLoaded { ref public_key, .. } => public_key.clone(),
+        _ => unreachable!(),
+    };
+
+    const POLICY_OWNER_SENTINEL: &[u8] = b"Sentinel-Policy-Owner-2026";
+    const POLICY_QUESTION_SENTINEL: &[u8] = b"Sentinel-Emergency-Question-2026";
+    const PASS_OWNER_SENTINEL: &[u8] = b"Sentinel-Guardian-Owner-2026";
+    const PASS_QUESTION_SENTINEL: &[u8] = b"Sentinel-Guardian-Question-2026";
+
+    main_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some(std::str::from_utf8(POLICY_OWNER_SENTINEL).unwrap().into()),
+            threshold: 1,
+            cooldown_hours: 48,
+            verification_question: Some(
+                std::str::from_utf8(POLICY_QUESTION_SENTINEL)
+                    .unwrap()
+                    .into(),
+            ),
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Peer Guardian".into(),
+                public_key: peer_pk,
+            }],
+            invite_out_dir: None,
+            current: make_creds(&main_key),
+        })
+        .unwrap();
+
+    let peer_invites = match peer_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some(std::str::from_utf8(PASS_OWNER_SENTINEL).unwrap().into()),
+            threshold: 1,
+            cooldown_hours: 72,
+            verification_question: Some(
+                std::str::from_utf8(PASS_QUESTION_SENTINEL).unwrap().into(),
+            ),
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Main Guardian".into(),
+                public_key: main_pk,
+            }],
+            invite_out_dir: None,
+            current: make_creds(&peer_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    main_cli
+        .request(&DaemonRequest::AcceptGuardianInvite {
+            invite_token: peer_invites[0].invite_token.clone(),
+        })
+        .unwrap();
+
+    // Perform item add, update, trash, sync, and `CompactDataDirectory` to prove `locator_key` is
+    // preserved across `CachedManifestState` (`LockedBuffer<160>`) commits and `0x07` survives compaction!
+    let active_item = match main_cli
+        .request(&DaemonRequest::AddItem {
+            title: "Active Real Login".into(),
+            username: "active@example.com".into(),
+            password: SensitiveString::new("Active-Real-Login-Password-2026!"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://active.example.com".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let trashed_item = match main_cli
+        .request(&DaemonRequest::AddItem {
+            title: "Trashed Real Login".into(),
+            username: "trashed@example.com".into(),
+            password: SensitiveString::new("Trashed-Real-Login-Password-2026!"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    main_cli
+        .request(&DaemonRequest::UpdateItem {
+            id: active_item,
+            title: "Active Real Login Updated".into(),
+            username: "active@example.com".into(),
+            password: Some(SensitiveString::new("Active-Real-Login-Rotated-2026!")),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Some(Vec::new()),
+            url: Some("https://active.example.com".into()),
+            notes: None,
+            keep_existing_notes: false,
+            folder_id: None,
+            favorite: true,
+            personal_folder_id: None,
+            tags: vec!["ops".into()],
+            step_up_auth: None,
+        })
+        .unwrap();
+    main_cli
+        .request(&DaemonRequest::TrashItem { id: trashed_item })
+        .unwrap();
+    main_cli
+        .request(&DaemonRequest::CompactDataDirectory)
+        .unwrap();
+
+    let pool = BlindSyncPool::new(main_data.clone()).unwrap();
+    let channel_objs = pool.object_ids(&main_profile.blind_channel_id).unwrap();
+    assert_eq!(channel_objs.len() % 8, 0);
+
+    // Warm `QueryItems` and `GetBreachAuditStatus`, then assert `0` SQLite decrypts, `0` block reads,
+    // and `0` header overflow-BLOB reads across `Status`, `GetBreachAuditStatus`, warm `QueryItems`,
+    // and idle `SyncDataDirectory`!
+    main_cli
+        .request(&DaemonRequest::QueryItems {
+            query: Box::new(ItemQueryParams::default()),
+        })
+        .unwrap();
+    main_cli
+        .request(&DaemonRequest::GetBreachAuditStatus)
+        .unwrap();
+    main_cli
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+
+    let cache_vault_path = main_root
+        .join("state/vaults")
+        .join(format!("{}.vault", main_profile.profile_id));
+    {
+        let decrypt_ctr = install_db_decrypt_counter(cache_vault_path.clone());
+        let block_ctr = install_db_block_read_counter(cache_vault_path.clone());
+        let header_ctr = install_db_header_blob_read_counter(cache_vault_path.clone());
+
+        main_cli.request(&DaemonRequest::Status).unwrap();
+        main_cli
+            .request(&DaemonRequest::GetBreachAuditStatus)
+            .unwrap();
+        match main_cli
+            .request(&DaemonRequest::QueryItems {
+                query: Box::new(ItemQueryParams::default()),
+            })
+            .unwrap()
+        {
+            DaemonResponse::QueriedItems { ref page } => {
+                assert_eq!(page.total_matched, 1);
+                assert_eq!(page.items[0].id, active_item);
+            }
+            _ => unreachable!(),
+        }
+        main_cli
+            .request(&DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            decrypt_ctr.evaluations(),
+            0,
+            "warm Status / GetBreachAuditStatus / QueryItems / idle sync must perform 0 vault_items decrypts"
+        );
+        assert_eq!(
+            block_ctr.reads(),
+            0,
+            "warm hot paths must perform 0 vault_blocks reads"
+        );
+        assert_eq!(
+            header_ctr.reads(),
+            0,
+            "warm hot paths must perform 0 vault_header overflow-BLOB reads"
+        );
+    }
+
+    // Verify `.csv`, `.1pux`, and `.kdbx` exports omit `EmergencyPolicy` and `GuardianPass` records!
+    let csv_out = io_dir.join("export.csv");
+    let onepux_out = io_dir.join("export.1pux");
+    let kdbx_out = io_dir.join("export.kdbx");
+    for (fmt, path, kpw) in [
+        (ExportFormat::Csv, &csv_out, None),
+        (ExportFormat::OnePux, &onepux_out, None),
+        (
+            ExportFormat::Kdbx,
+            &kdbx_out,
+            Some(SensitiveString::new("Export-Kdbx-Password-2026!")),
+        ),
+    ] {
+        match main_cli
+            .request(&DaemonRequest::ExportVaultToPath {
+                auth: StepUpAuth::HumanCredentials {
+                    credentials: make_creds(&main_key),
+                },
+                format: fmt,
+                out_path: path.clone(),
+                kdbx_password: kpw,
+                include_trashed: true,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultExported { ref report } => {
+                assert_eq!(
+                    report.exported_items, 2,
+                    "export {:?} must include strictly the 2 Real items (excluding EmergencyPolicy & GuardianPass)",
+                    fmt
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    let csv_bytes = fs::read(&csv_out).unwrap();
+    let onepux_bytes = fs::read(&onepux_out).unwrap();
+    for sentinel in [
+        POLICY_OWNER_SENTINEL,
+        POLICY_QUESTION_SENTINEL,
+        PASS_OWNER_SENTINEL,
+        PASS_QUESTION_SENTINEL,
+    ] {
+        assert_no_raw_leak(&csv_bytes, sentinel);
+        assert_no_raw_leak(&onepux_bytes, sentinel);
+    }
+
+    // Cold-lock and inspect `cache_vault_path` directly to confirm `locator_key` survived non-zero
+    // and `find_latest_emergency_capsule` still opens the `0x07` capsule in `<main_data>` after compaction!
+    main_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    main_srv.stop();
+    peer_srv.stop();
+
+    let pw = SecretString::from(HUMAN_PASSWORD);
+    let kf = coyote_vault_core::keyfile::derive_keyfiles_factor(&[main_key.as_path()]).unwrap();
+    let cold_vault = Vault::open_with_factors(
+        &cache_vault_path,
+        UnlockFactors {
+            master_password: &pw,
+            keyfile_factor: &kf,
+            hardware_provider: None,
+            target_slot_id: None,
+        },
+    )
+    .unwrap();
+    let emg_state = cold_vault
+        .sync_state()
+        .unwrap()
+        .emergency_recovery
+        .clone()
+        .expect("emergency_recovery state must persist across post-config item mutations");
+    assert_ne!(*emg_state.locator_key, [0u8; 32]);
+    let (_, _, _, opened_0x07) = pool
+        .find_latest_emergency_capsule(&emg_state.locator_key)
+        .unwrap();
+    assert_eq!(opened_0x07.relationship_id, emg_state.relationship_id);
+}
+
+#[test]
+fn distress_pin_during_guardian_approval_or_recovery_cutover_shreds_and_wipes_ceremony_state() {
+    use coyote_vault_core::failpoints::{CoreFailpoint, FailpointAction, install_failpoint};
+    use coyote_vault_daemon::protocol::GuardianEnrollmentInput;
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct GatedBio {
+        inner: SimulatedBiometricProvider,
+        armed: AtomicBool,
+        gate: Mutex<(bool, bool)>,
+        cvar: Condvar,
+    }
+    impl coyote_vault_daemon::biometrics::BiometricProvider for GatedBio {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn verify_presence(&self, reason: &str) -> Result<(), VaultError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let mut st = self.gate.lock().unwrap();
+                st.0 = true;
+                self.cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !st.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = self.cvar.wait_timeout(st, rem).unwrap();
+                    st = next;
+                }
+            }
+            self.inner.verify_presence(reason)
+        }
+        fn store_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            secret: &[u8; 32],
+        ) -> Result<(), VaultError> {
+            self.inner.store_biometric_secret(slot_id, secret)
+        }
+        fn load_biometric_secret(
+            &self,
+            slot_id: &Uuid,
+            reason: &str,
+        ) -> Result<coyote_vault_core::memory::LockedKey, VaultError> {
+            self.inner.load_biometric_secret(slot_id, reason)
+        }
+        fn delete_biometric_secret(&self, slot_id: &Uuid) -> Result<(), VaultError> {
+            self.inner.delete_biometric_secret(slot_id)
+        }
+    }
+
+    let root = TempDir::new().unwrap();
+    let owner_root = root.path().join("owner");
+    let guardian_root = root.path().join("guardian");
+    let cutover_root = root.path().join("cutover-device");
+    let owner_data = root.path().join("owner-data");
+    let guardian_data = root.path().join("guardian-data");
+    let victim_data = root.path().join("victim-data");
+    let cards_dir = root.path().join("cards");
+    for d in [
+        &owner_root,
+        &guardian_root,
+        &cutover_root,
+        &owner_data,
+        &guardian_data,
+        &victim_data,
+        &cards_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let start_node =
+        |node_root: &Path| -> (DaemonServer, DaemonClient, Arc<SimulatedKeychainProvider>) {
+            let mut cfg = sync_config(node_root);
+            cfg.auto_sync_interval = Duration::from_secs(3600);
+            let kc = Arc::new(SimulatedKeychainProvider::new());
+            let srv = DaemonServer::start_with_all_providers(
+                cfg,
+                Arc::new(SimulatedBiometricProvider::new()),
+                kc.clone(),
+                Arc::new(SimulatedHardwareFactory),
+            )
+            .unwrap();
+            let cli = crate::client(node_root);
+            (srv, cli, kc)
+        };
+
+    let owner_gated_bio = Arc::new(GatedBio {
+        inner: SimulatedBiometricProvider::new(),
+        armed: AtomicBool::new(false),
+        gate: Mutex::new((false, false)),
+        cvar: Condvar::new(),
+    });
+    let (mut owner_srv, owner_cli) = {
+        let mut cfg = sync_config(&owner_root);
+        cfg.auto_sync_interval = Duration::from_secs(3600);
+        let kc = Arc::new(SimulatedKeychainProvider::new());
+        let srv = DaemonServer::start_with_all_providers(
+            cfg,
+            owner_gated_bio.clone(),
+            kc,
+            Arc::new(SimulatedHardwareFactory),
+        )
+        .unwrap();
+        let cli = crate::client(&owner_root);
+        (srv, cli)
+    };
+    let (mut guardian_srv, guardian_cli, _) = start_node(&guardian_root);
+    let (mut cutover_srv, cutover_cli, cutover_kc) = start_node(&cutover_root);
+
+    let owner_key = owner_root.join("owner.key");
+    let guardian_key = guardian_root.join("guardian.key");
+    let victim_key = cutover_root.join("victim.key");
+    let (owner_profile, _, _) = initialize_in_data_dir(
+        &owner_cli,
+        &owner_root,
+        &owner_data,
+        Some(owner_key.clone()),
+        false,
+    );
+    let orig_owner_cache = VaultProfileRegistry::load(&owner_root.join("state"))
+        .unwrap()
+        .get(&owner_profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let (guardian_profile, _, _) = initialize_in_data_dir(
+        &guardian_cli,
+        &guardian_root,
+        &guardian_data,
+        Some(guardian_key.clone()),
+        false,
+    );
+    let (victim_profile, _, _) = initialize_in_data_dir(
+        &cutover_cli,
+        &cutover_root,
+        &victim_data,
+        Some(victim_key.clone()),
+        false,
+    );
+
+    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(pw),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    // Enroll guardian in `1-of-1` (`cooldown_hours = 0`) and accept pass.
+    let g_card = cards_dir.join("guardian.coyote-contact");
+    guardian_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: g_card.clone(),
+        })
+        .unwrap();
+    let g_pk = match owner_cli
+        .request(&DaemonRequest::LoadContactCardFromPath { input_path: g_card })
+        .unwrap()
+    {
+        DaemonResponse::ContactCardLoaded { ref public_key, .. } => public_key.clone(),
+        _ => unreachable!(),
+    };
+    let invites = match owner_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Coercion Test Owner".into()),
+            threshold: 1,
+            cooldown_hours: 0,
+            verification_question: None,
+            guardians: vec![GuardianEnrollmentInput {
+                label: "Guardian".into(),
+                public_key: g_pk,
+            }],
+            invite_out_dir: None,
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    let pass_id = match guardian_cli
+        .request(&DaemonRequest::AcceptGuardianInvite {
+            invite_token: invites[0].invite_token.clone(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::GuardianPassAccepted { ref pass } => pass.pass_id,
+        _ => unreachable!(),
+    };
+
+    // Stage valid `CYER1`, `CYEL1`, and `CYRS1` on `cutover_cli` BEFORE testing guardian coercion
+    // so Part B has a ready-to-complete ceremony waiting in `cutover_root/state/emergency-recovery/active.bin`!
+    let victim_duress = "Cutover-Duress-7722!";
+    cutover_cli
+        .request(&DaemonRequest::SetDistressPin {
+            current: make_creds(HUMAN_PASSWORD, &victim_key),
+            distress_pin: SensitiveString::new(victim_duress),
+        })
+        .unwrap();
+    cutover_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+
+    let cyer1 = match cutover_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data.clone(),
+            requester_note: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    guardian_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id,
+            request_token: cyer1.clone(),
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap();
+    let cyel1 = match guardian_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id,
+            request_token: cyer1.clone(),
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let loc_status = match cutover_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: cyel1,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    let cyrs1 = match guardian_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id,
+            challenge_token: loc_status.challenges[0].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    cutover_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply { reply_token: cyrs1 })
+        .unwrap();
+    let cutover_active_bin = cutover_root.join("state/emergency-recovery/active.bin");
+    assert!(cutover_active_bin.is_file());
+
+    // Also stage a ready-to-complete ceremony on `owner_cli` (an existing-profile device!) after
+    // enrolling a Distress PIN on `owner_profile` so Part C verifies superseded-cache shredding.
+    let owner_duress = "Owner-Same-Profile-Duress-4411!";
+    owner_cli
+        .request(&DaemonRequest::SetDistressPin {
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+            distress_pin: SensitiveString::new(owner_duress),
+        })
+        .unwrap();
+    let owner_usb_key_bytes = fs::read(&owner_key).unwrap();
+    owner_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    let owner_cyer1 = match owner_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data.clone(),
+            requester_note: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    guardian_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id,
+            request_token: owner_cyer1.clone(),
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap();
+    let owner_cyel1 = match guardian_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id,
+            request_token: owner_cyer1,
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    let owner_loc = match owner_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: owner_cyel1,
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => (**ceremony).clone(),
+        _ => unreachable!(),
+    };
+    let owner_cyrs1 = match guardian_cli
+        .request(&DaemonRequest::ApproveGuardianRecoveryShare {
+            pass_id,
+            challenge_token: owner_loc.challenges[0].challenge_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    owner_cli
+        .request(&DaemonRequest::SubmitEmergencyShareReply {
+            reply_token: owner_cyrs1,
+        })
+        .unwrap();
+
+    // Part A: Enroll Distress PIN on `guardian_cli`, back up `guardian.key` bytes off-disk, then
+    // submit the Distress PIN to `StartGuardianRecoveryClaim`: must return opaque `AuthenticationFailed`,
+    // cold-lock `guardian_srv`, wipe `guardian.key`, and shred `guardian`'s SQLite unlock headers!
+    let guardian_duress = "Guardian-Duress-9911!";
+    guardian_cli
+        .request(&DaemonRequest::SetDistressPin {
+            current: make_creds(HUMAN_PASSWORD, &guardian_key),
+            distress_pin: SensitiveString::new(guardian_duress),
+        })
+        .unwrap();
+    let usb_backup_bytes = fs::read(&guardian_key).unwrap();
+    let coerced_res = guardian_cli.request(&DaemonRequest::StartGuardianRecoveryClaim {
+        pass_id,
+        request_token: cyer1,
+        current: make_creds(guardian_duress, &guardian_key),
+    });
+    assert!(
+        matches!(coerced_res, Err(VaultError::AuthenticationFailed)),
+        "Distress PIN on StartGuardianRecoveryClaim must return opaque AuthenticationFailed"
+    );
+    assert!(
+        !guardian_key.exists(),
+        "Distress PIN on guardian approval must destroy guardian.key"
+    );
+    match guardian_cli.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => assert_eq!(status.state, SessionState::ColdLocked),
+        _ => unreachable!(),
+    }
+    let usb_restore_key = cards_dir.join("usb-restored-guardian.key");
+    fs::write(&usb_restore_key, usb_backup_bytes).unwrap();
+    assert!(
+        matches!(
+            guardian_cli.request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(guardian_profile.profile_id),
+                credentials: make_creds(HUMAN_PASSWORD, &usb_restore_key),
+                target_slot_id: None,
+            }),
+            Err(VaultError::AuthenticationFailed)
+        ),
+        "guardian SQLite unlock headers must remain shredded even against an off-disk USB .key copy"
+    );
+
+    // Part B: Pause `CompleteEmergencyRecovery` on `CoreFailpoint::AfterSqliteCommit`, fire Distress
+    // concurrently on `victim_profile`, and verify staged keys/caches roll back AND `active.bin` +
+    // `coyote-emergency-ceremony` keychain secret are zero-wiped!
+    let vaults_dir = cutover_root.join("state/vaults");
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_hook = Arc::clone(&hits);
+    let _fp = install_failpoint(
+        Some(vaults_dir),
+        CoreFailpoint::AfterSqliteCommit,
+        FailpointAction::Custom(Arc::new(move || {
+            if hits_hook.fetch_add(1, Ordering::SeqCst) != 1 {
+                return Ok(());
+            }
+            let (lock, cvar) = &*gate_hook;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cvar.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !st.1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+            Ok(())
+        })),
+    );
+
+    let cutover_rt = cutover_root.join("runtime");
+    let staged_explicit_key = cutover_root.join("staged-cutover.key");
+    let staged_key_clone = staged_explicit_key.clone();
+    let complete_handle = thread::spawn(move || {
+        let c = DaemonClient::connect(&cutover_rt).unwrap();
+        c.request(&DaemonRequest::CompleteEmergencyRecovery {
+            display_name: Some("Aborted By Concurrent Distress".into()),
+            new_master_password: SensitiveString::new("Aborted-Cutover-New-Password!"),
+            remember_in_keychain: false,
+            keyfile_path: Some(staged_key_clone),
+            enroll_biometric: false,
+        })
+    });
+
+    {
+        let (lock, cvar) = &*gate;
+        let mut st = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !st.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "CompleteEmergencyRecovery did not reach AfterSqliteCommit barrier"
+            );
+            let (next, _) = cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+    }
+
+    let victim_duress_res = cutover_cli.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: Some(victim_profile.profile_id),
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(victim_duress),
+            keyfile_paths: Vec::new(),
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    });
+    assert!(matches!(
+        victim_duress_res,
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    {
+        let (lock, cvar) = &*gate;
+        let mut st = lock.lock().unwrap();
+        st.1 = true;
+        cvar.notify_all();
+    }
+    let aborted_complete = complete_handle.join().unwrap();
+    assert!(
+        matches!(aborted_complete, Err(VaultError::AuthenticationFailed)),
+        "CompleteEmergencyRecovery must abort with AuthenticationFailed when concurrent Distress fires"
+    );
+    assert!(
+        !staged_explicit_key.exists(),
+        "aborted CompleteEmergencyRecovery must wipe any staged explicit .key"
+    );
+    assert!(
+        !cutover_active_bin.exists(),
+        "concurrent Distress must zero-wipe <state_dir>/emergency-recovery/active.bin"
+    );
+    assert!(
+        cutover_kc.load_emergency_ceremony_key().is_err(),
+        "concurrent Distress must delete the coyote-emergency-ceremony keychain secret"
+    );
+    assert!(
+        !VaultProfileRegistry::load(&cutover_root.join("state"))
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.display_name == "Aborted By Concurrent Distress"),
+        "aborted CompleteEmergencyRecovery must not register a profile in profiles.json"
+    );
+    match cutover_cli.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => assert_eq!(status.state, SessionState::ColdLocked),
+        _ => unreachable!(),
+    }
+
+    drop(_fp);
+
+    // Part C: Same-profile superseded-cache Distress shredding during `CompleteEmergencyRecovery`:
+    // when `owner_srv` (which ALREADY owns `owner_profile` -> `previous.cache_vault_path`) switches
+    // `profiles.json` to `target_cache_path` and pauses inside `enroll_biometric`, an external
+    // `--cache-path <target_cache_path>` Distress shred on `target_cache_path` MUST cause
+    // `rollback_post_commit_recovery` to shred `previous.cache_vault_path` and its slot credentials too!
+    owner_gated_bio.armed.store(true, Ordering::SeqCst);
+    let owner_rt = owner_root.join("runtime");
+    let owner_new_key = owner_root.join("owner-recovered.key");
+    let owner_new_key_clone = owner_new_key.clone();
+    let owner_complete_handle = thread::spawn(move || {
+        let c = DaemonClient::connect(&owner_rt).unwrap();
+        c.request(&DaemonRequest::CompleteEmergencyRecovery {
+            display_name: Some("Owner Existing Profile Cutover".into()),
+            new_master_password: SensitiveString::new("Owner-Cutover-New-Password!"),
+            remember_in_keychain: false,
+            keyfile_path: Some(owner_new_key_clone),
+            enroll_biometric: true,
+        })
+    });
+    {
+        let mut st = owner_gated_bio.gate.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !st.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "owner CompleteEmergencyRecovery did not reach enroll_biometric"
+            );
+            let (next, _) = owner_gated_bio.cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+    }
+    let live_target_cache = VaultProfileRegistry::load(&owner_root.join("state"))
+        .unwrap()
+        .get(&owner_profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    assert_ne!(
+        live_target_cache, orig_owner_cache,
+        "profiles.json must point to target_cache_path while enroll_biometric is paused"
+    );
+    // Shred ONLY `live_target_cache` externally (leaving `owner_profile.cache_vault_path` untouched
+    // until `rollback_post_commit_recovery` runs!).
+    coyote_vault_core::storage::Vault::shred_slot_keys_and_manifests_at_path(&live_target_cache)
+        .unwrap();
+    coyote_vault_core::storage::Vault::shred_unlock_headers_at_path(&live_target_cache).unwrap();
+    {
+        let mut st = owner_gated_bio.gate.lock().unwrap();
+        st.1 = true;
+        owner_gated_bio.cvar.notify_all();
+    }
+    let owner_aborted = owner_complete_handle.join().unwrap();
+    assert!(
+        matches!(owner_aborted, Err(VaultError::AuthenticationFailed)),
+        "CompleteEmergencyRecovery on existing profile must abort with AuthenticationFailed on external target cache shred"
+    );
+    assert!(
+        !owner_new_key.exists(),
+        "aborted same-profile CompleteEmergencyRecovery must wipe staged explicit .key"
+    );
+    let owner_usb_restored = cards_dir.join("usb-restored-owner.key");
+    fs::write(&owner_usb_restored, owner_usb_key_bytes).unwrap();
+    assert!(
+        matches!(
+            owner_cli.request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(owner_profile.profile_id),
+                credentials: make_creds(HUMAN_PASSWORD, &owner_usb_restored),
+                target_slot_id: None,
+            }),
+            Err(VaultError::AuthenticationFailed)
+        ),
+        "rollback_post_commit_recovery must shred superseded previous.cache_vault_path when same-vault target cache was shredded"
+    );
+
+    owner_srv.stop();
+    guardian_srv.stop();
+    cutover_srv.stop();
 }

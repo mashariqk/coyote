@@ -1381,3 +1381,406 @@ fn cli_self_spawned_archive_worker_streams_1pux_attachments_via_symlink_without_
     let loaded_file = vault.get_file(&files[0].id).unwrap();
     assert_eq!(loaded_file.bytes.as_slice(), raw_attachment.as_slice());
 }
+
+#[test]
+fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::{
+        DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+        biometrics::SimulatedBiometricProvider, keychain::SimulatedKeychainProvider,
+        protocol::SensitiveString,
+    };
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    let temp = TempDir::new().unwrap();
+    let owner_state = temp.path().join("owner-state");
+    let owner_rt = temp.path().join("owner-rt");
+    let owner_data = temp.path().join("owner-data");
+    let owner_key = temp.path().join("owner.key");
+
+    let c1_state = temp.path().join("c1-state");
+    let c1_rt = temp.path().join("c1-rt");
+    let c1_data = temp.path().join("c1-data");
+    let c1_key = temp.path().join("c1.key");
+
+    let rec_state = temp.path().join("rec-state");
+    let rec_rt = temp.path().join("rec-rt");
+    let rec_key = temp.path().join("recovered.key");
+    let rec_kit = temp.path().join("recovered.cyq1");
+
+    let exchange = temp.path().join("exchange");
+    let invites_dir = exchange.join("invites");
+    let challenges_dir = exchange.join("challenges");
+    for d in [&owner_data, &c1_data, &invites_dir, &challenges_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let start_daemon = |state: &std::path::Path, rt: &std::path::Path| -> DaemonServer {
+        let mut cfg = ServerConfig::new(rt.to_path_buf(), state.to_path_buf()).unwrap();
+        cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+        DaemonServer::start_with_all_providers(
+            cfg,
+            Arc::new(SimulatedBiometricProvider::new()),
+            Arc::new(SimulatedKeychainProvider::new()),
+            Arc::new(coyote_vault_daemon::hardware::SystemHardwareProviderFactory),
+        )
+        .unwrap()
+    };
+
+    let run_coyote = |state: &std::path::Path,
+                      rt: &std::path::Path,
+                      key: Option<&std::path::Path>,
+                      args: &[&str],
+                      stdin_data: &str|
+     -> std::process::Output {
+        let mut cmd = Command::new(binary());
+        cmd.arg("--state-dir")
+            .arg(state)
+            .arg("--runtime-dir")
+            .arg(rt);
+        if let Some(kp) = key {
+            cmd.arg("--key-file").arg(kp);
+        }
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if !stdin_data.is_empty() {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin_data.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    };
+
+    let owner_pw = "Owner-CLI-Master-Passphrase-2026!";
+    let c1_pw = "Contact1-CLI-Master-Passphrase-2026!";
+    let rec_pw = "Recovered-CLI-Master-Passphrase-2026!";
+
+    // 1. Start Owner and Contact #1 daemons (headless CI-safe without requiring a real PTY).
+    let mut owner_srv = start_daemon(&owner_state, &owner_rt);
+    let owner_client = DaemonClient::connect(&owner_rt).unwrap();
+    owner_client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "CLI Owner".into(),
+            data_dir: owner_data.clone(),
+            master_password: SensitiveString::new(owner_pw),
+            label: "primary".into(),
+            keyfile_path: Some(owner_key.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+    let added_id = match owner_client
+        .request(&DaemonRequest::AddItem {
+            title: "CLI Emergency Login".into(),
+            username: "cli-owner@example.com".into(),
+            password: SensitiveString::new("CLI-Super-Secret-Item-Value!"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id.to_string(),
+        _ => unreachable!(),
+    };
+    owner_client
+        .request(&DaemonRequest::SyncDataDirectory {
+            folder_id: None,
+            shared_dir: None,
+        })
+        .unwrap();
+
+    let mut c1_srv = start_daemon(&c1_state, &c1_rt);
+    let c1_client = DaemonClient::connect(&c1_rt).unwrap();
+    c1_client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "CLI Contact 1".into(),
+            data_dir: c1_data.clone(),
+            master_password: SensitiveString::new(c1_pw),
+            label: "primary".into(),
+            keyfile_path: Some(c1_key.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    // 2. Contact #1 runs `coyote emergency export-contact`; Owner runs `coyote emergency setup` + `status`.
+    let c1_card = exchange.join("c1.coyote-contact");
+    let exp_card = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &[
+            "emergency",
+            "export-contact",
+            "--out",
+            c1_card.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(
+        exp_card.status.success(),
+        "export-contact failed: {}",
+        String::from_utf8_lossy(&exp_card.stderr)
+    );
+
+    let contact_arg = format!("Partner={}", c1_card.display());
+    let setup_out = run_coyote(
+        &owner_state,
+        &owner_rt,
+        Some(&owner_key),
+        &[
+            "emergency",
+            "setup",
+            "--mode",
+            "1-of-1",
+            "--cooldown-hours",
+            "0",
+            "--question",
+            "First dog name?",
+            "--contact",
+            &contact_arg,
+            "--invite-dir",
+            invites_dir.to_str().unwrap(),
+            "--stdin",
+        ],
+        &format!("{owner_pw}\n"),
+    );
+    assert!(
+        setup_out.status.success(),
+        "emergency setup failed: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let status_out = run_coyote(
+        &owner_state,
+        &owner_rt,
+        Some(&owner_key),
+        &["emergency", "status"],
+        "",
+    );
+    assert!(status_out.status.success());
+    assert!(String::from_utf8_lossy(&status_out.stdout).contains("ACTIVE (1 of 1 contacts"));
+
+    owner_srv.stop();
+
+    let invite_file = std::fs::read_dir(&invites_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("coyote-guardian"))
+        .expect("expected .coyote-guardian file in invite_dir");
+
+    // 3. Contact #1 accepts invite and lists passes via CLI subprocesses.
+    let accept_out = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &["emergency", "accept-invite", invite_file.to_str().unwrap()],
+        "",
+    );
+    assert!(
+        accept_out.status.success(),
+        "accept-invite failed: {}",
+        String::from_utf8_lossy(&accept_out.stderr)
+    );
+    let passes_out = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &["emergency", "passes"],
+        "",
+    );
+    assert!(passes_out.status.success());
+    let pass_id_str = String::from_utf8_lossy(&passes_out.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .split('|')
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // 4. Delete Owner's `owner_state` + `.key`, start clean recovery daemon, and run `coyote emergency recover`!
+    std::fs::remove_dir_all(&owner_state).unwrap();
+    std::fs::remove_file(&owner_key).unwrap();
+
+    let mut rec_srv = start_daemon(&rec_state, &rec_rt);
+    let req_file = exchange.join("request.cyer1");
+    let step1_out = run_coyote(
+        &rec_state,
+        &rec_rt,
+        None,
+        &[
+            "emergency",
+            "recover",
+            "--data-dir",
+            owner_data.to_str().unwrap(),
+            "--note",
+            "CLI laptop lost",
+            "--request-out",
+            req_file.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(
+        step1_out.status.success(),
+        "recover step 1 failed: {}",
+        String::from_utf8_lossy(&step1_out.stderr)
+    );
+    assert!(req_file.is_file());
+
+    let inspect_out = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &[
+            "emergency",
+            "inspect-request",
+            "--pass-id",
+            &pass_id_str,
+            "--request-file",
+            req_file.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(inspect_out.status.success());
+    assert!(String::from_utf8_lossy(&inspect_out.stdout).contains("First dog name?"));
+
+    let loc_file = exchange.join("locator.cyel1");
+    let loc_out = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &[
+            "emergency",
+            "approve-locator",
+            &pass_id_str,
+            "--request-file",
+            req_file.to_str().unwrap(),
+            "--out",
+            loc_file.to_str().unwrap(),
+            "--stdin",
+        ],
+        &format!("{c1_pw}\n"),
+    );
+    assert!(
+        loc_out.status.success(),
+        "approve-locator failed: {}",
+        String::from_utf8_lossy(&loc_out.stderr)
+    );
+
+    let step2_out = run_coyote(
+        &rec_state,
+        &rec_rt,
+        None,
+        &[
+            "emergency",
+            "recover",
+            "--data-dir",
+            owner_data.to_str().unwrap(),
+            "--locator-file",
+            loc_file.to_str().unwrap(),
+            "--challenges-dir",
+            challenges_dir.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(
+        step2_out.status.success(),
+        "recover step 2 failed: {}",
+        String::from_utf8_lossy(&step2_out.stderr)
+    );
+    let chal_file = challenges_dir.join("contact-1.cyec1");
+    assert!(chal_file.is_file());
+
+    let reply_file = exchange.join("reply-1.cyrs1");
+    let share_out = run_coyote(
+        &c1_state,
+        &c1_rt,
+        Some(&c1_key),
+        &[
+            "emergency",
+            "approve-share",
+            &pass_id_str,
+            "--challenge-file",
+            chal_file.to_str().unwrap(),
+            "--out",
+            reply_file.to_str().unwrap(),
+            "--stdin",
+        ],
+        &format!("{c1_pw}\n"),
+    );
+    assert!(
+        share_out.status.success(),
+        "approve-share failed: {}",
+        String::from_utf8_lossy(&share_out.stderr)
+    );
+
+    let step3_out = run_coyote(
+        &rec_state,
+        &rec_rt,
+        None,
+        &[
+            "emergency",
+            "recover",
+            "--data-dir",
+            owner_data.to_str().unwrap(),
+            "--name",
+            "CLI Recovered Owner",
+            "--reply-file",
+            reply_file.to_str().unwrap(),
+            "--no-keychain",
+            "--key-out",
+            rec_key.to_str().unwrap(),
+            "--save-kit",
+            rec_kit.to_str().unwrap(),
+            "--stdin",
+        ],
+        &format!("{rec_pw}\n"),
+    );
+    assert!(
+        step3_out.status.success(),
+        "recover step 3 failed: {}",
+        String::from_utf8_lossy(&step3_out.stderr)
+    );
+    assert!(rec_key.is_file());
+    assert!(rec_kit.is_file());
+
+    // 5. Verify recovered item secret via `coyote daemon get --password-only` on the recovered session!
+    let get_out = run_coyote(
+        &rec_state,
+        &rec_rt,
+        Some(&rec_key),
+        &["daemon", "get", &added_id, "--password-only"],
+        "",
+    );
+    assert!(
+        get_out.status.success(),
+        "post-recovery get failed: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&get_out.stdout).trim(),
+        "CLI-Super-Secret-Item-Value!"
+    );
+
+    c1_srv.stop();
+    rec_srv.stop();
+}

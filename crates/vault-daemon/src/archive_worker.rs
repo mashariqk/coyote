@@ -249,6 +249,8 @@ fn split_entries_for_binary_wire(
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             },
         );
         let attachments = std::mem::take(&mut slot.2);
@@ -420,8 +422,8 @@ impl Drop for ZeroizeNameSet {
 
 /// Validates pre-lock personal-folder descriptors returned by `--internal-parse-archive`,
 /// enforcing [`coyote_vault_core::storage::MAX_INDEX_PERSONAL_FOLDERS`] (`16,384`), non-empty
-/// control/BiDi-clean folder names, rejection of
-/// [`coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID`], and pairwise UUID uniqueness.
+/// control/BiDi-clean folder names, rejection of reserved system singleton UUIDs
+/// ([`coyote_vault_core::envelope::is_reserved_system_record_id`]), and pairwise UUID uniqueness.
 ///
 /// # Arguments
 /// * `folders` - Slice of `(folder_id, name)` pairs returned in `ArchiveWorkerResponse`.
@@ -438,7 +440,7 @@ fn validate_created_folders_pre_lock(
     }
     let mut seen_names = ZeroizeNameSet(std::collections::BTreeSet::new());
     for (folder_id, name) in folders {
-        if *folder_id == coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID
+        if coyote_vault_core::envelope::is_reserved_system_record_id(folder_id)
             || !seen_ids.insert(*folder_id)
         {
             return Err(VaultError::Serialization);
@@ -524,14 +526,17 @@ fn decode_entries_from_reader_into(
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             },
         );
-        if entry.id == coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID
+        if coyote_vault_core::envelope::is_reserved_system_record_id(&entry.id)
             || !seen_ids.insert(entry.id)
             || record.kind != coyote_vault_core::envelope::RecordKind::Real
             || record.folder_id.is_some()
-            || record.personal_folder_id
-                == Some(coyote_vault_core::envelope::INTEGRATION_SETTINGS_RECORD_ID)
+            || record.personal_folder_id.is_some_and(|pfid| {
+                coyote_vault_core::envelope::is_reserved_system_record_id(&pfid)
+            })
             || record.personal_folder_id == Some(entry.id)
             || record.personal_folder_id.is_some_and(|pfid| {
                 allowed_folder_ids.is_some_and(|allowed| !allowed.contains(&pfid))
@@ -1885,6 +1890,8 @@ mod tests {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         }
     }
 

@@ -136,6 +136,8 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         shared_folder: None,
         file: None,
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     }
 }
 
@@ -2414,6 +2416,8 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         }),
         file: None,
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     };
     let a_record = folder_record(&bob_grant, 1);
     let b_record = folder_record(&carol_grant, 2);
@@ -2694,6 +2698,8 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
             local_storage: None,
         }),
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     };
     let forged = forge_shared_bundle(
         folder_id,
@@ -4936,6 +4942,8 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
                 local_storage: None,
             }),
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         }
     };
 
@@ -8093,6 +8101,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         personal_folder_members_base64: Default::default(),
         unresolved_personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: STANDARD_NO_PAD.encode(&all_trashed_raw),
+        guardian_pass_ids_base64: String::new(),
     };
     let roundtripped = validate_runtime_index_roundtrip(&valid_max_trash)?;
     assert!(roundtripped == valid_max_trash);
@@ -8119,6 +8128,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
         personal_folder_members_base64: Default::default(),
         unresolved_personal_folder_members_base64: Default::default(),
         trashed_record_ids_base64: String::new(),
+        guardian_pass_ids_base64: String::new(),
     };
     assert_authentication_failed(validate_runtime_index_roundtrip(&over_shared));
     const {
@@ -8376,6 +8386,8 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             };
             let env = encrypt_record(&record_key, &folder_id, &pf_rec)?;
             stmt.execute(params![
@@ -9675,6 +9687,7 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         personal_folder_members_base64: encode_personal_frames(&[(pf1, &[item1]), (pf2, &[item2])]),
         unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: String::new(),
+        guardian_pass_ids_base64: String::new(),
     };
     let roundtripped = validate_runtime_index_roundtrip(&baseline)?;
     assert!(roundtripped == baseline);
@@ -9840,6 +9853,7 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         personal_folder_members_base64: encode_personal_frames(&folder_frame_refs),
         unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: encode_uuids(&trashed_ids),
+        guardian_pass_ids_base64: String::new(),
     };
     let verified_large_index = validate_runtime_index_roundtrip(&large_index)?;
     assert!(verified_large_index == large_index);
@@ -9904,6 +9918,8 @@ fn runtime_index_rejects_overlapping_folder_members_and_packs_32mib_composite_sl
         local_chaff_ids: BTreeMap::new(),
         ignored_shared_object_ids: BTreeMap::new(),
         pending_recovery_rotation: None,
+        emergency_recovery: None,
+        retired_emergency_capsule_ids: Default::default(),
     };
     let mut security_state = VaultSecurityState::default();
     security_state.breach_cache = breach_entries;
@@ -10102,6 +10118,7 @@ fn crdt_personal_folder_tombstone_unfiles_items_and_enforces_subset_invariant()
         personal_folder_members_base64: STANDARD_NO_PAD.encode(&bad_members_raw),
         unresolved_personal_folder_members_base64: String::new(),
         trashed_record_ids_base64: String::new(),
+        guardian_pass_ids_base64: String::new(),
     };
     assert_authentication_failed(validate_runtime_index_roundtrip(&crafted_orphan));
 
@@ -10437,6 +10454,7 @@ fn crdt_new_folder_and_unseen_tombstone_merge_with_zero_full_table_scans() -> Re
         personal_folder_members_base64: encode_frames(&[(pf_resolved, &[item_1])]),
         unresolved_personal_folder_members_base64: encode_frames(&[(pf_unresolved, &[item_2])]),
         trashed_record_ids_base64: String::new(),
+        guardian_pass_ids_base64: String::new(),
     };
     assert!(validate_runtime_index_roundtrip(&valid_unresolved_idx)? == valid_unresolved_idx);
 
@@ -10684,4 +10702,828 @@ fn crdt_new_folder_and_unseen_tombstone_merge_with_zero_full_table_scans() -> Re
     let reopened_a = open_vault(&path_a, OLD_PASSWORD, &key_a)?;
     assert_eq!(reopened_a.list_summaries()?.len(), 251);
     Ok(())
+}
+
+#[test]
+fn shamir_gf256_and_0x07_emergency_capsule_roundtrip_and_tamper_matrix() {
+    use coyote_vault_core::emergency::{
+        DEFAULT_COOLDOWN_HOURS, EFF_SHORT_WORDLIST_2, EmergencyCapsuleParams,
+        EmergencyLocatorReply, EmergencyRecoveryRequest, EmergencyShareChallenge,
+        EmergencyShareReply, GuardianInvitePayload, GuardianInviteSpec,
+        build_emergency_capsule_body, compute_emergency_request_id, compute_emergency_sas_words,
+        gf256_inv, gf256_mul, open_emergency_capsule_object, open_emergency_guardian_grant,
+        probe_emergency_locator, seal_emergency_capsule_object, shamir_combine_key,
+        shamir_split_key, unseal_emergency_bootstrap,
+    };
+    use coyote_vault_core::pqc::derive_public_key_from_seed;
+    use coyote_vault_core::sync::{
+        BootstrapPayload, SYNC_OBJECT_BYTES_V1, blind_channel_id, derive_sync_root_key,
+    };
+
+    // 1. GF(2^8) field axioms (`x * inv(x) == 1`, `inv(0)` rejected)
+    assert_authentication_failed(gf256_inv(0));
+    for x in 1u8..=255u8 {
+        let inv = gf256_inv(x).unwrap();
+        assert_eq!(
+            gf256_mul(x, inv),
+            1,
+            "x={x} failed GF(2^8) inverse identity"
+        );
+    }
+
+    // 2. Shamir Secret Sharing round-trip across (2, 3), (1, 1), and (3, 5)
+    let raw_shares = |src: &[(u8, Zeroizing<[u8; 32]>)]| -> Vec<(u8, [u8; 32])> {
+        src.iter().map(|(x, y)| (*x, **y)).collect()
+    };
+    let secret = [0xA7u8; 32];
+    let shares_2of3 = raw_shares(&shamir_split_key(&secret, 2, 3).unwrap());
+    assert_eq!(shares_2of3.len(), 3);
+    for (i, j) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        let pair = [shares_2of3[i], shares_2of3[j]];
+        let combined = shamir_combine_key(&pair, 2).unwrap();
+        assert_eq!(combined.expose(), &secret);
+    }
+    // Single share of (2, 3) cannot satisfy threshold=2, and interpolating degree-0 on 1 share != secret
+    assert_authentication_failed(shamir_combine_key(std::slice::from_ref(&shares_2of3[0]), 2));
+    let wrong_1share = shamir_combine_key(std::slice::from_ref(&shares_2of3[0]), 1).unwrap();
+    assert_ne!(wrong_1share.expose(), &secret);
+
+    // Duplicate indices, x=0, and x=9 rejected with AuthenticationFailed
+    let dup = [shares_2of3[0], shares_2of3[0]];
+    assert_authentication_failed(shamir_combine_key(&dup, 2));
+    let mut bad_zero = shares_2of3[0];
+    bad_zero.0 = 0;
+    assert_authentication_failed(shamir_combine_key(&[bad_zero, shares_2of3[1]], 2));
+    let mut bad_nine = shares_2of3[1];
+    bad_nine.0 = 9;
+    assert_authentication_failed(shamir_combine_key(&[shares_2of3[0], bad_nine], 2));
+
+    let shares_1of1 = raw_shares(&shamir_split_key(&secret, 1, 1).unwrap());
+    assert_eq!(shares_1of1.len(), 1);
+    assert_eq!(
+        shamir_combine_key(&shares_1of1, 1).unwrap().expose(),
+        &secret
+    );
+
+    let shares_3of5 = raw_shares(&shamir_split_key(&secret, 3, 5).unwrap());
+    assert_eq!(shares_3of5.len(), 5);
+    for a in 0..5 {
+        for b in (a + 1)..5 {
+            for c in (b + 1)..5 {
+                let triple = [shares_3of5[a], shares_3of5[b], shares_3of5[c]];
+                assert_eq!(shamir_combine_key(&triple, 3).unwrap().expose(), &secret);
+            }
+        }
+    }
+
+    // 3. 4-Word EFF SAS determinism & 1-bit avalanche sensitivity
+    assert_eq!(EFF_SHORT_WORDLIST_2.len(), 1296);
+    let rec_seed = LockedHybridSeed::generate().unwrap();
+    let rec_pk = derive_public_key_from_seed(&rec_seed);
+    let rel_id = Uuid::new_v4();
+    let sas_a = compute_emergency_sas_words(&rel_id, &rec_pk);
+    let sas_b = compute_emergency_sas_words(&rel_id, &rec_pk);
+    assert_eq!(sas_a, sas_b);
+    let mut flipped_rel_bytes = *rel_id.as_bytes();
+    flipped_rel_bytes[7] ^= 0x01;
+    let sas_flipped_rel =
+        compute_emergency_sas_words(&Uuid::from_bytes(flipped_rel_bytes), &rec_pk);
+    assert_ne!(sas_a, sas_flipped_rel);
+    let mut flipped_pk = rec_pk.clone();
+    flipped_pk.x25519_pk[0] ^= 0x01;
+    assert_ne!(sas_a, compute_emergency_sas_words(&rel_id, &flipped_pk));
+
+    // 4. `0x07` 524,288-byte Emergency Capsule framing, locator separation & tamper matrix
+    let g1_seed = LockedHybridSeed::generate().unwrap();
+    let g2_seed = LockedHybridSeed::generate().unwrap();
+    let g3_seed = LockedHybridSeed::generate().unwrap();
+    let g1_pk = derive_public_key_from_seed(&g1_seed);
+    let g2_pk = derive_public_key_from_seed(&g2_seed);
+    let g3_pk = derive_public_key_from_seed(&g3_seed);
+
+    let recovery_seed = LockedKey::generate().unwrap();
+    let sync_root_key = derive_sync_root_key(recovery_seed.expose()).unwrap();
+    let channel_bytes = blind_channel_id(&sync_root_key, SYNC_OBJECT_BYTES_V1).unwrap();
+    let owner_identity = LockedHybridSeed::generate().unwrap();
+    let bootstrap = BootstrapPayload {
+        format_revision: 1,
+        object_bytes: SYNC_OBJECT_BYTES_V1,
+        sync_epoch: 1,
+        channel_root_secret: [0x11u8; 32],
+        epoch_key: [0x22u8; 32],
+        recovery_seed: *recovery_seed.expose(),
+        hybrid_identity_seed: *owner_identity.expose(),
+        channel_created_at_unix: 1_700_000_000,
+        capsule_updated_at_unix: 1_700_000_000,
+    };
+
+    let locator_key = Zeroizing::new([0x5Cu8; 32]);
+    let object_id = [0x77u8; 16];
+    let body = build_emergency_capsule_body(
+        rel_id,
+        3,
+        2,
+        DEFAULT_COOLDOWN_HOURS,
+        &[g1_pk.clone(), g2_pk.clone(), g3_pk.clone()],
+        &bootstrap,
+    )
+    .unwrap();
+    let frame = seal_emergency_capsule_object(&locator_key, &body, &object_id).unwrap();
+    assert_eq!(frame.bytes.len(), SYNC_OBJECT_BYTES_V1 as usize);
+    assert_no_raw_leak(&frame.bytes, &locator_key[..20]);
+
+    // `sync_root_key` MUST NOT locate `0x07`; only `locator_key` opens the outer locator/body!
+    assert_eq!(
+        probe_emergency_locator(
+            &sync_root_key,
+            &channel_bytes,
+            SYNC_OBJECT_BYTES_V1,
+            &object_id,
+            &frame.bytes[..64],
+        )
+        .unwrap(),
+        None
+    );
+    let descriptor = probe_emergency_locator(
+        &locator_key,
+        &channel_bytes,
+        SYNC_OBJECT_BYTES_V1,
+        &object_id,
+        &frame.bytes[..64],
+    )
+    .unwrap()
+    .expect("locator_key must locate 0x07 Emergency Capsule");
+    assert_eq!(descriptor.policy_epoch, 3);
+    assert_eq!(descriptor.threshold, 2);
+    assert_eq!(descriptor.total_guardians, 3);
+
+    let opened_body =
+        open_emergency_capsule_object(&locator_key, &channel_bytes, SYNC_OBJECT_BYTES_V1, &frame)
+            .unwrap();
+    let params = EmergencyCapsuleParams {
+        relationship_id: opened_body.relationship_id,
+        policy_epoch: opened_body.policy_epoch,
+        threshold: opened_body.threshold,
+        total_guardians: opened_body.total_guardians,
+        cooldown_hours: opened_body.cooldown_hours,
+        blind_channel_id: opened_body.blind_channel_id,
+        object_bytes: opened_body.object_bytes,
+    };
+    let s1 =
+        open_emergency_guardian_grant(&params, &opened_body.guardian_grants[0], &g1_seed, &g1_pk)
+            .unwrap();
+    let s3 =
+        open_emergency_guardian_grant(&params, &opened_body.guardian_grants[2], &g3_seed, &g3_pk)
+            .unwrap();
+    let recovered_k_emg = shamir_combine_key(&[(1, *s1), (3, *s3)], opened_body.threshold).unwrap();
+    let recovered_bootstrap = unseal_emergency_bootstrap(&opened_body, &recovered_k_emg).unwrap();
+    assert_eq!(recovered_bootstrap.epoch_key, bootstrap.epoch_key);
+    assert_eq!(recovered_bootstrap.recovery_seed, bootstrap.recovery_seed);
+    assert_eq!(
+        recovered_bootstrap.hybrid_identity_seed,
+        bootstrap.hybrid_identity_seed
+    );
+
+    // Tamper matrix: bit-flipped wrapped share, kemg_commitment, and guardian_grants (`grants_sha384` AAD)
+    let mut tampered_share_grant = opened_body.guardian_grants[0].clone();
+    tampered_share_grant.sealed_share.payload.ciphertext[0] ^= 0x80;
+    assert_authentication_failed(open_emergency_guardian_grant(
+        &params,
+        &tampered_share_grant,
+        &g1_seed,
+        &g1_pk,
+    ));
+
+    let mut tampered_commit = opened_body.clone();
+    tampered_commit.kemg_commitment[0] ^= 0x01;
+    assert_authentication_failed(unseal_emergency_bootstrap(
+        &tampered_commit,
+        &recovered_k_emg,
+    ));
+
+    let mut tampered_grants_aad = opened_body.clone();
+    tampered_grants_aad.guardian_grants[1]
+        .sealed_share
+        .payload
+        .ciphertext[0] ^= 0x01;
+    assert_authentication_failed(unseal_emergency_bootstrap(
+        &tampered_grants_aad,
+        &recovered_k_emg,
+    ));
+
+    // 5. Token round-trips & zero raw `K_loc` / `sealed_bootstrap_box` leakage
+    let invite = GuardianInvitePayload::seal(GuardianInviteSpec {
+        relationship_id: rel_id,
+        policy_epoch: 1,
+        owner_display_name: "Owner Vault Name",
+        guardian_index: 1,
+        guardian_pk: &g1_pk,
+        threshold: 2,
+        total_guardians: 3,
+        cooldown_hours: 48,
+        verification_question: Some("Favorite trailhead?"),
+        locator_key: &locator_key,
+    })
+    .unwrap();
+    let invite_token = invite.encode_token().unwrap();
+    assert_no_raw_leak(invite_token.as_bytes(), &locator_key[..20]);
+    let parsed_invite = GuardianInvitePayload::decode_token(&invite_token).unwrap();
+    assert_authentication_failed(parsed_invite.open_into_pass(&g2_seed, &g2_pk, 1_700_000_000));
+    let opened_pass = parsed_invite
+        .open_into_pass(&g1_seed, &g1_pk, 1_700_000_000)
+        .unwrap();
+    assert_eq!(*opened_pass.locator_key, *locator_key);
+
+    let req =
+        EmergencyRecoveryRequest::new(&rec_pk, Some(rel_id), Some("Laptop lost".into())).unwrap();
+    let req_tok = req.encode_token().unwrap();
+    let (parsed_req, parsed_rec_pk) = EmergencyRecoveryRequest::decode_token(&req_tok).unwrap();
+    assert_eq!(parsed_req.requester_note.as_deref(), Some("Laptop lost"));
+    let req_id = compute_emergency_request_id(&parsed_rec_pk);
+
+    let loc_reply = EmergencyLocatorReply::seal(rel_id, &locator_key, &rec_pk).unwrap();
+    assert_eq!(loc_reply.request_id, req_id);
+    let loc_tok = loc_reply.encode_token().unwrap();
+    assert_no_raw_leak(loc_tok.as_bytes(), &locator_key[..20]);
+    let parsed_loc = EmergencyLocatorReply::decode_token(&loc_tok).unwrap();
+    assert_eq!(
+        *parsed_loc.open(&rec_seed, &rec_pk).unwrap().1,
+        *locator_key
+    );
+
+    let challenges =
+        EmergencyShareChallenge::extract_all_from_capsule(&opened_body, &rec_pk).unwrap();
+    assert_eq!(challenges.len(), 3);
+    let challenge_tok = challenges[0].encode_token().unwrap();
+    assert!(
+        !challenge_tok.contains("sealed_bootstrap_box"),
+        "CYEC1 must carry strictly that contact's EmergencyGuardianGrant"
+    );
+    let (parsed_challenge, challenge_params, challenge_rec_pk) =
+        EmergencyShareChallenge::decode_token(&challenge_tok).unwrap();
+    let share_reply = EmergencyShareReply::approve_from_challenge(
+        &parsed_challenge,
+        &challenge_params,
+        &challenge_rec_pk,
+        &g1_seed,
+        &g1_pk,
+    )
+    .unwrap();
+    let reply_tok = share_reply.encode_token().unwrap();
+    let parsed_reply = EmergencyShareReply::decode_token(&reply_tok).unwrap();
+    let unwrapped_share = parsed_reply.open(&params, &rec_seed, &rec_pk).unwrap();
+    assert_eq!(unwrapped_share.0, 1);
+    assert_eq!(unwrapped_share.1, s1);
+}
+
+#[test]
+fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_sync() {
+    use coyote_vault_core::emergency::{
+        EmergencyRecoveryRequest, PendingGuardianClaim, compute_emergency_request_id,
+        open_emergency_capsule_object,
+    };
+    use coyote_vault_core::pqc::derive_public_key_from_seed;
+    use coyote_vault_core::storage::{EmergencyPolicySpec, GuardianEnrollmentInput};
+    use coyote_vault_core::sync::{
+        BootstrapKdfProfile, CloudSyncFrame, SYNC_OBJECT_BYTES_V1, blind_channel_id,
+    };
+    use std::collections::BTreeMap;
+
+    let directory = TempDir::new().unwrap();
+    let owner_a_path = directory.path().join("owner-a.vault");
+    let owner_b_path = directory.path().join("owner-b.vault");
+    let contact1_path = directory.path().join("contact1.vault");
+    let contact2_path = directory.path().join("contact2.vault");
+    let contact3_path = directory.path().join("contact3.vault");
+
+    let (mut owner_a, owner_key) = init_vault(&owner_a_path, OLD_PASSWORD);
+    fs::copy(&owner_a_path, &owner_b_path).unwrap();
+    let mut owner_b = open_vault(&owner_b_path, OLD_PASSWORD, &owner_key).unwrap();
+    let (mut contact1, _c1_key) = init_vault(&contact1_path, OLD_PASSWORD);
+    let (contact2, _c2_key) = init_vault(&contact2_path, OLD_PASSWORD);
+    let (contact3, _c3_key) = init_vault(&contact3_path, OLD_PASSWORD);
+
+    let owner_pw = SecretString::from(OLD_PASSWORD.to_owned());
+    let owner_key_factor = derive_keyfile_slices_factor(&[owner_key.as_bytes()]).unwrap();
+    let make_owner_factors = || UnlockFactors {
+        master_password: &owner_pw,
+        keyfile_factor: &owner_key_factor,
+        hardware_provider: None,
+        target_slot_id: None,
+    };
+
+    // Self-enrollment and duplicate contacts MUST be rejected.
+    assert!(
+        owner_a
+            .configure_emergency_recovery(
+                make_owner_factors(),
+                EmergencyPolicySpec {
+                    owner_display_name: "Self Enroll".into(),
+                    threshold: 1,
+                    cooldown_hours: 48,
+                    verification_question: None,
+                    guardians: vec![GuardianEnrollmentInput {
+                        label: "Myself".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            owner_a.public_key()
+                        ),
+                    }],
+                },
+                1_700_010_000,
+            )
+            .is_err()
+    );
+    assert!(
+        owner_a
+            .configure_emergency_recovery(
+                make_owner_factors(),
+                EmergencyPolicySpec {
+                    owner_display_name: "Dup Enroll".into(),
+                    threshold: 2,
+                    cooldown_hours: 48,
+                    verification_question: None,
+                    guardians: vec![
+                        GuardianEnrollmentInput {
+                            label: "C1".into(),
+                            public_key_bundle: RecipientKeyBundle::from_public_key(
+                                contact1.public_key()
+                            ),
+                        },
+                        GuardianEnrollmentInput {
+                            label: "C1 Again".into(),
+                            public_key_bundle: RecipientKeyBundle::from_public_key(
+                                contact1.public_key()
+                            ),
+                        },
+                        GuardianEnrollmentInput {
+                            label: "C3".into(),
+                            public_key_bundle: RecipientKeyBundle::from_public_key(
+                                contact3.public_key()
+                            ),
+                        },
+                    ],
+                },
+                1_700_010_000,
+            )
+            .is_err()
+    );
+
+    let epoch_before_emg = owner_a.items_mutation_epoch();
+    let configured = owner_a
+        .configure_emergency_recovery(
+            make_owner_factors(),
+            EmergencyPolicySpec {
+                owner_display_name: "Owner Primary".into(),
+                threshold: 2,
+                cooldown_hours: 48,
+                verification_question: Some("Which glacier in 2024?".into()),
+                guardians: vec![
+                    GuardianEnrollmentInput {
+                        label: "Contact 1".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact1.public_key(),
+                        ),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 2".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact2.public_key(),
+                        ),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 3".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact3.public_key(),
+                        ),
+                    },
+                ],
+            },
+            1_700_010_100,
+        )
+        .unwrap();
+    assert_eq!(
+        owner_a.items_mutation_epoch(),
+        epoch_before_emg,
+        "configuring EmergencyPolicy must not invalidate warm 100k summary/breach caches"
+    );
+    let initial_locator = *owner_a
+        .sync_state()
+        .unwrap()
+        .emergency_recovery
+        .as_ref()
+        .unwrap()
+        .locator_key;
+    assert_ne!(initial_locator, [0u8; 32]);
+    let capsule_obj_id = configured.capsule_frame.id;
+    owner_a
+        .commit_pending_emergency_capsule(&capsule_obj_id)
+        .unwrap();
+
+    // Perform ordinary item add / update / trash mutations to exercise `CachedManifestState`
+    // (`LockedBuffer<160>`) hydration and prove `locator_key` is never zero-clobbered!
+    let item_id = owner_a
+        .add_item(&record("Post-Emergency Item", "alice", "secret-1"))
+        .unwrap();
+    let mut updated = owner_a.get_item(&item_id).unwrap();
+    updated.password = "secret-2".into();
+    owner_a.update_item(&item_id, &updated).unwrap();
+    owner_a.trash_item(&item_id).unwrap();
+
+    assert_eq!(
+        *owner_a
+            .sync_state()
+            .unwrap()
+            .emergency_recovery
+            .as_ref()
+            .unwrap()
+            .locator_key,
+        initial_locator
+    );
+    assert!(
+        owner_a
+            .sync_structured_object_ids()
+            .unwrap()
+            .contains(&capsule_obj_id)
+    );
+
+    // Reopen cold from disk and confirm `locator_key` and `capsule_object_id` survived in SQLite!
+    drop(owner_a);
+    let mut reopened_a = open_vault(&owner_a_path, OLD_PASSWORD, &owner_key).unwrap();
+    assert_eq!(
+        *reopened_a
+            .sync_state()
+            .unwrap()
+            .emergency_recovery
+            .as_ref()
+            .unwrap()
+            .locator_key,
+        initial_locator
+    );
+    assert!(
+        reopened_a
+            .sync_structured_object_ids()
+            .unwrap()
+            .contains(&capsule_obj_id)
+    );
+
+    // Sync `EmergencyPolicyRecord` via `0x02` delta to paired `owner_b` and verify `owner_b` can
+    // run `prepare_recovery_kit_rotation` and automatically emit a refreshed `0x07` capsule at `policy_epoch + 1`!
+    let empty_blobs = BTreeMap::<[u8; 16], CloudSyncFrame>::new();
+    let mut epoch1_frames = Vec::new();
+    while let Some(delta) = reopened_a.export_sync_delta().unwrap() {
+        epoch1_frames.extend(delta.frames.iter().cloned());
+        owner_b
+            .merge_sync_frames_isolated(&delta.frames, &empty_blobs)
+            .unwrap();
+        reopened_a.commit_sync_delta(&delta.token).unwrap();
+    }
+    let prepared_rot = owner_b
+        .prepare_recovery_kit_rotation(make_owner_factors(), BootstrapKdfProfile::Testing)
+        .unwrap();
+    let refreshed_emg = prepared_rot
+        .emergency_capsule
+        .as_ref()
+        .expect("paired device with synced EmergencyPolicyRecord must automatically refresh 0x07 on RotateRecoveryKit");
+    let new_channel_bytes = blind_channel_id(
+        &prepared_rot.channel_secrets.sync_root_key,
+        SYNC_OBJECT_BYTES_V1,
+    )
+    .unwrap();
+    let refreshed_body = open_emergency_capsule_object(
+        &initial_locator,
+        &new_channel_bytes,
+        SYNC_OBJECT_BYTES_V1,
+        refreshed_emg,
+    )
+    .unwrap();
+    assert_eq!(refreshed_body.policy_epoch, 2);
+
+    // Concurrent `EMERGENCY_POLICY_RECORD_ID` mutation between `prepare` and `commit` MUST abort
+    // `commit_recovery_kit_rotation` (preventing TOCTOU rollback of disabled/updated policies!).
+    let prepared_toctou = owner_b
+        .prepare_recovery_kit_rotation(make_owner_factors(), BootstrapKdfProfile::Testing)
+        .unwrap();
+    let _ = owner_b
+        .disable_emergency_recovery(make_owner_factors(), 1_700_010_250)
+        .unwrap();
+    assert!(
+        owner_b
+            .commit_recovery_kit_rotation(prepared_toctou, &[])
+            .is_err(),
+        "commit_recovery_kit_rotation must fail closed if emergency policy mutated after prepare"
+    );
+    // Upgrade same-roster cooldown on `reopened_a` (`2-of-3` -> `2-of-3` at `72h`, `epoch = 2`, same `relationship_id`).
+    let upgraded = reopened_a
+        .configure_emergency_recovery(
+            make_owner_factors(),
+            EmergencyPolicySpec {
+                owner_display_name: "Owner Primary".into(),
+                threshold: 2,
+                cooldown_hours: 72,
+                verification_question: Some("Upgraded 72h trail question?".into()),
+                guardians: vec![
+                    GuardianEnrollmentInput {
+                        label: "Contact 1".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact1.public_key(),
+                        ),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 2".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact2.public_key(),
+                        ),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 3".into(),
+                        public_key_bundle: RecipientKeyBundle::from_public_key(
+                            contact3.public_key(),
+                        ),
+                    },
+                ],
+            },
+            1_700_010_260,
+        )
+        .unwrap();
+    assert_eq!(upgraded.policy.policy_epoch, 2);
+    assert_eq!(
+        upgraded.policy.relationship_id,
+        configured.policy.relationship_id
+    );
+
+    // Contact 1 accepts GuardianPass: excluded from `item_count()`, `list_summaries()`, and
+    // `audit_lookout()`, and preserves `items_mutation_epoch`!
+    let c1_item = contact1
+        .add_item(&record(
+            "Contact1 Login",
+            "c1",
+            "c1-strong-unique-passphrase-2026",
+        ))
+        .unwrap();
+    let c1_epoch_before = contact1.items_mutation_epoch();
+    let (pass_id, accepted_pass) = contact1
+        .accept_guardian_invite(&configured.invites[0].1, 1_700_010_300)
+        .unwrap();
+    assert_eq!(accepted_pass.policy_epoch, 1);
+    assert_eq!(accepted_pass.cooldown_hours, 48);
+    // Upgrading to `policy_epoch == 2` (`72h`) keeps deterministic `pass_id`, and replaying the
+    // older `policy_epoch == 1` (`48h`) invite MUST fail closed with `AuthenticationFailed`!
+    let (upgraded_pass_id, upgraded_pass) = contact1
+        .accept_guardian_invite(&upgraded.invites[0].1, 1_700_010_310)
+        .unwrap();
+    assert_eq!(upgraded_pass_id, pass_id);
+    assert_eq!(upgraded_pass.policy_epoch, 2);
+    assert_eq!(upgraded_pass.cooldown_hours, 72);
+    assert_authentication_failed(
+        contact1.accept_guardian_invite(&configured.invites[0].1, 1_700_010_320),
+    );
+    assert_eq!(contact1.items_mutation_epoch(), c1_epoch_before);
+    assert_eq!(contact1.item_count().unwrap(), 1);
+    let summaries = contact1.list_summaries().unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, c1_item);
+    assert_eq!(
+        contact1.audit_lookout(1_700_010_400).unwrap().items.len(),
+        1
+    );
+
+    let passes = contact1.list_guardian_passes().unwrap();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].0, pass_id);
+    assert_eq!(passes[0].1.owner_display_name, "Owner Primary");
+
+    let rec_seed = LockedHybridSeed::generate().unwrap();
+    let rec_pk = derive_public_key_from_seed(&rec_seed);
+    let req =
+        EmergencyRecoveryRequest::new(&rec_pk, Some(accepted_pass.relationship_id), None).unwrap();
+    let sas_static = req.sas_words(&rec_pk);
+    let claim = PendingGuardianClaim {
+        request_id: compute_emergency_request_id(&rec_pk),
+        recovery_public_key: req.recovery_public_key.clone(),
+        sas_words: [
+            sas_static[0].to_owned(),
+            sas_static[1].to_owned(),
+            sas_static[2].to_owned(),
+            sas_static[3].to_owned(),
+        ],
+        requester_note: None,
+        started_at_unix: 1_700_010_500,
+        last_observed_unix: 1_700_010_500,
+        unlocks_at_unix: 1_700_010_500 + 72 * 3600,
+    };
+    contact1
+        .update_guardian_pass_claim(&pass_id, Some(claim), 1_700_010_500)
+        .unwrap();
+    assert_eq!(contact1.items_mutation_epoch(), c1_epoch_before);
+    contact1
+        .update_guardian_pass_claim(&pass_id, None, 1_700_010_600)
+        .unwrap();
+    contact1
+        .delete_guardian_pass(&pass_id, 1_700_010_700)
+        .unwrap();
+    assert_eq!(contact1.items_mutation_epoch(), c1_epoch_before);
+    assert!(contact1.list_guardian_passes().unwrap().is_empty());
+    assert_eq!(contact1.list_summaries().unwrap().len(), 1);
+    // Re-accepting after `delete_guardian_pass` MUST reject rolled-back clocks below the tombstone's
+    // causal floor (`1_700_010_700`) and resurrect `canonical_id` in place (`UPDATE`, zero primary-key
+    // collision) with `accepted_at_unix >= 1_700_010_700` when the clock is monotonic!
+    assert!(
+        contact1
+            .accept_guardian_invite(&upgraded.invites[0].1, 1_700_010_700 - 3_600)
+            .is_err(),
+        "accept_guardian_invite after delete_guardian_pass must reject backward clock rollback"
+    );
+    let (resurrected_id, resurrected_pass) = contact1
+        .accept_guardian_invite(&upgraded.invites[0].1, 1_700_010_800)
+        .unwrap();
+    assert_eq!(resurrected_id, pass_id);
+    assert!(resurrected_pass.accepted_at_unix >= 1_700_010_700);
+    assert_eq!(contact1.list_guardian_passes().unwrap().len(), 1);
+    assert_eq!(contact1.items_mutation_epoch(), c1_epoch_before);
+    contact1
+        .delete_guardian_pass(&pass_id, 1_700_010_810)
+        .unwrap();
+    assert!(contact1.list_guardian_passes().unwrap().is_empty());
+
+    // Cutover rollback hardening: if `<old_channel>` frames carry only stale `policy_epoch == 1`
+    // while recovery consumed a newer `recovered_policy_epoch == 3` (cloud-withheld `0x02` delta),
+    // `bootstrap_and_prepare_emergency_cutover` MUST NOT resurrect the stale policy/contacts!
+    let cutover_boot_payload = coyote_vault_core::sync::BootstrapPayload {
+        format_revision: 1,
+        object_bytes: SYNC_OBJECT_BYTES_V1,
+        sync_epoch: reopened_a.sync_state().unwrap().channel.sync_epoch,
+        channel_root_secret: *reopened_a.sync_state().unwrap().channel.channel_root_secret,
+        epoch_key: *reopened_a.sync_state().unwrap().channel.epoch_key,
+        recovery_seed: *reopened_a.recovery_seed().unwrap().expose(),
+        hybrid_identity_seed: [0x5Au8; 96],
+        channel_created_at_unix: 1_700_010_000,
+        capsule_updated_at_unix: 1_700_010_000,
+    };
+    let stale_cutover_vault_path = directory.path().join("cutover_stale.vault");
+    let cutover_pw = SecretString::from("Cutover-New-Passphrase-2026!".to_owned());
+    let (mut cutover_vault, cutover_prepared, _) = Vault::bootstrap_and_prepare_emergency_cutover(
+        &stale_cutover_vault_path,
+        &cutover_pw,
+        coyote_vault_core::storage::EmergencyCutoverInputs {
+            payload: &cutover_boot_payload,
+            personal_frames: &epoch1_frames,
+            blob_frames: &std::collections::BTreeMap::new(),
+            shared_bundles: &[],
+            recovered_relationship_id: configured.policy.relationship_id,
+            recovered_policy_epoch: 3,
+        },
+        coyote_vault_core::storage::BootstrapOptions {
+            kdf_params: KdfParams::new_for_testing().unwrap(),
+            keyfile_factor: &owner_key_factor,
+            profile: BootstrapKdfProfile::Testing,
+        },
+    )
+    .unwrap();
+    assert!(
+        cutover_prepared.emergency_capsule.is_none(),
+        "stale cloud policy delta (< recovered_policy_epoch) must never mint a resurrected 0x07 capsule"
+    );
+    cutover_vault
+        .commit_recovery_kit_rotation(cutover_prepared, &[])
+        .unwrap();
+    let post_cutover_pol = cutover_vault.emergency_policy().unwrap().unwrap();
+    assert!(!post_cutover_pol.active);
+    assert_eq!(post_cutover_pol.policy_epoch, 4);
+    assert_eq!(cutover_vault.list_summaries().unwrap().len(), 1);
+    drop(cutover_vault);
+    let reopened_cutover = open_vault(
+        &stale_cutover_vault_path,
+        "Cutover-New-Passphrase-2026!",
+        &owner_key,
+    )
+    .unwrap();
+    assert!(!reopened_cutover.emergency_policy().unwrap().unwrap().active);
+
+    // Cutover quantization & `non_chaff_rows` check when `<old_channel>` has NO `EmergencyPolicy`
+    // `0x02` delta row at all (`existing_policy_row == None` -> `INSERT INTO vault_items` must
+    // consume decoy chaff cleanly without breaking 64-row quantization!).
+    let missing_policy_cutover_path = directory.path().join("cutover_missing_policy.vault");
+    let (mut missing_pol_vault, missing_pol_prepared, _) =
+        Vault::bootstrap_and_prepare_emergency_cutover(
+            &missing_policy_cutover_path,
+            &cutover_pw,
+            coyote_vault_core::storage::EmergencyCutoverInputs {
+                payload: &cutover_boot_payload,
+                personal_frames: &[],
+                blob_frames: &std::collections::BTreeMap::new(),
+                shared_bundles: &[],
+                recovered_relationship_id: configured.policy.relationship_id,
+                recovered_policy_epoch: 5,
+            },
+            coyote_vault_core::storage::BootstrapOptions {
+                kdf_params: KdfParams::new_for_testing().unwrap(),
+                keyfile_factor: &owner_key_factor,
+                profile: BootstrapKdfProfile::Testing,
+            },
+        )
+        .unwrap();
+    missing_pol_vault
+        .commit_recovery_kit_rotation(missing_pol_prepared, &[])
+        .unwrap();
+    let inserted_disabled = missing_pol_vault.emergency_policy().unwrap().unwrap();
+    assert!(!inserted_disabled.active);
+    assert_eq!(inserted_disabled.policy_epoch, 6);
+    assert!(missing_pol_vault.list_summaries().unwrap().is_empty());
+    drop(missing_pol_vault);
+    let reopened_missing = open_vault(
+        &missing_policy_cutover_path,
+        "Cutover-New-Passphrase-2026!",
+        &owner_key,
+    )
+    .unwrap();
+    assert_eq!(
+        reopened_missing
+            .emergency_policy()
+            .unwrap()
+            .unwrap()
+            .policy_epoch,
+        6
+    );
+
+    // Missing `0x04` CAS attachment slice during emergency recovery cutover MUST tombstone the
+    // unmaterialized `RecordKind::File` row cleanly instead of failing `prepare_recovery_kit_rotation_for_cutover`
+    // with `VaultError::FileNotFound`, while preserving all personal login items!
+    let _zero_byte_file_id = reopened_a
+        .add_file(file_input("zero-byte-survivor.txt", b"", None, None))
+        .unwrap();
+    let _missing_cas_file_id = reopened_a
+        .add_file(file_input(
+            "partial-cloud-upload.pdf",
+            &vec![0x42u8; 4096],
+            None,
+            None,
+        ))
+        .unwrap();
+    let mut frames_with_missing_cas = epoch1_frames.clone();
+    while let Some(delta) = reopened_a.export_sync_delta().unwrap() {
+        // Deliberately keep ONLY `delta.frames` (`0x02` file manifest) and omit `delta.blobs` (`0x04` CAS)!
+        frames_with_missing_cas.extend(delta.frames.clone());
+        reopened_a.commit_sync_delta(&delta.token).unwrap();
+    }
+    let missing_cas_cutover_path = directory.path().join("cutover_missing_cas.vault");
+    let (mut missing_cas_vault, missing_cas_prepared, _) =
+        Vault::bootstrap_and_prepare_emergency_cutover(
+            &missing_cas_cutover_path,
+            &cutover_pw,
+            coyote_vault_core::storage::EmergencyCutoverInputs {
+                payload: &cutover_boot_payload,
+                personal_frames: &frames_with_missing_cas,
+                blob_frames: &std::collections::BTreeMap::new(),
+                shared_bundles: &[],
+                recovered_relationship_id: configured.policy.relationship_id,
+                recovered_policy_epoch: 2,
+            },
+            coyote_vault_core::storage::BootstrapOptions {
+                kdf_params: KdfParams::new_for_testing().unwrap(),
+                keyfile_factor: &owner_key_factor,
+                profile: BootstrapKdfProfile::Testing,
+            },
+        )
+        .unwrap();
+    missing_cas_vault
+        .commit_recovery_kit_rotation(missing_cas_prepared, &[])
+        .unwrap();
+    assert_eq!(missing_cas_vault.list_summaries().unwrap().len(), 1);
+    assert_eq!(
+        missing_cas_vault.file_count().unwrap(),
+        1,
+        "0-byte file must materialize while unmaterialized missing-CAS file is tombstoned cleanly during emergency cutover"
+    );
+
+    // Paired-device `GuardianPass` CRDT merge must order by `(policy_epoch, hlc, revision)` so an
+    // offline edit on an older `policy_epoch == 1` pass with a higher HLC never rolls back `72h`!
+    let mut g_dev_a = open_vault(&contact2_path, OLD_PASSWORD, &_c2_key).unwrap();
+    fs::copy(&contact2_path, directory.path().join("contact2-b.vault")).unwrap();
+    let mut g_dev_b = open_vault(
+        &directory.path().join("contact2-b.vault"),
+        OLD_PASSWORD,
+        &_c2_key,
+    )
+    .unwrap();
+    let (g2_pid_a, _) = g_dev_a
+        .accept_guardian_invite(&upgraded.invites[1].1, 1_700_020_000)
+        .unwrap();
+    let (g2_pid_b, _) = g_dev_b
+        .accept_guardian_invite(&configured.invites[1].1, 1_700_020_100)
+        .unwrap();
+    assert_eq!(g2_pid_a, g2_pid_b);
+    for step in 0..3 {
+        g_dev_b
+            .update_guardian_pass_claim(&g2_pid_b, None, 1_700_030_000 + step)
+            .unwrap();
+    }
+    while let Some(delta) = g_dev_b.export_sync_delta().unwrap() {
+        g_dev_a
+            .merge_sync_frames_isolated(&delta.frames, &empty_blobs)
+            .unwrap();
+        g_dev_b.commit_sync_delta(&delta.token).unwrap();
+    }
+    let merged_g2 = g_dev_a.get_guardian_pass(&g2_pid_a).unwrap();
+    assert_eq!(merged_g2.policy_epoch, 2);
+    assert_eq!(merged_g2.cooldown_hours, 72);
 }

@@ -208,6 +208,238 @@ pub struct RecoveryQrInspectionView {
     pub version: u8,
 }
 
+/// Enrolled trusted contact entry submitted when configuring `ADR-036` Emergency Recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianEnrollmentInput {
+    pub label: String,
+    pub public_key: RecipientKeyBundle,
+}
+
+impl Zeroize for GuardianEnrollmentInput {
+    /// Zeroizes `label` and `public_key` buffers in place.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable [`GuardianEnrollmentInput`].
+    ///
+    /// # Returns
+    /// * `()`.
+    fn zeroize(&mut self) {
+        self.label.zeroize();
+        zeroize_recipient(&mut self.public_key);
+    }
+}
+
+impl Drop for GuardianEnrollmentInput {
+    /// Zeroizes [`GuardianEnrollmentInput`] when dropped.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Dropping [`GuardianEnrollmentInput`].
+    ///
+    /// # Returns
+    /// * `()`.
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for GuardianEnrollmentInput {}
+
+/// Enrolled trusted contact metadata displayed in the owner's Emergency Recovery policy view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrolledGuardianView {
+    pub guardian_index: u8,
+    pub label: String,
+    pub fingerprint: String,
+    pub public_key: RecipientKeyBundle,
+}
+
+impl Zeroize for EnrolledGuardianView {
+    /// Zeroizes `label`, `fingerprint`, and `public_key` buffers in place.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable [`EnrolledGuardianView`].
+    ///
+    /// # Returns
+    /// * `()`.
+    fn zeroize(&mut self) {
+        self.guardian_index = 0;
+        self.label.zeroize();
+        self.fingerprint.zeroize();
+        zeroize_recipient(&mut self.public_key);
+    }
+}
+
+impl Drop for EnrolledGuardianView {
+    /// Zeroizes [`EnrolledGuardianView`] when dropped.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Dropping [`EnrolledGuardianView`].
+    ///
+    /// # Returns
+    /// * `()`.
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for EnrolledGuardianView {}
+
+/// Owner's active or inactive Trusted Contact Emergency Recovery policy posture.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyRecoveryStatusView {
+    #[zeroize(skip)]
+    pub active: bool,
+    #[zeroize(skip)]
+    pub relationship_id: Option<Uuid>,
+    pub owner_display_name: Option<String>,
+    #[zeroize(skip)]
+    pub policy_epoch: u64,
+    #[zeroize(skip)]
+    pub threshold: u8,
+    #[zeroize(skip)]
+    pub total_guardians: u8,
+    #[zeroize(skip)]
+    pub cooldown_hours: u16,
+    pub verification_question: Option<String>,
+    pub guardians: Vec<EnrolledGuardianView>,
+}
+
+/// Newly sealed `CYGI1-...` Guardian Invite token (and optional written `.coyote-guardian` path)
+/// returned per contact after configuring Emergency Recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedGuardianInviteView {
+    #[zeroize(skip)]
+    pub guardian_index: u8,
+    pub label: String,
+    pub fingerprint: String,
+    pub invite_token: SensitiveString,
+    #[zeroize(skip)]
+    pub saved_path: Option<PathBuf>,
+}
+
+/// Active waiting-timer recovery claim tracked on a contact's `GuardianPass`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PendingGuardianClaimView {
+    pub request_id_hex: String,
+    pub recovery_fingerprint: String,
+    pub sas_words: [String; 4],
+    pub requester_note: Option<String>,
+    #[zeroize(skip)]
+    pub started_at_unix: i64,
+    #[zeroize(skip)]
+    pub unlocks_at_unix: i64,
+    #[zeroize(skip)]
+    pub remaining_seconds: u64,
+    #[zeroize(skip)]
+    pub ready: bool,
+}
+
+/// Trusted Contact Pass held in a guardian's vault (`RecordKind::GuardianPass`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianPassView {
+    #[zeroize(skip)]
+    pub pass_id: Uuid,
+    #[zeroize(skip)]
+    pub relationship_id: Uuid,
+    pub owner_display_name: String,
+    #[zeroize(skip)]
+    pub guardian_index: u8,
+    pub guardian_fingerprint: String,
+    #[zeroize(skip)]
+    pub threshold: u8,
+    #[zeroize(skip)]
+    pub total_guardians: u8,
+    #[zeroize(skip)]
+    pub cooldown_hours: u16,
+    pub verification_question: Option<String>,
+    #[zeroize(skip)]
+    pub accepted_at_unix: i64,
+    pub active_claim: Option<PendingGuardianClaimView>,
+}
+
+/// Pre-approval inspection summary for a pasted `CYER1-...` recovery request on a contact's device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyRequestInspectionView {
+    #[zeroize(skip)]
+    pub pass_id: Option<Uuid>,
+    #[zeroize(skip)]
+    pub relationship_id: Option<Uuid>,
+    pub owner_display_name: Option<String>,
+    #[zeroize(skip)]
+    pub guardian_index: Option<u8>,
+    #[zeroize(skip)]
+    pub threshold: Option<u8>,
+    #[zeroize(skip)]
+    pub total_guardians: Option<u8>,
+    #[zeroize(skip)]
+    pub cooldown_hours: Option<u16>,
+    pub verification_question: Option<String>,
+    pub request_id_hex: String,
+    pub recovery_fingerprint: String,
+    pub sas_words: [String; 4],
+    pub requester_note: Option<String>,
+    pub active_claim: Option<PendingGuardianClaimView>,
+    #[zeroize(skip)]
+    pub matches_active_claim: bool,
+}
+
+/// Per-contact Step-2 `CYEC1-...` challenge ticket extracted locally from `<0x07>.bin` on the
+/// recovering device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianChallengeView {
+    #[zeroize(skip)]
+    pub guardian_index: u8,
+    pub recipient_fingerprint: String,
+    #[zeroize(skip)]
+    pub policy_cooldown_hours: u16,
+    pub challenge_token: SensitiveString,
+    #[zeroize(skip)]
+    pub reply_received: bool,
+}
+
+/// Resumable pre-auth emergency recovery ceremony posture persisted in
+/// `<state_dir>/emergency-recovery/active.bin` on the recovering device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct EmergencyCeremonyView {
+    #[zeroize(skip)]
+    pub active: bool,
+    #[zeroize(skip)]
+    pub data_dir: Option<PathBuf>,
+    pub requester_note: Option<String>,
+    pub request_token: Option<SensitiveString>,
+    pub recovery_fingerprint: Option<String>,
+    pub sas_words: Option<[String; 4]>,
+    #[zeroize(skip)]
+    pub created_at_unix: Option<i64>,
+    #[zeroize(skip)]
+    pub expires_at_unix: Option<i64>,
+    #[zeroize(skip)]
+    pub locator_applied: bool,
+    #[zeroize(skip)]
+    pub relationship_id: Option<Uuid>,
+    #[zeroize(skip)]
+    pub policy_epoch: Option<u64>,
+    #[zeroize(skip)]
+    pub threshold: Option<u8>,
+    #[zeroize(skip)]
+    pub total_guardians: Option<u8>,
+    #[zeroize(skip)]
+    pub cooldown_hours: Option<u16>,
+    pub challenges: Vec<GuardianChallengeView>,
+    pub collected_guardian_indices: Vec<u8>,
+    #[zeroize(skip)]
+    pub ready_to_complete: bool,
+}
+
 /// Heap-allocated string wrapper that redacts `Debug` output and zeroizes its UTF-8 buffer on drop.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
@@ -1416,6 +1648,88 @@ pub enum DaemonRequest {
     },
     GetBreachAuditStatus,
     CancelBreachAudit,
+    GetEmergencyRecoveryStatus,
+    ExportContactCardToPath {
+        out_path: PathBuf,
+    },
+    LoadContactCardFromPath {
+        input_path: PathBuf,
+    },
+    ConfigureEmergencyRecovery {
+        #[serde(default)]
+        owner_display_name: Option<String>,
+        threshold: u8,
+        cooldown_hours: u16,
+        #[serde(default)]
+        verification_question: Option<String>,
+        guardians: Vec<GuardianEnrollmentInput>,
+        #[serde(default)]
+        invite_out_dir: Option<PathBuf>,
+        current: FactorCredentials,
+    },
+    SaveGuardianInviteToPath {
+        invite_token: SensitiveString,
+        out_path: PathBuf,
+    },
+    DisableEmergencyRecovery {
+        current: FactorCredentials,
+    },
+    AcceptGuardianInvite {
+        invite_token: SensitiveString,
+    },
+    AcceptGuardianInviteFromPath {
+        input_path: PathBuf,
+    },
+    ListGuardianPasses,
+    DeleteGuardianPass {
+        pass_id: Uuid,
+    },
+    InspectEmergencyRecoveryRequest {
+        #[serde(default)]
+        pass_id: Option<Uuid>,
+        request_token: SensitiveString,
+    },
+    StartGuardianRecoveryClaim {
+        pass_id: Uuid,
+        request_token: SensitiveString,
+        current: FactorCredentials,
+    },
+    ExportGuardianLocatorToken {
+        pass_id: Uuid,
+        request_token: SensitiveString,
+        current: FactorCredentials,
+    },
+    ApproveGuardianRecoveryShare {
+        pass_id: Uuid,
+        challenge_token: SensitiveString,
+        current: FactorCredentials,
+    },
+    CancelGuardianRecoveryClaim {
+        pass_id: Uuid,
+    },
+    BeginEmergencyRecoveryCeremony {
+        data_dir: PathBuf,
+        #[serde(default)]
+        requester_note: Option<String>,
+    },
+    ResumeEmergencyRecoveryCeremony,
+    ApplyEmergencyLocatorToken {
+        locator_token: SensitiveString,
+    },
+    SubmitEmergencyShareReply {
+        reply_token: SensitiveString,
+    },
+    CompleteEmergencyRecovery {
+        #[serde(default)]
+        display_name: Option<String>,
+        new_master_password: SensitiveString,
+        remember_in_keychain: bool,
+        #[serde(default)]
+        keyfile_path: Option<PathBuf>,
+        #[serde(default)]
+        enroll_biometric: bool,
+    },
+    CancelEmergencyRecoveryCeremony,
 }
 
 /// Tagged IPC response envelope returned by `coyoted` for a completed [`DaemonRequest`].
@@ -1616,6 +1930,46 @@ pub enum DaemonResponse {
     },
     BreachAuditStatus {
         status: BreachAuditStatusView,
+    },
+    EmergencyRecoveryStatus {
+        status: EmergencyRecoveryStatusView,
+    },
+    ContactCardLoaded {
+        label_hint: Option<String>,
+        fingerprint: String,
+        public_key: RecipientKeyBundle,
+    },
+    EmergencyRecoveryConfigured {
+        status: EmergencyRecoveryStatusView,
+        invites: Vec<IssuedGuardianInviteView>,
+    },
+    GuardianPassAccepted {
+        pass: GuardianPassView,
+    },
+    GuardianPasses {
+        passes: Vec<GuardianPassView>,
+    },
+    GuardianPassUpdated {
+        pass: GuardianPassView,
+    },
+    EmergencyRecoveryRequestInspected {
+        inspection: EmergencyRequestInspectionView,
+    },
+    EmergencyTokenIssued {
+        token: SensitiveString,
+    },
+    EmergencyRecoveryCeremonyStatus {
+        ceremony: Box<EmergencyCeremonyView>,
+    },
+    EmergencyRecoveryCompleted {
+        profile: VaultProfileView,
+        slot_id: Uuid,
+        recovery_qr: RecoveryQrExportView,
+        imported_items: usize,
+        imported_files: usize,
+        used_keychain: bool,
+        keyfile_path: Option<PathBuf>,
+        biometric_enrolled: bool,
     },
     Ack,
     Shutdown,
@@ -1932,6 +2286,66 @@ impl Drop for DaemonRequest {
             Self::QueryItems { query } => {
                 query.zeroize();
             }
+            Self::ConfigureEmergencyRecovery {
+                owner_display_name,
+                verification_question,
+                guardians,
+                current,
+                ..
+            } => {
+                owner_display_name.zeroize();
+                verification_question.zeroize();
+                guardians.zeroize();
+                current.zeroize();
+            }
+            Self::SaveGuardianInviteToPath { invite_token, .. }
+            | Self::AcceptGuardianInvite { invite_token } => {
+                invite_token.zeroize();
+            }
+            Self::DisableEmergencyRecovery { current } => {
+                current.zeroize();
+            }
+            Self::InspectEmergencyRecoveryRequest { request_token, .. } => {
+                request_token.zeroize();
+            }
+            Self::StartGuardianRecoveryClaim {
+                request_token,
+                current,
+                ..
+            }
+            | Self::ExportGuardianLocatorToken {
+                request_token,
+                current,
+                ..
+            } => {
+                request_token.zeroize();
+                current.zeroize();
+            }
+            Self::ApproveGuardianRecoveryShare {
+                challenge_token,
+                current,
+                ..
+            } => {
+                challenge_token.zeroize();
+                current.zeroize();
+            }
+            Self::BeginEmergencyRecoveryCeremony { requester_note, .. } => {
+                requester_note.zeroize();
+            }
+            Self::ApplyEmergencyLocatorToken { locator_token } => {
+                locator_token.zeroize();
+            }
+            Self::SubmitEmergencyShareReply { reply_token } => {
+                reply_token.zeroize();
+            }
+            Self::CompleteEmergencyRecovery {
+                display_name,
+                new_master_password,
+                ..
+            } => {
+                display_name.zeroize();
+                new_master_password.zeroize();
+            }
             Self::Ping
             | Self::Status
             | Self::ListProfiles
@@ -1979,7 +2393,16 @@ impl Drop for DaemonRequest {
             | Self::WatchVaultActivity { .. }
             | Self::GetIntegrationCapabilities
             | Self::GetBreachAuditStatus
-            | Self::CancelBreachAudit => {}
+            | Self::CancelBreachAudit
+            | Self::GetEmergencyRecoveryStatus
+            | Self::ExportContactCardToPath { .. }
+            | Self::LoadContactCardFromPath { .. }
+            | Self::AcceptGuardianInviteFromPath { .. }
+            | Self::ListGuardianPasses
+            | Self::DeleteGuardianPass { .. }
+            | Self::CancelGuardianRecoveryClaim { .. }
+            | Self::ResumeEmergencyRecoveryCeremony
+            | Self::CancelEmergencyRecoveryCeremony => {}
         }
     }
 }
@@ -2102,6 +2525,46 @@ impl Drop for DaemonResponse {
                 profile.blind_channel_id.zeroize();
                 qr.zeroize();
             }
+            Self::EmergencyRecoveryStatus { status } => {
+                status.zeroize();
+            }
+            Self::ContactCardLoaded {
+                label_hint,
+                fingerprint,
+                public_key,
+            } => {
+                label_hint.zeroize();
+                fingerprint.zeroize();
+                zeroize_recipient(public_key);
+            }
+            Self::EmergencyRecoveryConfigured { status, invites } => {
+                status.zeroize();
+                invites.zeroize();
+            }
+            Self::GuardianPassAccepted { pass } | Self::GuardianPassUpdated { pass } => {
+                pass.zeroize();
+            }
+            Self::GuardianPasses { passes } => {
+                passes.zeroize();
+            }
+            Self::EmergencyRecoveryRequestInspected { inspection } => {
+                inspection.zeroize();
+            }
+            Self::EmergencyTokenIssued { token } => {
+                token.zeroize();
+            }
+            Self::EmergencyRecoveryCeremonyStatus { ceremony } => {
+                ceremony.zeroize();
+            }
+            Self::EmergencyRecoveryCompleted {
+                profile,
+                recovery_qr,
+                ..
+            } => {
+                profile.display_name.zeroize();
+                profile.blind_channel_id.zeroize();
+                recovery_qr.zeroize();
+            }
             Self::Error { message, .. } => message.zeroize(),
             Self::PasswordRotated { .. }
             | Self::RecoveryQrInspection { .. }
@@ -2130,6 +2593,32 @@ impl Drop for DaemonResponse {
             | Self::Ack
             | Self::Shutdown => {}
         }
+    }
+}
+
+/// Validates that a canonical single-line armored emergency token (`CYGI1-`, `CYER1-`, `CYEL1-`,
+/// `CYEC1-`, or `CYRS1-`) decodes cleanly and satisfies all v1 structural, ciphertext-length,
+/// X25519, and FIPS 203 `ML-KEM-1024` bounds without touching any vault keys.
+///
+/// # Arguments
+/// * `canonical_token` - Trimmed ASCII armored emergency token string.
+///
+/// # Returns
+/// `true` when `canonical_token` decodes and validates as a genuine v1 emergency token; `false` otherwise.
+pub fn is_structurally_valid_emergency_token(canonical_token: &str) -> bool {
+    if canonical_token.starts_with("CYGI1-") {
+        coyote_vault_core::emergency::GuardianInvitePayload::decode_token(canonical_token).is_ok()
+    } else if canonical_token.starts_with("CYER1-") {
+        coyote_vault_core::emergency::EmergencyRecoveryRequest::decode_token(canonical_token)
+            .is_ok()
+    } else if canonical_token.starts_with("CYEL1-") {
+        coyote_vault_core::emergency::EmergencyLocatorReply::decode_token(canonical_token).is_ok()
+    } else if canonical_token.starts_with("CYEC1-") {
+        coyote_vault_core::emergency::EmergencyShareChallenge::decode_token(canonical_token).is_ok()
+    } else if canonical_token.starts_with("CYRS1-") {
+        coyote_vault_core::emergency::EmergencyShareReply::decode_token(canonical_token).is_ok()
+    } else {
+        false
     }
 }
 

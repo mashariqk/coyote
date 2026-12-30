@@ -63,9 +63,9 @@ use coyote_vault_daemon::{
     ipc::{default_runtime_dir, default_state_dir},
     profiles::{VaultProfileRegistry, path_overlaps_root, paths_equal},
     protocol::{
-        CustomFieldInput, DaemonErrorKind, FactorCredentials, ItemDetailsInput, ItemDetailsView,
-        ItemQueryParams, ItemType, ProviderMode, RandomAliasKind, RecipientKeyBundle,
-        SensitiveString,
+        CustomFieldInput, DaemonErrorKind, FactorCredentials, GuardianEnrollmentInput,
+        ItemDetailsInput, ItemDetailsView, ItemQueryParams, ItemType, ProviderMode,
+        RandomAliasKind, RecipientKeyBundle, SensitiveString,
     },
 };
 #[cfg(target_os = "macos")]
@@ -3753,6 +3753,7 @@ fn backup_keyfile_impl(
         state.state_dir.join("biometrics"),
         state.state_dir.join("keychain"),
         state.state_dir.join("distress"),
+        state.state_dir.join("emergency-recovery"),
         state.state_dir.join("vaults"),
     ] {
         if path_overlaps_root(&resolved_source, &root) {
@@ -7384,6 +7385,1045 @@ async fn generate_recovery_qr(
     })
 }
 
+/// Validates an untrusted emergency token string (`CYGI1-`, `CYER1-`, `CYEL1-`, `CYEC1-`, or
+/// `CYRS1-`), rejecting non-ASCII, non-whitespace control/BiDi characters, oversized payloads
+/// (`> 24 KiB`), and non-Base64 bodies while stripping RFC 5322 / terminal ASCII whitespace wraps.
+///
+/// # Arguments
+/// * `raw` - Raw pasted or file-loaded armored token text.
+/// * `expected_prefixes` - Allowed `CY*1-` prefixes for this endpoint.
+/// * `label` - Human-readable token label for error messages.
+///
+/// # Returns
+/// * `Ok(SensitiveString)` containing the compacted canonical armored token, or `Err(String)` if
+///   empty, oversized, containing control/BiDi characters, or malformed.
+fn validate_emergency_token_text(
+    raw: &str,
+    expected_prefixes: &[&str],
+    label: &str,
+) -> Result<SensitiveString, String> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || trimmed.len() > 24 * 1024 {
+        return Err(format!(
+            "{label} is empty or exceeds the 24 KiB token limit"
+        ));
+    }
+    if !trimmed.is_ascii()
+        || trimmed
+            .chars()
+            .any(|ch| (ch.is_control() && !ch.is_ascii_whitespace()) || is_bidi_control(ch))
+    {
+        return Err(format!("{label} contains invalid control characters"));
+    }
+    let mut compact = Zeroizing::new(String::with_capacity(trimmed.len()));
+    for ch in trimmed.chars() {
+        if !ch.is_ascii_whitespace() {
+            compact.push(ch);
+        }
+    }
+    let matched_prefix = expected_prefixes
+        .iter()
+        .copied()
+        .find(|prefix| compact.starts_with(prefix))
+        .ok_or_else(|| {
+            format!("{label} does not contain a valid Coyote emergency recovery token")
+        })?;
+    let body = compact.get(matched_prefix.len()..).unwrap_or("");
+    if body.is_empty()
+        || body.len() > 21_848
+        || body.len() % 4 == 1
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return Err(format!(
+            "{label} does not contain valid armored Base64 data"
+        ));
+    }
+    Ok(SensitiveString::new(compact.as_str()))
+}
+
+/// Queries the active unlocked vault's Trusted Contact Emergency Recovery policy posture
+/// (`active`, `threshold`, `total_guardians`, `cooldown_hours`, `verification_question`, and
+/// enrolled contact roster).
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryStatus`), or `Err(String)` if locked.
+#[tauri::command]
+async fn get_emergency_recovery_status(
+    state: State<'_, DesktopState>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::GetEmergencyRecoveryStatus)
+    })
+}
+
+/// Exports the active vault's post-quantum sharing/recovery public key as a `.coyote-contact` JSON
+/// card outside protected state and Vault Data Folders (`data_dir`), authorizing Finder / Explorer
+/// reveal on success.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing session and external write-path isolation.
+/// * `out_path` - Requested destination `.coyote-contact` file path.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::PathWritten`), or `Err(String)` on locked session,
+///   path overlap, existing file collision, or I/O failure.
+#[tauri::command]
+async fn export_contact_card(
+    state: State<'_, DesktopState>,
+    out_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        let resolved_dest = validate_external_write_path(
+            &state,
+            ensure_expected_extension(path(out_path)?, Some("coyote-contact.coyote-contact")),
+            false,
+        )?;
+        let response = send(
+            &state,
+            DaemonRequest::ExportContactCardToPath {
+                out_path: resolved_dest.clone(),
+            },
+        )?;
+        state.approve_reveal_path(&resolved_dest);
+        Ok(response)
+    })
+}
+
+/// Loads and validates a trusted contact's `.coyote-contact` (or `.json`) public-key card outside
+/// protected state and `data_dir` via `coyoted`, returning its 32-hex fingerprint and hybrid key
+/// bundle.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing external read-path isolation.
+/// * `input_path` - Filesystem path to the contact's `.coyote-contact` file.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::ContactCardLoaded`), or `Err(String)` on symlink,
+///   protected path overlap, malformed key bundle, or locked vault.
+#[tauri::command]
+async fn load_contact_card(
+    state: State<'_, DesktopState>,
+    input_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        let resolved = validate_external_read_path(&state, input_path, "contact card")?;
+        send(
+            &state,
+            DaemonRequest::LoadContactCardFromPath {
+                input_path: resolved,
+            },
+        )
+    })
+}
+
+/// Configures or updates Trusted Contact Emergency Recovery (`2-of-3` default or `1-of-1` partner
+/// mode, `0 | 24 | 48 | 72`-hour waiting timer, and optional live-call verification question)
+/// after non-biometric human step-up verification, publishing `<0x07>.bin` to `data_dir` and
+/// returning hybrid-KEM-sealed `CYGI1-...` Guardian Invite tokens.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing active human credentials and post-failure scrub.
+/// * `owner_display_name` - Optional human-readable vault/owner label (`<= 64` chars).
+/// * `threshold` - Required share threshold (`1..=guardians.len()`).
+/// * `cooldown_hours` - Mandatory waiting-timer duration in hours (`0`, `24`, `48`, or `72`).
+/// * `verification_question` - Optional personal verification prompt (`<= 160` chars) for live calls.
+/// * `guardians` - Enrolled trusted contacts (`1..=8` entries with labels and `RecipientKeyBundle`s).
+/// * `current_password` - Current Master Password for mandatory human step-up verification.
+/// * `keyfile_paths` - Optional explicit `.key` Device Key paths.
+/// * `use_yubikey` - Whether additive YubiKey authentication is enabled.
+/// * `yubikey_serial` - Optional target YubiKey USB serial number.
+/// * `fido2_pin` - Optional FIDO2 PIN for hardware-key verification.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryConfigured`), or `Err(String)` on
+///   validation, self-enrollment/duplicate contact, or step-up failure.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn configure_emergency_recovery(
+    state: State<'_, DesktopState>,
+    owner_display_name: Option<String>,
+    threshold: u8,
+    cooldown_hours: u16,
+    verification_question: Option<String>,
+    guardians: Vec<GuardianEnrollmentInput>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let owner_display_name = match owner_display_name {
+            Some(value) if !value.trim().is_empty() => Some(single_line_text(
+                value.trim().to_owned(),
+                "owner display name",
+                64,
+                false,
+            )?),
+            _ => None,
+        };
+        let verification_question = match verification_question {
+            Some(value) if !value.trim().is_empty() => Some(single_line_text(
+                value.trim().to_owned(),
+                "verification question",
+                160,
+                false,
+            )?),
+            _ => None,
+        };
+        if guardians.is_empty() || guardians.len() > 8 {
+            return Err("enroll between 1 and 8 trusted contacts".into());
+        }
+        let mut sanitized_guardians = Vec::with_capacity(guardians.len());
+        for mut entry in guardians {
+            entry.label = required_text(entry.label.trim().to_owned(), "contact name", 64)?;
+            text_boundary(
+                &entry.public_key.suite,
+                "contact key suite",
+                128,
+                false,
+                false,
+            )?;
+            text_boundary(
+                &entry.public_key.x25519_public_key,
+                "contact X25519 public key",
+                256,
+                false,
+                false,
+            )?;
+            text_boundary(
+                &entry.public_key.mlkem1024_public_key,
+                "contact ML-KEM-1024 public key",
+                4_096,
+                false,
+                false,
+            )?;
+            sanitized_guardians.push(entry);
+        }
+        let result = send(
+            &state,
+            DaemonRequest::ConfigureEmergencyRecovery {
+                owner_display_name,
+                threshold,
+                cooldown_hours,
+                verification_question,
+                guardians: sanitized_guardians,
+                invite_out_dir: None,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+/// Saves a sealed `CYGI1-...` Guardian Invite token to a new external `.coyote-guardian` file
+/// outside protected state and every Vault Data Folder (`data_dir`), authorizing reveal on success.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing unlocked session and external write-path isolation.
+/// * `invite_token` - Hybrid-KEM-sealed `CYGI1-...` Guardian Invite token.
+/// * `out_path` - Requested destination `.coyote-guardian` path.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::PathWritten`), or `Err(String)` on invalid token,
+///   path overlap, existing file collision, or locked session.
+#[tauri::command]
+async fn save_guardian_invite(
+    state: State<'_, DesktopState>,
+    invite_token: SensitiveString,
+    out_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        let invite_token =
+            validate_emergency_token_text(invite_token.as_str(), &["CYGI1-"], "guardian invite")?;
+        let resolved_dest = validate_external_write_path(
+            &state,
+            ensure_expected_extension(path(out_path)?, Some("guardian-pass.coyote-guardian")),
+            false,
+        )?;
+        let response = send(
+            &state,
+            DaemonRequest::SaveGuardianInviteToPath {
+                invite_token,
+                out_path: resolved_dest.clone(),
+            },
+        )?;
+        state.approve_reveal_path(&resolved_dest);
+        Ok(response)
+    })
+}
+
+/// Disables Trusted Contact Emergency Recovery on the active vault after non-biometric human
+/// step-up verification, retiring the `0x07` Emergency Capsule into disposable blind-pool chaff.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing active human credentials and post-failure scrub.
+/// * `current_password` - Current Master Password for mandatory human step-up verification.
+/// * `keyfile_paths` - Optional explicit `.key` Device Key paths.
+/// * `use_yubikey` - Whether additive YubiKey authentication is enabled.
+/// * `yubikey_serial` - Optional target YubiKey USB serial number.
+/// * `fido2_pin` - Optional FIDO2 PIN for hardware-key verification.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryStatus`), or `Err(String)` on step-up
+///   or sync failure.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn disable_emergency_recovery(
+    state: State<'_, DesktopState>,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let result = send(
+            &state,
+            DaemonRequest::DisableEmergencyRecovery {
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+/// Accepts a pasted `CYGI1-...` Guardian Invite token into the active unlocked vault as an
+/// encrypted `RecordKind::GuardianPass` entry.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `invite_token` - Pasted `CYGI1-...` Guardian Invite token sealed to this vault's public key.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::GuardianPassAccepted`), or `Err(String)` if locked,
+///   tampered, or addressed to a different vault's public key.
+#[tauri::command]
+async fn accept_guardian_invite(
+    state: State<'_, DesktopState>,
+    invite_token: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let invite_token =
+            validate_emergency_token_text(invite_token.as_str(), &["CYGI1-"], "guardian invite")?;
+        send(&state, DaemonRequest::AcceptGuardianInvite { invite_token })
+    })
+}
+
+/// Imports and unseals a `.coyote-guardian` Guardian Invite file outside protected state and
+/// `data_dir` into the active unlocked vault.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing external read-path isolation.
+/// * `input_path` - Filesystem path to the `.coyote-guardian` file.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::GuardianPassAccepted`), or `Err(String)` if locked,
+///   path-rejected, tampered, or addressed to another recipient.
+#[tauri::command]
+async fn accept_guardian_invite_from_path(
+    state: State<'_, DesktopState>,
+    input_path: PathBuf,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        let resolved = validate_external_read_path(&state, input_path, "guardian pass")?;
+        send(
+            &state,
+            DaemonRequest::AcceptGuardianInviteFromPath {
+                input_path: resolved,
+            },
+        )
+    })
+}
+
+/// Lists all Trusted Contact Guardian Passes (`RecordKind::GuardianPass`) stored in the active
+/// unlocked vault along with any active waiting-timer claim countdowns.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::GuardianPasses`), or `Err(String)` if locked.
+#[tauri::command]
+async fn list_guardian_passes(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, { send(&state, DaemonRequest::ListGuardianPasses) })
+}
+
+/// Deletes a Trusted Contact Guardian Pass (`pass_id`) from the active unlocked vault.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `pass_id` - Target `RecordKind::GuardianPass` [`Uuid`] to remove.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::Ack`), or `Err(String)` if missing or locked.
+#[tauri::command]
+async fn delete_guardian_pass(
+    state: State<'_, DesktopState>,
+    pass_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::DeleteGuardianPass { pass_id })
+    })
+}
+
+/// Parses and inspects a Step-1 `CYER1-...` recovery request token on a contact's unlocked vault,
+/// computing the deterministic 4-word EFF Safety Phrase and matching Guardian Pass metadata without
+/// starting or mutating any timer.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `pass_id` - Optional explicit Guardian Pass [`Uuid`] selected in the UI.
+/// * `request_token` - Pasted or loaded `CYER1-...` recovery request token.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryRequestInspected`), or `Err(String)`
+///   if malformed or locked.
+#[tauri::command]
+async fn inspect_emergency_recovery_request(
+    state: State<'_, DesktopState>,
+    pass_id: Option<Uuid>,
+    request_token: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let request_token =
+            validate_emergency_token_text(request_token.as_str(), &["CYER1-"], "recovery request")?;
+        send(
+            &state,
+            DaemonRequest::InspectEmergencyRecoveryRequest {
+                pass_id,
+                request_token,
+            },
+        )
+    })
+}
+
+/// Starts (or idempotently refreshes) the mandatory waiting timer for `request_token` (`CYER1-...`)
+/// on Guardian Pass `pass_id` after non-biometric human step-up verification.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing active human credentials and post-failure scrub.
+/// * `pass_id` - Target Guardian Pass [`Uuid`].
+/// * `request_token` - Verified `CYER1-...` recovery request token.
+/// * `current_password` - Current Master Password for mandatory human step-up verification.
+/// * `keyfile_paths` - Optional explicit `.key` Device Key paths.
+/// * `use_yubikey` - Whether additive YubiKey authentication is enabled.
+/// * `yubikey_serial` - Optional target YubiKey USB serial number.
+/// * `fido2_pin` - Optional FIDO2 PIN for hardware-key verification.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::GuardianPassUpdated`), or `Err(String)` on step-up
+///   failure or invalid request key.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn start_guardian_recovery_claim(
+    state: State<'_, DesktopState>,
+    pass_id: Uuid,
+    request_token: SensitiveString,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let request_token =
+            validate_emergency_token_text(request_token.as_str(), &["CYER1-"], "recovery request")?;
+        let result = send(
+            &state,
+            DaemonRequest::StartGuardianRecoveryClaim {
+                pass_id,
+                request_token,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+/// Seals and exports a Step-1 `CYEL1-...` Locator Reply token to the active claim's ephemeral
+/// recovery public key once the waiting timer has elapsed and human step-up succeeds.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing active human credentials and post-failure scrub.
+/// * `pass_id` - Target Guardian Pass [`Uuid`].
+/// * `request_token` - Matching `CYER1-...` recovery request token.
+/// * `current_password` - Current Master Password for mandatory human step-up verification.
+/// * `keyfile_paths` - Optional explicit `.key` Device Key paths.
+/// * `use_yubikey` - Whether additive YubiKey authentication is enabled.
+/// * `yubikey_serial` - Optional target YubiKey USB serial number.
+/// * `fido2_pin` - Optional FIDO2 PIN for hardware-key verification.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyTokenIssued` carrying `CYEL1-...`), or
+///   `Err(String)` if the waiting period has not elapsed, clock rollback was detected, or step-up
+///   fails.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn export_guardian_locator_token(
+    state: State<'_, DesktopState>,
+    pass_id: Uuid,
+    request_token: SensitiveString,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let request_token =
+            validate_emergency_token_text(request_token.as_str(), &["CYER1-"], "recovery request")?;
+        let result = send(
+            &state,
+            DaemonRequest::ExportGuardianLocatorToken {
+                pass_id,
+                request_token,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+/// Unwraps the contact's Shamir share from a Step-2 `CYEC1-...` challenge ticket and re-seals it
+/// to the active claim's ephemeral recovery public key (`CYRS1-...`) after waiting-timer and human
+/// step-up verification (with zero second waiting timer).
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing active human credentials and post-failure scrub.
+/// * `pass_id` - Target Guardian Pass [`Uuid`].
+/// * `challenge_token` - Pasted or loaded `CYEC1-...` per-contact challenge ticket.
+/// * `current_password` - Current Master Password for mandatory human step-up verification.
+/// * `keyfile_paths` - Optional explicit `.key` Device Key paths.
+/// * `use_yubikey` - Whether additive YubiKey authentication is enabled.
+/// * `yubikey_serial` - Optional target YubiKey USB serial number.
+/// * `fido2_pin` - Optional FIDO2 PIN for hardware-key verification.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyTokenIssued` carrying `CYRS1-...`), or
+///   `Err(String)` if the effective waiting period is incomplete, the ticket mismatches the active
+///   claim, or step-up fails.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn approve_guardian_recovery_share(
+    state: State<'_, DesktopState>,
+    pass_id: Uuid,
+    challenge_token: SensitiveString,
+    current_password: SensitiveString,
+    keyfile_paths: Vec<PathBuf>,
+    use_yubikey: bool,
+    yubikey_serial: Option<u32>,
+    fido2_pin: Option<SensitiveString>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let challenge_token = validate_emergency_token_text(
+            challenge_token.as_str(),
+            &["CYEC1-"],
+            "contact challenge ticket",
+        )?;
+        let result = send(
+            &state,
+            DaemonRequest::ApproveGuardianRecoveryShare {
+                pass_id,
+                challenge_token,
+                current: active_credentials(
+                    &state,
+                    current_password,
+                    keyfile_paths,
+                    use_yubikey,
+                    yubikey_serial,
+                    fido2_pin,
+                )?,
+            },
+        );
+        if result.is_err() {
+            scrub_if_session_ended(&state);
+        }
+        result
+    })
+}
+
+/// Immediately cancels an active waiting-timer claim on Guardian Pass `pass_id` in one click
+/// without requiring step-up re-authentication.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `pass_id` - Target Guardian Pass [`Uuid`] whose pending claim should be cleared.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::GuardianPassUpdated`), or `Err(String)` if locked.
+#[tauri::command]
+async fn cancel_guardian_recovery_claim(
+    state: State<'_, DesktopState>,
+    pass_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::CancelGuardianRecoveryClaim { pass_id },
+        )
+    })
+}
+
+/// Structurally decodes a prefix-validated armored emergency token through `coyote_vault_daemon::protocol`
+/// so malformed or spoofed Base64 bodies are rejected before external file read/write operations.
+///
+/// # Arguments
+/// * `canonical_token` - Compact single-line armored `CY*1-...` token returned by [`validate_emergency_token_text`].
+///
+/// # Returns
+/// * `Ok(())` when `canonical_token` parses and validates as a genuine v1 emergency token, or `Err(String)`.
+fn verify_emergency_token_structure(canonical_token: &str) -> Result<(), String> {
+    if coyote_vault_daemon::protocol::is_structurally_valid_emergency_token(canonical_token) {
+        Ok(())
+    } else {
+        Err("emergency token file does not contain a valid Coyote emergency recovery token".into())
+    }
+}
+
+/// Queries whether `coyoted` is currently `SessionState::Unlocked`, revoking transient desktop
+/// capabilities whenever locked, and returns any active recovery ceremony state (`active.bin`)
+/// so unregistered ceremony `data_dir` boundaries are always enforced.
+///
+/// # Arguments
+/// * `state` - Shared [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok((is_unlocked, Option<EmergencyCeremonyView>))` where the second tuple element is `Some`
+///   whenever an unexpired emergency recovery ceremony is active on this device, or `Err(String)`.
+fn emergency_file_session_posture(
+    state: &DesktopState,
+) -> Result<
+    (
+        bool,
+        Option<coyote_vault_daemon::protocol::EmergencyCeremonyView>,
+    ),
+    String,
+> {
+    let is_unlocked = matches!(
+        send(state, DaemonRequest::Status)?,
+        DaemonResponse::Status { ref status }
+            if status.state == coyote_vault_daemon::protocol::SessionState::Unlocked
+    );
+    if !is_unlocked {
+        set_onboarding_backup_keyfile(state, None);
+        state.clear_approved_reveal_paths();
+    }
+    let active_ceremony = match send(state, DaemonRequest::ResumeEmergencyRecoveryCeremony)? {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } if ceremony.active => {
+            Some((**ceremony).clone())
+        }
+        _ => None,
+    };
+    Ok((is_unlocked, active_ceremony))
+}
+
+/// Reads and validates an external armored emergency token file (`<= 24 KiB`) outside protected
+/// state and every `data_dir` for the recovery wizard or guardian approval modal.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing session posture and external read-path isolation.
+/// * `path` - Filesystem path to the external token text file.
+///
+/// # Returns
+/// * `Ok(SensitiveString)` holding the trimmed armored token, or `Err(String)` on unauthorized
+///   pre-auth invocation, symlink, protected path overlap, oversized file, or non-token contents.
+#[tauri::command]
+async fn read_emergency_token_file(
+    state: State<'_, DesktopState>,
+    path: PathBuf,
+) -> Result<SensitiveString, String> {
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let (is_unlocked, active_ceremony) = emergency_file_session_posture(&state)?;
+        let allowed_prefixes: &[&str] = if is_unlocked {
+            &["CYGI1-", "CYER1-", "CYEL1-", "CYEC1-", "CYRS1-"]
+        } else if active_ceremony.is_some() {
+            &["CYEL1-", "CYRS1-"]
+        } else {
+            return Err("Unlock your vault before performing this action.".into());
+        };
+        let ceremony_dir = active_ceremony.as_ref().and_then(|c| c.data_dir.as_deref());
+        let candidate = self::path(path)?;
+        reject_path_inside_data_dirs(&state, &candidate, ceremony_dir, "Emergency token file")?;
+        let resolved = validate_external_read_path(&state, candidate, "emergency token file")?;
+        reject_path_inside_data_dirs(&state, &resolved, ceremony_dir, "Emergency token file")?;
+        let metadata = std::fs::symlink_metadata(&resolved).map_err(command_error)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 24 * 1024 {
+            return Err(
+                "emergency token file must be a regular text file no larger than 24 KiB".into(),
+            );
+        }
+        let bytes = Zeroizing::new(std::fs::read(&resolved).map_err(command_error)?);
+        let text = Zeroizing::new(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| "emergency token file must contain UTF-8 text")?
+                .to_owned(),
+        );
+        let validated =
+            validate_emergency_token_text(text.as_str(), allowed_prefixes, "emergency token file")?;
+        verify_emergency_token_structure(validated.as_str())?;
+        Ok(validated)
+    })
+    .await
+}
+
+/// Writes an armored `CYGI1-`, `CYER1-`, `CYEL1-`, `CYEC1-`, or `CYRS1-` emergency token to a new
+/// external `.txt` user file outside protected state and every `data_dir` using Zone-3 ACL handling.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing session posture and external write-path isolation.
+/// * `token` - Armored emergency token (`<= 24 KiB`).
+/// * `out_path` - Requested external `.txt` destination file path.
+///
+/// # Returns
+/// * `Ok(PathBuf)` canonicalized output path after durable write, or `Err(String)` on invalid
+///   token, unauthorized pre-auth token, non-`.txt` extension, existing file collision, or I/O failure.
+#[tauri::command]
+async fn save_emergency_token_file(
+    state: State<'_, DesktopState>,
+    token: SensitiveString,
+    out_path: PathBuf,
+) -> Result<PathBuf, String> {
+    let state = state.inner().clone();
+    run_blocking(move || {
+        let (is_unlocked, active_ceremony) = emergency_file_session_posture(&state)?;
+        let allowed_prefixes: &[&str] = if is_unlocked {
+            &["CYGI1-", "CYER1-", "CYEL1-", "CYEC1-", "CYRS1-"]
+        } else if active_ceremony.is_some() {
+            &["CYER1-", "CYEC1-"]
+        } else {
+            return Err("Unlock your vault before performing this action.".into());
+        };
+        let validated =
+            validate_emergency_token_text(token.as_str(), allowed_prefixes, "emergency token")?;
+        verify_emergency_token_structure(validated.as_str())?;
+        if !is_unlocked {
+            let Some(ref ceremony) = active_ceremony else {
+                return Err("Unlock your vault before performing this action.".into());
+            };
+            let matches_ceremony = if validated.as_str().starts_with("CYER1-") {
+                ceremony
+                    .request_token
+                    .as_ref()
+                    .is_some_and(|req| req.as_str() == validated.as_str())
+            } else {
+                ceremony
+                    .challenges
+                    .iter()
+                    .any(|chal| chal.challenge_token.as_str() == validated.as_str())
+            };
+            if !matches_ceremony {
+                return Err(
+                    "emergency token does not match the active recovery ceremony on this device"
+                        .into(),
+                );
+            }
+        }
+        let normalized_out =
+            ensure_expected_extension(path(out_path)?, Some("coyote-emergency-token.txt"));
+        if !normalized_out
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            return Err("emergency token files must use a .txt file extension".into());
+        }
+        let ceremony_dir = active_ceremony.as_ref().and_then(|c| c.data_dir.as_deref());
+        reject_path_inside_data_dirs(&state, &normalized_out, ceremony_dir, "Output file")?;
+        let resolved_dest = validate_external_write_path(&state, normalized_out, false)?;
+        reject_path_inside_data_dirs(&state, &resolved_dest, ceremony_dir, "Output file")?;
+        let mut formatted = Zeroizing::new(String::with_capacity(validated.as_str().len() + 1));
+        formatted.push_str(validated.as_str());
+        formatted.push('\n');
+        coyote_vault_daemon::biometrics::create_new_external_user_file_sync(
+            &resolved_dest,
+            formatted.as_bytes(),
+        )
+        .map_err(command_error)?;
+        if is_unlocked {
+            state.approve_reveal_path(&resolved_dest);
+        }
+        Ok(resolved_dest)
+    })
+    .await
+}
+
+/// Starts a reboot-safe clean-device Trusted Contact Emergency Recovery ceremony against
+/// `data_dir`, persisting the ephemeral post-quantum keypair in `<state_dir>/emergency-recovery/active.bin`
+/// (`7`-day TTL) and returning the `CYER1-...` request token and 4-word Safety Phrase.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `data_dir` - Existing Vault Data Folder containing the `512 KiB` blind pool.
+/// * `requester_note` - Optional short context note (`<= 80` chars) shown to trusted contacts.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryCeremonyStatus`), or `Err(String)` on
+///   invalid `data_dir` or daemon error.
+#[tauri::command]
+async fn begin_emergency_recovery_ceremony(
+    state: State<'_, DesktopState>,
+    data_dir: PathBuf,
+    requester_note: Option<String>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let data_dir = path(data_dir)?;
+        let requester_note = match requester_note {
+            Some(value) if !value.trim().is_empty() => Some(single_line_text(
+                value.trim().to_owned(),
+                "requester note",
+                80,
+                false,
+            )?),
+            _ => None,
+        };
+        send(
+            &state,
+            DaemonRequest::BeginEmergencyRecoveryCeremony {
+                data_dir,
+                requester_note,
+            },
+        )
+    })
+}
+
+/// Queries `coyoted` for any active unexpired Trusted Contact Emergency Recovery ceremony saved in
+/// `<state_dir>/emergency-recovery/active.bin` so the clean-device wizard resumes seamlessly across
+/// app closes or computer restarts during a `24–72` hour waiting period.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryCeremonyStatus`), or `Err(String)` on
+///   IPC failure.
+#[tauri::command]
+async fn resume_emergency_recovery_ceremony(
+    state: State<'_, DesktopState>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::ResumeEmergencyRecoveryCeremony)
+    })
+}
+
+/// Applies a Step-1 `CYEL1-...` Locator Reply token from any 1 trusted contact, scanning the
+/// ceremony's `data_dir` locally for the highest-epoch `0x07` Emergency Capsule, zeroizing `K_loc`,
+/// and returning per-contact `CYEC1-...` challenge tickets.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `locator_token` - Pasted or loaded `CYEL1-...` Locator Reply token.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryCeremonyStatus`), or `Err(String)` if
+///   no active ceremony exists, the token is invalid, or no matching `0x07` capsule exists in
+///   `data_dir`.
+#[tauri::command]
+async fn apply_emergency_locator_token(
+    state: State<'_, DesktopState>,
+    locator_token: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let locator_token =
+            validate_emergency_token_text(locator_token.as_str(), &["CYEL1-"], "locator token")?;
+        send(
+            &state,
+            DaemonRequest::ApplyEmergencyLocatorToken { locator_token },
+        )
+    })
+}
+
+/// Submits a Step-2 `CYRS1-...` Share Reply token from a trusted contact into the active recovery
+/// ceremony, deduplicating by `guardian_index` and reporting threshold progress (`k of t`).
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `reply_token` - Pasted or loaded `CYRS1-...` Share Reply token.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryCeremonyStatus`), or `Err(String)` on
+///   invalid, tampered, or mismatched reply token.
+#[tauri::command]
+async fn submit_emergency_share_reply(
+    state: State<'_, DesktopState>,
+    reply_token: SensitiveString,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let reply_token =
+            validate_emergency_token_text(reply_token.as_str(), &["CYRS1-"], "recovery code")?;
+        send(
+            &state,
+            DaemonRequest::SubmitEmergencyShareReply { reply_token },
+        )
+    })
+}
+
+/// Completes a threshold-ready Trusted Contact Emergency Recovery ceremony: reconstructs `K_emg`,
+/// ingests all personal, CAS file, and post-quantum `SharedFolder` items from `data_dir`, cuts over
+/// immediately to a brand-new `CYQ1` Recovery Kit + `<new_channel>` + refreshed `0x07` capsule
+/// (`policy_epoch + 1`) under `new_master_password`, adopts the unlocked session, and zero-wipes
+/// `active.bin`.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] enforcing path isolation, profile persistence, and policy sync.
+/// * `display_name` - Optional profile display name (`<= 64` chars).
+/// * `new_master_password` - Replacement Master Password for the recovered vault.
+/// * `remember_in_keychain` - Whether to store the newly minted 512-bit Device Key in the OS Keychain.
+/// * `keyfile_path` - Optional manual `.key` output path when `remember_in_keychain` is `false`.
+/// * `enroll_biometric` - Whether to enroll an OS biometric split-secret slot immediately.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::EmergencyRecoveryCompleted` carrying the new `CYQ1`
+///   kit for rotation finalization), or `Err(String)` on threshold shortfall, path overlap, or
+///   Distress/I/O abort.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn complete_emergency_recovery(
+    state: State<'_, DesktopState>,
+    display_name: Option<String>,
+    new_master_password: SensitiveString,
+    remember_in_keychain: bool,
+    keyfile_path: Option<PathBuf>,
+    enroll_biometric: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        let display_name = match display_name {
+            Some(value) if !value.trim().is_empty() => {
+                Some(required_text(value.trim().to_owned(), "profile name", 64)?)
+            }
+            _ => None,
+        };
+        let keyfile_path = if remember_in_keychain {
+            None
+        } else {
+            let candidate = keyfile_path.map(path).transpose()?;
+            if let Some(ref key_path) = candidate {
+                reject_path_inside_data_dirs(&state, key_path, None, "Device Key (.key)")?;
+            }
+            candidate
+        };
+        let response = match send(
+            &state,
+            DaemonRequest::CompleteEmergencyRecovery {
+                display_name,
+                new_master_password: secret(new_master_password, false)?,
+                remember_in_keychain,
+                keyfile_path,
+                enroll_biometric,
+            },
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                scrub_if_session_ended(&state);
+                return Err(error);
+            }
+        };
+        if let DaemonResponse::EmergencyRecoveryCompleted {
+            profile,
+            used_keychain,
+            biometric_enrolled,
+            keyfile_path,
+            ..
+        } = &response
+        {
+            let cadence_secs = state
+                .preferences
+                .lock()
+                .map(|prefs| prefs.master_password_cadence_seconds)
+                .unwrap_or(30 * 86_400);
+            if cadence_secs == 7 * 86_400 {
+                let _ = send(
+                    &state,
+                    DaemonRequest::SetMasterPasswordCadence {
+                        cadence_secs,
+                        current: None,
+                    },
+                );
+            }
+            state.clear_approved_reveal_paths();
+            remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
+            set_active_keyfile(&state, keyfile_path.clone());
+            set_onboarding_backup_keyfile(
+                &state,
+                if *used_keychain {
+                    None
+                } else {
+                    keyfile_path.clone()
+                },
+            );
+            state.apply_soft_lock_policy(*biometric_enrolled)?;
+        }
+        Ok(response)
+    })
+}
+
+/// Cancels any active clean-device Trusted Contact Emergency Recovery ceremony, zero-wiping
+/// `<state_dir>/emergency-recovery/active.bin` and deleting the ceremony keychain key.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::Ack`), or `Err(String)` on IPC failure.
+#[tauri::command]
+async fn cancel_emergency_recovery_ceremony(
+    state: State<'_, DesktopState>,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(&state, DaemonRequest::CancelEmergencyRecoveryCeremony)
+    })
+}
+
 /// Decodes a Base64-encoded `CYQ1` Recovery QR PNG (`<= 8 MiB`), verifies its 8-byte PNG magic
 /// signature, and writes it to a brand-new `0600` `.png` file outside `state_dir`, `runtime_dir`,
 /// and every Vault Data Folder (`data_dir`).
@@ -9657,7 +10697,30 @@ pub fn run() -> Result<(), tauri::Error> {
             set_distress_pin,
             verify_distress_pin,
             clear_distress_pin,
-            revoke_slot
+            revoke_slot,
+            get_emergency_recovery_status,
+            export_contact_card,
+            load_contact_card,
+            configure_emergency_recovery,
+            save_guardian_invite,
+            disable_emergency_recovery,
+            accept_guardian_invite,
+            accept_guardian_invite_from_path,
+            list_guardian_passes,
+            delete_guardian_pass,
+            inspect_emergency_recovery_request,
+            start_guardian_recovery_claim,
+            export_guardian_locator_token,
+            approve_guardian_recovery_share,
+            cancel_guardian_recovery_claim,
+            read_emergency_token_file,
+            save_emergency_token_file,
+            begin_emergency_recovery_ceremony,
+            resume_emergency_recovery_ceremony,
+            apply_emergency_locator_token,
+            submit_emergency_share_reply,
+            complete_emergency_recovery,
+            cancel_emergency_recovery_ceremony
         ])
         .build(tauri::generate_context!())?;
     app.run(|app_handle, event| {

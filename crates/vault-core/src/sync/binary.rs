@@ -23,6 +23,7 @@
 //! - `0x04`: Content-addressed attachment slice (`[0x04][u32 chunk_len][chunk][pad]`, random `32..64` bytes)
 //! - `0x05`: Shared-folder delta shard (73-byte sharded header under `shared_discovery_key`)
 //! - `0x06`: Shared-folder checkpoint shard (73-byte sharded header under `shared_discovery_key`)
+//! - `0x07`: Trusted Contact Emergency Capsule (`[0x07][u32 body_len][EmergencyCapsuleBody JSON][pad]`, keyed under `locator_key`)
 //! - Decoy chaff objects: `524,288` uniform CSPRNG bytes (`Quantum: 8`, minimum `3` decoys).
 //!
 //! # Security & Trust-Boundary Invariants
@@ -160,7 +161,9 @@ pub const BOOTSTRAP_P_COST: u32 = 4;
 
 /// Prefix length read during fast header-only locator scans (`outer_salt || blind_locator` = `64` bytes).
 pub const SYNC_LOCATOR_PREFIX_BYTES: usize = 64;
-const LOCATOR_PLAINTEXT_BYTES: usize = 16;
+/// Blind-pool inner & locator discriminator byte (`0x07`) for Trusted Contact Emergency Capsules.
+pub use crate::emergency::SYNC_KIND_EMERGENCY_CAPSULE;
+pub(crate) const LOCATOR_PLAINTEXT_BYTES: usize = 16;
 const MAX_SYNC_SHARDS: u16 = 2048;
 const MAX_REASONABLE_OBJECT_BYTES: u32 = 64 * 1024 * 1024;
 
@@ -294,7 +297,7 @@ impl SyncControlNotice {
     }
 }
 
-mod zeroizing_array32 {
+pub(crate) mod zeroizing_array32 {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
@@ -335,7 +338,7 @@ mod zeroizing_array32 {
 
 pub(crate) const MAX_SEALED_CAPSULE_BOX_BYTES: usize = 4_096;
 
-mod zeroizing_object_bytes {
+pub(crate) mod zeroizing_object_bytes {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use serde::{Deserializer, Serializer};
     use zeroize::Zeroizing;
@@ -720,8 +723,9 @@ pub struct PendingSyncCapsule {
 }
 
 /// Maximum aggregate dirty record count across the union of `Real` (`262,144`), `File` (`65,536`),
-/// `PersonalFolder` (`16,384`), and `SharedFolder` (`4,096`) record ceilings.
-pub const MAX_UNION_DIRTY_RECORDS: usize = MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096;
+/// `PersonalFolder` (`16,384`), `SharedFolder` (`4,096`), `GuardianPass` (`64`), and singleton
+/// system (`IntegrationSettings` + `EmergencyPolicy` = `2`) record ceilings.
+pub const MAX_UNION_DIRTY_RECORDS: usize = MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096 + 66;
 const MAX_PACKED_UUID_SET_BYTES: usize = MAX_UNION_DIRTY_RECORDS * 16;
 const MAX_PACKED_ID16_SET_BYTES: usize = MAX_APPLIED_OP_IDS * 16;
 const MAX_PACKED_CHANNEL_CHAFF_CHANNELS: usize = 256;
@@ -1344,6 +1348,63 @@ pub struct PendingRecoveryRotation {
     pub acknowledged: bool,
 }
 
+/// Newly sealed `512 KiB` Trusted Contact Emergency Capsule (`0x07`) staged in SQLite until
+/// durably written to `<data_dir>/<blind_channel_id>/`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PendingEmergencyCapsule {
+    pub policy_epoch: u64,
+    pub object_id: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_object_id: Option<[u8; 16]>,
+    #[serde(with = "zeroizing_object_bytes")]
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+/// Active Trusted Contact Emergency Recovery sync state persisted inside `DEK`-encrypted
+/// [`CloudSyncState`] (with `locator_key` pinned in `CachedManifestState`'s `LockedBuffer<160>`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CloudEmergencyState {
+    #[zeroize(skip)]
+    pub relationship_id: Uuid,
+    pub policy_epoch: u64,
+    pub threshold: u8,
+    pub total_guardians: u8,
+    pub cooldown_hours: u16,
+    #[serde(with = "zeroizing_array32")]
+    pub locator_key: Zeroizing<[u8; 32]>,
+    pub capsule_object_id: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_emergency_capsule: Option<PendingEmergencyCapsule>,
+}
+
+impl std::fmt::Debug for CloudEmergencyState {
+    /// Formats [`CloudEmergencyState`] redacting `locator_key` and any staged `pending_emergency_capsule`.
+    ///
+    /// # Arguments
+    /// * `formatter` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Returns
+    /// [`std::fmt::Result`] indicating whether formatting succeeded.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CloudEmergencyState")
+            .field("relationship_id", &self.relationship_id)
+            .field("policy_epoch", &self.policy_epoch)
+            .field("threshold", &self.threshold)
+            .field("total_guardians", &self.total_guardians)
+            .field("cooldown_hours", &self.cooldown_hours)
+            .field("locator_key", &"[REDACTED]")
+            .field("capsule_object_id", &self.capsule_object_id)
+            .field(
+                "has_pending_emergency_capsule",
+                &self.pending_emergency_capsule.is_some(),
+            )
+            .finish()
+    }
+}
+
 /// Persistent `DEK`-encrypted sync state stored inside [`crate::crypto::SlotsManifest`].
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1409,6 +1470,17 @@ pub struct CloudSyncState {
         with = "packed_uuid_set"
     )]
     pub full_shared_checkpoint_folders: BTreeSet<Uuid>,
+    /// Optional Trusted Contact Emergency Recovery (`0x07`) channel metadata and `locator_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_recovery: Option<CloudEmergencyState>,
+    /// Superseded or disabled `0x07` Emergency Capsule `.bin` object IDs on the active personal
+    /// channel awaiting mandatory unlink prior to decoy-chaff quantization.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        with = "packed_id16_set"
+    )]
+    pub retired_emergency_capsule_ids: BTreeSet<[u8; 16]>,
 }
 
 impl Zeroize for CloudSyncState {
@@ -1459,6 +1531,10 @@ impl Zeroize for CloudSyncState {
         self.pending_recovery_rotation.zeroize();
         self.dirty_shared_records.clear();
         self.full_shared_checkpoint_folders.clear();
+        self.emergency_recovery.zeroize();
+        for mut id in std::mem::take(&mut self.retired_emergency_capsule_ids) {
+            id.zeroize();
+        }
     }
 }
 
@@ -1897,7 +1973,7 @@ fn aes_open(
 ///
 /// # Returns
 /// 32-byte encrypted locator tag (`16B ciphertext || 16B GCM tag`), or [`VaultError::Crypto`].
-fn locator_seal(
+pub(crate) fn locator_seal(
     parent_key: &[u8; 32],
     salt: &[u8; 32],
     info: &[u8],
@@ -1921,7 +1997,7 @@ fn locator_seal(
 /// # Returns
 /// 16-byte `Zeroizing<Vec<u8>>` descriptor plaintext, or [`VaultError::AuthenticationFailed`] for
 /// chaff, CAS objects, wrong keys, or tampered headers.
-fn locator_open(
+pub(crate) fn locator_open(
     parent_key: &[u8; 32],
     salt: &[u8; 32],
     info: &[u8],
@@ -1946,7 +2022,7 @@ fn locator_open(
 ///
 /// # Returns
 /// `()` after extending `target`.
-fn append_parts(target: &mut Vec<u8>, parts: &[&[u8]]) {
+pub(crate) fn append_parts(target: &mut Vec<u8>, parts: &[&[u8]]) {
     for part in parts {
         target.extend_from_slice(part);
     }
@@ -2082,20 +2158,20 @@ fn body_aad(
     aad
 }
 
-struct BodyContext<'a> {
-    parent_key: &'a [u8; 32],
-    info: &'a [u8],
-    aad_prefix: &'a [u8],
-    aad_context: &'a [&'a [u8]],
-    object_id: &'a [u8; 16],
-    object_bytes: u32,
+pub(crate) struct BodyContext<'a> {
+    pub(crate) parent_key: &'a [u8; 32],
+    pub(crate) info: &'a [u8],
+    pub(crate) aad_prefix: &'a [u8],
+    pub(crate) aad_context: &'a [&'a [u8]],
+    pub(crate) object_id: &'a [u8; 16],
+    pub(crate) object_bytes: u32,
 }
 
-struct ObjectParts<'a> {
-    salt: [u8; 32],
-    locator: [u8; 32],
-    nonce: [u8; 12],
-    ciphertext: &'a [u8],
+pub(crate) struct ObjectParts<'a> {
+    pub(crate) salt: [u8; 32],
+    pub(crate) locator: [u8; 32],
+    pub(crate) nonce: [u8; 12],
+    pub(crate) ciphertext: &'a [u8],
 }
 
 /// Encrypts an exact-size inner payload (`sync_inner_bytes(object_bytes)`) under a single-use
@@ -2109,7 +2185,7 @@ struct ObjectParts<'a> {
 ///
 /// # Returns
 /// Heap-allocated [`CloudSyncFrame`] of exact length `context.object_bytes`, or [`VaultError`].
-fn seal_body(
+pub(crate) fn seal_body(
     context: BodyContext<'_>,
     salt: &[u8; 32],
     locator: &[u8; 32],
@@ -2150,7 +2226,7 @@ fn seal_body(
 ///
 /// # Returns
 /// `ObjectParts` borrowing `ciphertext` (`76..`), or [`VaultError::AuthenticationFailed`] if frame size is invalid.
-fn split_object_for_bytes(
+pub(crate) fn split_object_for_bytes(
     frame: &CloudSyncFrame,
     object_bytes: u32,
 ) -> Result<ObjectParts<'_>, VaultError> {
@@ -2196,7 +2272,7 @@ fn split_object_for_bytes(
 ///
 /// # Returns
 /// Decrypted `Zeroizing<Vec<u8>>` inner frame bytes, or [`VaultError::AuthenticationFailed`] on any AEAD or length failure.
-fn open_body(
+pub(crate) fn open_body(
     context: BodyContext<'_>,
     parts: &ObjectParts<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {

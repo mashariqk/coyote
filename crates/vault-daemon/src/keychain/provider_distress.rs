@@ -23,8 +23,33 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::DISTRESS_PEPPER_SERVICE;
+use super::{DISTRESS_PEPPER_SERVICE, EMERGENCY_CEREMONY_SERVICE};
 use super::{KeychainProvider, SystemKeychainProvider, keychain_directory};
+
+/// Derives a deterministic 32-character lowercase hexadecimal OS keychain `account` identifier
+/// from the ancestor-resolved `state_dir` path so independent `--state-dir` roots never overwrite
+/// or delete each other's in-progress emergency recovery ceremony keys.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// 32-character lowercase hexadecimal `SHA-384` prefix bound to `state_dir`.
+fn ceremony_account_id(state_dir: &Path) -> String {
+    use sha2::{Digest, Sha384};
+
+    let resolved = crate::profiles::resolve_with_existing_ancestor(state_dir)
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut hasher = Sha384::new();
+    hasher.update(b"coyote:v1:cnsa2:emergency-ceremony-state-dir:");
+    hasher.update(resolved.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut prefix = [0u8; 16];
+    if let Some(src) = digest.get(..16) {
+        prefix.copy_from_slice(src);
+    }
+    coyote_vault_core::sync::hex_lower(&prefix)
+}
 
 /// Exact ASCII byte length of a 32-byte Distress PIN pepper encoded with unpadded standard Base64.
 const ENCODED_DISTRESS_PEPPER_LEN: usize = 43;
@@ -268,6 +293,152 @@ pub(super) fn delete_system(
     }
 }
 
+/// Resolves the private `0600` file fallback path `state_dir/keychain/emergency-ceremony-v1.bin`
+/// used strictly when no OS keychain backend is available.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `PathBuf` pointing to `state_dir/keychain/emergency-ceremony-v1.bin`.
+pub(crate) fn ceremony_fallback_path(state_dir: &Path) -> PathBuf {
+    keychain_directory(state_dir).join("emergency-ceremony-v1.bin")
+}
+
+/// Atomically writes a 32-byte emergency ceremony key to `state_dir/keychain/emergency-ceremony-v1.bin`
+/// (`0600`) when no active OS keychain is available, zero-wiping temporary staging files on error.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `key` - Raw 32-byte emergency ceremony key to persist.
+///
+/// # Returns
+/// `Ok(())` once atomically replaced into place, or a `VaultError` on symlink or I/O failure.
+pub(crate) fn ceremony_fallback_store(state_dir: &Path, key: &[u8; 32]) -> Result<(), VaultError> {
+    let destination = ceremony_fallback_path(state_dir);
+    let directory = destination
+        .parent()
+        .ok_or(VaultError::Crypto("invalid ceremony fallback directory"))?;
+    super::super::biometrics::create_private_directory(directory)?;
+    if destination
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(VaultError::Crypto("invalid ceremony fallback path"));
+    }
+    let temporary = directory.join(format!(".ceremony-key-{}.tmp", uuid::Uuid::new_v4()));
+    let outcome = (|| {
+        crate::ipc::write_new_private_file(&temporary, key)?;
+        crate::atomic_fs::replace_file(&temporary, &destination)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = super::super::biometrics::zero_wipe_and_remove_file(&temporary);
+    }
+    outcome
+}
+
+/// Loads a 32-byte emergency ceremony key from `state_dir/keychain/emergency-ceremony-v1.bin`,
+/// rejecting symlinks, non-regular files, or unexpected lengths.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte key, or `VaultError::Io` / `VaultError::AuthenticationFailed`.
+pub(crate) fn ceremony_fallback_load(state_dir: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let path = ceremony_fallback_path(state_dir);
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 32 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let bytes = Zeroizing::new(std::fs::read(path)?);
+    let key =
+        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?;
+    Ok(Zeroizing::new(key))
+}
+
+/// Zero-wipes and deletes `state_dir/keychain/emergency-ceremony-v1.bin`, treating `NotFound` as `Ok(())`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `Ok(())` when wiped and removed (or already absent), or a `VaultError` on removal failure.
+pub(crate) fn ceremony_fallback_delete(state_dir: &Path) -> Result<(), VaultError> {
+    match super::super::biometrics::zero_wipe_and_remove_file(&ceremony_fallback_path(state_dir)) {
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Stores the 32-byte emergency ceremony key via `SystemKeychainProvider` (or the private `0600`
+/// fallback strictly when `!provider.is_available()`) and verifies constant-time read-back.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+/// * `key` - Raw 32-byte emergency ceremony key bytes.
+///
+/// # Returns
+/// `Ok(())` once persisted and read-back verified, or a `VaultError` on failure.
+pub(super) fn store_ceremony_system(
+    provider: &SystemKeychainProvider,
+    key: &[u8; 32],
+) -> Result<(), VaultError> {
+    if provider.is_available() {
+        platform::store_ceremony(provider, key)?;
+    } else {
+        ceremony_fallback_store(&provider.state_dir, key)?;
+    }
+    let read_back = if provider.is_available() {
+        platform::load_ceremony(provider)?
+    } else {
+        ceremony_fallback_load(&provider.state_dir)?
+    };
+    if !bool::from(read_back.as_slice().ct_eq(key)) {
+        return Err(VaultError::Crypto(
+            "emergency ceremony key read-back failed",
+        ));
+    }
+    Ok(())
+}
+
+/// Loads the 32-byte emergency ceremony key from `SystemKeychainProvider` or its headless fallback.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the loaded key, or a `VaultError` if absent or invalid.
+pub(super) fn load_ceremony_system(
+    provider: &SystemKeychainProvider,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if provider.is_available() {
+        platform::load_ceremony(provider).or_else(|_| ceremony_fallback_load(&provider.state_dir))
+    } else {
+        ceremony_fallback_load(&provider.state_dir).or_else(|_| platform::load_ceremony(provider))
+    }
+}
+
+/// Deletes the 32-byte emergency ceremony key from both the active OS credential backend and any
+/// private `0600` fallback file under `state_dir/keychain/`.
+///
+/// # Arguments
+/// * `provider` - `SystemKeychainProvider` owning `state_dir` and availability state.
+///
+/// # Returns
+/// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
+pub(super) fn delete_ceremony_system(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+    let primary_res = if provider.is_available() {
+        platform::delete_ceremony(provider)
+    } else {
+        Ok(())
+    };
+    let fallback_res = ceremony_fallback_delete(&provider.state_dir);
+    primary_res?;
+    fallback_res
+}
+
 /// macOS Keychain backend for Distress PIN peppers via `/usr/bin/security`.
 #[cfg(target_os = "macos")]
 mod platform {
@@ -355,6 +526,100 @@ mod platform {
                         "-a",
                     ])
                     .arg(locator_id),
+                None,
+            )?;
+            Ok(())
+        } else if find_out.status.code() == Some(44) {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
+    }
+
+    /// Stores the unpadded Base64 emergency ceremony key in the macOS Keychain under
+    /// `EMERGENCY_CEREMONY_SERVICE` scoped to `provider.state_dir` via `/usr/bin/security -i` `stdin`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte emergency ceremony key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` when `security add-generic-password -U` succeeds, or a `VaultError` otherwise.
+    pub fn store_ceremony(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let command = Zeroizing::new(format!(
+            "add-generic-password -U -s \"{EMERGENCY_CEREMONY_SERVICE}\" -a \"{account}\" -l \"Coyote Emergency Ceremony Key\" -w \"{}\"\n",
+            encoded.as_str()
+        ));
+        let _ = super::super::command_output(
+            Command::new("/usr/bin/security").arg("-i"),
+            Some(command.as_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Loads and decodes the 32-byte emergency ceremony key from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded ceremony key, or a `VaultError` on failure.
+    pub fn load_ceremony(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let output = super::super::command_output(
+            Command::new("/usr/bin/security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    EMERGENCY_CEREMONY_SERVICE,
+                    "-a",
+                ])
+                .arg(&account)
+                .arg("-w"),
+            None,
+        )?;
+        decode_distress_pepper(output.as_slice())
+    }
+
+    /// Deletes the emergency ceremony key item from the macOS Keychain, treating `44` as `Ok(())`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent (`44`), or a `VaultError` on failure.
+    pub fn delete_ceremony(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let mut find_cmd = Command::new("/usr/bin/security");
+        find_cmd
+            .args([
+                "find-generic-password",
+                "-s",
+                EMERGENCY_CEREMONY_SERVICE,
+                "-a",
+            ])
+            .arg(&account);
+        let find_out = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
+            .map_err(VaultError::Io)?;
+        if find_out.status.success() {
+            let _ = super::super::command_output(
+                Command::new("/usr/bin/security")
+                    .args([
+                        "delete-generic-password",
+                        "-s",
+                        EMERGENCY_CEREMONY_SERVICE,
+                        "-a",
+                    ])
+                    .arg(&account),
                 None,
             )?;
             Ok(())
@@ -460,6 +725,86 @@ mod platform {
             result => result,
         }
     }
+
+    /// Builds the Windows DPAPI blob path `state_dir/keychain/emergency-ceremony-<account>.dpapi`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `PathBuf` pointing to the `.dpapi` blob file.
+    fn ceremony_path(provider: &SystemKeychainProvider) -> PathBuf {
+        let account = ceremony_account_id(&provider.state_dir);
+        keychain_directory(&provider.state_dir).join(format!("emergency-ceremony-{account}.dpapi"))
+    }
+
+    /// Encrypts the Base64-encoded emergency ceremony key under Windows `CurrentUser` DPAPI and
+    /// atomically writes the `.dpapi` file.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte emergency ceremony key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` once atomically replaced into place, or a `VaultError` on failure.
+    pub fn store_ceremony(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let directory = keychain_directory(&provider.state_dir);
+        super::super::create_private_directory(&directory)?;
+        let account = ceremony_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let entropy = format!("coyote:v1:cnsa2:emergency-ceremony-dpapi:{account}");
+        let protected = super::super::dpapi_protect(encoded.as_bytes(), &entropy)?;
+        let destination = ceremony_path(provider);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::InvalidKeyfile(
+                "emergency ceremony key blob path must not be a symlink".into(),
+            ));
+        }
+        let temporary = directory.join(format!(".ceremony-dpapi-{}.tmp", uuid::Uuid::new_v4()));
+        crate::ipc::write_new_private_file(&temporary, &protected)?;
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
+            let _ = super::super::zero_wipe_and_remove_file(&temporary);
+            return Err(VaultError::Io(error));
+        }
+        Ok(())
+    }
+
+    /// Reads and unprotects the Windows `CurrentUser` DPAPI blob for the emergency ceremony key.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded ceremony key, or a `VaultError` on failure.
+    pub fn load_ceremony(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let encrypted = super::super::read_bounded_dpapi_blob(&ceremony_path(provider))?;
+        let entropy = format!("coyote:v1:cnsa2:emergency-ceremony-dpapi:{account}");
+        let plaintext = super::super::dpapi_unprotect(&encrypted, &entropy)?;
+        decode_distress_pepper(plaintext.as_slice())
+    }
+
+    /// Zero-wipes and deletes the Windows DPAPI emergency ceremony key blob, treating `NotFound` as `Ok(())`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` on failure.
+    pub fn delete_ceremony(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        match super::super::zero_wipe_and_remove_file(&ceremony_path(provider)) {
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 /// Linux Secret Service (`secret-tool`) backend for Distress PIN peppers.
@@ -561,6 +906,93 @@ mod platform {
                     "account",
                     locator_id,
                 ]),
+                None,
+            )?;
+            Ok(())
+        } else if find_out.status.code().is_some() && find_out.stderr.trim_ascii().is_empty() {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
+    }
+
+    /// Stores the unpadded Base64 emergency ceremony key in the Linux Secret Service keyring under
+    /// `EMERGENCY_CEREMONY_SERVICE` scoped to `provider.state_dir` via `secret-tool store` `stdin`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte emergency ceremony key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` when `secret-tool store` succeeds, or a `VaultError` on failure.
+    pub fn store_ceremony(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let _ = super::super::command_output(
+            Command::new(super::super::linux_secret_tool_bin()?)
+                .args([
+                    "store",
+                    "--label=Coyote Emergency Ceremony Key",
+                    "service",
+                    EMERGENCY_CEREMONY_SERVICE,
+                    "account",
+                ])
+                .arg(&account),
+            Some(encoded.as_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Queries `secret-tool lookup` and decodes the 32-byte emergency ceremony key on Linux.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded ceremony key, or a `VaultError` on failure.
+    pub fn load_ceremony(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let output = super::super::command_output(
+            Command::new(super::super::linux_secret_tool_bin()?)
+                .args(["lookup", "service", EMERGENCY_CEREMONY_SERVICE, "account"])
+                .arg(&account),
+            None,
+        )?;
+        decode_distress_pepper(output.as_slice())
+    }
+
+    /// Clears the emergency ceremony key item from the Linux Secret Service keyring.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when cleared or already absent, or a `VaultError` on failure.
+    pub fn delete_ceremony(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        let account = ceremony_account_id(&provider.state_dir);
+        let bin = super::super::linux_secret_tool_bin()?;
+        let mut find_cmd = Command::new(bin);
+        find_cmd
+            .args(["lookup", "service", EMERGENCY_CEREMONY_SERVICE, "account"])
+            .arg(&account);
+        let find_out = crate::subprocess::run_command_with_timeout(
+            &mut find_cmd,
+            None,
+            crate::subprocess::NON_INTERACTIVE_TIMEOUT,
+        )
+        .map_err(VaultError::Io)?;
+        if find_out.status.success() || !find_out.stdout.trim_ascii().is_empty() {
+            let _ = super::super::command_output(
+                Command::new(bin)
+                    .args(["clear", "service", EMERGENCY_CEREMONY_SERVICE, "account"])
+                    .arg(&account),
                 None,
             )?;
             Ok(())

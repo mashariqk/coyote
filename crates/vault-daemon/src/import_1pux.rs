@@ -1133,6 +1133,8 @@ fn base_record(title: String) -> VaultRecord {
         shared_folder: None,
         file: None,
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     }
 }
 

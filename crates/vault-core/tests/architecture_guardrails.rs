@@ -327,7 +327,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
         );
         assert!(
             coyote_vault_core::sync::MAX_UNION_DIRTY_RECORDS
-                == MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096
+                == MAX_CHECKPOINT_RECORDS + 65_536 + 16_384 + 4_096 + 66
         );
         assert!(
             coyote_vault_core::lookout::compact_breach_cache::MAX_PACKED_RAW_BYTES
@@ -2020,4 +2020,52 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             "{skill_name}/SKILL.md byte size {skill_bytes} exceeds 10,500-byte headroom ceiling"
         );
     }
+
+    // ADR-036 structural invariants: `EFF_SHORT_WORDLIST_2` matches `apps/coyote-desktop/ui/wordlist.js`
+    // word-for-word (1,296 sorted EFF words), `CachedManifestState` pins `locator_key` inside
+    // `LockedBuffer<160>`, `GuardianInvitePayload` (`CYGI1`) hybrid-KEM-seals `locator_key`,
+    // `EmergencyShareChallenge` (`CYEC1`) omits `sealed_bootstrap_box`, and `self-audit.py` gates
+    // `complete_emergency_recovery` + `O(1)` emergency helpers.
+    assert_eq!(
+        coyote_vault_core::emergency::EFF_SHORT_WORDLIST_2.len(),
+        1_296
+    );
+    let wordlist_js = fs::read_to_string(root.join("apps/coyote-desktop/ui/wordlist.js")).unwrap();
+    let js_words: Vec<&str> = wordlist_js
+        .split('"')
+        .enumerate()
+        .filter_map(|(i, tok)| (i % 2 == 1).then_some(tok))
+        .collect();
+    assert_eq!(
+        js_words.as_slice(),
+        coyote_vault_core::emergency::EFF_SHORT_WORDLIST_2.as_slice(),
+        "EFF_SHORT_WORDLIST_2 in emergency.rs must match PASSPHRASE_WORDS in ui/wordlist.js word-for-word"
+    );
+    assert!(
+        storage_src.contains("LockedBuffer<160>"),
+        "CachedManifestState must pin emergency_recovery.locator_key in LockedBuffer<160>"
+    );
+    let emergency_src =
+        fs::read_to_string(root.join("crates/vault-core/src/emergency.rs")).unwrap();
+    let chal_start = emergency_src
+        .find("pub struct EmergencyShareChallenge {")
+        .expect("EmergencyShareChallenge struct must exist");
+    let chal_end = chal_start + emergency_src[chal_start..].find('}').unwrap();
+    assert!(
+        !emergency_src[chal_start..=chal_end].contains("sealed_bootstrap_box"),
+        "EmergencyShareChallenge (CYEC1) must never expose sealed_bootstrap_box to contacts"
+    );
+    let inv_start = emergency_src
+        .find("pub struct GuardianInvitePayload {")
+        .expect("GuardianInvitePayload struct must exist");
+    let inv_end = inv_start + emergency_src[inv_start..].find('}').unwrap();
+    assert!(
+        emergency_src[inv_start..=inv_end].contains("sealed_locator_key: SealedShareEnvelope"),
+        "GuardianInvitePayload (CYGI1) must hybrid-KEM-seal locator_key"
+    );
+    assert!(
+        self_audit_src.contains("\"complete_emergency_recovery\"")
+            && self_audit_src.contains("\"emergency_policy\""),
+        "self-audit.py must gate complete_emergency_recovery and O(1) emergency helpers"
+    );
 }

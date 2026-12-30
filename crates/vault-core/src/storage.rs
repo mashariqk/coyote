@@ -129,7 +129,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod sync_engine;
 
-pub use sync_engine::{BootstrapOptions, PreparedSyncDelta};
+pub use sync_engine::{BootstrapOptions, EmergencyCutoverInputs, PreparedSyncDelta};
 
 use crate::{
     VaultError,
@@ -142,12 +142,21 @@ use crate::{
         unwrap_slot_dek, unwrap_slots_manifest, verify_key_commitment, wrap_hybrid_seed,
         wrap_slot_dek, wrap_slots_manifest, xchacha_open_in_place, xchacha_seal_in_place,
     },
+    emergency::{
+        DEFAULT_COOLDOWN_HOURS, DEFAULT_EMERGENCY_THRESHOLD, EmergencyCapsuleParams,
+        EmergencyPolicyRecord, EmergencyShareChallenge, EnrolledGuardianMeta,
+        GuardianInvitePayload, GuardianInviteSpec, GuardianPassMeta,
+        MAX_EMERGENCY_DISPLAY_NAME_CHARS, MAX_EMERGENCY_GUARDIANS, MAX_EMERGENCY_QUESTION_CHARS,
+        PendingGuardianClaim, build_emergency_capsule_body, is_allowed_cooldown_hours,
+        seal_emergency_capsule_object,
+    },
     envelope::{
-        CustomFieldKind, INTEGRATION_SETTINGS_RECORD_ID, INTEGRATION_SETTINGS_ROW_KEY,
-        IntegrationSettingsRecord, ItemType, MAX_RECORD_CIPHERTEXT_BYTES,
-        MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, PasswordHistoryEntry, RecordKind, VaultRecord,
-        canonical_record_row_id, decrypt_record, decrypt_record_with_scratch, encrypt_record,
-        generate_chaff_record, normalize_password_history, unpad_payload,
+        CustomFieldKind, EMERGENCY_POLICY_RECORD_ID, EMERGENCY_POLICY_ROW_KEY,
+        INTEGRATION_SETTINGS_RECORD_ID, INTEGRATION_SETTINGS_ROW_KEY, IntegrationSettingsRecord,
+        ItemType, MAX_RECORD_CIPHERTEXT_BYTES, MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES,
+        PasswordHistoryEntry, RecordKind, VaultRecord, canonical_record_row_id, decrypt_record,
+        decrypt_record_with_scratch, encrypt_record, generate_chaff_record,
+        is_reserved_system_record_id, normalize_password_history, unpad_payload,
     },
     files::{
         BLOCK_BUCKET_QUANTUM, BlocksManifest, DecryptedFile, FILE_BLOCK_CIPHERTEXT_BYTES, FileMeta,
@@ -495,10 +504,52 @@ pub struct PreparedRecoveryKitRotation {
     pub capsule: crate::sync::CloudSyncFrame,
     /// Full initial blind-sync checkpoint and CAS attachment slices encrypted under the new channel keys.
     pub checkpoint: crate::sync::SyncCheckpointExport,
+    /// Optional refreshed `0x07` Emergency Capsule (`policy_epoch + 1`) sealed under a fresh $K_{\text{emg}}'$
+    /// and the existing $K_{\text{loc}}$ when an active [`EmergencyPolicyRecord`] is configured.
+    pub emergency_capsule: Option<crate::sync::CloudSyncFrame>,
     /// Derived symmetric keys and epoch metadata for the new blind-sync channel.
     pub channel_secrets: crate::sync::SyncChannelSecrets,
     recovery_seed: LockedKey,
     staged_sync_state: crate::sync::CloudSyncState,
+    staged_emergency_policy_record: Option<VaultRecord>,
+    expected_emergency_policy_stamp: Option<(u64, HlcTimestamp, u64)>,
+}
+
+/// Input entry describing one trusted contact to enroll in an [`EmergencyPolicySpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianEnrollmentInput {
+    /// Human-readable contact label (`1..=64` chars, e.g. `"Alex"`).
+    pub label: String,
+    /// Exported post-quantum [`RecipientKeyBundle`] (`.coyote-contact`) of the trusted contact.
+    pub public_key_bundle: RecipientKeyBundle,
+}
+
+/// Desired policy configuration supplied to [`Vault::configure_emergency_recovery`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmergencyPolicySpec {
+    /// Human-readable owner vault label displayed on contacts' passes (`1..=64` chars).
+    pub owner_display_name: String,
+    /// Quorum threshold (`1..=guardians.len() <= 8`, default `2` for `2-of-3`).
+    pub threshold: u8,
+    /// Waiting-period tier in hours (`0 | 24 | 48 | 72`, default `48`).
+    pub cooldown_hours: u16,
+    /// Optional personal verification prompt (`<= 160` chars) displayed during the live SAS call.
+    pub verification_question: Option<String>,
+    /// Ordered contact list (`1..=8`, distinct fingerprints and distinct from owner's public key).
+    pub guardians: Vec<GuardianEnrollmentInput>,
+}
+
+/// Committed result of [`Vault::configure_emergency_recovery`] ready for `<data_dir>` publication
+/// and `.coyote-guardian` (`CYGI1-...`) invite delivery.
+pub struct ConfiguredEmergencyRecovery {
+    /// Newly persisted [`EmergencyPolicyRecord`].
+    pub policy: EmergencyPolicyRecord,
+    /// Per-contact `(EnrolledGuardianMeta, CYGI1_token)` pairs (`1..=total_guardians`).
+    pub invites: Vec<(EnrolledGuardianMeta, String)>,
+    /// Uniform `524,288`-byte `0x07` [`crate::sync::CloudSyncFrame`] to write into `<data_dir>/<channel>/`.
+    pub capsule_frame: crate::sync::CloudSyncFrame,
+    /// Optional previous `0x07` `object_id` superseded once `capsule_frame` is committed.
+    pub previous_capsule_object_id: Option<[u8; 16]>,
 }
 
 /// Borrowed bundle pairing the vault `DEK` with unlock-time `BLAKE3` domain `SessionSubkeys`.
@@ -576,6 +627,8 @@ pub const MAX_INDEX_FILES: usize = 65_536;
 pub const MAX_INDEX_SHARED_MEMBERS: usize = crate::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES;
 /// Maximum number of trashed item and file UUIDs tracked in `InMemoryRuntimeIndex`.
 pub const MAX_INDEX_TRASHED_RECORDS: usize = crate::sync::MAX_CHECKPOINT_RECORDS + MAX_INDEX_FILES;
+/// Maximum number of `RecordKind::GuardianPass` rows tracked in `InMemoryRuntimeIndex` (`64`).
+pub const MAX_INDEX_GUARDIAN_PASSES: usize = 64;
 /// Maximum raw decoded byte budget for packed `personal_folder_members_base64` frames
 /// (`16,384` `20`-byte folder headers plus `262,144` `16`-byte member UUIDs).
 const MAX_PERSONAL_FOLDER_MEMBERS_RAW_BYTES: usize =
@@ -602,6 +655,7 @@ pub(super) struct InMemoryRuntimeIndex {
     pub(super) unresolved_personal_folder_members:
         std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
     pub(super) trashed_record_ids: std::collections::BTreeSet<Uuid>,
+    pub(super) guardian_pass_ids: std::collections::BTreeSet<Uuid>,
 }
 
 impl Zeroize for InMemoryRuntimeIndex {
@@ -632,6 +686,7 @@ impl Zeroize for InMemoryRuntimeIndex {
         self.personal_folder_members.clear();
         self.unresolved_personal_folder_members.clear();
         self.trashed_record_ids.clear();
+        self.guardian_pass_ids.clear();
     }
 }
 
@@ -695,7 +750,7 @@ fn decode_uuid_set_base64(
     let mut out = std::collections::BTreeSet::new();
     for chunk in chunks {
         let id = Uuid::from_bytes(*chunk);
-        if id == INTEGRATION_SETTINGS_RECORD_ID || !out.insert(id) {
+        if is_reserved_system_record_id(&id) || !out.insert(id) {
             return Err(VaultError::AuthenticationFailed);
         }
     }
@@ -772,7 +827,7 @@ fn decode_personal_folder_members_base64(
             .split_at_checked(16)
             .ok_or(VaultError::AuthenticationFailed)?;
         let folder_id = Uuid::from_bytes(bytes_to_array(fid_bytes)?);
-        if folder_id == INTEGRATION_SETTINGS_RECORD_ID
+        if is_reserved_system_record_id(&folder_id)
             || prev_folder.is_some_and(|prev| folder_id <= prev)
             || out.len() >= MAX_INDEX_PERSONAL_FOLDERS
         {
@@ -802,7 +857,7 @@ fn decode_personal_folder_members_base64(
         let mut prev_member: Option<Uuid> = None;
         for chunk in chunks {
             let member_id = Uuid::from_bytes(*chunk);
-            if member_id == INTEGRATION_SETTINGS_RECORD_ID
+            if is_reserved_system_record_id(&member_id)
                 || member_id == folder_id
                 || prev_member.is_some_and(|prev| member_id <= prev)
             {
@@ -862,7 +917,7 @@ impl InMemoryRuntimeIndex {
                 .ok_or(VaultError::AuthenticationFailed)?;
             let id = Uuid::from_bytes(bytes_to_array(id_bytes)?);
             let revision = u64::from_le_bytes(bytes_to_array(rev_bytes)?);
-            if revision == 0 || id == INTEGRATION_SETTINGS_RECORD_ID || !seen_chaff.insert(id) {
+            if revision == 0 || is_reserved_system_record_id(&id) || !seen_chaff.insert(id) {
                 return Err(VaultError::AuthenticationFailed);
             }
             chaff_entries.push((id, revision));
@@ -900,7 +955,7 @@ impl InMemoryRuntimeIndex {
                     .split_at_checked(1)
                     .ok_or(VaultError::AuthenticationFailed)?;
                 let file_id = Uuid::from_bytes(bytes_to_array(fid_bytes)?);
-                if file_id == INTEGRATION_SETTINGS_RECORD_ID {
+                if is_reserved_system_record_id(&file_id) {
                     return Err(VaultError::AuthenticationFailed);
                 }
                 let flag = flag_bytes.first().copied().unwrap_or(2);
@@ -914,7 +969,7 @@ impl InMemoryRuntimeIndex {
                     }
                     1 => {
                         let pid = Uuid::from_bytes(parent_raw);
-                        if pid == INTEGRATION_SETTINGS_RECORD_ID || pid == file_id {
+                        if is_reserved_system_record_id(&pid) || pid == file_id {
                             return Err(VaultError::AuthenticationFailed);
                         }
                         Some(pid)
@@ -959,6 +1014,10 @@ impl InMemoryRuntimeIndex {
             &persisted.trashed_record_ids_base64,
             MAX_INDEX_TRASHED_RECORDS,
         )?;
+        let guardian_pass_ids = decode_uuid_set_base64(
+            &persisted.guardian_pass_ids_base64,
+            MAX_INDEX_GUARDIAN_PASSES,
+        )?;
         let index = Self {
             non_chaff_rows: persisted.non_chaff_rows,
             total_real_items: persisted.total_real_items,
@@ -974,6 +1033,7 @@ impl InMemoryRuntimeIndex {
             personal_folder_members,
             unresolved_personal_folder_members,
             trashed_record_ids,
+            guardian_pass_ids,
         };
         index.validate_structural_invariants(false)?;
         Ok(index)
@@ -1011,6 +1071,7 @@ impl InMemoryRuntimeIndex {
             || self.personal_folder_members.len() > MAX_INDEX_PERSONAL_FOLDERS
             || self.unresolved_personal_folder_members.len() > MAX_INDEX_PERSONAL_FOLDERS
             || self.trashed_record_ids.len() > MAX_INDEX_TRASHED_RECORDS
+            || self.guardian_pass_ids.len() > MAX_INDEX_GUARDIAN_PASSES
         {
             return Err(capacity_err());
         }
@@ -1019,14 +1080,14 @@ impl InMemoryRuntimeIndex {
         }
         let mut seen_chaff = std::collections::BTreeSet::new();
         for (id, revision) in &self.chaff_entries {
-            if *revision == 0 || *id == INTEGRATION_SETTINGS_RECORD_ID || !seen_chaff.insert(*id) {
+            if *revision == 0 || is_reserved_system_record_id(id) || !seen_chaff.insert(*id) {
                 return Err(VaultError::AuthenticationFailed);
             }
         }
         let mut total_members = 0usize;
         let mut seen_shared_members = std::collections::BTreeSet::new();
         for (folder_id, members) in &self.shared_folder_members {
-            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+            if is_reserved_system_record_id(folder_id)
                 || !self.shared_folder_ids.contains(folder_id)
             {
                 return Err(VaultError::AuthenticationFailed);
@@ -1041,11 +1102,12 @@ impl InMemoryRuntimeIndex {
                 return Err(capacity_err());
             }
             for member_id in members {
-                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                if is_reserved_system_record_id(member_id)
                     || member_id == folder_id
                     || seen_chaff.contains(member_id)
                     || self.shared_folder_ids.contains(member_id)
                     || self.personal_folder_ids.contains(member_id)
+                    || self.guardian_pass_ids.contains(member_id)
                     || !seen_shared_members.insert(*member_id)
                 {
                     return Err(VaultError::AuthenticationFailed);
@@ -1055,7 +1117,7 @@ impl InMemoryRuntimeIndex {
         let mut total_personal_members = 0usize;
         let mut seen_personal_members = std::collections::BTreeSet::new();
         for (folder_id, members) in &self.personal_folder_members {
-            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+            if is_reserved_system_record_id(folder_id)
                 || !self.personal_folder_ids.contains(folder_id)
                 || self
                     .unresolved_personal_folder_members
@@ -1066,6 +1128,7 @@ impl InMemoryRuntimeIndex {
                 || self.files_by_parent.contains_key(folder_id)
                 || seen_shared_members.contains(folder_id)
                 || self.trashed_record_ids.contains(folder_id)
+                || self.guardian_pass_ids.contains(folder_id)
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -1082,7 +1145,7 @@ impl InMemoryRuntimeIndex {
                 return Err(VaultError::AuthenticationFailed);
             }
             for member_id in members {
-                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                if is_reserved_system_record_id(member_id)
                     || member_id == folder_id
                     || seen_chaff.contains(member_id)
                     || self.shared_folder_ids.contains(member_id)
@@ -1093,6 +1156,7 @@ impl InMemoryRuntimeIndex {
                         .contains_key(member_id)
                     || self.file_parents.contains_key(member_id)
                     || seen_shared_members.contains(member_id)
+                    || self.guardian_pass_ids.contains(member_id)
                     || !seen_personal_members.insert(*member_id)
                 {
                     return Err(VaultError::AuthenticationFailed);
@@ -1100,7 +1164,7 @@ impl InMemoryRuntimeIndex {
             }
         }
         for (folder_id, members) in &self.unresolved_personal_folder_members {
-            if *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+            if is_reserved_system_record_id(folder_id)
                 || self.personal_folder_ids.contains(folder_id)
                 || self.personal_folder_members.contains_key(folder_id)
                 || seen_chaff.contains(folder_id)
@@ -1109,6 +1173,7 @@ impl InMemoryRuntimeIndex {
                 || self.files_by_parent.contains_key(folder_id)
                 || seen_shared_members.contains(folder_id)
                 || self.trashed_record_ids.contains(folder_id)
+                || self.guardian_pass_ids.contains(folder_id)
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -1125,7 +1190,7 @@ impl InMemoryRuntimeIndex {
                 return Err(VaultError::AuthenticationFailed);
             }
             for member_id in members {
-                if *member_id == INTEGRATION_SETTINGS_RECORD_ID
+                if is_reserved_system_record_id(member_id)
                     || member_id == folder_id
                     || seen_chaff.contains(member_id)
                     || self.shared_folder_ids.contains(member_id)
@@ -1136,6 +1201,7 @@ impl InMemoryRuntimeIndex {
                         .contains_key(member_id)
                     || self.file_parents.contains_key(member_id)
                     || seen_shared_members.contains(member_id)
+                    || self.guardian_pass_ids.contains(member_id)
                     || !seen_personal_members.insert(*member_id)
                 {
                     return Err(VaultError::AuthenticationFailed);
@@ -1144,29 +1210,37 @@ impl InMemoryRuntimeIndex {
         }
         if self
             .shared_folder_ids
-            .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+            .iter()
+            .any(is_reserved_system_record_id)
             || self
                 .personal_folder_ids
-                .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+                .iter()
+                .any(is_reserved_system_record_id)
             || self
                 .trashed_record_ids
-                .contains(&INTEGRATION_SETTINGS_RECORD_ID)
+                .iter()
+                .any(is_reserved_system_record_id)
+            || self
+                .guardian_pass_ids
+                .iter()
+                .any(is_reserved_system_record_id)
         {
             return Err(VaultError::AuthenticationFailed);
         }
         for (file_id, parent_id) in &self.file_parents {
-            if *file_id == INTEGRATION_SETTINGS_RECORD_ID {
+            if is_reserved_system_record_id(file_id) {
                 return Err(VaultError::AuthenticationFailed);
             }
             if let Some(pid) = parent_id
-                && (*pid == INTEGRATION_SETTINGS_RECORD_ID
+                && (is_reserved_system_record_id(pid)
                     || pid == file_id
                     || seen_chaff.contains(pid)
                     || self.shared_folder_ids.contains(pid)
                     || self.personal_folder_ids.contains(pid)
                     || self.personal_folder_members.contains_key(pid)
                     || self.unresolved_personal_folder_members.contains_key(pid)
-                    || self.file_parents.contains_key(pid))
+                    || self.file_parents.contains_key(pid)
+                    || self.guardian_pass_ids.contains(pid))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -1177,6 +1251,7 @@ impl InMemoryRuntimeIndex {
             .len()
             .saturating_add(self.personal_folder_ids.len())
             .saturating_add(self.file_parents.len())
+            .saturating_add(self.guardian_pass_ids.len())
             .saturating_add(self.total_real_items as usize);
         let trashed_real = self.total_real_items.saturating_sub(self.active_real_items) as usize;
         let trashed_non_files = self
@@ -1186,7 +1261,9 @@ impl InMemoryRuntimeIndex {
             .count();
         let trashed_valid = trashed_non_files == trashed_real
             && !self.trashed_record_ids.iter().any(|id| {
-                self.shared_folder_ids.contains(id) || self.personal_folder_ids.contains(id)
+                self.shared_folder_ids.contains(id)
+                    || self.personal_folder_ids.contains(id)
+                    || self.guardian_pass_ids.contains(id)
             });
         if total == 0
             || !total.is_multiple_of(CHAFF_BUCKET_QUANTUM)
@@ -1197,16 +1274,25 @@ impl InMemoryRuntimeIndex {
                 seen_chaff.contains(id)
                     || self.personal_folder_ids.contains(id)
                     || self.file_parents.contains_key(id)
+                    || self.guardian_pass_ids.contains(id)
+            })
+            || self.personal_folder_ids.iter().any(|id| {
+                seen_chaff.contains(id)
+                    || self.file_parents.contains_key(id)
+                    || self.guardian_pass_ids.contains(id)
             })
             || self
-                .personal_folder_ids
-                .iter()
-                .any(|id| seen_chaff.contains(id) || self.file_parents.contains_key(id))
-            || self.file_parents.keys().any(|id| seen_chaff.contains(id))
+                .file_parents
+                .keys()
+                .any(|id| seen_chaff.contains(id) || self.guardian_pass_ids.contains(id))
             || self
                 .trashed_record_ids
                 .iter()
                 .any(|id| seen_chaff.contains(id))
+            || self
+                .guardian_pass_ids
+                .iter()
+                .any(|id| seen_chaff.contains(id) || self.files_by_parent.contains_key(id))
         {
             return Err(VaultError::AuthenticationFailed);
         }
@@ -1272,6 +1358,7 @@ impl InMemoryRuntimeIndex {
             personal_folder_members_base64,
             unresolved_personal_folder_members_base64,
             trashed_record_ids_base64: encode_uuid_set_base64(&self.trashed_record_ids),
+            guardian_pass_ids_base64: encode_uuid_set_base64(&self.guardian_pass_ids),
         })
     }
 
@@ -1351,7 +1438,12 @@ impl InMemoryRuntimeIndex {
                         self.trashed_record_ids.remove(&id);
                     }
                 }
-                RecordKind::Tombstone | RecordKind::IntegrationSettings => {}
+                RecordKind::GuardianPass => {
+                    self.guardian_pass_ids.remove(&id);
+                }
+                RecordKind::Tombstone
+                | RecordKind::IntegrationSettings
+                | RecordKind::EmergencyPolicy => {}
                 RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
             }
             if prev.kind != RecordKind::SharedFolder
@@ -1433,7 +1525,12 @@ impl InMemoryRuntimeIndex {
                         self.trashed_record_ids.insert(id);
                     }
                 }
-                RecordKind::Tombstone | RecordKind::IntegrationSettings => {}
+                RecordKind::GuardianPass => {
+                    self.guardian_pass_ids.insert(id);
+                }
+                RecordKind::Tombstone
+                | RecordKind::IntegrationSettings
+                | RecordKind::EmergencyPolicy => {}
                 RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
             }
             if curr.kind != RecordKind::SharedFolder
@@ -1468,9 +1565,10 @@ pub fn validate_runtime_index_roundtrip(
 
 /// Nonce- and `data_version`-bound cached [`SlotsManifest`] state avoiding redundant AEAD
 /// decryption, JSON deserialization, and `SELECT COUNT(*) FROM vault_items` scans across
-/// consecutive same-connection mutations while pinning `recovery_seed` and `SyncChannelSecrets`
-/// inside a page-isolated [`crate::memory::LockedBuffer`] (with those 128 bytes zeroed inside
-/// `scrubbed_manifest` so root seeds and sync keys never sit in swappable heap memory).
+/// consecutive same-connection mutations while pinning `recovery_seed`, `SyncChannelSecrets`,
+/// and any `emergency_recovery.locator_key` inside a page-isolated
+/// [`crate::memory::LockedBuffer<160>`] (with all five 32-byte keys zeroed inside
+/// `scrubbed_manifest` so root seeds and sync/locator keys never sit in swappable heap memory).
 #[derive(Clone)]
 struct CachedManifestState {
     data_version: i64,
@@ -1480,14 +1578,14 @@ struct CachedManifestState {
     slots_hash: [u8; 48],
     sync_epoch: u64,
     object_bytes: u32,
-    pinned_secrets: std::sync::Arc<crate::memory::LockedBuffer<128>>,
+    pinned_secrets: std::sync::Arc<crate::memory::LockedBuffer<160>>,
     scrubbed_manifest: SlotsManifest,
 }
 
 impl CachedManifestState {
-    /// Transfers `(recovery_seed, sync_root_key, channel_root_secret, epoch_key)` from `manifest`
-    /// into a 64 KiB page-locked [`crate::memory::LockedBuffer<128>`] and zeroes all four 32-byte
-    /// secret arrays inside `manifest` before caching it.
+    /// Transfers `(recovery_seed, sync_root_key, channel_root_secret, epoch_key, emergency_locator_key)`
+    /// from `manifest` into a 64 KiB page-locked [`crate::memory::LockedBuffer<160>`] and zeroes all
+    /// five 32-byte secret arrays inside `manifest` before caching it.
     ///
     /// # Arguments
     /// * `data_version` - Verified SQLite `PRAGMA data_version`.
@@ -1507,7 +1605,7 @@ impl CachedManifestState {
         slots_hash: [u8; 48],
         mut manifest: SlotsManifest,
     ) -> Result<Self, VaultError> {
-        let mut raw = Zeroizing::new([0u8; 128]);
+        let mut raw = Zeroizing::new([0u8; 160]);
         if let Some(slice) = raw.get_mut(0..32) {
             slice.copy_from_slice(&manifest.recovery_seed);
         }
@@ -1520,13 +1618,22 @@ impl CachedManifestState {
         if let Some(slice) = raw.get_mut(96..128) {
             slice.copy_from_slice(manifest.sync_state.channel.epoch_key.as_slice());
         }
+        if let (Some(slice), Some(emg)) = (
+            raw.get_mut(128..160),
+            manifest.sync_state.emergency_recovery.as_ref(),
+        ) {
+            slice.copy_from_slice(emg.locator_key.as_slice());
+        }
         let sync_epoch = manifest.sync_state.channel.sync_epoch;
         let object_bytes = manifest.sync_state.channel.object_bytes;
         manifest.recovery_seed.zeroize();
         manifest.sync_state.channel.sync_root_key.zeroize();
         manifest.sync_state.channel.channel_root_secret.zeroize();
         manifest.sync_state.channel.epoch_key.zeroize();
-        let pinned = std::sync::Arc::new(crate::memory::LockedBuffer::<128>::from_mut_array(
+        if let Some(emg) = manifest.sync_state.emergency_recovery.as_mut() {
+            emg.locator_key.zeroize();
+        }
+        let pinned = std::sync::Arc::new(crate::memory::LockedBuffer::<160>::from_mut_array(
             &mut raw,
         )?);
         Ok(Self {
@@ -1546,7 +1653,7 @@ impl CachedManifestState {
     /// `self.pinned_secrets` without mutating `self.scrubbed_manifest`.
     ///
     /// # Arguments
-    /// * `&self` - Cached manifest state holding the pinned 128-byte root-secret page.
+    /// * `&self` - Cached manifest state holding the pinned 160-byte root-secret page.
     ///
     /// # Returns
     /// Tuple `(Zeroizing<[u8; 32]>, SyncChannelSecrets)` scrubbed automatically on drop.
@@ -1580,8 +1687,29 @@ impl CachedManifestState {
         )
     }
 
+    /// Reconstructs a zeroize-on-drop stack copy of `emergency_recovery.locator_key` (`bytes 128..160`)
+    /// when `scrubbed_manifest.sync_state.emergency_recovery` is present.
+    ///
+    /// # Arguments
+    /// * `&self` - Cached manifest state holding the pinned 160-byte root-secret page.
+    ///
+    /// # Returns
+    /// `Some(Zeroizing<[u8; 32]>)` when `emergency_recovery.is_some()`, else `None`.
+    fn emergency_locator_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.scrubbed_manifest
+            .sync_state
+            .emergency_recovery
+            .as_ref()?;
+        let mut locator_key = Zeroizing::new([0u8; 32]);
+        if let Some(slice) = self.pinned_secrets.expose().get(128..160) {
+            locator_key.copy_from_slice(slice);
+        }
+        Some(locator_key)
+    }
+
     /// Consumes this [`CachedManifestState`] into a full transaction-local [`SlotsManifest`]
-    /// (`ZeroizeOnDrop`) with `recovery_seed` and `SyncChannelSecrets` restored.
+    /// (`ZeroizeOnDrop`) with `recovery_seed`, `SyncChannelSecrets`, and any
+    /// `emergency_recovery.locator_key` restored.
     ///
     /// # Arguments
     /// * `self` - Owned [`CachedManifestState`] taken at the start of a write transaction.
@@ -1590,6 +1718,7 @@ impl CachedManifestState {
     /// Hydrated [`SlotsManifest`] ready for transaction mutation and re-sealing.
     fn into_hydrated_manifest(mut self) -> SlotsManifest {
         let (seed, channel) = self.root_secrets();
+        let emergency_loc = self.emergency_locator_key();
         let mut manifest = std::mem::replace(
             &mut self.scrubbed_manifest,
             SlotsManifest {
@@ -1622,6 +1751,8 @@ impl CachedManifestState {
                     dirty_shared_records: std::collections::BTreeMap::new(),
                     full_shared_checkpoint_folders: std::collections::BTreeSet::new(),
                     pending_recovery_rotation: None,
+                    emergency_recovery: None,
+                    retired_emergency_capsule_ids: std::collections::BTreeSet::new(),
                 }),
                 security_state: crate::lookout::VaultSecurityState::default(),
                 runtime_index: VaultRuntimeIndex {
@@ -1638,11 +1769,18 @@ impl CachedManifestState {
                     personal_folder_members_base64: String::new(),
                     unresolved_personal_folder_members_base64: String::new(),
                     trashed_record_ids_base64: String::new(),
+                    guardian_pass_ids_base64: String::new(),
                 },
             },
         );
         manifest.recovery_seed = *seed;
         manifest.sync_state.channel = channel;
+        if let (Some(emg), Some(loc_key)) = (
+            manifest.sync_state.emergency_recovery.as_mut(),
+            emergency_loc,
+        ) {
+            emg.locator_key = loc_key;
+        }
         manifest
     }
 }
@@ -2282,22 +2420,24 @@ impl Vault {
         &self,
         slot_id: &Uuid,
     ) -> Result<([u8; 48], PreAuthSlotDekStamp), VaultError> {
-        self.with_verified_manifest_and_slots(|_manifest, _seed, _channel, commitment, slots| {
-            slots
-                .iter()
-                .find(|entry| &entry.slot_id == slot_id)
-                .map(|slot| {
-                    (
-                        commitment,
+        self.with_verified_manifest_and_slots(
+            |_manifest, _seed, _channel, _emg_loc, commitment, slots| {
+                slots
+                    .iter()
+                    .find(|entry| &entry.slot_id == slot_id)
+                    .map(|slot| {
                         (
-                            slot.params.salt,
-                            slot.wrapped_dek.salt,
-                            slot.wrapped_dek.nonce,
-                        ),
-                    )
-                })
-                .ok_or(VaultError::AuthenticationFailed)
-        })?
+                            commitment,
+                            (
+                                slot.params.salt,
+                                slot.wrapped_dek.salt,
+                                slot.wrapped_dek.nonce,
+                            ),
+                        )
+                    })
+                    .ok_or(VaultError::AuthenticationFailed)
+            },
+        )?
     }
 
     /// Checks read-only whether a specific unlock slot in `vault_key_slots` requires a YubiKey
@@ -2469,6 +2609,29 @@ impl Vault {
         current_slot_verification: UnlockFactors<'_>,
         profile: crate::sync::BootstrapKdfProfile,
     ) -> Result<PreparedRecoveryKitRotation, VaultError> {
+        self.prepare_recovery_kit_rotation_for_cutover(current_slot_verification, profile, None)
+    }
+
+    /// Prepares a two-phase `CYQ1` Recovery Kit rotation purely in memory without modifying SQLite,
+    /// optionally validating `(recovered_relationship_id, recovered_policy_epoch)` during emergency
+    /// recovery cutover so stale or cloud-withheld `0x02` policy deltas never resurrect revoked
+    /// contacts or downgraded thresholds/cooldowns.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Human step-up unlock factors whose Master Password binds the new `0x01` Setup Capsule.
+    /// * `profile` - Argon2id bootstrap KDF cost profile for sealing the new Setup Capsule.
+    /// * `emergency_cutover_source` - Optional `(recovered_relationship_id, recovered_policy_epoch)` of the consumed `0x07` capsule.
+    ///
+    /// # Returns
+    /// Staged [`PreparedRecoveryKitRotation`] containing the new `CYQ1` kit, channel IDs, `0x01`
+    /// Setup Capsule, `0x03` initial checkpoint, and optional refreshed `0x07` Emergency Capsule.
+    pub fn prepare_recovery_kit_rotation_for_cutover(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        profile: crate::sync::BootstrapKdfProfile,
+        emergency_cutover_source: Option<(Uuid, u64)>,
+    ) -> Result<PreparedRecoveryKitRotation, VaultError> {
         let master_password = SecretString::from(
             current_slot_verification
                 .master_password
@@ -2507,12 +2670,241 @@ impl Vault {
             id: pending.object_id,
             bytes: pending.bytes.clone(),
         };
-        let (records, files, blobs, record_hlcs) = self.collect_export_records_for_channel(
-            &state.channel,
-            None,
-            true,
-            Some(&std::collections::BTreeSet::new()),
+        let (mut records, files, blobs, mut record_hlcs) = self
+            .collect_export_records_for_channel(
+                &state.channel,
+                None,
+                true,
+                Some(&std::collections::BTreeSet::new()),
+            )?;
+        let mut emergency_capsule = None;
+        let mut staged_emergency_policy_record = None;
+        let existing_policy_row = read_record_optional(
+            &self.conn,
+            &self.subkeys.record_key,
+            &EMERGENCY_POLICY_RECORD_ID,
         )?;
+        let mut expected_emergency_policy_stamp = None;
+        let validated_existing_policy = if let Some(ref row) = existing_policy_row {
+            if row.kind != RecordKind::EmergencyPolicy {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let pol = row
+                .emergency_policy
+                .as_ref()
+                .ok_or(VaultError::AuthenticationFailed)?;
+            pol.validate()?;
+            expected_emergency_policy_stamp = Some((row.revision, row.max_hlc(), pol.policy_epoch));
+            Some((row, pol))
+        } else {
+            None
+        };
+
+        let cutover_mismatch = emergency_cutover_source.and_then(|(rec_rel_id, rec_epoch)| {
+            let matches_recovered = validated_existing_policy.is_some_and(|(_, pol)| {
+                pol.active && pol.relationship_id == rec_rel_id && pol.policy_epoch >= rec_epoch
+            });
+            if matches_recovered {
+                None
+            } else {
+                Some((rec_rel_id, rec_epoch))
+            }
+        });
+
+        if let Some((rec_rel_id, rec_epoch)) = cutover_mismatch {
+            // Hydrated delta stream lacked a current active policy matching the consumed `0x07`
+            // capsule (e.g., disabled, reconfigured to a newer epoch whose `0x02` delta was withheld
+            // or not yet synced, or mismatched relationship). Never resurrect stale/revoked contacts!
+            let base_epoch =
+                rec_epoch.max(validated_existing_policy.map_or(0, |(_, pol)| pol.policy_epoch));
+            let next_epoch = base_epoch
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+            let owner_name = validated_existing_policy
+                .map(|(_, pol)| pol.owner_display_name.clone())
+                .unwrap_or_default();
+            let disabled_policy = EmergencyPolicyRecord {
+                active: false,
+                relationship_id: rec_rel_id,
+                owner_display_name: owner_name,
+                policy_epoch: next_epoch,
+                threshold: crate::emergency::DEFAULT_EMERGENCY_THRESHOLD,
+                cooldown_hours: crate::emergency::DEFAULT_COOLDOWN_HOURS,
+                verification_question: None,
+                locator_key: Zeroizing::new([0u8; 32]),
+                capsule_object_id: [0u8; 16],
+                guardians: Vec::new(),
+            };
+            disabled_policy.validate()?;
+            let mut staged_clock = self.clock.borrow().clone();
+            if let Some((row, _)) = validated_existing_policy {
+                staged_clock.observe_local(&row.max_hlc());
+            }
+            let tick = staged_clock.tick(current_wall_ms()?)?;
+            let (next_rev, updated_at) = match validated_existing_policy {
+                Some((row, _)) => (
+                    row.revision
+                        .checked_add(1)
+                        .ok_or(VaultError::Crypto("emergency policy revision overflow"))?,
+                    state.channel_created_at_unix.max(row.updated_at_unix),
+                ),
+                None => (1, state.channel_created_at_unix),
+            };
+            let disabled_row = VaultRecord {
+                kind: RecordKind::EmergencyPolicy,
+                revision: next_rev,
+                title: String::new(),
+                username: String::new(),
+                password: String::new(),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: updated_at,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: tick,
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+                emergency_policy: Some(disabled_policy),
+                guardian_pass: None,
+            };
+            record_hlcs.insert(EMERGENCY_POLICY_RECORD_ID, disabled_row.max_hlc());
+            if let Some(slot) = records
+                .iter_mut()
+                .find(|entry| entry.id == EMERGENCY_POLICY_RECORD_ID)
+            {
+                slot.record = disabled_row.clone();
+            } else {
+                records.push(crate::sync::SyncRecord {
+                    id: EMERGENCY_POLICY_RECORD_ID,
+                    record: disabled_row.clone(),
+                });
+            }
+            state.emergency_recovery = None;
+            staged_emergency_policy_record = Some(disabled_row);
+        } else if let Some((existing_policy_row, existing_policy)) = validated_existing_policy
+            && existing_policy.active
+        {
+            let guardian_pks = existing_policy.validated_guardian_public_keys()?;
+            if guardian_pks.iter().any(|pk| pk == self.public_key()) {
+                return Err(VaultError::Crypto(
+                    "emergency policy cannot include owner public key as guardian",
+                ));
+            }
+            let mut next_epoch = existing_policy
+                .policy_epoch
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+            if let Some((_, rec_epoch)) = emergency_cutover_source {
+                let min_next = rec_epoch
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+                next_epoch = next_epoch.max(min_next);
+            }
+            let new_bootstrap = crate::sync::BootstrapPayload {
+                format_revision: 1,
+                object_bytes: state.channel.object_bytes,
+                sync_epoch: state.channel.sync_epoch,
+                channel_root_secret: *state.channel.channel_root_secret,
+                epoch_key: *state.channel.epoch_key,
+                recovery_seed: *recovery_seed.expose(),
+                hybrid_identity_seed: *self.hybrid_seed.expose(),
+                channel_created_at_unix: state.channel_created_at_unix,
+                capsule_updated_at_unix: state.channel_created_at_unix,
+            };
+            let emg_body = build_emergency_capsule_body(
+                existing_policy.relationship_id,
+                next_epoch,
+                existing_policy.threshold,
+                existing_policy.cooldown_hours,
+                &guardian_pks,
+                &new_bootstrap,
+            )?;
+            let emg_object_id = crate::sync::random_object_id()?;
+            let emg_frame = seal_emergency_capsule_object(
+                &existing_policy.locator_key,
+                &emg_body,
+                &emg_object_id,
+            )?;
+            let total_guardians = u8::try_from(guardian_pks.len())
+                .map_err(|_| VaultError::Crypto("invalid guardian count"))?;
+            let mut updated_policy = existing_policy.clone();
+            updated_policy.policy_epoch = next_epoch;
+            updated_policy.capsule_object_id = emg_object_id;
+            updated_policy.validate()?;
+            let mut staged_clock = self.clock.borrow().clone();
+            staged_clock.observe_local(&existing_policy_row.max_hlc());
+            let tick = staged_clock.tick(current_wall_ms()?)?;
+            let next_rev = existing_policy_row
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("emergency policy revision overflow"))?;
+            let updated_row = VaultRecord {
+                kind: RecordKind::EmergencyPolicy,
+                revision: next_rev,
+                title: String::new(),
+                username: String::new(),
+                password: String::new(),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: None,
+                notes: None,
+                updated_at_unix: state
+                    .channel_created_at_unix
+                    .max(existing_policy_row.updated_at_unix),
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: tick,
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+                emergency_policy: Some(updated_policy.clone()),
+                guardian_pass: None,
+            };
+            record_hlcs.insert(EMERGENCY_POLICY_RECORD_ID, updated_row.max_hlc());
+            if let Some(slot) = records
+                .iter_mut()
+                .find(|entry| entry.id == EMERGENCY_POLICY_RECORD_ID)
+            {
+                slot.record = updated_row.clone();
+            } else {
+                records.push(crate::sync::SyncRecord {
+                    id: EMERGENCY_POLICY_RECORD_ID,
+                    record: updated_row.clone(),
+                });
+            }
+            state.ignored_object_ids.insert(emg_object_id);
+            state.emergency_recovery = Some(crate::sync::CloudEmergencyState {
+                relationship_id: updated_policy.relationship_id,
+                policy_epoch: next_epoch,
+                threshold: updated_policy.threshold,
+                total_guardians,
+                cooldown_hours: updated_policy.cooldown_hours,
+                locator_key: updated_policy.locator_key.clone(),
+                capsule_object_id: emg_object_id,
+                pending_emergency_capsule: None,
+            });
+            emergency_capsule = Some(emg_frame);
+            staged_emergency_policy_record = Some(updated_row);
+        }
         for file_manifest in &files {
             state
                 .file_cas_blobs
@@ -2569,9 +2961,12 @@ impl Vault {
             new_channel_id_hex,
             capsule,
             checkpoint,
+            emergency_capsule,
             channel_secrets,
             recovery_seed,
             staged_sync_state: state,
+            staged_emergency_policy_record,
+            expected_emergency_policy_stamp,
         })
     }
 
@@ -2599,6 +2994,11 @@ impl Vault {
         let recovery_seed = prepared.recovery_seed;
         let exported_hlcs = std::mem::take(&mut prepared.checkpoint.token.record_hlcs);
         let mut staged_sync_state = prepared.staged_sync_state;
+        let staged_emergency_policy_record = prepared.staged_emergency_policy_record;
+        let expected_emergency_policy_stamp = prepared.expected_emergency_policy_stamp;
+        let staged_policy_hlc = staged_emergency_policy_record
+            .as_ref()
+            .map(VaultRecord::max_hlc);
         if !published_new_chaff_ids.is_empty() {
             let entry = staged_sync_state
                 .local_chaff_ids
@@ -2613,76 +3013,181 @@ impl Vault {
                 }
             }
         }
-        self.mutate_slots_manifest_conditional(|transaction, keys, manifest| {
-            if manifest.sync_state.channel.blind_channel_id_hex()? != old_channel_id_hex {
-                return Err(VaultError::Crypto(
-                    "sync channel changed concurrently during recovery kit rotation",
-                ));
+        self.ensure_blocks_verified_if_needed()?;
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
+        let keys = VaultKeyRing {
+            dek: &self.dek,
+            subkeys: &self.subkeys,
+        };
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        if manifest.sync_state.channel.blind_channel_id_hex()? != old_channel_id_hex {
+            return Err(VaultError::Crypto(
+                "sync channel changed concurrently during recovery kit rotation",
+            ));
+        }
+        let live_existing_policy_row =
+            read_record_optional(&transaction, keys.record(), &EMERGENCY_POLICY_RECORD_ID)?;
+        let live_policy_stamp = match &live_existing_policy_row {
+            Some(row) => {
+                if row.kind != RecordKind::EmergencyPolicy {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let pol = row
+                    .emergency_policy
+                    .as_ref()
+                    .ok_or(VaultError::AuthenticationFailed)?;
+                Some((row.revision, row.max_hlc(), pol.policy_epoch))
+            }
+            None => None,
+        };
+        if live_policy_stamp != expected_emergency_policy_stamp {
+            return Err(VaultError::Crypto(
+                "emergency policy changed concurrently during recovery kit rotation",
+            ));
+        }
+        staged_sync_state
+            .file_cas_blobs
+            .retain(|fid, _| manifest.sync_state.file_cas_blobs.contains_key(fid));
+        for dirty_id in &manifest.sync_state.dirty_record_ids {
+            if let Some(live_rec) = read_record_optional(&transaction, keys.record(), dirty_id)?
+                && exported_hlcs.get(dirty_id) != Some(&live_rec.max_hlc())
+            {
+                staged_sync_state.dirty_record_ids.insert(*dirty_id);
+                if live_rec.kind == RecordKind::File
+                    && let Some(meta) = live_rec.file.as_ref()
+                    && meta.local_storage.is_some()
+                {
+                    let raw_bytes =
+                        local_file_blocks(&transaction, keys.attachment(), dirty_id, meta)?;
+                    let cas_ids = sync_engine::cas_blob_ids_for_bytes(
+                        &staged_sync_state.channel,
+                        &raw_bytes,
+                    )?;
+                    staged_sync_state.file_cas_blobs.insert(*dirty_id, cas_ids);
+                } else {
+                    staged_sync_state.file_cas_blobs.remove(dirty_id);
+                }
+            }
+        }
+        staged_sync_state.dirty_shared_records = manifest.sync_state.dirty_shared_records.clone();
+        staged_sync_state.full_shared_checkpoint_folders =
+            manifest.sync_state.full_shared_checkpoint_folders.clone();
+        staged_sync_state.ignored_shared_object_ids =
+            manifest.sync_state.ignored_shared_object_ids.clone();
+        for (ch_hex, ids) in &manifest.sync_state.local_chaff_ids {
+            if staged_sync_state.local_chaff_ids.len() >= 256
+                && !staged_sync_state.local_chaff_ids.contains_key(ch_hex)
+            {
+                continue;
+            }
+            let target = staged_sync_state
+                .local_chaff_ids
+                .entry(ch_hex.clone())
+                .or_default();
+            for id in ids {
+                if target.len() < 512 {
+                    target.insert(*id);
+                }
+            }
+        }
+        while staged_sync_state.local_chaff_ids.len() > 256 {
+            let Some(oldest) = staged_sync_state
+                .local_chaff_ids
+                .keys()
+                .find(|key| {
+                    key.as_str() != new_channel_id_hex.as_str()
+                        && key.as_str() != old_channel_id_hex.as_str()
+                })
+                .cloned()
+            else {
+                break;
+            };
+            staged_sync_state.local_chaff_ids.remove(&oldest);
+        }
+        if let Some(policy_record) = staged_emergency_policy_record.as_ref() {
+            if live_existing_policy_row.is_some() {
+                remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+                let existing_chaff_count = next_index.chaff_entries.len();
+                insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+                write_record_row(
+                    &transaction,
+                    keys,
+                    &EMERGENCY_POLICY_RECORD_ID,
+                    policy_record,
+                    true,
+                )?;
+                next_index.apply_record_transition(
+                    EMERGENCY_POLICY_RECORD_ID,
+                    live_existing_policy_row.as_ref(),
+                    Some(policy_record),
+                )?;
+                churn_existing_chaff(
+                    &transaction,
+                    keys,
+                    &mut next_index.chaff_entries,
+                    existing_chaff_count,
+                    1,
+                )?;
+            } else {
+                let need_expand = next_index.chaff_entries.len() <= MIN_CHAFF_RESERVE;
+                remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+                let existing_chaff_count = next_index.chaff_entries.len();
+                if need_expand {
+                    insert_fresh_chaff(
+                        &transaction,
+                        keys,
+                        &mut next_index.chaff_entries,
+                        CHAFF_BUCKET_QUANTUM,
+                    )?;
+                }
+                write_record_row(
+                    &transaction,
+                    keys,
+                    &EMERGENCY_POLICY_RECORD_ID,
+                    policy_record,
+                    false,
+                )?;
+                next_index.apply_record_transition(
+                    EMERGENCY_POLICY_RECORD_ID,
+                    None,
+                    Some(policy_record),
+                )?;
+                insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 1)?;
+                churn_existing_chaff(
+                    &transaction,
+                    keys,
+                    &mut next_index.chaff_entries,
+                    existing_chaff_count,
+                    2,
+                )?;
             }
             staged_sync_state
-                .file_cas_blobs
-                .retain(|fid, _| manifest.sync_state.file_cas_blobs.contains_key(fid));
-            for dirty_id in &manifest.sync_state.dirty_record_ids {
-                if let Some(live_rec) = read_record_optional(transaction, keys.record(), dirty_id)?
-                    && exported_hlcs.get(dirty_id) != Some(&live_rec.max_hlc())
-                {
-                    staged_sync_state.dirty_record_ids.insert(*dirty_id);
-                    if live_rec.kind == RecordKind::File
-                        && let Some(meta) = live_rec.file.as_ref()
-                        && meta.local_storage.is_some()
-                    {
-                        let raw_bytes =
-                            local_file_blocks(transaction, keys.attachment(), dirty_id, meta)?;
-                        let cas_ids = sync_engine::cas_blob_ids_for_bytes(
-                            &staged_sync_state.channel,
-                            &raw_bytes,
-                        )?;
-                        staged_sync_state.file_cas_blobs.insert(*dirty_id, cas_ids);
-                    } else {
-                        staged_sync_state.file_cas_blobs.remove(dirty_id);
-                    }
-                }
-            }
-            staged_sync_state.dirty_shared_records =
-                manifest.sync_state.dirty_shared_records.clone();
-            staged_sync_state.full_shared_checkpoint_folders =
-                manifest.sync_state.full_shared_checkpoint_folders.clone();
-            staged_sync_state.ignored_shared_object_ids =
-                manifest.sync_state.ignored_shared_object_ids.clone();
-            for (ch_hex, ids) in &manifest.sync_state.local_chaff_ids {
-                if staged_sync_state.local_chaff_ids.len() >= 256
-                    && !staged_sync_state.local_chaff_ids.contains_key(ch_hex)
-                {
-                    continue;
-                }
-                let target = staged_sync_state
-                    .local_chaff_ids
-                    .entry(ch_hex.clone())
-                    .or_default();
-                for id in ids {
-                    if target.len() < 512 {
-                        target.insert(*id);
-                    }
-                }
-            }
-            while staged_sync_state.local_chaff_ids.len() > 256 {
-                let Some(oldest) = staged_sync_state
-                    .local_chaff_ids
-                    .keys()
-                    .find(|key| {
-                        key.as_str() != new_channel_id_hex.as_str()
-                            && key.as_str() != old_channel_id_hex.as_str()
-                    })
-                    .cloned()
-                else {
-                    break;
-                };
-                staged_sync_state.local_chaff_ids.remove(&oldest);
-            }
-            manifest.recovery_seed = *recovery_seed.expose();
-            *manifest.sync_state = staged_sync_state;
-            Ok((true, ()))
-        })?;
+                .dirty_record_ids
+                .remove(&EMERGENCY_POLICY_RECORD_ID);
+        }
+        manifest.recovery_seed = *recovery_seed.expose();
+        *manifest.sync_state = staged_sync_state;
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[], &[]),
+        )?;
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
+        if let Some(policy_hlc) = staged_policy_hlc {
+            self.clock.borrow_mut().observe_local(&policy_hlc);
+        }
         self.flush_deferred_wal_checkpoint();
         Ok(recovery_qr)
     }
@@ -4038,9 +4543,35 @@ impl Vault {
         &self,
         f: impl FnOnce(&SlotsManifest, &[u8; 32], &crate::sync::SyncChannelSecrets) -> R,
     ) -> Result<R, VaultError> {
-        self.with_verified_manifest_and_slots(|manifest, seed, channel, _commitment, _slots| {
-            f(manifest, seed, channel)
-        })
+        self.with_verified_manifest_and_slots(
+            |manifest, seed, channel, _emg_loc, _commitment, _slots| f(manifest, seed, channel),
+        )
+    }
+
+    /// Borrows the verified [`SlotsManifest`] alongside transient stack-reconstructed
+    /// `(recovery_seed, SyncChannelSecrets, Option<emergency_locator_key>)` from
+    /// `CachedManifestState`'s page-locked `LockedBuffer<160>`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `f` - Non-reentrant projection closure receiving `(&SlotsManifest, &[u8; 32], &SyncChannelSecrets, Option<&[u8; 32]>)`.
+    ///
+    /// # Returns
+    /// Output `R` returned by `f`, or [`VaultError::AuthenticationFailed`] on header/manifest tampering.
+    fn with_verified_manifest_and_emergency_secret<R>(
+        &self,
+        f: impl FnOnce(
+            &SlotsManifest,
+            &[u8; 32],
+            &crate::sync::SyncChannelSecrets,
+            Option<&[u8; 32]>,
+        ) -> R,
+    ) -> Result<R, VaultError> {
+        self.with_verified_manifest_and_slots(
+            |manifest, seed, channel, emg_loc, _commitment, _slots| {
+                f(manifest, seed, channel, emg_loc)
+            },
+        )
     }
 
     /// Borrows the verified [`SlotsManifest`], transient stack-reconstructed root secrets, and the
@@ -4050,7 +4581,7 @@ impl Vault {
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
-    /// * `f` - Non-reentrant projection closure receiving `(&SlotsManifest, &[u8; 32], &SyncChannelSecrets, [u8; 48], &[KeySlot])`.
+    /// * `f` - Non-reentrant projection closure receiving `(&SlotsManifest, &[u8; 32], &SyncChannelSecrets, Option<&[u8; 32]>, [u8; 48], &[KeySlot])`.
     ///
     /// # Returns
     /// Output `R` returned by `f`, or [`VaultError::AuthenticationFailed`] on header/manifest tampering.
@@ -4060,6 +4591,7 @@ impl Vault {
             &SlotsManifest,
             &[u8; 32],
             &crate::sync::SyncChannelSecrets,
+            Option<&[u8; 32]>,
             [u8; 48],
             &[KeySlot],
         ) -> R,
@@ -4078,10 +4610,12 @@ impl Vault {
                 && cached.slots_hash == slots_hash
             {
                 let (seed, channel) = cached.root_secrets();
+                let emg_loc = cached.emergency_locator_key();
                 return Ok(f(
                     &cached.scrubbed_manifest,
                     &seed,
                     &channel,
+                    emg_loc.as_deref(),
                     self.identity_commitment,
                     &slots,
                 ));
@@ -4103,10 +4637,12 @@ impl Vault {
             manifest,
         )?;
         let (seed, channel) = cached.root_secrets();
+        let emg_loc = cached.emergency_locator_key();
         let out = f(
             &cached.scrubbed_manifest,
             &seed,
             &channel,
+            emg_loc.as_deref(),
             header_commitment,
             &slots,
         );
@@ -4148,6 +4684,12 @@ impl Vault {
         self.with_verified_manifest(|manifest| {
             !manifest.sync_state.dirty_record_ids.is_empty()
                 || manifest.sync_state.pending_capsule.is_some()
+                || manifest
+                    .sync_state
+                    .emergency_recovery
+                    .as_ref()
+                    .is_some_and(|emg| emg.pending_emergency_capsule.is_some())
+                || !manifest.sync_state.retired_emergency_capsule_ids.is_empty()
                 || !manifest.sync_state.dirty_shared_records.is_empty()
                 || !manifest
                     .sync_state
@@ -4727,6 +5269,8 @@ impl Vault {
             shared_folder: None,
             file: None,
             integration_settings: Some(settings),
+            emergency_policy: None,
+            guardian_pass: None,
         };
         if is_update {
             self.update_covered(&INTEGRATION_SETTINGS_RECORD_ID, &record)?;
@@ -4734,6 +5278,1497 @@ impl Vault {
             self.insert_covered(INTEGRATION_SETTINGS_RECORD_ID, &record)?;
         }
         Ok(revision)
+    }
+
+    /// Reads and validates the singleton [`EmergencyPolicyRecord`] (`"system:emergency-policy:v1"`)
+    /// in `O(1)` via a single SQLite primary-key point lookup.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(EmergencyPolicyRecord))` if configured (active or disabled), `Ok(None)` if never
+    /// configured, or [`VaultError::AuthenticationFailed`] if the singleton row is tampered.
+    pub fn emergency_policy(&self) -> Result<Option<EmergencyPolicyRecord>, VaultError> {
+        self.ensure_pool_verified()?;
+        let Some(record) = read_record_optional(
+            &self.conn,
+            &self.subkeys.record_key,
+            &EMERGENCY_POLICY_RECORD_ID,
+        )?
+        else {
+            return Ok(None);
+        };
+        if record.kind != RecordKind::EmergencyPolicy {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let policy = record
+            .emergency_policy
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        policy
+            .validate()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        Ok(Some(policy))
+    }
+
+    /// Re-verifies human step-up `UnlockFactors`, validates `spec` (rejecting self-enrollment and
+    /// duplicate guardian public keys), seals a `524,288`-byte `0x07` Emergency Capsule and
+    /// per-guardian `CYGI1-...` invite tokens, and atomically commits [`EmergencyPolicyRecord`] +
+    /// [`crate::sync::CloudEmergencyState`] without invalidating warm `100k` item summary caches.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Live human step-up unlock factors verified against `vault_key_slots`.
+    /// * `spec` - Desired [`EmergencyPolicySpec`] (`threshold`, `cooldown_hours`, `guardians`, etc.).
+    /// * `now_unix` - Current Unix epoch timestamp in seconds supplied by the caller.
+    ///
+    /// # Returns
+    /// [`ConfiguredEmergencyRecovery`] carrying the committed policy, `CYGI1` invite tokens, and
+    /// `0x07` [`crate::sync::CloudSyncFrame`] staged for `<data_dir>` publication, or [`VaultError`].
+    pub fn configure_emergency_recovery(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        spec: EmergencyPolicySpec,
+        now_unix: i64,
+    ) -> Result<ConfiguredEmergencyRecovery, VaultError> {
+        self.reverify_current_slot(current_slot_verification)?;
+        let owner_name = spec.owner_display_name.trim().to_owned();
+        let question = spec
+            .verification_question
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty());
+        if spec.guardians.is_empty()
+            || spec.guardians.len() > MAX_EMERGENCY_GUARDIANS
+            || !is_allowed_cooldown_hours(spec.cooldown_hours)
+            || !crate::envelope::valid_text(
+                &owner_name,
+                MAX_EMERGENCY_DISPLAY_NAME_CHARS,
+                false,
+                false,
+            )
+            || question.as_deref().is_some_and(|q| {
+                !crate::envelope::valid_text(q, MAX_EMERGENCY_QUESTION_CHARS, false, false)
+            })
+        {
+            return Err(VaultError::Crypto(
+                "invalid emergency recovery policy parameters",
+            ));
+        }
+        let total_guardians = u8::try_from(spec.guardians.len())
+            .map_err(|_| VaultError::Crypto("invalid guardian count"))?;
+        if spec.threshold == 0 || spec.threshold > total_guardians {
+            return Err(VaultError::Crypto("invalid emergency recovery threshold"));
+        }
+        let sync_snapshot = self.sync_state()?;
+        if let Some(required_object_bytes) = sync_snapshot.required_upgrade_object_bytes {
+            return Err(VaultError::UpdateRequired {
+                required_object_bytes,
+            });
+        }
+        let owner_fp = self.public_key().short_fingerprint();
+        let mut seen_fp = std::collections::BTreeSet::new();
+        let mut enrolled_guardians = Vec::with_capacity(spec.guardians.len());
+        let mut guardian_pks = Vec::with_capacity(spec.guardians.len());
+        for (idx, input) in spec.guardians.into_iter().enumerate() {
+            let label = input.label.trim().to_owned();
+            if !crate::envelope::valid_text(&label, MAX_EMERGENCY_DISPLAY_NAME_CHARS, false, false)
+            {
+                return Err(VaultError::Crypto("invalid trusted contact label"));
+            }
+            if input.public_key_bundle.max_supported_object_bytes
+                < sync_snapshot.channel.object_bytes
+            {
+                return Err(VaultError::Crypto(
+                    "trusted contact key bundle does not support vault object size",
+                ));
+            }
+            let pk = input.public_key_bundle.to_public_key()?;
+            let fp = pk.short_fingerprint();
+            if pk == *self.public_key() || fp == owner_fp {
+                return Err(VaultError::Crypto(
+                    "cannot enroll your own vault as a trusted contact",
+                ));
+            }
+            if !seen_fp.insert(fp.clone()) {
+                return Err(VaultError::Crypto(
+                    "duplicate trusted contact public key fingerprint",
+                ));
+            }
+            let guardian_index = u8::try_from(idx.saturating_add(1))
+                .map_err(|_| VaultError::Crypto("invalid guardian index"))?;
+            enrolled_guardians.push(EnrolledGuardianMeta {
+                guardian_index,
+                label,
+                fingerprint: fp,
+                public_key_bundle: RecipientKeyBundle::from_public_key(&pk),
+            });
+            guardian_pks.push(pk);
+        }
+
+        self.ensure_blocks_verified_if_needed()?;
+        let tick = self.next_hlc_tick_scoped(None)?;
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
+        let keys = VaultKeyRing {
+            dek: &self.dek,
+            subkeys: &self.subkeys,
+        };
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        let existing_row =
+            read_record_optional(&transaction, keys.record(), &EMERGENCY_POLICY_RECORD_ID)?;
+        let existing_policy = match &existing_row {
+            Some(row) => {
+                if row.kind != RecordKind::EmergencyPolicy {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let pol = row
+                    .emergency_policy
+                    .as_ref()
+                    .ok_or(VaultError::AuthenticationFailed)?;
+                pol.validate()
+                    .map_err(|_| VaultError::AuthenticationFailed)?;
+                Some(pol.clone())
+            }
+            None => None,
+        };
+        let same_roster = existing_policy.as_ref().is_some_and(|pol| {
+            pol.active
+                && pol.guardians.len() == enrolled_guardians.len()
+                && pol
+                    .guardians
+                    .iter()
+                    .zip(enrolled_guardians.iter())
+                    .all(|(left, right)| left.fingerprint == right.fingerprint)
+        });
+        let (relationship_id, locator_key) =
+            if same_roster && let Some(pol) = existing_policy.as_ref() {
+                (pol.relationship_id, pol.locator_key.clone())
+            } else {
+                let rel_id = generate_uuid()?;
+                let mut fresh_loc = Zeroizing::new([0u8; 32]);
+                loop {
+                    getrandom::fill(fresh_loc.as_mut_slice()).map_err(|_| VaultError::Rng)?;
+                    if !bool::from(fresh_loc.as_slice().ct_eq(&[0u8; 32])) {
+                        break;
+                    }
+                }
+                (rel_id, fresh_loc)
+            };
+        let base_epoch = existing_policy
+            .as_ref()
+            .map_or(0, |pol| pol.policy_epoch)
+            .max(
+                manifest
+                    .sync_state
+                    .emergency_recovery
+                    .as_ref()
+                    .map_or(0, |emg| emg.policy_epoch),
+            );
+        let policy_epoch = base_epoch
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+        let channel_hex = manifest.sync_state.channel.blind_channel_id_hex()?;
+        let mut prior_capsule_ids = Vec::with_capacity(4);
+        if let Some(pol) = existing_policy.as_ref()
+            && pol.capsule_object_id != [0u8; 16]
+        {
+            prior_capsule_ids.push(pol.capsule_object_id);
+        }
+        if let Some(emg) = manifest.sync_state.emergency_recovery.as_ref() {
+            if emg.capsule_object_id != [0u8; 16] {
+                prior_capsule_ids.push(emg.capsule_object_id);
+            }
+            if let Some(pending) = emg.pending_emergency_capsule.as_ref() {
+                if pending.object_id != [0u8; 16] {
+                    prior_capsule_ids.push(pending.object_id);
+                }
+                if let Some(prev_obj) = pending.previous_object_id
+                    && prev_obj != [0u8; 16]
+                {
+                    prior_capsule_ids.push(prev_obj);
+                }
+            }
+        }
+        let previous_capsule_object_id = manifest
+            .sync_state
+            .emergency_recovery
+            .as_ref()
+            .and_then(|emg| {
+                emg.pending_emergency_capsule
+                    .as_ref()
+                    .map(|pending| pending.previous_object_id)
+                    .unwrap_or_else(|| {
+                        (emg.capsule_object_id != [0u8; 16]).then_some(emg.capsule_object_id)
+                    })
+            })
+            .or_else(|| {
+                existing_policy.as_ref().and_then(|pol| {
+                    (pol.capsule_object_id != [0u8; 16]).then_some(pol.capsule_object_id)
+                })
+            });
+
+        let bootstrap_payload = crate::sync::BootstrapPayload {
+            format_revision: 1,
+            object_bytes: manifest.sync_state.channel.object_bytes,
+            sync_epoch: manifest.sync_state.channel.sync_epoch,
+            channel_root_secret: *manifest.sync_state.channel.channel_root_secret,
+            epoch_key: *manifest.sync_state.channel.epoch_key,
+            recovery_seed: manifest.recovery_seed,
+            hybrid_identity_seed: *self.hybrid_seed.expose(),
+            channel_created_at_unix: manifest.sync_state.channel_created_at_unix,
+            capsule_updated_at_unix: now_unix.max(manifest.sync_state.channel_created_at_unix),
+        };
+        let capsule_body = build_emergency_capsule_body(
+            relationship_id,
+            policy_epoch,
+            spec.threshold,
+            spec.cooldown_hours,
+            &guardian_pks,
+            &bootstrap_payload,
+        )?;
+        let capsule_object_id = crate::sync::random_object_id()?;
+        let capsule_frame =
+            seal_emergency_capsule_object(&locator_key, &capsule_body, &capsule_object_id)?;
+
+        let mut invites = Vec::with_capacity(enrolled_guardians.len());
+        for (meta, pk) in enrolled_guardians.iter().zip(guardian_pks.iter()) {
+            let invite = GuardianInvitePayload::seal(GuardianInviteSpec {
+                relationship_id,
+                policy_epoch,
+                owner_display_name: &owner_name,
+                guardian_index: meta.guardian_index,
+                guardian_pk: pk,
+                threshold: spec.threshold,
+                total_guardians,
+                cooldown_hours: spec.cooldown_hours,
+                verification_question: question.as_deref(),
+                locator_key: &locator_key,
+            })?;
+            invites.push((meta.clone(), invite.encode_token()?));
+        }
+
+        let policy = EmergencyPolicyRecord {
+            active: true,
+            relationship_id,
+            owner_display_name: owner_name,
+            policy_epoch,
+            threshold: spec.threshold,
+            cooldown_hours: spec.cooldown_hours,
+            verification_question: question,
+            locator_key: locator_key.clone(),
+            capsule_object_id,
+            guardians: enrolled_guardians,
+        };
+        policy.validate()?;
+
+        let (revision, hlc, updated_at_unix, is_update) = match &existing_row {
+            Some(prev) => (
+                prev.revision
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("emergency policy revision overflow"))?,
+                prev.max_hlc().max(tick),
+                now_unix.max(prev.updated_at_unix),
+                true,
+            ),
+            None => (1, tick, now_unix, false),
+        };
+        let record = VaultRecord {
+            kind: RecordKind::EmergencyPolicy,
+            revision,
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc,
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: Some(policy.clone()),
+            guardian_pass: None,
+        };
+
+        if is_update {
+            remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+            let existing_chaff_count = next_index.chaff_entries.len();
+            insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+            write_record_row(
+                &transaction,
+                keys,
+                &EMERGENCY_POLICY_RECORD_ID,
+                &record,
+                true,
+            )?;
+            next_index.apply_record_transition(
+                EMERGENCY_POLICY_RECORD_ID,
+                existing_row.as_ref(),
+                Some(&record),
+            )?;
+            churn_existing_chaff(
+                &transaction,
+                keys,
+                &mut next_index.chaff_entries,
+                existing_chaff_count,
+                1,
+            )?;
+        } else {
+            let need_expand = next_index.chaff_entries.len() <= MIN_CHAFF_RESERVE;
+            remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+            let existing_chaff_count = next_index.chaff_entries.len();
+            if need_expand {
+                insert_fresh_chaff(
+                    &transaction,
+                    keys,
+                    &mut next_index.chaff_entries,
+                    CHAFF_BUCKET_QUANTUM,
+                )?;
+            }
+            write_record_row(
+                &transaction,
+                keys,
+                &EMERGENCY_POLICY_RECORD_ID,
+                &record,
+                false,
+            )?;
+            next_index.apply_record_transition(EMERGENCY_POLICY_RECORD_ID, None, Some(&record))?;
+            insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 1)?;
+            churn_existing_chaff(
+                &transaction,
+                keys,
+                &mut next_index.chaff_entries,
+                existing_chaff_count,
+                2,
+            )?;
+        }
+        manifest
+            .sync_state
+            .retired_emergency_capsule_ids
+            .remove(&capsule_object_id);
+        if let Some(chaff) = manifest.sync_state.local_chaff_ids.get_mut(&channel_hex) {
+            chaff.remove(&capsule_object_id);
+            if chaff.is_empty() {
+                manifest.sync_state.local_chaff_ids.remove(&channel_hex);
+            }
+        }
+        manifest
+            .sync_state
+            .ignored_object_ids
+            .insert(capsule_object_id);
+        manifest.sync_state.emergency_recovery = Some(crate::sync::CloudEmergencyState {
+            relationship_id,
+            policy_epoch,
+            threshold: spec.threshold,
+            total_guardians,
+            cooldown_hours: spec.cooldown_hours,
+            locator_key,
+            capsule_object_id,
+            pending_emergency_capsule: Some(crate::sync::PendingEmergencyCapsule {
+                policy_epoch,
+                object_id: capsule_object_id,
+                previous_object_id: previous_capsule_object_id,
+                bytes: capsule_frame.bytes.clone(),
+            }),
+        });
+        for old_id in prior_capsule_ids {
+            if old_id != capsule_object_id && Some(old_id) != previous_capsule_object_id {
+                sync_engine::retire_emergency_capsule_id(
+                    &mut manifest.sync_state,
+                    &channel_hex,
+                    old_id,
+                );
+            }
+        }
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[EMERGENCY_POLICY_RECORD_ID], &[]),
+        )?;
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
+        self.flush_deferred_wal_checkpoint();
+        Ok(ConfiguredEmergencyRecovery {
+            policy,
+            invites,
+            capsule_frame,
+            previous_capsule_object_id,
+        })
+    }
+
+    /// Returns any staged [`crate::sync::PendingEmergencyCapsule`] awaiting publication to `<data_dir>`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(PendingEmergencyCapsule))` if a `0x07` write is pending, `Ok(None)` otherwise, or [`VaultError`].
+    pub fn pending_emergency_capsule(
+        &self,
+    ) -> Result<Option<crate::sync::PendingEmergencyCapsule>, VaultError> {
+        self.with_verified_manifest(|manifest| {
+            manifest
+                .sync_state
+                .emergency_recovery
+                .as_ref()
+                .and_then(|emg| emg.pending_emergency_capsule.clone())
+        })
+    }
+
+    /// Acknowledges that `<object_id>.bin` (`0x07` Emergency Capsule) has been written and fsynced to
+    /// `<data_dir>/<channel_hex>/`, clearing `pending_emergency_capsule` and moving any superseded
+    /// `previous_object_id` into `retired_emergency_capsule_ids` for mandatory unlink.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `object_id` - 16-byte `.bin` filename identifier of the published `0x07` capsule.
+    ///
+    /// # Returns
+    /// `Ok(Some(previous_object_id))` when a superseded `0x07` capsule was queued in
+    /// `retired_emergency_capsule_ids`, `Ok(None)` otherwise, or [`VaultError`] on SQLite failure.
+    pub fn commit_pending_emergency_capsule(
+        &mut self,
+        object_id: &[u8; 16],
+    ) -> Result<Option<[u8; 16]>, VaultError> {
+        let out = self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let channel_hex = manifest.sync_state.channel.blind_channel_id_hex()?;
+            let Some(emg) = manifest.sync_state.emergency_recovery.as_mut() else {
+                return Ok((false, None));
+            };
+            let Some(pending) = emg.pending_emergency_capsule.as_ref() else {
+                return Ok((false, None));
+            };
+            if &pending.object_id != object_id {
+                return Ok((false, None));
+            }
+            let previous = pending.previous_object_id;
+            emg.capsule_object_id = *object_id;
+            emg.policy_epoch = pending.policy_epoch.max(emg.policy_epoch);
+            emg.pending_emergency_capsule = None;
+            manifest
+                .sync_state
+                .retired_emergency_capsule_ids
+                .remove(object_id);
+            if let Some(chaff) = manifest.sync_state.local_chaff_ids.get_mut(&channel_hex) {
+                chaff.remove(object_id);
+                if chaff.is_empty() {
+                    manifest.sync_state.local_chaff_ids.remove(&channel_hex);
+                }
+            }
+            manifest.sync_state.ignored_object_ids.insert(*object_id);
+            if let Some(prev_id) = previous
+                && prev_id != *object_id
+            {
+                sync_engine::retire_emergency_capsule_id(
+                    &mut manifest.sync_state,
+                    &channel_hex,
+                    prev_id,
+                );
+            }
+            Ok((true, previous.filter(|prev| prev != object_id)))
+        })?;
+        self.flush_deferred_wal_checkpoint();
+        Ok(out)
+    }
+
+    /// Re-verifies human step-up `UnlockFactors`, writes a monotonically higher disabled
+    /// [`EmergencyPolicyRecord`] (`active = false, policy_epoch = prev + 1`) so paired devices
+    /// converge cleanly, clears `CloudSyncState.emergency_recovery`, and records all retired `0x07`
+    /// `object_id`s in `retired_emergency_capsule_ids` for mandatory unlink.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `current_slot_verification` - Live human step-up unlock factors verified against `vault_key_slots`.
+    /// * `now_unix` - Current Unix epoch timestamp in seconds supplied by the caller.
+    ///
+    /// # Returns
+    /// `Ok(Vec<[u8; 16]>)` containing every retired `0x07` capsule object ID queued for unlink
+    /// (empty when already inactive), or [`VaultError`] on authentication or SQLite failure.
+    pub fn disable_emergency_recovery(
+        &mut self,
+        current_slot_verification: UnlockFactors<'_>,
+        now_unix: i64,
+    ) -> Result<Vec<[u8; 16]>, VaultError> {
+        self.reverify_current_slot(current_slot_verification)?;
+        self.ensure_blocks_verified_if_needed()?;
+        let existing_check = read_record_optional(
+            &self.conn,
+            &self.subkeys.record_key,
+            &EMERGENCY_POLICY_RECORD_ID,
+        )?;
+        let Some(prev_check) = existing_check else {
+            return Ok(Vec::new());
+        };
+        if prev_check.kind != RecordKind::EmergencyPolicy {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let prev_pol = prev_check
+            .emergency_policy
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        prev_pol
+            .validate()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if !prev_pol.active {
+            return Ok(Vec::new());
+        }
+
+        let tick = self.next_hlc_tick_scoped(None)?;
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
+        let keys = VaultKeyRing {
+            dek: &self.dek,
+            subkeys: &self.subkeys,
+        };
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        let existing = read_record_row(&transaction, keys.record(), &EMERGENCY_POLICY_RECORD_ID)?;
+        if existing.kind != RecordKind::EmergencyPolicy {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let existing_pol = existing
+            .emergency_policy
+            .as_ref()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if !existing_pol.active {
+            return Ok(Vec::new());
+        }
+        let next_epoch = existing_pol
+            .policy_epoch
+            .max(
+                manifest
+                    .sync_state
+                    .emergency_recovery
+                    .as_ref()
+                    .map_or(0, |emg| emg.policy_epoch),
+            )
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+        let retired_object_id = existing_pol.capsule_object_id;
+        let disabled_policy = EmergencyPolicyRecord {
+            active: false,
+            relationship_id: existing_pol.relationship_id,
+            owner_display_name: String::new(),
+            policy_epoch: next_epoch,
+            threshold: DEFAULT_EMERGENCY_THRESHOLD,
+            cooldown_hours: DEFAULT_COOLDOWN_HOURS,
+            verification_question: None,
+            locator_key: Zeroizing::new([0u8; 32]),
+            capsule_object_id: [0u8; 16],
+            guardians: Vec::new(),
+        };
+        disabled_policy.validate()?;
+        let next_rev = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("emergency policy revision overflow"))?;
+        let record = VaultRecord {
+            kind: RecordKind::EmergencyPolicy,
+            revision: next_rev,
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix: now_unix.max(existing.updated_at_unix),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: existing.max_hlc().max(tick),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: Some(disabled_policy),
+            guardian_pass: None,
+        };
+        remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+        let existing_chaff_count = next_index.chaff_entries.len();
+        insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+        write_record_row(
+            &transaction,
+            keys,
+            &EMERGENCY_POLICY_RECORD_ID,
+            &record,
+            true,
+        )?;
+        next_index.apply_record_transition(
+            EMERGENCY_POLICY_RECORD_ID,
+            Some(&existing),
+            Some(&record),
+        )?;
+        churn_existing_chaff(
+            &transaction,
+            keys,
+            &mut next_index.chaff_entries,
+            existing_chaff_count,
+            1,
+        )?;
+        let channel_hex = manifest.sync_state.channel.blind_channel_id_hex()?;
+        let mut retired_set = std::collections::BTreeSet::new();
+        if retired_object_id != [0u8; 16] {
+            retired_set.insert(retired_object_id);
+        }
+        if let Some(emg) = manifest.sync_state.emergency_recovery.take() {
+            for id in [
+                Some(emg.capsule_object_id),
+                emg.pending_emergency_capsule.as_ref().map(|p| p.object_id),
+                emg.pending_emergency_capsule
+                    .as_ref()
+                    .and_then(|p| p.previous_object_id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if id != [0u8; 16] {
+                    retired_set.insert(id);
+                }
+            }
+        }
+        for id in &retired_set {
+            sync_engine::retire_emergency_capsule_id(&mut manifest.sync_state, &channel_hex, *id);
+        }
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[EMERGENCY_POLICY_RECORD_ID], &[]),
+        )?;
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
+        self.flush_deferred_wal_checkpoint();
+        Ok(retired_set.into_iter().collect())
+    }
+
+    /// Authenticates and unwraps a `CYGI1-...` (or `.coyote-guardian`) invite addressed to this
+    /// vault's post-quantum `HybridPublicKey`, storing or updating the [`GuardianPassMeta`] row in
+    /// `O(|guardian_pass_ids|)` without bumping `items_mutation_epoch`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked contact `Vault` session handle.
+    /// * `invite_token` - Armored `CYGI1-...` token or JSON `.coyote-guardian` payload.
+    /// * `now_unix` - Acceptance Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    /// `(pass_id, GuardianPassMeta)` persisted in `vault_items`, or [`VaultError`] if the invite is
+    /// invalid, addressed to a different vault, or exceeds [`MAX_INDEX_GUARDIAN_PASSES`] (`64`).
+    pub fn accept_guardian_invite(
+        &mut self,
+        invite_token: &str,
+        now_unix: i64,
+    ) -> Result<(Uuid, GuardianPassMeta), VaultError> {
+        self.ensure_blocks_verified_if_needed()?;
+        let invite = GuardianInvitePayload::decode_token(invite_token)?;
+        let mut pass = invite.open_into_pass(&self.hybrid_seed, &self.public_key, now_unix)?;
+        let canonical_id =
+            crate::emergency::derive_guardian_pass_id(&pass.relationship_id, &self.public_key);
+        let mut tick = self.next_hlc_tick_scoped(None)?;
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
+        let keys = VaultKeyRing {
+            dek: &self.dek,
+            subkeys: &self.subkeys,
+        };
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        let existing_row = read_record_optional(&transaction, keys.record(), &canonical_id)?;
+        match existing_row {
+            Some(prev) => {
+                if prev.folder_id.is_some()
+                    || next_index
+                        .unresolved_personal_folder_members
+                        .contains_key(&canonical_id)
+                    || next_index.files_by_parent.contains_key(&canonical_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                let prev_floor =
+                    prev.updated_at_unix
+                        .max(prev.guardian_pass.as_ref().map_or(0, |meta| {
+                            meta.accepted_at_unix.max(
+                                meta.active_claim
+                                    .as_ref()
+                                    .map_or(0, |c| c.last_observed_unix.max(c.started_at_unix)),
+                            )
+                        }));
+                if now_unix.saturating_add(crate::emergency::GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS)
+                    < prev_floor
+                {
+                    return Err(VaultError::Crypto(
+                        "system clock moved backward during waiting period",
+                    ));
+                }
+                match prev.kind {
+                    RecordKind::GuardianPass => {
+                        let prev_meta = prev
+                            .guardian_pass
+                            .as_ref()
+                            .ok_or(VaultError::AuthenticationFailed)?;
+                        if pass.policy_epoch < prev_meta.policy_epoch {
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        pass.accepted_at_unix = prev_meta.accepted_at_unix;
+                        if prev_meta.guardian_index == pass.guardian_index
+                            && bool::from(
+                                prev_meta
+                                    .locator_key
+                                    .as_slice()
+                                    .ct_eq(pass.locator_key.as_slice()),
+                            )
+                            && let Some(ref claim_ref) = prev_meta.active_claim
+                        {
+                            let mut claim = claim_ref.clone();
+                            let min_unlocks = claim
+                                .started_at_unix
+                                .checked_add(i64::from(pass.cooldown_hours).saturating_mul(3600))
+                                .ok_or(VaultError::Crypto("waiting timer timestamp overflow"))?;
+                            claim.unlocks_at_unix = claim.unlocks_at_unix.max(min_unlocks);
+                            claim.last_observed_unix = claim
+                                .last_observed_unix
+                                .max(now_unix.max(claim.started_at_unix));
+                            pass.active_claim = Some(claim);
+                        }
+                    }
+                    RecordKind::Tombstone => {
+                        if next_index.guardian_pass_ids.len() >= MAX_INDEX_GUARDIAN_PASSES {
+                            return Err(VaultError::Crypto(
+                                "maximum trusted contact pass limit (64) reached",
+                            ));
+                        }
+                        if pass.accepted_at_unix < prev_floor {
+                            pass.accepted_at_unix = prev_floor;
+                        }
+                    }
+                    _ => return Err(VaultError::AuthenticationFailed),
+                }
+                pass.validate()?;
+                if prev.max_hlc() >= tick {
+                    let mut clock = self.clock.borrow_mut();
+                    clock.observe_local(&prev.max_hlc());
+                    tick = next_hlc_tick_from_clocks(
+                        &mut clock,
+                        &mut self.folder_clocks.borrow_mut(),
+                        None,
+                    )?;
+                }
+                let next_rev = prev
+                    .revision
+                    .checked_add(1)
+                    .ok_or(VaultError::Crypto("guardian pass revision overflow"))?;
+                let updated = VaultRecord {
+                    kind: RecordKind::GuardianPass,
+                    revision: next_rev,
+                    title: String::new(),
+                    username: String::new(),
+                    password: String::new(),
+                    item_type: ItemType::Login,
+                    totp: None,
+                    details: None,
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    history_cleared_hlc: HlcTimestamp::default(),
+                    url: None,
+                    notes: None,
+                    updated_at_unix: now_unix.max(prev_floor),
+                    folder_id: None,
+                    favorite: false,
+                    personal_folder_id: None,
+                    tags: Vec::new(),
+                    trashed_at_unix: None,
+                    hlc: tick,
+                    clocks: None,
+                    shared_folder: None,
+                    file: None,
+                    integration_settings: None,
+                    emergency_policy: None,
+                    guardian_pass: Some(pass.clone()),
+                };
+                remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+                let existing_chaff_count = next_index.chaff_entries.len();
+                insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+                write_record_row(&transaction, keys, &canonical_id, &updated, true)?;
+                next_index.apply_record_transition(canonical_id, Some(&prev), Some(&updated))?;
+                churn_existing_chaff(
+                    &transaction,
+                    keys,
+                    &mut next_index.chaff_entries,
+                    existing_chaff_count,
+                    1,
+                )?;
+            }
+            None => {
+                if next_index.guardian_pass_ids.len() >= MAX_INDEX_GUARDIAN_PASSES {
+                    return Err(VaultError::Crypto(
+                        "maximum trusted contact pass limit (64) reached",
+                    ));
+                }
+                if next_index
+                    .unresolved_personal_folder_members
+                    .contains_key(&canonical_id)
+                    || next_index.files_by_parent.contains_key(&canonical_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                pass.validate()?;
+                let record = VaultRecord {
+                    kind: RecordKind::GuardianPass,
+                    revision: 1,
+                    title: String::new(),
+                    username: String::new(),
+                    password: String::new(),
+                    item_type: ItemType::Login,
+                    totp: None,
+                    details: None,
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    history_cleared_hlc: HlcTimestamp::default(),
+                    url: None,
+                    notes: None,
+                    updated_at_unix: now_unix,
+                    folder_id: None,
+                    favorite: false,
+                    personal_folder_id: None,
+                    tags: Vec::new(),
+                    trashed_at_unix: None,
+                    hlc: tick,
+                    clocks: None,
+                    shared_folder: None,
+                    file: None,
+                    integration_settings: None,
+                    emergency_policy: None,
+                    guardian_pass: Some(pass.clone()),
+                };
+                let need_expand = next_index.chaff_entries.len() <= MIN_CHAFF_RESERVE;
+                remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+                let existing_chaff_count = next_index.chaff_entries.len();
+                if need_expand {
+                    insert_fresh_chaff(
+                        &transaction,
+                        keys,
+                        &mut next_index.chaff_entries,
+                        CHAFF_BUCKET_QUANTUM,
+                    )?;
+                }
+                write_record_row(&transaction, keys, &canonical_id, &record, false)?;
+                next_index.apply_record_transition(canonical_id, None, Some(&record))?;
+                insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 1)?;
+                churn_existing_chaff(
+                    &transaction,
+                    keys,
+                    &mut next_index.chaff_entries,
+                    existing_chaff_count,
+                    2,
+                )?;
+            }
+        }
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[canonical_id], &[]),
+        )?;
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
+        self.flush_deferred_wal_checkpoint();
+        Ok((canonical_id, pass))
+    }
+
+    /// Lists all accepted [`GuardianPassMeta`] rows in `O(|guardian_pass_ids|)` via primary-key
+    /// point reads driven by `runtime_index.guardian_pass_ids` (`0` full-vault scans).
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    ///
+    /// # Returns
+    /// `Vec<(Uuid, GuardianPassMeta)>` ordered by `(accepted_at_unix, pass_id)`, or [`VaultError`].
+    pub fn list_guardian_passes(&self) -> Result<Vec<(Uuid, GuardianPassMeta)>, VaultError> {
+        self.ensure_pool_verified()?;
+        let ids: Vec<Uuid> = self
+            .runtime_index
+            .borrow()
+            .guardian_pass_ids
+            .iter()
+            .copied()
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let record = read_record_optional(&self.conn, &self.subkeys.record_key, &id)?
+                .ok_or(VaultError::AuthenticationFailed)?;
+            if record.kind != RecordKind::GuardianPass {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            validate_wire_record(&id, &record)?;
+            let meta = record
+                .guardian_pass
+                .clone()
+                .ok_or(VaultError::AuthenticationFailed)?;
+            out.push((id, meta));
+        }
+        out.sort_by(|left, right| {
+            left.1
+                .accepted_at_unix
+                .cmp(&right.1.accepted_at_unix)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        Ok(out)
+    }
+
+    /// Reads a single [`GuardianPassMeta`] by `pass_id` in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `pass_id` - Primary-key [`Uuid`] of the `RecordKind::GuardianPass` row.
+    ///
+    /// # Returns
+    /// Validated [`GuardianPassMeta`], or [`VaultError::ItemNotFound`] / [`VaultError::AuthenticationFailed`].
+    pub fn get_guardian_pass(&self, pass_id: &Uuid) -> Result<GuardianPassMeta, VaultError> {
+        self.get_guardian_pass_with_floor(pass_id)
+            .map(|(meta, _)| meta)
+    }
+
+    /// Reads a single [`GuardianPassMeta`] by `pass_id` alongside its full persisted causal
+    /// wall-clock floor (`max(record.updated_at_unix, accepted_at_unix, claim_floor)`) in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `pass_id` - Primary-key [`Uuid`] of the `RecordKind::GuardianPass` row.
+    ///
+    /// # Returns
+    /// `(GuardianPassMeta, causal_floor_unix)`, or [`VaultError::ItemNotFound`] / [`VaultError::AuthenticationFailed`].
+    pub fn get_guardian_pass_with_floor(
+        &self,
+        pass_id: &Uuid,
+    ) -> Result<(GuardianPassMeta, i64), VaultError> {
+        self.ensure_pool_verified()?;
+        if is_reserved_system_record_id(pass_id)
+            || !self
+                .runtime_index
+                .borrow()
+                .guardian_pass_ids
+                .contains(pass_id)
+        {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let record = read_record_optional(&self.conn, &self.subkeys.record_key, pass_id)?
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if record.kind != RecordKind::GuardianPass {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        validate_wire_record(pass_id, &record)?;
+        let meta = record
+            .guardian_pass
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let claim_floor = meta.active_claim.as_ref().map_or(0, |claim| {
+            claim.last_observed_unix.max(claim.started_at_unix)
+        });
+        let floor_unix = record
+            .updated_at_unix
+            .max(meta.accepted_at_unix)
+            .max(claim_floor);
+        Ok((meta, floor_unix))
+    }
+
+    /// Updates `active_claim` on a contact's [`GuardianPassMeta`] in `O(1)` without bumping
+    /// `items_mutation_epoch`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `pass_id` - [`Uuid`] of the target `RecordKind::GuardianPass` row.
+    /// * `active_claim` - New [`PendingGuardianClaim`] (or `None` to clear/cancel an active claim).
+    /// * `now_unix` - Current Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    /// Updated [`GuardianPassMeta`], or [`VaultError`] if `pass_id` is missing or `active_claim` fails validation.
+    pub fn update_guardian_pass_claim(
+        &mut self,
+        pass_id: &Uuid,
+        active_claim: Option<PendingGuardianClaim>,
+        now_unix: i64,
+    ) -> Result<GuardianPassMeta, VaultError> {
+        self.ensure_pool_verified()?;
+        if is_reserved_system_record_id(pass_id)
+            || !self
+                .runtime_index
+                .borrow()
+                .guardian_pass_ids
+                .contains(pass_id)
+        {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let existing = read_record_row(&self.conn, &self.subkeys.record_key, pass_id)?;
+        if existing.kind != RecordKind::GuardianPass {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let mut meta = existing
+            .guardian_pass
+            .clone()
+            .ok_or(VaultError::AuthenticationFailed)?;
+        let prev_claim_floor = meta
+            .active_claim
+            .as_ref()
+            .map_or(0, |prev| prev.last_observed_unix.max(prev.started_at_unix));
+        let causal_floor_unix = meta
+            .accepted_at_unix
+            .max(existing.updated_at_unix)
+            .max(prev_claim_floor);
+        let validated_claim =
+            match active_claim {
+                Some(mut next_claim) => {
+                    if now_unix
+                        .saturating_add(crate::emergency::GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS)
+                        < causal_floor_unix
+                        || next_claim.last_observed_unix.saturating_add(
+                            crate::emergency::GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS,
+                        ) < causal_floor_unix
+                    {
+                        return Err(VaultError::Crypto(
+                            "system clock moved backward during waiting period",
+                        ));
+                    }
+                    let is_new_claim = meta.active_claim.as_ref().is_none_or(|prev| {
+                        !bool::from(prev.request_id.ct_eq(&next_claim.request_id))
+                    });
+                    if is_new_claim {
+                        if next_claim.started_at_unix.saturating_add(
+                            crate::emergency::GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS,
+                        ) < causal_floor_unix
+                        {
+                            return Err(VaultError::Crypto(
+                                "system clock moved backward during waiting period",
+                            ));
+                        }
+                        if next_claim.started_at_unix < causal_floor_unix {
+                            next_claim.started_at_unix = causal_floor_unix;
+                        }
+                        if next_claim.last_observed_unix < next_claim.started_at_unix {
+                            next_claim.last_observed_unix = next_claim.started_at_unix;
+                        }
+                        let min_unlocks = next_claim
+                            .started_at_unix
+                            .checked_add(i64::from(meta.cooldown_hours).saturating_mul(3600))
+                            .ok_or(VaultError::Crypto("waiting timer timestamp overflow"))?;
+                        if next_claim.unlocks_at_unix < min_unlocks {
+                            next_claim.unlocks_at_unix = min_unlocks;
+                        }
+                    } else if next_claim.last_observed_unix < prev_claim_floor {
+                        next_claim.last_observed_unix = prev_claim_floor;
+                    }
+                    Some(next_claim)
+                }
+                None => None,
+            };
+        meta.active_claim = validated_claim;
+        meta.validate()?;
+        let tick = self.next_hlc_tick_scoped(None)?;
+        let next_rev = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("guardian pass revision overflow"))?;
+        let updated = VaultRecord {
+            kind: RecordKind::GuardianPass,
+            revision: next_rev,
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: None,
+            updated_at_unix: now_unix.max(causal_floor_unix),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: existing.max_hlc().max(tick),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: Some(meta.clone()),
+        };
+        self.update_covered_with_epoch(pass_id, &updated, false)?;
+        Ok(meta)
+    }
+
+    /// Seals `[relationship_id || locator_key]` from `pass_id` to `recovery_pk` as a `CYEL1-...`
+    /// armored locator reply token.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked guardian `Vault` session handle.
+    /// * `pass_id` - [`Uuid`] of the `RecordKind::GuardianPass` row.
+    /// * `recovery_pk` - Validated recovering-device [`HybridPublicKey`] from `active_claim`.
+    ///
+    /// # Returns
+    /// Armored `CYEL1-...` token `String`, or [`VaultError`] if `pass_id` is missing or KEM sealing fails.
+    pub fn seal_guardian_locator_reply(
+        &self,
+        pass_id: &Uuid,
+        recovery_pk: &HybridPublicKey,
+    ) -> Result<String, VaultError> {
+        let pass = self.get_guardian_pass(pass_id)?;
+        let reply = crate::emergency::EmergencyLocatorReply::seal(
+            pass.relationship_id,
+            &pass.locator_key,
+            recovery_pk,
+        )?;
+        reply.encode_token()
+    }
+
+    /// Decapsulates the guardian's Shamir share $y_i$ from `challenge` using this vault's
+    /// [`LockedHybridSeed`] (zeroizing expanded `ML-KEM-1024` private keys) and re-encapsulates
+    /// `[guardian_index || y_i]` to `recovery_pk` as a `CYRS1-...` armored share reply token.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked guardian `Vault` session handle.
+    /// * `pass_id` - [`Uuid`] of the `RecordKind::GuardianPass` row.
+    /// * `challenge` - Validated Step-2 [`EmergencyShareChallenge`] (`CYEC1`).
+    /// * `params` - Validated [`EmergencyCapsuleParams`] extracted from `challenge`.
+    /// * `recovery_pk` - Validated recovering-device [`HybridPublicKey`] from `active_claim`.
+    ///
+    /// # Returns
+    /// Armored `CYRS1-...` token `String`, or [`VaultError::AuthenticationFailed`] on mismatch.
+    pub fn approve_guardian_share_challenge(
+        &self,
+        pass_id: &Uuid,
+        challenge: &EmergencyShareChallenge,
+        params: &EmergencyCapsuleParams,
+        recovery_pk: &HybridPublicKey,
+    ) -> Result<String, VaultError> {
+        let pass = self.get_guardian_pass(pass_id)?;
+        if challenge.relationship_id != pass.relationship_id
+            || challenge.grant.guardian_index != pass.guardian_index
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let reply = crate::emergency::EmergencyShareReply::approve_from_challenge(
+            challenge,
+            params,
+            recovery_pk,
+            &self.hybrid_seed,
+            &self.public_key,
+        )?;
+        reply.encode_token()
+    }
+
+    /// Permanently deletes a contact's [`GuardianPassMeta`] (`pass_id`) by replacing it with a
+    /// scrubbed [`RecordKind::Tombstone`] under symmetric chaff cover without bumping `items_mutation_epoch`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `pass_id` - [`Uuid`] of the `RecordKind::GuardianPass` row to delete.
+    /// * `now_unix` - Deletion Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    /// `Ok(())` once committed and WAL-flushed, or [`VaultError::ItemNotFound`] if `pass_id` is absent.
+    pub fn delete_guardian_pass(
+        &mut self,
+        pass_id: &Uuid,
+        now_unix: i64,
+    ) -> Result<(), VaultError> {
+        self.ensure_blocks_verified_if_needed()?;
+        if is_reserved_system_record_id(pass_id)
+            || !self
+                .runtime_index
+                .borrow()
+                .guardian_pass_ids
+                .contains(pass_id)
+        {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let tick = self.next_hlc_tick_scoped(None)?;
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
+        let keys = VaultKeyRing {
+            dek: &self.dek,
+            subkeys: &self.subkeys,
+        };
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        if !next_index.guardian_pass_ids.contains(pass_id) {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let existing = read_record_row(&transaction, keys.record(), pass_id)?;
+        if existing.kind != RecordKind::GuardianPass {
+            return Err(VaultError::ItemNotFound(*pass_id));
+        }
+        let prev_pass_floor = existing.guardian_pass.as_ref().map_or(0, |meta| {
+            meta.accepted_at_unix.max(
+                meta.active_claim
+                    .as_ref()
+                    .map_or(0, |c| c.last_observed_unix.max(c.started_at_unix)),
+            )
+        });
+        let mut tombstone = existing.scrubbed_tombstone(existing.max_hlc().max(tick));
+        tombstone.revision = existing
+            .revision
+            .checked_add(1)
+            .ok_or(VaultError::Crypto("guardian pass revision overflow"))?;
+        tombstone.updated_at_unix = now_unix.max(existing.updated_at_unix).max(prev_pass_floor);
+        remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+        let existing_chaff_count = next_index.chaff_entries.len();
+        insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+        write_record_row(&transaction, keys, pass_id, &tombstone, true)?;
+        next_index.apply_record_transition(*pass_id, Some(&existing), Some(&tombstone))?;
+        churn_existing_chaff(
+            &transaction,
+            keys,
+            &mut next_index.chaff_entries,
+            existing_chaff_count,
+            1,
+        )?;
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&[*pass_id], &[]),
+        )?;
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, false)?;
+        self.flush_deferred_wal_checkpoint();
+        Ok(())
+    }
+
+    /// Tombstones any unmaterialized personal `RecordKind::File` rows (`local_storage.is_none()`)
+    /// and clears `pending_file_manifests` inside one `BEGIN IMMEDIATE` transaction prior to
+    /// emergency recovery channel cutover so missing `<old_channel>` `0x04` CAS slices never abort
+    /// `prepare_recovery_kit_rotation_for_cutover` with `VaultError::FileNotFound`.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable unlocked [`Vault`] handle prior to recovery-kit cutover preparation.
+    ///
+    /// # Returns
+    /// Count of unmaterialized `RecordKind::File` rows tombstoned or pending manifests cleared, or [`VaultError`].
+    pub(super) fn tombstone_unmaterialized_pending_files_for_cutover(
+        &mut self,
+    ) -> Result<usize, VaultError> {
+        self.ensure_blocks_verified_if_needed()?;
+        let has_any_candidates = !self.runtime_index.borrow().file_parents.is_empty()
+            || self.with_verified_manifest(|m| !m.sync_state.pending_file_manifests.is_empty())?;
+        if !has_any_candidates {
+            return Ok(0);
+        }
+        let mutation_probe = self.take_mutation_cache_probe();
+        let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (header, slots, mut manifest, mut next_index) = load_cached_transaction_state(
+            &transaction,
+            &self.dek,
+            &self.runtime_index,
+            mutation_probe,
+        )?;
+        let candidate_ids: std::collections::BTreeSet<Uuid> = manifest
+            .sync_state
+            .pending_file_manifests
+            .keys()
+            .copied()
+            .chain(next_index.file_parents.keys().copied())
+            .collect();
+        let mut unmaterialized = Vec::new();
+        for file_id in candidate_ids {
+            if let Some(rec) = read_record_optional(&transaction, keys.record(), &file_id)?
+                && rec.kind == RecordKind::File
+                && rec
+                    .file
+                    .as_ref()
+                    .is_none_or(|meta| meta.local_storage.is_none())
+            {
+                unmaterialized.push((file_id, rec));
+            }
+        }
+        let cleared_manifests = manifest.sync_state.pending_file_manifests.len();
+        if unmaterialized.is_empty() && cleared_manifests == 0 {
+            let slots_hash = slots_sha384(&slots);
+            let stamp = (
+                header.slots_manifest.salt,
+                header.slots_manifest.nonce,
+                slots_hash,
+            );
+            let tx_dv = sqlite_data_version(&transaction)?;
+            drop(transaction);
+            if sqlite_data_version(&self.conn).ok() == Some(tx_dv) {
+                let blocks_match = self
+                    .blocks_cache
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|bc| bc.data_version == tx_dv);
+                *self.runtime_index.borrow_mut() = next_index;
+                *self.manifest_cache.borrow_mut() = Some(CachedManifestState::new(
+                    tx_dv,
+                    self.identity_commitment,
+                    stamp.0,
+                    stamp.1,
+                    stamp.2,
+                    manifest,
+                )?);
+                self.index_data_version.set(Some(tx_dv));
+                self.items_verified_version.set(Some(tx_dv));
+                self.blocks_verified_version
+                    .set(blocks_match.then_some(tx_dv));
+            }
+            return Ok(0);
+        }
+        manifest.sync_state.pending_file_manifests.clear();
+        if unmaterialized.is_empty() {
+            let stamp = commit_transaction_manifest_stamped(
+                &transaction,
+                &self.dek,
+                (&header, &slots),
+                &mut manifest,
+                &next_index,
+                (&[], &[]),
+            )?;
+            let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+            self.finish_local_mutation_with_manifest_scoped(
+                next_index, stamp, manifest, tx_dv, false,
+            )?;
+            self.flush_deferred_wal_checkpoint();
+            return Ok(cleared_manifests);
+        }
+
+        let now = current_unix_time()?;
+        let mut personal_clock = self.clock.borrow().clone();
+        let mut folder_clocks = self.folder_clocks.borrow().clone();
+        observe_clocks_from_index(&mut personal_clock, &mut folder_clocks, &next_index);
+        remove_random_chaff(&transaction, &mut next_index.chaff_entries, 2)?;
+        let existing_chaff_count = next_index.chaff_entries.len();
+        insert_fresh_chaff(&transaction, keys, &mut next_index.chaff_entries, 2)?;
+        let mut dirty_ids = Vec::with_capacity(unmaterialized.len());
+        let mut purged_set = std::collections::BTreeSet::new();
+        let mut evicted_shared_rows = 0usize;
+        for (id, record) in unmaterialized {
+            manifest.sync_state.file_cas_blobs.remove(&id);
+            purged_set.insert(id);
+            if let Some(fid) = record.folder_id {
+                delete_row(&transaction, &id)?;
+                next_index.apply_record_transition(id, Some(&record), None)?;
+                manifest.sync_state.dirty_record_ids.remove(&id);
+                if let Some(dirty_set) = manifest.sync_state.dirty_shared_records.get_mut(&fid) {
+                    dirty_set.remove(&id);
+                    if dirty_set.is_empty() {
+                        manifest.sync_state.dirty_shared_records.remove(&fid);
+                    }
+                }
+                evicted_shared_rows = evicted_shared_rows.saturating_add(1);
+                continue;
+            }
+            personal_clock.observe_local(&record.max_hlc());
+            let tick = next_hlc_tick_from_clocks(&mut personal_clock, &mut folder_clocks, None)?;
+            let mut tombstone = record.scrubbed_tombstone(tick);
+            tombstone.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("item revision overflow"))?;
+            tombstone.updated_at_unix = record.updated_at_unix.max(now);
+            write_record_row(&transaction, keys, &id, &tombstone, true)?;
+            next_index.apply_record_transition(id, Some(&record), Some(&tombstone))?;
+            dirty_ids.push(id);
+        }
+        if evicted_shared_rows > 0 {
+            insert_fresh_chaff(
+                &transaction,
+                keys,
+                &mut next_index.chaff_entries,
+                evicted_shared_rows,
+            )?;
+        }
+        churn_existing_chaff(
+            &transaction,
+            keys,
+            &mut next_index.chaff_entries,
+            existing_chaff_count,
+            1,
+        )?;
+        let dropped_count = purged_set.len().max(cleared_manifests);
+        let before_breach_len = manifest.security_state.breach_cache.len();
+        manifest
+            .security_state
+            .breach_cache
+            .retain(|entry| !purged_set.contains(&entry.item_id));
+        let breach_cache_changed = manifest.security_state.breach_cache.len() != before_breach_len;
+        let stamp = commit_transaction_manifest_stamped(
+            &transaction,
+            &self.dek,
+            (&header, &slots),
+            &mut manifest,
+            &next_index,
+            (&dirty_ids, &dirty_ids),
+        )?;
+        if breach_cache_changed {
+            self.breach_cache_mutation_epoch
+                .set(self.breach_cache_mutation_epoch.get().saturating_add(1));
+        }
+        let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
+        *self.clock.borrow_mut() = personal_clock;
+        *self.folder_clocks.borrow_mut() = folder_clocks;
+        self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
+        self.flush_deferred_wal_checkpoint();
+        Ok(dropped_count)
     }
 
     /// Computes a non-reversible `coyote.v2.watchtower-hmac` 256-bit keyed `BLAKE3` tag over
@@ -4942,7 +6977,7 @@ impl Vault {
         }
         let mut ordered_keys = Vec::with_capacity(target_ids.len());
         for id in target_ids {
-            if *id == INTEGRATION_SETTINGS_RECORD_ID {
+            if is_reserved_system_record_id(id) {
                 continue;
             }
             ordered_keys.push((canonical_record_row_id(id), *id));
@@ -6752,8 +8787,32 @@ impl Vault {
     /// # Returns
     /// `Ok(())` once the covered insert and `SlotsManifest` update commit, or [`VaultError`] on failure.
     fn insert_covered(&mut self, id: Uuid, record: &VaultRecord) -> Result<(), VaultError> {
+        self.insert_covered_with_epoch(id, record, true)
+    }
+
+    /// Inserts a single non-chaff `VaultRecord` under symmetric chaff cover inside
+    /// `BEGIN IMMEDIATE`, bumping `items_mutation_epoch` strictly when `bump_items_epoch` is `true`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Fresh primary-key UUID for the new `vault_items` row.
+    /// * `record` - Validated non-chaff `VaultRecord` to encrypt and store.
+    /// * `bump_items_epoch` - `true` for user-visible item/folder/file/integration rows; `false` for `EmergencyPolicy` / `GuardianPass`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the covered insert and `SlotsManifest` update commit, or [`VaultError`] on failure.
+    fn insert_covered_with_epoch(
+        &mut self,
+        id: Uuid,
+        record: &VaultRecord,
+        bump_items_epoch: bool,
+    ) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = if bump_items_epoch {
+            self.take_mutation_cache_probe()
+        } else {
+            self.take_mutation_cache_probe_without_epoch()
+        };
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -6832,8 +8891,32 @@ impl Vault {
     /// `Ok(())` once the covered update and `SlotsManifest` commit succeed, or [`VaultError`] if
     /// `id` is missing, points to a chaff row, or fails validation.
     fn update_covered(&mut self, id: &Uuid, record: &VaultRecord) -> Result<(), VaultError> {
+        self.update_covered_with_epoch(id, record, true)
+    }
+
+    /// Updates an existing non-chaff `VaultRecord` in-place under symmetric chaff cover inside
+    /// `BEGIN IMMEDIATE`, bumping `items_mutation_epoch` strictly when `bump_items_epoch` is `true`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked `Vault` session handle.
+    /// * `id` - Primary-key UUID of the existing non-chaff row to overwrite.
+    /// * `record` - Updated `VaultRecord` to encrypt under a fresh 24-byte `XNonce`.
+    /// * `bump_items_epoch` - `true` for user-visible item/folder/file/integration rows; `false` for `EmergencyPolicy` / `GuardianPass`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the covered update and `SlotsManifest` commit succeed, or [`VaultError`].
+    fn update_covered_with_epoch(
+        &mut self,
+        id: &Uuid,
+        record: &VaultRecord,
+        bump_items_epoch: bool,
+    ) -> Result<(), VaultError> {
         self.ensure_blocks_verified_if_needed()?;
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = if bump_items_epoch {
+            self.take_mutation_cache_probe()
+        } else {
+            self.take_mutation_cache_probe_without_epoch()
+        };
         let keys = VaultKeyRing {
             dek: &self.dek,
             subkeys: &self.subkeys,
@@ -7056,7 +9139,28 @@ impl Vault {
             &incoming.records,
             folder_scope,
         )?;
+        let self_short_fp = self.public_key.short_fingerprint();
         for (id, record) in &incoming.records {
+            if record.kind == RecordKind::GuardianPass {
+                let Some(pass) = record.guardian_pass.as_ref() else {
+                    return Err(VaultError::AuthenticationFailed);
+                };
+                let expected_id = crate::emergency::derive_guardian_pass_id(
+                    &pass.relationship_id,
+                    &self.public_key,
+                );
+                if *id != expected_id || pass.guardian_fingerprint != self_short_fp {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+            if next_index.guardian_pass_ids.contains(id)
+                && (!matches!(
+                    record.kind,
+                    RecordKind::GuardianPass | RecordKind::Tombstone
+                ) || record.folder_id.is_some())
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
             if (next_index.personal_folder_members.contains_key(id)
                 || next_index
                     .unresolved_personal_folder_members
@@ -7079,12 +9183,14 @@ impl Vault {
                     || next_index
                         .unresolved_personal_folder_members
                         .contains_key(&fid)
-                    || next_index.files_by_parent.contains_key(&fid))
+                    || next_index.files_by_parent.contains_key(&fid)
+                    || next_index.guardian_pass_ids.contains(&fid))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
             if let Some(pfid) = record.personal_folder_id
-                && next_index.files_by_parent.contains_key(&pfid)
+                && (next_index.files_by_parent.contains_key(&pfid)
+                    || next_index.guardian_pass_ids.contains(&pfid))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -7096,7 +9202,8 @@ impl Vault {
                     || next_index
                         .unresolved_personal_folder_members
                         .contains_key(&pid)
-                    || next_index.file_parents.contains_key(&pid))
+                    || next_index.file_parents.contains_key(&pid)
+                    || next_index.guardian_pass_ids.contains(&pid))
             {
                 return Err(VaultError::AuthenticationFailed);
             }
@@ -7120,7 +9227,11 @@ impl Vault {
         let mut ordered_incoming: Vec<&(Uuid, VaultRecord)> = incoming.records.iter().collect();
         ordered_incoming.sort_by_key(|(_, record)| match record.kind {
             RecordKind::SharedFolder | RecordKind::PersonalFolder => 0u8,
-            RecordKind::Real | RecordKind::File | RecordKind::IntegrationSettings => 1u8,
+            RecordKind::Real
+            | RecordKind::File
+            | RecordKind::IntegrationSettings
+            | RecordKind::EmergencyPolicy
+            | RecordKind::GuardianPass => 1u8,
             RecordKind::Tombstone => 2u8,
             RecordKind::Chaff => 3u8,
         });
@@ -7128,6 +9239,7 @@ impl Vault {
         let mut incoming_filed_items = Vec::new();
         let mut potential_folder_tombstones = std::collections::BTreeMap::new();
         let mut tombstoned_ids = std::collections::BTreeSet::new();
+        let mut visible_records_mutated = false;
         for (id, remote) in ordered_incoming {
             incoming_ids.insert(*id);
             let step = merge_record_row_indexed(
@@ -7140,6 +9252,105 @@ impl Vault {
                 staged_blocks.as_mut(),
             )?;
             blocks_mutated |= step.blocks_mutated;
+            if !matches!(step.outcome, MergeOutcome::Unchanged) {
+                let emergency_only = matches!(
+                    step.final_record.kind,
+                    RecordKind::EmergencyPolicy | RecordKind::GuardianPass
+                ) || (step.final_record.kind == RecordKind::Tombstone
+                    && matches!(step.previous_kind, Some(RecordKind::GuardianPass)));
+                if !emergency_only {
+                    visible_records_mutated = true;
+                }
+            }
+            if *id == EMERGENCY_POLICY_RECORD_ID
+                && step.final_record.kind == RecordKind::EmergencyPolicy
+                && let Some(policy) = step.final_record.emergency_policy.as_ref()
+            {
+                let should_adopt = manifest
+                    .sync_state
+                    .emergency_recovery
+                    .as_ref()
+                    .is_none_or(|cur| policy.policy_epoch >= cur.policy_epoch);
+                if should_adopt {
+                    let channel_hex = manifest.sync_state.channel.blind_channel_id_hex()?;
+                    let mut obsolete_ids = Vec::with_capacity(3);
+                    if let Some(cur) = manifest.sync_state.emergency_recovery.as_ref() {
+                        obsolete_ids.push(cur.capsule_object_id);
+                        if let Some(pending) = cur.pending_emergency_capsule.as_ref() {
+                            obsolete_ids.push(pending.object_id);
+                            if let Some(prev_obj) = pending.previous_object_id {
+                                obsolete_ids.push(prev_obj);
+                            }
+                        }
+                    }
+                    if !policy.active {
+                        manifest.sync_state.emergency_recovery = None;
+                        for old_id in obsolete_ids {
+                            sync_engine::retire_emergency_capsule_id(
+                                &mut manifest.sync_state,
+                                &channel_hex,
+                                old_id,
+                            );
+                        }
+                    } else if let Ok(total_guardians) = u8::try_from(policy.guardians.len()) {
+                        let preserved_pending = manifest
+                            .sync_state
+                            .emergency_recovery
+                            .as_ref()
+                            .and_then(|cur| {
+                                (cur.policy_epoch == policy.policy_epoch
+                                    && cur.capsule_object_id == policy.capsule_object_id)
+                                    .then(|| cur.pending_emergency_capsule.clone())
+                                    .flatten()
+                            });
+                        manifest
+                            .sync_state
+                            .retired_emergency_capsule_ids
+                            .remove(&policy.capsule_object_id);
+                        if let Some(ref p) = preserved_pending {
+                            manifest
+                                .sync_state
+                                .retired_emergency_capsule_ids
+                                .remove(&p.object_id);
+                        }
+                        if let Some(chaff) =
+                            manifest.sync_state.local_chaff_ids.get_mut(&channel_hex)
+                        {
+                            chaff.remove(&policy.capsule_object_id);
+                            if chaff.is_empty() {
+                                manifest.sync_state.local_chaff_ids.remove(&channel_hex);
+                            }
+                        }
+                        manifest
+                            .sync_state
+                            .ignored_object_ids
+                            .insert(policy.capsule_object_id);
+                        let keep_prev = preserved_pending
+                            .as_ref()
+                            .and_then(|pending| pending.previous_object_id);
+                        manifest.sync_state.emergency_recovery =
+                            Some(crate::sync::CloudEmergencyState {
+                                relationship_id: policy.relationship_id,
+                                policy_epoch: policy.policy_epoch,
+                                threshold: policy.threshold,
+                                total_guardians,
+                                cooldown_hours: policy.cooldown_hours,
+                                locator_key: policy.locator_key.clone(),
+                                capsule_object_id: policy.capsule_object_id,
+                                pending_emergency_capsule: preserved_pending,
+                            });
+                        for old_id in obsolete_ids {
+                            if old_id != policy.capsule_object_id && Some(old_id) != keep_prev {
+                                sync_engine::retire_emergency_capsule_id(
+                                    &mut manifest.sync_state,
+                                    &channel_hex,
+                                    old_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if step.final_record.kind == RecordKind::Tombstone {
                 tombstoned_ids.insert(*id);
             }
@@ -7225,10 +9436,8 @@ impl Vault {
             &next_index,
             (&post_merge_dirty_ids, &[]),
         )?;
-        let bump_items_epoch = report.inserted > 0
-            || report.merged > 0
-            || !post_merge_dirty_ids.is_empty()
-            || blocks_mutated;
+        let bump_items_epoch =
+            visible_records_mutated || !post_merge_dirty_ids.is_empty() || blocks_mutated;
         if bump_items_epoch {
             self.items_mutation_epoch
                 .set(self.items_mutation_epoch.get().saturating_add(1));
@@ -7417,6 +9626,8 @@ impl Vault {
             shared_folder: None,
             file: Some(meta),
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         self.ensure_blocks_verified_if_needed()?;
         let mutation_probe = self.take_mutation_cache_probe();
@@ -8193,7 +10404,7 @@ impl Vault {
                 let collision = exists_stmt
                     .query_row(params![row_key.as_ref()], |row| row.get::<_, bool>(0))?;
                 if !unique_ids.insert(*folder_id)
-                    || *folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || is_reserved_system_record_id(folder_id)
                     || collision
                     || pre_rt
                         .unresolved_personal_folder_members
@@ -8212,7 +10423,7 @@ impl Vault {
                 let collision = exists_stmt
                     .query_row(params![row_key.as_ref()], |row| row.get::<_, bool>(0))?;
                 if !unique_ids.insert(*item_id)
-                    || *item_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || is_reserved_system_record_id(item_id)
                     || collision
                     || pre_rt
                         .unresolved_personal_folder_members
@@ -8270,6 +10481,8 @@ impl Vault {
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             };
             validate_wire_record(folder_id, &folder_record)
                 .map_err(|_| VaultError::Crypto("invalid imported folder record"))?;
@@ -8309,7 +10522,7 @@ impl Vault {
             for (filename, bytes) in attachments {
                 validate_filename(filename)?;
                 let file_id = generate_uuid()?;
-                if !unique_ids.insert(file_id) || file_id == INTEGRATION_SETTINGS_RECORD_ID {
+                if !unique_ids.insert(file_id) || is_reserved_system_record_id(&file_id) {
                     return Err(VaultError::Crypto("imported file UUID collision"));
                 }
                 let sealed = seal_file_chunks(&self.subkeys.attachment_key, &file_id, bytes)?;
@@ -8356,6 +10569,8 @@ impl Vault {
                         }),
                     }),
                     integration_settings: None,
+                    emergency_policy: None,
+                    guardian_pass: None,
                 };
                 validate_wire_record(&file_id, &file)
                     .map_err(|_| VaultError::Crypto("invalid imported attachment record"))?;
@@ -8722,6 +10937,8 @@ impl Vault {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         self.insert_covered(folder_id, &record)?;
         Ok(folder_id)
@@ -8988,6 +11205,8 @@ impl Vault {
             shared_folder: Some(meta),
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         self.insert_covered(folder_id, &record)?;
         Ok(folder_id)
@@ -9324,6 +11543,8 @@ impl Vault {
             shared_folder: Some(meta),
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         if existing_record.is_some() {
             self.update_covered(&folder_id, &record)?;
@@ -9915,6 +12136,7 @@ impl Vault {
         for (id, record) in &wire.records {
             if next_index.personal_folder_ids.contains(id)
                 || next_index.shared_folder_ids.contains(id)
+                || next_index.guardian_pass_ids.contains(id)
                 || next_index.personal_folder_members.contains_key(id)
                 || next_index
                     .unresolved_personal_folder_members
@@ -9937,6 +12159,7 @@ impl Vault {
                 && let Some(pid) = record.file.as_ref().and_then(|meta| meta.parent_id)
                 && (next_index.personal_folder_ids.contains(&pid)
                     || next_index.shared_folder_ids.contains(&pid)
+                    || next_index.guardian_pass_ids.contains(&pid)
                     || next_index.personal_folder_members.contains_key(&pid)
                     || next_index
                         .unresolved_personal_folder_members
@@ -10201,6 +12424,7 @@ struct MetadataScan {
     personal_folder_members: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
     unresolved_personal_folder_members:
         std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>>,
+    guardian_pass_ids: std::collections::BTreeSet<Uuid>,
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
     chaff: Vec<(Uuid, u64)>,
@@ -10513,7 +12737,9 @@ fn verify_scan_matches_index(
             scanned_trashed.insert(file.id);
         }
     }
-    if scanned_trashed != index.trashed_record_ids {
+    if scanned_trashed != index.trashed_record_ids
+        || scanned.guardian_pass_ids != index.guardian_pass_ids
+    {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(())
@@ -10920,8 +13146,11 @@ fn parse_record_row_id(raw: &str) -> Result<Uuid, VaultError> {
     if raw == INTEGRATION_SETTINGS_ROW_KEY {
         return Ok(INTEGRATION_SETTINGS_RECORD_ID);
     }
+    if raw == EMERGENCY_POLICY_ROW_KEY {
+        return Ok(EMERGENCY_POLICY_RECORD_ID);
+    }
     let parsed = parse_canonical_uuid(raw)?;
-    if parsed == INTEGRATION_SETTINGS_RECORD_ID {
+    if is_reserved_system_record_id(&parsed) {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(parsed)
@@ -11424,6 +13653,9 @@ fn fold_projected_scan_rows(
         if let Some(sf) = row.shared_folder.take() {
             output.folders.push(sf);
         }
+        if row.kind == RecordKind::GuardianPass {
+            output.guardian_pass_ids.insert(row.id);
+        }
     }
     Ok(())
 }
@@ -11460,6 +13692,7 @@ fn scan_metadata(
         personal_folders: Vec::new(),
         personal_folder_members: std::collections::BTreeMap::new(),
         unresolved_personal_folder_members: std::collections::BTreeMap::new(),
+        guardian_pass_ids: std::collections::BTreeSet::new(),
         tombstones: Vec::new(),
         index: Vec::new(),
         chaff: Vec::new(),
@@ -12888,6 +15121,7 @@ fn initialize_with_identity(
         personal_folder_members: std::collections::BTreeMap::new(),
         unresolved_personal_folder_members: std::collections::BTreeMap::new(),
         trashed_record_ids: std::collections::BTreeSet::new(),
+        guardian_pass_ids: std::collections::BTreeSet::new(),
     };
     let manifest = SlotsManifest {
         version: FORMAT_VERSION,
@@ -13233,7 +15467,7 @@ fn generate_uuid() -> Result<Uuid, VaultError> {
         let mut random_bytes = [0u8; 16];
         getrandom::fill(&mut random_bytes).map_err(|_| VaultError::Rng)?;
         let candidate = uuid::Builder::from_random_bytes(random_bytes).into_uuid();
-        if candidate != INTEGRATION_SETTINGS_RECORD_ID {
+        if !is_reserved_system_record_id(&candidate) {
             return Ok(candidate);
         }
     }
@@ -14478,6 +16712,7 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
         || record.kind == RecordKind::Chaff
         || ((*id == INTEGRATION_SETTINGS_RECORD_ID)
             != (record.kind == RecordKind::IntegrationSettings))
+        || ((*id == EMERGENCY_POLICY_RECORD_ID) != (record.kind == RecordKind::EmergencyPolicy))
         || (!matches!(record.kind, RecordKind::Real | RecordKind::File)
             && record.trashed_at_unix.is_some())
     {
@@ -14606,6 +16841,49 @@ fn validate_wire_record(id: &Uuid, record: &VaultRecord) -> Result<(), VaultErro
             };
             settings
                 .validate()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+        }
+        RecordKind::EmergencyPolicy => {
+            if *id != EMERGENCY_POLICY_RECORD_ID
+                || record.folder_id.is_some()
+                || !record.title.is_empty()
+                || !record.username.is_empty()
+                || !record.password.is_empty()
+                || record.url.is_some()
+                || record.notes.is_some()
+                || record.shared_folder.is_some()
+                || record.file.is_some()
+                || record.integration_settings.is_some()
+                || record.guardian_pass.is_some()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let Some(policy) = record.emergency_policy.as_ref() else {
+                return Err(VaultError::AuthenticationFailed);
+            };
+            policy
+                .validate()
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+        }
+        RecordKind::GuardianPass => {
+            if is_reserved_system_record_id(id)
+                || record.folder_id.is_some()
+                || !record.title.is_empty()
+                || !record.username.is_empty()
+                || !record.password.is_empty()
+                || record.url.is_some()
+                || record.notes.is_some()
+                || record.shared_folder.is_some()
+                || record.file.is_some()
+                || record.integration_settings.is_some()
+                || record.emergency_policy.is_some()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            let Some(pass) = record.guardian_pass.as_ref() else {
+                return Err(VaultError::AuthenticationFailed);
+            };
+            pass.validate()
                 .map_err(|_| VaultError::AuthenticationFailed)?;
         }
         RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
@@ -15051,7 +17329,7 @@ pub(super) fn validate_incoming_parent_relations_with_mode(
             && record.kind != RecordKind::SharedFolder
             && let Some(shared_fid) = record.folder_id
         {
-            if shared_fid == *record_id || shared_fid == INTEGRATION_SETTINGS_RECORD_ID {
+            if shared_fid == *record_id || is_reserved_system_record_id(&shared_fid) {
                 return Err(VaultError::AuthenticationFailed);
             }
             batch_shared_targets.insert(shared_fid);
@@ -15082,7 +17360,7 @@ pub(super) fn validate_incoming_parent_relations_with_mode(
             if let Some(personal_folder_id) = record.personal_folder_id {
                 if folder_scope.is_some()
                     || personal_folder_id == *record_id
-                    || personal_folder_id == INTEGRATION_SETTINGS_RECORD_ID
+                    || is_reserved_system_record_id(&personal_folder_id)
                 {
                     return Err(VaultError::AuthenticationFailed);
                 }
@@ -15113,7 +17391,7 @@ pub(super) fn validate_incoming_parent_relations_with_mode(
         let Some(parent_id) = record.file.as_ref().and_then(|meta| meta.parent_id) else {
             continue;
         };
-        if parent_id == *file_id || parent_id == INTEGRATION_SETTINGS_RECORD_ID {
+        if parent_id == *file_id || is_reserved_system_record_id(&parent_id) {
             return Err(VaultError::AuthenticationFailed);
         }
         batch_file_parent_targets.insert(parent_id);
@@ -15580,6 +17858,8 @@ mod tests {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         let item_a = vault.add_item(&rec)?;
         rec.title = "Archived Token".into();
@@ -15674,6 +17954,8 @@ mod tests {
                 shared_folder: None,
                 file: None,
                 integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
             });
         }
         let ids = vault.import_items(&batch)?;

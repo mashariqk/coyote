@@ -372,10 +372,88 @@ pub(super) fn validate_sync_state(state: &CloudSyncState) -> Result<(), VaultErr
                     .blind_channel_id_hex()
                     .map_or(true, |active| active != rot.new_channel_id)
         })
+        || state.emergency_recovery.as_ref().is_some_and(|emg| {
+            emg.policy_epoch == 0
+                || emg.total_guardians == 0
+                || (emg.total_guardians as usize) > crate::emergency::MAX_EMERGENCY_GUARDIANS
+                || emg.threshold == 0
+                || emg.threshold > emg.total_guardians
+                || !crate::emergency::is_allowed_cooldown_hours(emg.cooldown_hours)
+                || bool::from(emg.locator_key.as_slice().ct_eq(&[0u8; 32]))
+                || emg.capsule_object_id == [0u8; 16]
+                || state
+                    .retired_emergency_capsule_ids
+                    .contains(&emg.capsule_object_id)
+                || emg
+                    .pending_emergency_capsule
+                    .as_ref()
+                    .is_some_and(|pending| {
+                        pending.policy_epoch == 0
+                            || pending.object_id == [0u8; 16]
+                            || pending.bytes.len() != state.channel.object_bytes as usize
+                            || state
+                                .retired_emergency_capsule_ids
+                                .contains(&pending.object_id)
+                    })
+        })
+        || state.retired_emergency_capsule_ids.len() > MAX_RETIRED_EMERGENCY_CAPSULES
+        || state.retired_emergency_capsule_ids.contains(&[0u8; 16])
     {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(())
+}
+
+/// Upper bound on retired `0x07` Emergency Capsule IDs queued for mandatory `<data_dir>` unlink.
+pub(super) const MAX_RETIRED_EMERGENCY_CAPSULES: usize = 512;
+
+/// Marks a superseded or disabled `0x07` Emergency Capsule `object_id` for mandatory
+/// `<data_dir>/<channel_hex>/` unlink prior to pool quantization (removing it from
+/// `local_chaff_ids` so it can never be retained on disk as decoy chaff).
+///
+/// # Arguments
+/// * `state` - Mutable [`CloudSyncState`] being updated in a SQLite write transaction.
+/// * `channel_hex` - Active 64-character lowercase hex personal channel directory name.
+/// * `id` - 16-byte `.bin` object ID of the retired `0x07` Emergency Capsule.
+///
+/// # Returns
+/// `()` after updating `retired_emergency_capsule_ids`, `ignored_object_ids`, and `local_chaff_ids`.
+pub(super) fn retire_emergency_capsule_id(
+    state: &mut CloudSyncState,
+    channel_hex: &str,
+    id: [u8; 16],
+) {
+    if id == [0u8; 16] {
+        return;
+    }
+    if state.emergency_recovery.as_ref().is_some_and(|emg| {
+        emg.capsule_object_id == id
+            || emg
+                .pending_emergency_capsule
+                .as_ref()
+                .is_some_and(|pending| pending.object_id == id)
+    }) {
+        return;
+    }
+    if !state.applied_op_ids.contains(&id) {
+        state.ignored_object_ids.insert(id);
+        prune_sync_caches(state);
+    }
+    if let Some(chaff) = state.local_chaff_ids.get_mut(channel_hex) {
+        chaff.remove(&id);
+        if chaff.is_empty() {
+            state.local_chaff_ids.remove(channel_hex);
+        }
+    }
+    while state.retired_emergency_capsule_ids.len() >= MAX_RETIRED_EMERGENCY_CAPSULES
+        && !state.retired_emergency_capsule_ids.contains(&id)
+    {
+        let Some(first) = state.retired_emergency_capsule_ids.first().copied() else {
+            break;
+        };
+        state.retired_emergency_capsule_ids.remove(&first);
+    }
+    state.retired_emergency_capsule_ids.insert(id);
 }
 
 /// Upper bound on distinct channel directories (personal + shared folders) tracked for chaff.
@@ -528,6 +606,8 @@ pub(super) fn initial_sync_state(
         pending_recovery_rotation: None,
         dirty_shared_records: BTreeMap::new(),
         full_shared_checkpoint_folders: BTreeSet::new(),
+        emergency_recovery: None,
+        retired_emergency_capsule_ids: BTreeSet::new(),
     })
 }
 
@@ -665,6 +745,22 @@ fn inspect_notices(notices: &[SyncControlNotice]) -> Result<Option<u32>, VaultEr
     Ok(required_upgrade)
 }
 
+/// Borrowed `<old_channel>` frames and metadata passed to [`Vault::bootstrap_and_prepare_emergency_cutover`].
+pub struct EmergencyCutoverInputs<'a> {
+    /// Authenticated [`BootstrapPayload`] unsealed from `<old_channel>`'s `0x07` capsule.
+    pub payload: &'a BootstrapPayload,
+    /// Personal `0x02`/`0x03` frames read from `<data_dir>/<old_channel>/`.
+    pub personal_frames: &'a [CloudSyncFrame],
+    /// `0x04` CAS attachment slice frames read from `<data_dir>/<old_channel>/`.
+    pub blob_frames: &'a BlobFrames,
+    /// Shared-folder bundles read from `<data_dir>/<shared_channel_id>/`.
+    pub shared_bundles: &'a [crate::sharing::SharedFolderSyncBundle],
+    /// `relationship_id` of the consumed `0x07` Emergency Capsule.
+    pub recovered_relationship_id: Uuid,
+    /// `policy_epoch` of the consumed `0x07` Emergency Capsule.
+    pub recovered_policy_epoch: u64,
+}
+
 impl Vault {
     /// Returns `(true, capsule_flush_pending)` for this vault's mandatory sync channel.
     ///
@@ -688,11 +784,16 @@ impl Vault {
     /// # Returns
     /// Authenticated [`CloudSyncState`], or [`VaultError`] on SQLite or AEAD failure.
     pub fn sync_state(&self) -> Result<CloudSyncState, VaultError> {
-        let state = self.with_verified_manifest_and_secrets(|manifest, _seed, channel| {
-            let mut cloned = (*manifest.sync_state).clone();
-            cloned.channel = channel.clone();
-            cloned
-        })?;
+        let state = self.with_verified_manifest_and_emergency_secret(
+            |manifest, _seed, channel, emg_loc| {
+                let mut cloned = (*manifest.sync_state).clone();
+                cloned.channel = channel.clone();
+                if let (Some(emg), Some(loc)) = (cloned.emergency_recovery.as_mut(), emg_loc) {
+                    emg.locator_key.copy_from_slice(loc);
+                }
+                cloned
+            },
+        )?;
         validate_sync_state(&state)?;
         Ok(state)
     }
@@ -911,6 +1012,9 @@ impl Vault {
         self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
             let state = &mut *manifest.sync_state;
             if state.channel.blind_channel_id_hex()? == channel_hex {
+                for id in removed {
+                    state.retired_emergency_capsule_ids.remove(id);
+                }
                 for id in created {
                     if !state.applied_op_ids.contains(id) {
                         state.ignored_object_ids.insert(*id);
@@ -947,6 +1051,74 @@ impl Vault {
                 state.local_chaff_ids.remove(&oldest);
             }
             Ok((true, ()))
+        })
+    }
+
+    /// Returns retired `0x07` Emergency Capsule `.bin` object IDs awaiting mandatory unlink from
+    /// `<data_dir>/<blind_channel_id>/`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked [`Vault`] handle.
+    ///
+    /// # Returns
+    /// Ordered `Vec<[u8; 16]>` of retired `0x07` object IDs on the active personal channel, or [`VaultError`].
+    pub fn retired_emergency_capsule_ids(&self) -> Result<Vec<[u8; 16]>, VaultError> {
+        self.with_verified_manifest(|manifest| {
+            manifest
+                .sync_state
+                .retired_emergency_capsule_ids
+                .iter()
+                .copied()
+                .collect()
+        })
+    }
+
+    /// Acknowledges that `removed_ids` (`0x07` retired Emergency Capsules) have been unlinked (or
+    /// verified absent) from `<data_dir>/<channel_hex>/`, clearing them from
+    /// `retired_emergency_capsule_ids` and `local_chaff_ids`.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable unlocked [`Vault`] handle.
+    /// * `channel_hex` - 64-character lowercase hex personal channel directory name verified against active state.
+    /// * `removed_ids` - Slice of 16-byte retired `0x07` object IDs confirmed absent on disk.
+    ///
+    /// # Returns
+    /// `Ok(())` once acknowledged in SQLite (no-op when `removed_ids` is empty or channel moved), or [`VaultError`].
+    pub fn acknowledge_retired_emergency_capsules(
+        &mut self,
+        channel_hex: &str,
+        removed_ids: &[[u8; 16]],
+    ) -> Result<(), VaultError> {
+        if removed_ids.is_empty() {
+            return Ok(());
+        }
+        if !is_channel_hex(channel_hex) {
+            return Err(VaultError::Serialization);
+        }
+        self.mutate_slots_manifest_conditional(|_tx, _keys, manifest| {
+            let state = &mut *manifest.sync_state;
+            if state.channel.blind_channel_id_hex()? != channel_hex {
+                return Ok((false, ()));
+            }
+            let mut changed = false;
+            for id in removed_ids {
+                if state.retired_emergency_capsule_ids.remove(id) {
+                    changed = true;
+                }
+                if let Some(chaff) = state.local_chaff_ids.get_mut(channel_hex)
+                    && chaff.remove(id)
+                {
+                    changed = true;
+                }
+            }
+            if state
+                .local_chaff_ids
+                .get(channel_hex)
+                .is_some_and(BTreeSet::is_empty)
+            {
+                state.local_chaff_ids.remove(channel_hex);
+            }
+            Ok((changed, ()))
         })
     }
 
@@ -1054,6 +1226,12 @@ impl Vault {
             ids.insert(state.capsule_object_id);
             if let Some(pending) = &state.pending_capsule {
                 ids.insert(pending.object_id);
+            }
+            if let Some(emg) = &state.emergency_recovery {
+                ids.insert(emg.capsule_object_id);
+                if let Some(pending_emg) = &emg.pending_emergency_capsule {
+                    ids.insert(pending_emg.object_id);
+                }
             }
             for fm in state.pending_file_manifests.values() {
                 ids.extend(fm.blob_ids.iter().copied());
@@ -1176,6 +1354,164 @@ impl Vault {
         )
     }
 
+    /// Initializes a clean local `.vault` cache from an authenticated `0x07` Emergency Capsule
+    /// [`BootstrapPayload`] under a newly chosen `new_master_password` and permanent 512-bit
+    /// `keyfile_factor` prior to ingesting `<old_channel>` frames and cutting over to `<new_channel>`.
+    ///
+    /// # Arguments
+    /// * `vault_path` - Destination filesystem path for the new private `.vault` SQLite cache.
+    /// * `new_master_password` - UTF-8 bytes of the newly chosen Master Password.
+    /// * `payload` - Authenticated [`BootstrapPayload`] unwrapped from the `0x07` Emergency Capsule.
+    /// * `options` - [`BootstrapOptions`] bundling local slot `kdf_params`, `keyfile_factor`, and KDF profile.
+    ///
+    /// # Returns
+    /// Unlocked [`Vault`] temporarily anchored to `<old_channel>` for sync ingestion prior to immediate cutover,
+    /// or [`VaultError`] on validation, KDF, or SQLite failure.
+    pub fn create_from_emergency_bootstrap(
+        vault_path: &Path,
+        new_master_password: &[u8],
+        payload: &BootstrapPayload,
+        options: BootstrapOptions<'_>,
+    ) -> Result<Vault, VaultError> {
+        payload.validate()?;
+        let mut seed_arr = Zeroizing::new(payload.recovery_seed);
+        let recovery_seed = LockedKey::from_mut_array(&mut seed_arr)?;
+        let sync_root = derive_sync_root_key(recovery_seed.expose())?;
+        let capsule_object_id = random_object_id()?;
+        let sealed_capsule_box =
+            seal_capsule_box(new_master_password, &sync_root, payload, options.profile)?;
+        Self::initialize_from_bootstrap(
+            vault_path,
+            new_master_password,
+            &sync_root,
+            payload,
+            BootstrapContext {
+                recovery_seed: &recovery_seed,
+                kdf_params: options.kdf_params,
+                keyfile_factor: options.keyfile_factor,
+                capsule_object_id,
+                capsule_seq: 1,
+                sealed_capsule_box: &sealed_capsule_box,
+            },
+        )
+    }
+
+    /// Clears any unmaterialized `pending_file_manifests` entries whose `0x04` CAS attachment
+    /// slices were missing or corrupt in `<old_channel>` during emergency recovery cutover so
+    /// partial cloud attachment uploads never block disaster recovery of vault credentials.
+    ///
+    /// # Arguments
+    /// * `&mut self` - Mutable unlocked [`Vault`] handle prior to `prepare_recovery_kit_rotation_for_cutover`.
+    ///
+    /// # Returns
+    /// Count of dropped incomplete pending file manifests (`0` when all attachments materialized), or [`VaultError`].
+    pub fn clear_unmaterialized_pending_files_for_emergency_cutover(
+        &mut self,
+    ) -> Result<usize, VaultError> {
+        self.tombstone_unmaterialized_pending_files_for_cutover()
+    }
+
+    /// Rebuilds a local `.vault` cache from a recovered [`BootstrapPayload`], ingests personal
+    /// `0x02`/`0x03` frames, `0x04` CAS attachment slices, and `0x05`/`0x06` shared-folder bundles,
+    /// and prepares a two-phase `RotateRecoveryKit` cutover (`<new_channel_id>`, new `recovery_seed`,
+    /// new `0x01` Setup Capsule under `new_master_password`, full `0x03` checkpoint, and refreshed
+    /// `0x07` Emergency Capsule when the hydrated policy matches `(recovered_relationship_id, >= recovered_policy_epoch)`).
+    ///
+    /// # Arguments
+    /// * `vault_path` - Destination filesystem path for the new private `.vault` SQLite cache.
+    /// * `new_master_password` - Newly chosen Master Password (`SecretString`).
+    /// * `inputs` - [`EmergencyCutoverInputs`] holding `<old_channel>` frames and `(recovered_relationship_id, recovered_policy_epoch)`.
+    /// * `options` - [`BootstrapOptions`] supplying `kdf_params`, `keyfile_factor`, and cutover `profile`.
+    ///
+    /// # Returns
+    /// Tuple `(Vault, super::PreparedRecoveryKitRotation, CloudSyncIsolatedMergeReport)` ready for
+    /// Stage-2 `<new_channel>` disk publication and `commit_recovery_kit_rotation`, cleaning up
+    /// `vault_path` automatically if any step fails.
+    pub fn bootstrap_and_prepare_emergency_cutover(
+        vault_path: &Path,
+        new_master_password: &SecretString,
+        inputs: EmergencyCutoverInputs<'_>,
+        options: BootstrapOptions<'_>,
+    ) -> Result<
+        (
+            Vault,
+            super::PreparedRecoveryKitRotation,
+            CloudSyncIsolatedMergeReport,
+        ),
+        VaultError,
+    > {
+        let profile = options.profile;
+        let keyfile_factor = options.keyfile_factor;
+        let transient_options = BootstrapOptions {
+            kdf_params: options.kdf_params,
+            keyfile_factor: options.keyfile_factor,
+            profile: BootstrapKdfProfile::Testing,
+        };
+        let mut vault = Self::create_from_emergency_bootstrap(
+            vault_path,
+            new_master_password.expose_secret().as_bytes(),
+            inputs.payload,
+            transient_options,
+        )?;
+        let step = (|| -> Result<
+            (
+                super::PreparedRecoveryKitRotation,
+                CloudSyncIsolatedMergeReport,
+            ),
+            VaultError,
+        > {
+            let merge_report = vault
+                .merge_sync_frames_isolated(inputs.personal_frames, inputs.blob_frames)?;
+            let has_empty_pending = vault
+                .sync_state()?
+                .pending_file_manifests
+                .values()
+                .any(|manifest| manifest.total_size == 0);
+            if !inputs.blob_frames.is_empty() || has_empty_pending {
+                let _ = vault.retry_pending_files_isolated(inputs.blob_frames)?;
+            }
+            let mut ordered_bundles: Vec<&crate::sharing::SharedFolderSyncBundle> =
+                inputs.shared_bundles.iter().collect();
+            ordered_bundles.sort_by_key(|b| (b.recipient_grants.is_empty(), b.key_epoch));
+            for bundle in ordered_bundles {
+                match vault.merge_shared_folder_bundle(bundle) {
+                    Ok(_)
+                    | Err(VaultError::AuthenticationFailed)
+                    | Err(VaultError::UpdateRequired { .. })
+                    | Err(VaultError::Crypto(_)) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+            let _ = vault.clear_unmaterialized_pending_files_for_emergency_cutover()?;
+            let _ = inputs
+                .recovered_policy_epoch
+                .checked_add(1)
+                .ok_or(VaultError::Crypto("emergency policy epoch overflow"))?;
+            let prepared = vault.prepare_recovery_kit_rotation_for_cutover(
+                super::UnlockFactors {
+                    master_password: new_master_password,
+                    keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+                profile,
+                Some((
+                    inputs.recovered_relationship_id,
+                    inputs.recovered_policy_epoch,
+                )),
+            )?;
+            Ok((prepared, merge_report))
+        })();
+        match step {
+            Ok((prepared, merge_report)) => Ok((vault, prepared, merge_report)),
+            Err(err) => {
+                drop(vault);
+                cleanup_vault_files(vault_path);
+                Err(err)
+            }
+        }
+    }
+
     /// Creates the local `.vault` SQLite cache file from an authenticated [`BootstrapPayload`],
     /// verifying derived hybrid public-key equivalence and cleaning up partial files on failure.
     ///
@@ -1239,6 +1575,8 @@ impl Vault {
             pending_recovery_rotation: None,
             dirty_shared_records: BTreeMap::new(),
             full_shared_checkpoint_folders: BTreeSet::new(),
+            emergency_recovery: None,
+            retired_emergency_capsule_ids: BTreeSet::new(),
         };
         create_vault_file(vault_path)?;
         let result = super::initialize_with_identity(
@@ -2054,7 +2392,40 @@ impl Vault {
         }
         {
             let rt_index = self.runtime_index.borrow();
+            let self_short_fp = self.public_key.short_fingerprint();
+            let mut new_guardian_passes = 0usize;
             for (id, record) in &wire.records {
+                if record.kind == RecordKind::GuardianPass {
+                    let Some(pass) = record.guardian_pass.as_ref() else {
+                        return false;
+                    };
+                    let expected_id = crate::emergency::derive_guardian_pass_id(
+                        &pass.relationship_id,
+                        &self.public_key,
+                    );
+                    if *id != expected_id || pass.guardian_fingerprint != self_short_fp {
+                        return false;
+                    }
+                    if !rt_index.guardian_pass_ids.contains(id) {
+                        new_guardian_passes = new_guardian_passes.saturating_add(1);
+                        if rt_index
+                            .guardian_pass_ids
+                            .len()
+                            .saturating_add(new_guardian_passes)
+                            > super::MAX_INDEX_GUARDIAN_PASSES
+                        {
+                            return false;
+                        }
+                    }
+                }
+                if rt_index.guardian_pass_ids.contains(id)
+                    && (!matches!(
+                        record.kind,
+                        RecordKind::GuardianPass | RecordKind::Tombstone
+                    ) || record.folder_id.is_some())
+                {
+                    return false;
+                }
                 if (rt_index.personal_folder_members.contains_key(id)
                     || rt_index.unresolved_personal_folder_members.contains_key(id))
                     && (!matches!(
@@ -2078,7 +2449,8 @@ impl Vault {
                         || rt_index.files_by_parent.contains_key(&fid)
                         || rt_index.personal_folder_ids.contains(&fid)
                         || rt_index.file_parents.contains_key(&fid)
-                        || rt_index.trashed_record_ids.contains(&fid))
+                        || rt_index.trashed_record_ids.contains(&fid)
+                        || rt_index.guardian_pass_ids.contains(&fid))
                 {
                     return false;
                 }
@@ -2086,7 +2458,8 @@ impl Vault {
                     && (rt_index.files_by_parent.contains_key(&pfid)
                         || rt_index.shared_folder_ids.contains(&pfid)
                         || rt_index.file_parents.contains_key(&pfid)
-                        || rt_index.trashed_record_ids.contains(&pfid))
+                        || rt_index.trashed_record_ids.contains(&pfid)
+                        || rt_index.guardian_pass_ids.contains(&pfid))
                 {
                     return false;
                 }
@@ -2098,7 +2471,8 @@ impl Vault {
                             .contains_key(&pid)
                         || rt_index.personal_folder_ids.contains(&pid)
                         || rt_index.shared_folder_ids.contains(&pid)
-                        || rt_index.file_parents.contains_key(&pid))
+                        || rt_index.file_parents.contains_key(&pid)
+                        || rt_index.guardian_pass_ids.contains(&pid))
                 {
                     return false;
                 }

@@ -50,6 +50,8 @@ fn sample_login(title: &str, username: &str, secret: &str) -> VaultRecord {
         shared_folder: None,
         file: None,
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     }
 }
 

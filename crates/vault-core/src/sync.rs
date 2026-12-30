@@ -830,21 +830,129 @@ pub fn merge_crdt_records(
             Ok(merged)
         }
         (
-            RecordKind::Real | RecordKind::File | RecordKind::PersonalFolder,
+            RecordKind::Real
+            | RecordKind::File
+            | RecordKind::PersonalFolder
+            | RecordKind::GuardianPass,
             RecordKind::Tombstone,
         ) => merge_real_tombstone(local, remote),
         (
             RecordKind::Tombstone,
-            RecordKind::Real | RecordKind::File | RecordKind::PersonalFolder,
+            RecordKind::Real
+            | RecordKind::File
+            | RecordKind::PersonalFolder
+            | RecordKind::GuardianPass,
         ) => merge_real_tombstone(remote, local),
         (RecordKind::SharedFolder, RecordKind::SharedFolder) => {
             merge_shared_folder_records(local, remote)
+        }
+        (RecordKind::EmergencyPolicy, RecordKind::EmergencyPolicy) => {
+            merge_emergency_policy_records(local, remote)
+        }
+        (RecordKind::GuardianPass, RecordKind::GuardianPass) => {
+            merge_guardian_pass_records(local, remote)
         }
         (RecordKind::PersonalFolder, RecordKind::PersonalFolder)
         | (RecordKind::IntegrationSettings, RecordKind::IntegrationSettings) => {
             merge_personal_folder_records(local, remote)
         }
         _ => Err(VaultError::AuthenticationFailed),
+    }
+}
+
+/// Merges two [`RecordKind::EmergencyPolicy`] singleton records by monotonic `(policy_epoch, hlc, revision)`
+/// ordering with zeroizing canonical JSON byte tie-breaking.
+///
+/// # Arguments
+/// * `local` - Local `EmergencyPolicy` [`VaultRecord`].
+/// * `remote` - Remote `EmergencyPolicy` [`VaultRecord`].
+///
+/// # Returns
+/// Winning [`VaultRecord`], or [`VaultError::AuthenticationFailed`] / [`VaultError::Serialization`].
+fn merge_emergency_policy_records(
+    local: &VaultRecord,
+    remote: &VaultRecord,
+) -> Result<VaultRecord, VaultError> {
+    let local_policy = local
+        .emergency_policy
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let remote_policy = remote
+        .emergency_policy
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    match local_policy
+        .policy_epoch
+        .cmp(&remote_policy.policy_epoch)
+        .then_with(|| local.hlc.cmp(&remote.hlc))
+        .then_with(|| local.revision.cmp(&remote.revision))
+    {
+        std::cmp::Ordering::Greater => Ok(local.clone()),
+        std::cmp::Ordering::Less => Ok(remote.clone()),
+        std::cmp::Ordering::Equal => {
+            let left =
+                Zeroizing::new(serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?);
+            let right =
+                Zeroizing::new(serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?);
+            if left.as_slice() >= right.as_slice() {
+                Ok(local.clone())
+            } else {
+                Ok(remote.clone())
+            }
+        }
+    }
+}
+
+/// Merges two [`RecordKind::GuardianPass`] records by monotonic `(policy_epoch, hlc, revision)`
+/// ordering (with zeroizing canonical JSON byte tie-breaking), ensuring offline paired-device claim
+/// edits at an older `policy_epoch` can never roll back an upgraded waiting period or threshold.
+///
+/// # Arguments
+/// * `local` - Local `GuardianPass` [`VaultRecord`].
+/// * `remote` - Remote `GuardianPass` [`VaultRecord`].
+///
+/// # Returns
+/// Winning [`VaultRecord`], or [`VaultError::AuthenticationFailed`] / [`VaultError::Serialization`].
+fn merge_guardian_pass_records(
+    local: &VaultRecord,
+    remote: &VaultRecord,
+) -> Result<VaultRecord, VaultError> {
+    let local_pass = local
+        .guardian_pass
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    let remote_pass = remote
+        .guardian_pass
+        .as_ref()
+        .ok_or(VaultError::AuthenticationFailed)?;
+    local_pass
+        .validate()
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    remote_pass
+        .validate()
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    if local_pass.relationship_id != remote_pass.relationship_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    match local_pass
+        .policy_epoch
+        .cmp(&remote_pass.policy_epoch)
+        .then_with(|| local.hlc.cmp(&remote.hlc))
+        .then_with(|| local.revision.cmp(&remote.revision))
+    {
+        std::cmp::Ordering::Greater => Ok(local.clone()),
+        std::cmp::Ordering::Less => Ok(remote.clone()),
+        std::cmp::Ordering::Equal => {
+            let left =
+                Zeroizing::new(serde_json::to_vec(local).map_err(|_| VaultError::Serialization)?);
+            let right =
+                Zeroizing::new(serde_json::to_vec(remote).map_err(|_| VaultError::Serialization)?);
+            if left.as_slice() >= right.as_slice() {
+                Ok(local.clone())
+            } else {
+                Ok(remote.clone())
+            }
+        }
     }
 }
 
@@ -997,6 +1105,13 @@ fn merge_real_tombstone(
     real: &VaultRecord,
     tombstone: &VaultRecord,
 ) -> Result<VaultRecord, VaultError> {
+    if matches!(
+        real.kind,
+        RecordKind::PersonalFolder | RecordKind::GuardianPass
+    ) && tombstone.folder_id.is_some()
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
     if tombstone.hlc >= real.max_hlc() {
         let mut merged = tombstone.scrubbed_tombstone(tombstone.hlc);
         merged.folder_id = tombstone.folder_id.or(real.folder_id);

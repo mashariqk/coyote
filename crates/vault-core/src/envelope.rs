@@ -32,6 +32,7 @@ use crate::{
         CIPHER_SUITE_XCHACHA20_POLY1305, POLY1305_TAG_BYTES, XCHACHA_NONCE_BYTES, XChaChaEnvelope,
         xchacha_open_in_place, xchacha_open_into_scratch, xchacha_seal_in_place,
     },
+    emergency::{EmergencyPolicyRecord, GuardianPassMeta},
     files::FileMeta,
     memory::LockedKey,
     sharing::SharedFolderMeta,
@@ -68,6 +69,8 @@ pub enum RecordKind {
     File,
     PersonalFolder,
     IntegrationSettings,
+    EmergencyPolicy,
+    GuardianPass,
 }
 
 /// Fixed singleton record UUID reserved exclusively for [`RecordKind::IntegrationSettings`] in
@@ -78,6 +81,28 @@ pub const INTEGRATION_SETTINGS_RECORD_ID: Uuid = Uuid::from_bytes([
 
 /// Canonical SQLite primary-key string and AAD row identifier for [`RecordKind::IntegrationSettings`].
 pub const INTEGRATION_SETTINGS_ROW_KEY: &str = "system:integrations:v1";
+
+/// Fixed singleton record UUID reserved exclusively for [`RecordKind::EmergencyPolicy`] in
+/// sync deltas/checkpoints; stored in SQLite `vault_items.id` under [`EMERGENCY_POLICY_ROW_KEY`].
+pub const EMERGENCY_POLICY_RECORD_ID: Uuid = Uuid::from_bytes([
+    0x63, 0x6f, 0x79, 0x6f, 0x74, 0x65, 0x45, 0x6d, 0x87, 0x70, 0x6f, 0x6c, 0x69, 0x63, 0x79, 0x31,
+]);
+
+/// Canonical SQLite primary-key string and AAD row identifier for [`RecordKind::EmergencyPolicy`].
+pub const EMERGENCY_POLICY_ROW_KEY: &str = "system:emergency-policy:v1";
+
+/// Returns `true` when `id` is a reserved singleton system record UUID
+/// ([`INTEGRATION_SETTINGS_RECORD_ID`] or [`EMERGENCY_POLICY_RECORD_ID`]).
+///
+/// # Arguments
+/// * `id` - Candidate logical record [`Uuid`].
+///
+/// # Returns
+/// Returns `true` if `id` is reserved for a singleton system row, or `false` otherwise.
+#[inline]
+pub fn is_reserved_system_record_id(id: &Uuid) -> bool {
+    *id == INTEGRATION_SETTINGS_RECORD_ID || *id == EMERGENCY_POLICY_RECORD_ID
+}
 
 /// Integration provider operating mode stored in [`IntegrationSettingsRecord`] and advertised via
 /// declarative daemon capabilities.
@@ -621,6 +646,10 @@ pub struct VaultRecord {
     pub file: Option<FileMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_settings: Option<IntegrationSettingsRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_policy: Option<EmergencyPolicyRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_pass: Option<GuardianPassMeta>,
 }
 
 impl ZeroizeOnDrop for VaultRecord {}
@@ -677,6 +706,8 @@ impl std::fmt::Debug for VaultRecord {
             .field("shared_folder", &self.shared_folder)
             .field("file", &self.file)
             .field("integration_settings", &self.integration_settings)
+            .field("emergency_policy", &self.emergency_policy)
+            .field("guardian_pass", &self.guardian_pass)
             .finish()
     }
 }
@@ -994,15 +1025,38 @@ impl VaultRecord {
                 || !self.tags.is_empty()
                 || (self.kind != RecordKind::IntegrationSettings
                     && self.integration_settings.is_some())
+                || (self.kind != RecordKind::EmergencyPolicy && self.emergency_policy.is_some())
+                || (self.kind != RecordKind::GuardianPass && self.guardian_pass.is_some())
             {
                 return Err(invalid_real_payload());
             }
             if self.kind == RecordKind::IntegrationSettings {
+                if self.folder_id.is_some() || self.shared_folder.is_some() || self.file.is_some() {
+                    return Err(invalid_real_payload());
+                }
                 let settings = self
                     .integration_settings
                     .as_ref()
                     .ok_or_else(invalid_real_payload)?;
                 settings.validate().map_err(|_| invalid_real_payload())?;
+            } else if self.kind == RecordKind::EmergencyPolicy {
+                if self.folder_id.is_some() || self.shared_folder.is_some() || self.file.is_some() {
+                    return Err(invalid_real_payload());
+                }
+                let policy = self
+                    .emergency_policy
+                    .as_ref()
+                    .ok_or_else(invalid_real_payload)?;
+                policy.validate().map_err(|_| invalid_real_payload())?;
+            } else if self.kind == RecordKind::GuardianPass {
+                if self.folder_id.is_some() || self.shared_folder.is_some() || self.file.is_some() {
+                    return Err(invalid_real_payload());
+                }
+                let pass = self
+                    .guardian_pass
+                    .as_ref()
+                    .ok_or_else(invalid_real_payload)?;
+                pass.validate().map_err(|_| invalid_real_payload())?;
             }
             return Ok(());
         }
@@ -1010,6 +1064,8 @@ impl VaultRecord {
             || self.shared_folder.is_some()
             || self.file.is_some()
             || self.integration_settings.is_some()
+            || self.emergency_policy.is_some()
+            || self.guardian_pass.is_some()
             || !valid_text(&self.title, MAX_ITEM_TITLE_CHARS, false, false)
             || !valid_text(&self.username, MAX_ITEM_USERNAME_CHARS, true, false)
             || self.password.len() > MAX_ITEM_PASSWORD_BYTES
@@ -1135,6 +1191,8 @@ impl VaultRecord {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         }
     }
 }
@@ -1195,6 +1253,8 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         shared_folder: None,
         file: None,
         integration_settings: None,
+        emergency_policy: None,
+        guardian_pass: None,
     })
 }
 
@@ -1326,14 +1386,57 @@ pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], VaultError> {
 }
 
 /// AAD record-kind discriminator for `vault_items` rows (`VaultItem = 0x01`, covering items,
-/// folders, files, tombstones, and indistinguishable decoy chaff rows).
+/// folders, files, guardian passes, tombstones, and indistinguishable decoy chaff rows).
 pub const RECORD_AAD_KIND_VAULT_ITEM: u8 = 0x01;
 /// AAD record-kind discriminator reserved strictly for [`INTEGRATION_SETTINGS_ROW_KEY`] (`0x02`).
 pub const RECORD_AAD_KIND_INTEGRATION_SETTINGS: u8 = 0x02;
+/// AAD record-kind discriminator reserved strictly for [`EMERGENCY_POLICY_ROW_KEY`] (`0x03`).
+pub const RECORD_AAD_KIND_EMERGENCY_POLICY: u8 = 0x03;
+
+/// Returns the expected `XChaCha20-Poly1305` AAD row-class discriminator byte (`0x01`, `0x02`, or `0x03`)
+/// for a logical record `id`.
+///
+/// # Arguments
+/// * `id` - Logical record [`Uuid`].
+///
+/// # Returns
+/// Returns [`RECORD_AAD_KIND_INTEGRATION_SETTINGS`] (`0x02`), [`RECORD_AAD_KIND_EMERGENCY_POLICY`]
+/// (`0x03`), or [`RECORD_AAD_KIND_VAULT_ITEM`] (`0x01`).
+#[inline]
+pub fn expected_record_aad_kind(id: &Uuid) -> u8 {
+    if id == &INTEGRATION_SETTINGS_RECORD_ID {
+        RECORD_AAD_KIND_INTEGRATION_SETTINGS
+    } else if id == &EMERGENCY_POLICY_RECORD_ID {
+        RECORD_AAD_KIND_EMERGENCY_POLICY
+    } else {
+        RECORD_AAD_KIND_VAULT_ITEM
+    }
+}
+
+/// Checks that `record.kind` strictly matches the singleton or ordinary row class dictated by `aad_kind`.
+///
+/// # Arguments
+/// * `record_kind` - Decoded or outgoing [`RecordKind`].
+/// * `aad_kind` - Expected AAD class discriminator (`0x01`, `0x02`, or `0x03`).
+///
+/// # Returns
+/// Returns `true` when `record_kind` is permitted under `aad_kind`, or `false` on class mismatch.
+#[inline]
+fn record_kind_matches_aad_class(record_kind: RecordKind, aad_kind: u8) -> bool {
+    match aad_kind {
+        RECORD_AAD_KIND_INTEGRATION_SETTINGS => record_kind == RecordKind::IntegrationSettings,
+        RECORD_AAD_KIND_EMERGENCY_POLICY => record_kind == RecordKind::EmergencyPolicy,
+        RECORD_AAD_KIND_VAULT_ITEM => !matches!(
+            record_kind,
+            RecordKind::IntegrationSettings | RecordKind::EmergencyPolicy
+        ),
+        _ => false,
+    }
+}
 
 /// Maps a logical record [`Uuid`] to its canonical SQLite `vault_items.id` primary-key string and
-/// `XChaCha20-Poly1305` AAD `row_id` (returning [`INTEGRATION_SETTINGS_ROW_KEY`] for the singleton
-/// integration settings UUID and lowercase hyphenated UUID text for all other rows).
+/// `XChaCha20-Poly1305` AAD `row_id` (returning [`INTEGRATION_SETTINGS_ROW_KEY`] or
+/// [`EMERGENCY_POLICY_ROW_KEY`] for singleton system UUIDs and lowercase hyphenated UUID text for all other rows).
 ///
 /// # Arguments
 ///
@@ -1341,11 +1444,13 @@ pub const RECORD_AAD_KIND_INTEGRATION_SETTINGS: u8 = 0x02;
 ///
 /// # Returns
 ///
-/// Returns a `Cow<'static, str>` borrowing [`INTEGRATION_SETTINGS_ROW_KEY`] or owning the canonical
+/// Returns a `Cow<'static, str>` borrowing the singleton row key or owning the canonical
 /// 36-character UUID string.
 pub fn canonical_record_row_id(id: &Uuid) -> Cow<'static, str> {
     if id == &INTEGRATION_SETTINGS_RECORD_ID {
         Cow::Borrowed(INTEGRATION_SETTINGS_ROW_KEY)
+    } else if id == &EMERGENCY_POLICY_RECORD_ID {
+        Cow::Borrowed(EMERGENCY_POLICY_ROW_KEY)
     } else {
         Cow::Owned(id.to_string())
     }
@@ -1438,15 +1543,10 @@ pub fn encrypt_record(
     if record.revision == 0 {
         return Err(VaultError::Serialization);
     }
-    let is_integration = record.kind == RecordKind::IntegrationSettings;
-    if (id == &INTEGRATION_SETTINGS_RECORD_ID) != is_integration {
+    let record_kind_u8 = expected_record_aad_kind(id);
+    if !record_kind_matches_aad_class(record.kind, record_kind_u8) {
         return Err(VaultError::Serialization);
     }
-    let record_kind_u8 = if is_integration {
-        RECORD_AAD_KIND_INTEGRATION_SETTINGS
-    } else {
-        RECORD_AAD_KIND_VAULT_ITEM
-    };
     let row_id = canonical_record_row_id(id);
     let approx = PAD_BLOCK_SIZE
         .saturating_add(record.title.len())
@@ -1504,11 +1604,7 @@ pub fn decrypt_record_for_class(
     if !valid_len {
         return Err(VaultError::AuthenticationFailed);
     }
-    let record_kind_u8 = if expect_integration {
-        RECORD_AAD_KIND_INTEGRATION_SETTINGS
-    } else {
-        RECORD_AAD_KIND_VAULT_ITEM
-    };
+    let record_kind_u8 = expected_record_aad_kind(id);
     let row_id = canonical_record_row_id(id);
     let padded = xchacha_open_in_place(
         record_subkey,
@@ -1522,9 +1618,7 @@ pub fn decrypt_record_for_class(
     let plaintext = unpad_payload(&padded)?;
     let record: VaultRecord =
         serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
-    if record.revision == 0
-        || (record.kind == RecordKind::IntegrationSettings) != expect_integration
-    {
+    if record.revision == 0 || !record_kind_matches_aad_class(record.kind, record_kind_u8) {
         return Err(VaultError::AuthenticationFailed);
     }
     Ok(record)
@@ -1582,7 +1676,6 @@ pub fn decrypt_record_with_scratch(
     scratch: &mut Zeroizing<Vec<u8>>,
 ) -> Result<VaultRecord, VaultError> {
     crate::failpoints::record_item_decrypt_evaluation();
-    let expect_integration = id == &INTEGRATION_SETTINGS_RECORD_ID;
     let valid_len = ciphertext.len() <= MAX_RECORD_CIPHERTEXT_BYTES
         && ciphertext
             .len()
@@ -1593,14 +1686,12 @@ pub fn decrypt_record_with_scratch(
         scratch.clear();
         return Err(VaultError::AuthenticationFailed);
     }
-    let record_kind_u8 = if expect_integration {
-        RECORD_AAD_KIND_INTEGRATION_SETTINGS
-    } else {
-        RECORD_AAD_KIND_VAULT_ITEM
-    };
+    let record_kind_u8 = expected_record_aad_kind(id);
     let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
-    let row_id = if expect_integration {
+    let row_id = if id == &INTEGRATION_SETTINGS_RECORD_ID {
         INTEGRATION_SETTINGS_ROW_KEY
+    } else if id == &EMERGENCY_POLICY_RECORD_ID {
+        EMERGENCY_POLICY_ROW_KEY
     } else {
         id.hyphenated().encode_lower(&mut uuid_buf)
     };
@@ -1616,9 +1707,7 @@ pub fn decrypt_record_with_scratch(
         let plaintext = unpad_payload(scratch.as_slice())?;
         let record: VaultRecord =
             serde_json::from_slice(plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
-        if record.revision == 0
-            || (record.kind == RecordKind::IntegrationSettings) != expect_integration
-        {
+        if record.revision == 0 || !record_kind_matches_aad_class(record.kind, record_kind_u8) {
             return Err(VaultError::AuthenticationFailed);
         }
         Ok(record)

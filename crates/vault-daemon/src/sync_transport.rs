@@ -651,7 +651,7 @@ impl BlindSyncPool {
     ///
     /// # Returns
     /// * `Ok(PathBuf)` to the `.bin` object file, or `Err(VaultError::Serialization)` if `channel` is invalid.
-    fn object_path(&self, channel: &str, id: &[u8; 16]) -> Result<PathBuf, VaultError> {
+    pub(crate) fn object_path(&self, channel: &str, id: &[u8; 16]) -> Result<PathBuf, VaultError> {
         Ok(self
             .channel_path(channel)?
             .join(format!("{}.bin", coyote_vault_core::sync::hex_lower(id))))
@@ -899,6 +899,163 @@ impl BlindSyncPool {
         }
         note_after_pool_write(path);
         Ok(())
+    }
+
+    /// Locates and authenticates the highest-`policy_epoch` Emergency Capsule (`kind = 0x07`)
+    /// across `<data_dir>/<64-hex>/*.bin` (or `<data_dir>/*.bin` when `self.root` itself is named
+    /// as a 64-character lowercase hex blind channel directory).
+    ///
+    /// Performs uniform `SYNC_OBJECT_BYTES_V1` (`524,288`-byte) non-symlink reads, probes the
+    /// 64-byte outer locator under `locator_key`, authenticates matching `0x07` bodies via
+    /// [`coyote_vault_core::emergency::open_emergency_capsule_object`], and verifies that the
+    /// authenticated `body.blind_channel_id` matches the enclosing 64-hex channel directory name.
+    ///
+    /// # Arguments
+    /// * `locator_key` - 32-byte emergency locator key ($K_{\text{loc}}$) unwrapped from `CYEL1`.
+    ///
+    /// # Returns
+    /// * `Ok((normalized_data_dir, channel_hex, frame, body))` for the highest `(policy_epoch, object_id)`
+    ///   authenticated `0x07` capsule, or `Err(VaultError::AuthenticationFailed)` if none match.
+    pub fn find_latest_emergency_capsule(
+        &self,
+        locator_key: &[u8; 32],
+    ) -> Result<
+        (
+            PathBuf,
+            String,
+            CloudSyncFrame,
+            coyote_vault_core::emergency::EmergencyCapsuleBody,
+        ),
+        VaultError,
+    > {
+        let object_bytes = SYNC_OBJECT_BYTES_V1;
+        let mut first_fault: Option<VaultError> = None;
+        let mut candidate_pools: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(self_name) = self.root.file_name().and_then(|name| name.to_str())
+            && validate_channel(self_name).is_ok()
+            && let Some(parent) = self.root.parent()
+        {
+            candidate_pools.push((parent.to_path_buf(), self_name.to_owned()));
+        }
+        match fs::read_dir(&self.root) {
+            Ok(entries) => {
+                let mut subchannels = Vec::new();
+                for entry in entries {
+                    let path = match entry {
+                        Ok(entry) => entry.path(),
+                        Err(err) => {
+                            first_fault.get_or_insert(VaultError::Io(err));
+                            continue;
+                        }
+                    };
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if validate_channel(name).is_err() {
+                        continue;
+                    }
+                    let meta = match retry_transient_io(|| fs::symlink_metadata(&path)) {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            first_fault.get_or_insert(VaultError::Io(err));
+                            continue;
+                        }
+                    };
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        subchannels.push(name.to_owned());
+                    }
+                }
+                subchannels.sort();
+                for channel_hex in subchannels {
+                    candidate_pools.push((self.root.clone(), channel_hex));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                first_fault.get_or_insert(VaultError::Io(err));
+            }
+        }
+
+        let mut latest: Option<(
+            PathBuf,
+            String,
+            CloudSyncFrame,
+            coyote_vault_core::emergency::EmergencyCapsuleBody,
+        )> = None;
+        for (pool_root, channel_hex) in candidate_pools {
+            let Ok(channel_bytes) = coyote_vault_core::sync::parse_hex_array::<32>(&channel_hex)
+            else {
+                continue;
+            };
+            let pool = match BlindSyncPool::new(pool_root.clone()) {
+                Ok(pool) => pool,
+                Err(error) => {
+                    first_fault.get_or_insert(error);
+                    continue;
+                }
+            };
+            let paths = match pool.object_paths_for_bytes(&channel_hex, object_bytes) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    first_fault.get_or_insert(error);
+                    continue;
+                }
+            };
+            for path in paths {
+                let id = match object_id_from_path(&path) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        first_fault.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let frame = match read_sync_object_for_bytes(&path, id, object_bytes) {
+                    Ok(frame) => frame,
+                    Err(error) if is_vanished(&error) => continue,
+                    Err(VaultError::AuthenticationFailed | VaultError::Serialization) => continue,
+                    Err(VaultError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        first_fault.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let Some(prefix) = frame.bytes.get(..LOCATOR_PREFIX_BYTES) else {
+                    continue;
+                };
+                let Ok(Some(_descriptor)) = coyote_vault_core::emergency::probe_emergency_locator(
+                    locator_key,
+                    &channel_bytes,
+                    object_bytes,
+                    &id,
+                    prefix,
+                ) else {
+                    continue;
+                };
+                let Ok(body) = coyote_vault_core::emergency::open_emergency_capsule_object(
+                    locator_key,
+                    &channel_bytes,
+                    object_bytes,
+                    &frame,
+                ) else {
+                    continue;
+                };
+                if coyote_vault_core::sync::hex_lower(&body.blind_channel_id) != channel_hex {
+                    continue;
+                }
+                let replace = latest.as_ref().is_none_or(|(_, _, prev_frame, prev_body)| {
+                    body.policy_epoch > prev_body.policy_epoch
+                        || (body.policy_epoch == prev_body.policy_epoch && id > prev_frame.id)
+                });
+                if replace {
+                    latest = Some((pool_root.clone(), channel_hex.clone(), frame, body));
+                }
+            }
+        }
+        latest.ok_or_else(|| first_fault.unwrap_or(VaultError::AuthenticationFailed))
     }
 
     /// Locates and reads the highest-sequence Setup Capsule (`kind = 0x01`) in `<data_dir>/<channel>/`.
@@ -1854,6 +2011,194 @@ impl BlindSyncPool {
         };
         vault.record_sync_pool_maintenance(channel, &[], &maintenance.removed)?;
         Ok(maintenance)
+    }
+
+    /// Executes crash-safe 4-step `0x07` Emergency Capsule publication against `vault` (standalone CLI):
+    /// writes `pending.object_id.bin` and fresh churn decoys before committing SQLite state, then
+    /// unlinks any superseded `previous_object_id.bin` and quantizes `<data_dir>/<channel>/` to `Quantum: 8`.
+    ///
+    /// # Arguments
+    /// * `vault` - Mutable unlocked [`coyote_vault_core::storage::Vault`] owning `PendingEmergencyCapsule`.
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `pending` - Newly sealed [`coyote_vault_core::sync::PendingEmergencyCapsule`] (`0x07`).
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` once all 4 crash-safe phases complete, or `Err(VaultError)`.
+    pub fn rotate_emergency_capsule_for_vault(
+        &self,
+        vault: &mut coyote_vault_core::storage::Vault,
+        channel: &str,
+        pending: &coyote_vault_core::sync::PendingEmergencyCapsule,
+        object_bytes: u32,
+    ) -> Result<PoolMaintenance, VaultError> {
+        let structured = vault.sync_structured_object_ids()?;
+        let local_chaff = vault.sync_local_chaff_ids(channel)?;
+        let mut before_vault = &mut *vault;
+        let maintenance = {
+            let vault_cell = std::cell::RefCell::new(&mut before_vault);
+            self.rotate_emergency_capsule_write_first_guarded(
+                channel,
+                pending,
+                &structured,
+                &local_chaff,
+                object_bytes,
+                |planned| {
+                    vault_cell
+                        .borrow_mut()
+                        .record_sync_pool_maintenance(channel, planned, &[])
+                },
+                || {
+                    vault_cell
+                        .borrow_mut()
+                        .commit_pending_emergency_capsule(&pending.object_id)
+                        .map(|_| ())
+                },
+                || Ok(()),
+            )?
+        };
+        vault.record_sync_pool_maintenance(channel, &[], &maintenance.removed)?;
+        let _ = self.purge_retired_emergency_capsules_for_vault(vault, channel)?;
+        Ok(maintenance)
+    }
+
+    /// Unlinks any retired `0x07` Emergency Capsule `.bin` files queued in
+    /// `CloudSyncState.retired_emergency_capsule_ids` once no `PendingEmergencyCapsule` remains
+    /// staged, and acknowledges their removal in SQLite before decoy-chaff quantization runs.
+    ///
+    /// # Arguments
+    /// * `vault` - Mutable unlocked [`coyote_vault_core::storage::Vault`] handle.
+    /// * `channel` - 64-character lowercase hex personal blind channel directory name.
+    ///
+    /// # Returns
+    /// * `Ok(usize)` count of retired `0x07` `.bin` files unlinked on disk, or `Err(VaultError)`.
+    pub fn purge_retired_emergency_capsules_for_vault(
+        &self,
+        vault: &mut coyote_vault_core::storage::Vault,
+        channel: &str,
+    ) -> Result<usize, VaultError> {
+        if vault.pending_emergency_capsule()?.is_some() {
+            return Ok(0);
+        }
+        let retired = vault.retired_emergency_capsule_ids()?;
+        if retired.is_empty() {
+            return Ok(0);
+        }
+        let deleted = self.delete_objects_guarded(channel, &retired, || Ok(()))?;
+        vault.acknowledge_retired_emergency_capsules(channel, &retired)?;
+        Ok(deleted)
+    }
+
+    /// Full 4-step crash-safe `0x07` Emergency Capsule rotation evaluating `check_allowed` before
+    /// every `.bin` write and unlink:
+    /// 1. Pre-records planned churn chaff IDs (plus `pending.object_id` if not yet in `structured_ids`).
+    /// 2. Writes `pending.object_id.bin` (`512 KiB`) and `2` fresh decoy chaff files to `<data_dir>/<channel>/`.
+    /// 3. Commits `commit_capsule` in SQLite (promoting `pending.object_id` and recording `previous_object_id` in `local_chaff_ids`).
+    /// 4. Unlinks `previous_object_id` and excess local chaff, then re-quantizes to `Quantum: 8`.
+    ///
+    /// # Arguments
+    /// * `channel` - 64-character lowercase hex blind channel identifier.
+    /// * `pending` - Newly sealed [`coyote_vault_core::sync::PendingEmergencyCapsule`].
+    /// * `structured_ids` - Active structured object IDs prior to publication.
+    /// * `local_chaff` - Locally minted decoy chaff IDs prior to publication.
+    /// * `object_bytes` - Supported uniform object byte size (`524,288` in `v1`).
+    /// * `before_create` - Pre-write hook persisting planned chaff/capsule IDs in SQLite.
+    /// * `commit_capsule` - Post-write, pre-unlink hook committing `pending` in SQLite.
+    /// * `check_allowed` - Pre-mutation epoch/pause guard evaluated before each disk write or unlink.
+    ///
+    /// # Returns
+    /// * `Ok(PoolMaintenance)` summarizing created and removed IDs after re-quantization, or `Err(VaultError)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_emergency_capsule_write_first_guarded(
+        &self,
+        channel: &str,
+        pending: &coyote_vault_core::sync::PendingEmergencyCapsule,
+        structured_ids: &BTreeSet<[u8; 16]>,
+        local_chaff: &BTreeSet<[u8; 16]>,
+        object_bytes: u32,
+        mut before_create: impl FnMut(&[[u8; 16]]) -> Result<(), VaultError>,
+        commit_capsule: impl FnOnce() -> Result<(), VaultError>,
+        mut check_allowed: impl FnMut() -> Result<(), VaultError>,
+    ) -> Result<PoolMaintenance, VaultError> {
+        ensure_supported_object_bytes(object_bytes)?;
+        if pending.bytes.len() != object_bytes as usize || pending.policy_epoch == 0 {
+            return Err(VaultError::Serialization);
+        }
+        let previous_id = pending.previous_object_id.filter(|id| *id != [0u8; 16]);
+        if previous_id.is_some_and(|prev| prev == pending.object_id) {
+            return Err(VaultError::Crypto(
+                "emergency capsule filename rotation did not occur",
+            ));
+        }
+        let mut next_structured = structured_ids.clone();
+        if let Some(prev) = previous_id {
+            next_structured.remove(&prev);
+        }
+        next_structured.insert(pending.object_id);
+
+        check_allowed()?;
+        let before_ids = self.object_ids(channel)?;
+        let old_chaff_victims = before_ids
+            .intersection(local_chaff)
+            .filter(|id| !next_structured.contains(*id) && Some(**id) != previous_id)
+            .take(SYNC_CHURN_CHAFF_COUNT)
+            .copied()
+            .collect::<Vec<_>>();
+
+        let mut planned_churn = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT);
+        for _ in 0..SYNC_CHURN_CHAFF_COUNT {
+            planned_churn.push(new_chaff_object_with_bytes(object_bytes)?);
+        }
+        let mut pre_record_ids = Vec::with_capacity(SYNC_CHURN_CHAFF_COUNT + 1);
+        if !structured_ids.contains(&pending.object_id) {
+            pre_record_ids.push(pending.object_id);
+        }
+        pre_record_ids.extend(planned_churn.iter().map(|chaff| chaff.id));
+        before_create(&pre_record_ids)?;
+
+        let frame = CloudSyncFrame {
+            id: pending.object_id,
+            bytes: pending.bytes.clone(),
+        };
+        check_allowed()?;
+        self.write_object_for_bytes(channel, &frame, object_bytes)?;
+        let mut outcome = PoolMaintenance::default();
+        for chaff in planned_churn {
+            check_allowed()?;
+            if self.write_object_for_bytes(channel, &chaff, object_bytes)? {
+                outcome.created.push(chaff.id);
+            }
+        }
+
+        commit_capsule()?;
+
+        let mut own = local_chaff.clone();
+        own.remove(&pending.object_id);
+        own.extend(outcome.created.iter().copied());
+        if let Some(prev) = previous_id {
+            own.insert(prev);
+            self.delete_objects_guarded(channel, &[prev], &mut check_allowed)?;
+            own.remove(&prev);
+            outcome.removed.push(prev);
+        }
+        if !old_chaff_victims.is_empty() {
+            self.delete_objects_guarded(channel, &old_chaff_victims, &mut check_allowed)?;
+            for id in &old_chaff_victims {
+                own.remove(id);
+            }
+            outcome.removed.extend(old_chaff_victims.iter().copied());
+        }
+
+        let requantized = self.ensure_pool_quantized_with_hook_guarded(
+            channel,
+            &next_structured,
+            &own,
+            object_bytes,
+            &mut before_create,
+            &mut check_allowed,
+        )?;
+        outcome.absorb(requantized);
+        Ok(outcome)
     }
 
     /// Variant of [`Self::rotate_capsule_write_first`] invoking `before_create` with candidate

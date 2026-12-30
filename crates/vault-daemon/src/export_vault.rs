@@ -36,7 +36,7 @@ use chacha20::{
 use coyote_vault_core::{
     VaultError,
     crypto::{KdfParams, MIN_TEST_M_COST_KIB},
-    envelope::{CustomField, CustomFieldKind, ItemDetails, ItemType, VaultRecord},
+    envelope::{CustomField, CustomFieldKind, ItemDetails, ItemType, RecordKind, VaultRecord},
     files::{FileSummary, sanitize_imported_filename},
     storage::{ItemSummary, Vault},
 };
@@ -929,6 +929,9 @@ fn build_one_pux_archive(
         let chunk_ids: Vec<Uuid> = summary_chunk.iter().map(|s| s.id).collect();
         let batch = vault.get_items_batch(&chunk_ids)?;
         for (item_id, record) in batch {
+            if record.kind != RecordKind::Real {
+                continue;
+            }
             let bucket = if let Some(shared_id) = record.folder_id {
                 OnePuxBucket::SharedFolder(shared_id)
             } else if let Some(personal_id) = record.personal_folder_id {
@@ -2076,6 +2079,9 @@ fn write_kdbx_item_batch(
         let chunk_ids: Vec<Uuid> = chunk.iter().map(|s| s.id).collect();
         let batch = vault.get_items_batch(&chunk_ids)?;
         for (item_id, record) in batch {
+            if record.kind != RecordKind::Real {
+                continue;
+            }
             file_count = file_count.saturating_add(write_kdbx_decrypted_item_entry(
                 vault,
                 writer,
@@ -2457,6 +2463,9 @@ fn build_csv_export(
         let chunk_ids: Vec<Uuid> = summary_chunk.iter().map(|s| s.id).collect();
         let batch = vault.get_items_batch(&chunk_ids)?;
         for (_, record) in batch {
+            if record.kind != RecordKind::Real {
+                continue;
+            }
             let folder_label: &str = if let Some(shared_id) = record.folder_id {
                 structure
                     .shared_folders

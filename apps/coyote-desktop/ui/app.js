@@ -163,6 +163,21 @@ let retrievingPendingRotatedKit = false;
 let renderedItemCount = 0;
 let virtualStartIndex = 0;
 let virtualEndIndex = 0;
+let emergencyRefreshSeq = 0;
+let emergencyStatusState = null;
+let guardianPassesState = [];
+let emergencySetupMode = "2of3";
+let emergencyCustomTotal = 3;
+let emergencyCustomThreshold = 2;
+let emergencySetupSlots = [];
+let issuedGuardianInvites = [];
+let activeGuardianPassId = null;
+let guardianInspectSeq = 0;
+let guardianInspectedToken = "";
+let guardianInspectionState = null;
+let guardianReleaseStep = "locator";
+let guardianCountdownTimer = null;
+let emergencyCeremonyState = null;
 let pendingUnsavedDiscardAction = null;
 let aliasDomainFilter = "all";
 let activeFolderMenuTrigger = null;
@@ -1656,6 +1671,7 @@ function scrubAllSecrets() {
   setPathInput("import-kdbx-keyfile", "");
   clearChildren(byId("home-advisories"));
   byId("home-advisories").hidden = true;
+  scrubEmergencyRecoveryDomAndState();
 }
 
 // --- Navigation, Profiles & Session State ---
@@ -1803,7 +1819,12 @@ function showView(name, preserveNotices = false, preserveItemDraft = false) {
   document.body.classList.toggle("auth-active", name === "auth");
   for (const view of views) byId(`${view}-view`).hidden = view !== name;
   byId("view-title").textContent = name === "auth" ? (authMode === "unlock" ? "Unlock your vault" : "Create your vault") : titles[name];
-  if (name === "security") syncPreferencesView();
+  if (name === "security") {
+    syncPreferencesView();
+    if (sessionState === "unlocked") {
+      refreshEmergencyRecovery();
+    }
+  }
   if (name === "files" && sessionState === "unlocked") {
     populateFileParentSelect();
     if (filesTableDirty) renderFilesTable();
@@ -1988,6 +2009,9 @@ function renderAuth() {
   byId("init-no-keychain").hidden = Boolean(bootstrap.keychain_available);
   syncLockControlTooltips();
   renderVaultQuickSwitch();
+  if (windowRole === "main" && sessionState !== "unlocked") {
+    refreshLockedCeremonyResumeBanner();
+  }
 }
 
 /**
@@ -3682,7 +3706,8 @@ async function refreshAll() {
     refreshPersonalFolders({ deferRender: true }),
     refreshSlots(),
     refreshIntegrationCapabilities(),
-    pollBreachAuditOnce()
+    pollBreachAuditOnce(),
+    currentView === "security" ? refreshEmergencyRecovery() : Promise.resolve()
   ]);
   if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
   const querySeqAtItemsEnd = pagedQuerySeq;
@@ -3990,6 +4015,15 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
     byId("connect-recovery-key").value = "";
     byId("connect-master-password").value = "";
   }
+  if (
+    closing === "emergency-setup-modal" ||
+    closing === "emergency-invites-modal" ||
+    closing === "accept-guardian-pass-modal" ||
+    closing === "guardian-approval-modal" ||
+    closing === "emergency-recover-modal"
+  ) {
+    scrubEmergencyModalControls(closing);
+  }
   if (recoveryReturnEmergency && !transitioningToAnotherModal) {
     if (closing === "recovery-qr-preview-modal") {
       byId("emergency-ack").checked = true;
@@ -4079,12 +4113,16 @@ function showEmergency(created) {
 function closeEmergency() {
   if (!byId("emergency-ack").checked) return;
   const shouldPromptDistress = promptDistressAfterOnboarding && !currentStatus?.distress_pin_configured;
+  const shouldFinalizeRotated = pendingRotatedKitNeedsFinalize && sessionState === "unlocked";
   promptDistressAfterOnboarding = false;
   onboardingRecoveryQr = null;
   setPathInput("emergency-keyfile-path", "");
   byId("emergency-keyfile-modal").hidden = true;
   clearNotices();
   showView("vault");
+  if (shouldFinalizeRotated) {
+    finalizeRotatedRecoveryKitIfNeeded();
+  }
   if (shouldPromptDistress) {
     openDistressPinModal(true);
   }
@@ -12414,7 +12452,8 @@ async function refreshWorkspaceFromBackground() {
       refreshFiles(),
       refreshFolders({ deferRender: true }),
       refreshPersonalFolders({ deferRender: true }),
-      refreshIntegrationCapabilities()
+      refreshIntegrationCapabilities(),
+      currentView === "security" ? refreshEmergencyRecovery() : Promise.resolve()
     ]);
   } catch (error) {
     if (epoch === workspaceEpoch && sessionState === "unlocked") {
@@ -12929,6 +12968,1928 @@ byId("clear-distress-pin-form").addEventListener("submit", async (event) => {
   });
 });
 
+// --- Trusted Contact Emergency Recovery (ADR-036) ---
+
+/**
+ * Formats a 32-character hex public-key fingerprint into 4-character monospace groups.
+ * @param {string|null|undefined} raw - Hex fingerprint string.
+ * @returns {string} Space-grouped fingerprint string or empty string.
+ */
+function formatGroupedFingerprint(raw) {
+  const cleaned = String(raw || "").trim().replace(/\s+/g, "");
+  if (!cleaned) return "";
+  const groups = cleaned.match(/.{1,4}/g);
+  return groups ? groups.join(" ") : cleaned;
+}
+
+/**
+ * Formats a non-negative countdown duration in seconds into a calm `"Xh Ym"` (or `"Ym Zs"` under
+ * 1 hour) readout for the guardian waiting-timer banner.
+ * @param {number} seconds - Remaining seconds until timer unlock.
+ * @returns {string} Human-readable countdown duration string.
+ */
+function formatWaitingCountdown(seconds) {
+  const clamped = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
+}
+
+/**
+ * Stops any active 1-second guardian waiting-timer interval in `#guardian-approval-modal`.
+ * Inputs: None.
+ * @returns {void} Clears `guardianCountdownTimer`.
+ */
+function stopGuardianCountdownTimer() {
+  if (guardianCountdownTimer) {
+    clearInterval(guardianCountdownTimer);
+    guardianCountdownTimer = null;
+  }
+}
+
+/**
+ * Creates a clean 8-slot array of contact draft slots for `#emergency-setup-modal`.
+ * Inputs: None.
+ * @returns {Array<{label: string, fingerprint: string, publicKey: Object|null, verified: boolean}>} Fresh contact slot descriptors (`8` slots).
+ */
+function createBlankEmergencySlots() {
+  return Array.from({ length: 8 }, () => ({
+    label: "",
+    fingerprint: "",
+    publicKey: null,
+    verified: false
+  }));
+}
+
+/**
+ * Resolves `(threshold, total)` for the active `#emergency-setup-modal` mode (`2of3`, `1of1`, `3of5`, or `custom`).
+ * Inputs: None.
+ * @returns {{threshold: number, total: number}} Active quorum parameters (`1 <= threshold <= total <= 8`).
+ */
+function resolveEmergencySetupQuorum() {
+  if (emergencySetupMode === "1of1") return { threshold: 1, total: 1 };
+  if (emergencySetupMode === "3of5") return { threshold: 3, total: 5 };
+  if (emergencySetupMode === "custom") {
+    const total = Math.max(1, Math.min(8, Number(emergencyCustomTotal) || 3));
+    const threshold = Math.max(1, Math.min(total, Number(emergencyCustomThreshold) || 1));
+    return { threshold, total };
+  }
+  return { threshold: 2, total: 3 };
+}
+
+/**
+ * Rebuilds the `#emergency-custom-threshold` `<select>` options (`1..=emergencyCustomTotal`) while
+ * clamping `emergencyCustomThreshold <= emergencyCustomTotal`.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#emergency-custom-total` and `#emergency-custom-threshold`.
+ */
+function syncEmergencyCustomQuorumControls() {
+  const totalSel = byId("emergency-custom-total");
+  const threshSel = byId("emergency-custom-threshold");
+  if (!totalSel || !threshSel) return;
+  emergencyCustomTotal = Math.max(1, Math.min(8, Number(emergencyCustomTotal) || 3));
+  emergencyCustomThreshold = Math.max(1, Math.min(emergencyCustomTotal, Number(emergencyCustomThreshold) || 1));
+  totalSel.value = String(emergencyCustomTotal);
+  clearChildren(threshSel);
+  for (let m = 1; m <= emergencyCustomTotal; m += 1) {
+    const opt = document.createElement("option");
+    opt.value = String(m);
+    opt.textContent = `${m} contact${m === 1 ? "" : "s"}`;
+    threshSel.append(opt);
+  }
+  threshSel.value = String(emergencyCustomThreshold);
+}
+
+/**
+ * Checks whether an unexpired `<state_dir>/emergency-recovery/active.bin` ceremony exists while
+ * locked on the main window and toggles `#emergency-resume-banner` accordingly.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `#emergency-resume-banner` reflects saved ceremony status.
+ */
+async function refreshLockedCeremonyResumeBanner() {
+  const banner = byId("emergency-resume-banner");
+  if (!banner || windowRole !== "main" || sessionState === "unlocked") {
+    if (banner) banner.hidden = true;
+    return;
+  }
+  const epoch = workspaceEpoch;
+  try {
+    const resumed = await invoke("resume_emergency_recovery_ceremony");
+    if (epoch !== workspaceEpoch || sessionState === "unlocked") return;
+    const ceremony = resumed?.ceremony;
+    if (!ceremony?.active) {
+      banner.hidden = true;
+      return;
+    }
+    const copy = byId("emergency-resume-copy");
+    if (copy) {
+      if (ceremony.ready_to_complete) {
+        copy.textContent = "All required trusted contact recovery codes are verified! Resume now to set your new Master Password.";
+      } else if (ceremony.locator_applied) {
+        const have = (ceremony.collected_guardian_indices || []).length;
+        const need = Number(ceremony.threshold || 1);
+        copy.textContent = `Capsule located (${have} of ${need} contact recovery code(s) collected). Resume to copy contact tickets or enter CYRS1 codes.`;
+      } else {
+        copy.textContent = "Saved recovery ceremony active on this computer. Resume to view your 4-Word Safety Phrase or enter your contact's CYEL1 Locator Token.";
+      }
+    }
+    banner.hidden = false;
+  } catch (_error) {
+    banner.hidden = true;
+  }
+}
+
+/**
+ * Scrubs transient controls inside a closing Trusted Contact Emergency Recovery modal without
+ * wiping persistent unlocked Preferences cards.
+ * @param {string} modalId - DOM ID of the closing emergency modal.
+ * @returns {void} Clears token textareas, countdown intervals, and transient modal state.
+ */
+function scrubEmergencyModalControls(modalId) {
+  if (modalId === "emergency-setup-modal") {
+    emergencySetupSlots = createBlankEmergencySlots();
+    clearChildren(byId("emergency-contact-slots"));
+    byId("emergency-owner-label").value = "";
+    byId("emergency-verification-question").value = "";
+    byId("emergency-setup-error").hidden = true;
+    byId("emergency-setup-error").textContent = "";
+  }
+  if (modalId === "emergency-invites-modal") {
+    for (const inv of issuedGuardianInvites) {
+      if (inv && typeof inv === "object") inv.invite_token = "";
+    }
+    issuedGuardianInvites = [];
+    clearChildren(byId("emergency-issued-invites-list"));
+  }
+  if (modalId === "accept-guardian-pass-modal") {
+    byId("accept-guardian-token-input").value = "";
+    byId("accept-guardian-error").hidden = true;
+    byId("accept-guardian-error").textContent = "";
+  }
+  if (modalId === "guardian-approval-modal") {
+    stopGuardianCountdownTimer();
+    guardianInspectSeq += 1;
+    guardianInspectedToken = "";
+    activeGuardianPassId = null;
+    guardianInspectionState = null;
+    guardianReleaseStep = "locator";
+    byId("guardian-approval-owner").textContent = "";
+    byId("guardian-approval-threshold-badge").textContent = "";
+    byId("guardian-timer-headline").textContent = "";
+    byId("guardian-timer-detail").textContent = "";
+    byId("guardian-requester-note").textContent = "";
+    byId("guardian-requester-note").hidden = true;
+    byId("guardian-verification-question-text").textContent = "";
+    byId("guardian-verification-question-box").hidden = true;
+    byId("guardian-request-token").value = "";
+    byId("guardian-challenge-token").value = "";
+    byId("guardian-issued-token").value = "";
+    byId("guardian-issued-token-box").hidden = true;
+    byId("guardian-sas-phrase").textContent = "";
+    if (byId("guardian-sas-card")) byId("guardian-sas-card").hidden = false;
+    byId("guardian-sas-confirmed").checked = false;
+    byId("guardian-sas-confirmed").disabled = false;
+    byId("guardian-inspection-panel").hidden = true;
+    byId("guardian-approval-error").hidden = true;
+    byId("guardian-approval-error").textContent = "";
+  }
+  if (modalId === "emergency-recover-modal") {
+    emergencyCeremonyState = null;
+    setPathInput("emergency-recover-data-dir", "");
+    setPathInput("emergency-new-keyfile", "");
+    byId("emergency-recover-note").value = "";
+    byId("emergency-recover-display-name").value = "";
+    byId("emergency-locator-input").value = "";
+    byId("emergency-share-reply-input").value = "";
+    byId("emergency-new-password").value = "";
+    byId("emergency-confirm-password").value = "";
+    byId("recover-sas-phrase").textContent = "";
+    clearChildren(byId("emergency-challenge-cards"));
+    byId("emergency-recover-error").hidden = true;
+    byId("emergency-recover-error").textContent = "";
+  }
+}
+
+/**
+ * Scrubs all Trusted Contact Emergency Recovery tokens, timers, rosters, and wizard DOM nodes
+ * during vault lock, profile switch, or background window concealment.
+ * Inputs: None.
+ * @returns {void} Resets all emergency recovery memory state and DOM elements.
+ */
+function scrubEmergencyRecoveryDomAndState() {
+  emergencyRefreshSeq += 1;
+  guardianInspectSeq += 1;
+  guardianInspectedToken = "";
+  stopGuardianCountdownTimer();
+  emergencyStatusState = null;
+  guardianPassesState = [];
+  emergencySetupMode = "2of3";
+  emergencyCustomTotal = 3;
+  emergencyCustomThreshold = 2;
+  emergencySetupSlots = createBlankEmergencySlots();
+  for (const inv of issuedGuardianInvites) {
+    if (inv && typeof inv === "object") inv.invite_token = "";
+  }
+  issuedGuardianInvites = [];
+  activeGuardianPassId = null;
+  guardianInspectionState = null;
+  guardianReleaseStep = "locator";
+  emergencyCeremonyState = null;
+  setPathInput("emergency-recover-data-dir", "");
+  setPathInput("emergency-new-keyfile", "");
+  if (byId("emergency-cooldown-hours")) byId("emergency-cooldown-hours").value = "48";
+  if (byId("emergency-custom-quorum-row")) byId("emergency-custom-quorum-row").hidden = true;
+  for (const id of [
+    "emergency-owner-label",
+    "emergency-verification-question",
+    "accept-guardian-token-input",
+    "guardian-request-token",
+    "guardian-challenge-token",
+    "guardian-issued-token",
+    "emergency-recover-note",
+    "emergency-recover-display-name",
+    "emergency-locator-input",
+    "emergency-share-reply-input",
+    "emergency-new-password",
+    "emergency-confirm-password"
+  ]) {
+    if (byId(id)) byId(id).value = "";
+  }
+  for (const id of [
+    "guardian-approval-owner",
+    "guardian-approval-threshold-badge",
+    "guardian-timer-headline",
+    "guardian-timer-detail",
+    "guardian-requester-note",
+    "guardian-verification-question-text",
+    "guardian-sas-phrase",
+    "recover-sas-phrase",
+    "emergency-setup-error",
+    "accept-guardian-error",
+    "guardian-approval-error",
+    "emergency-recover-error"
+  ]) {
+    if (byId(id)) byId(id).textContent = "";
+  }
+  for (const errId of [
+    "emergency-setup-error",
+    "accept-guardian-error",
+    "guardian-approval-error",
+    "emergency-recover-error"
+  ]) {
+    if (byId(errId)) byId(errId).hidden = true;
+  }
+  for (const id of [
+    "emergency-guardian-roster",
+    "emergency-contact-slots",
+    "emergency-issued-invites-list",
+    "guardian-pass-list",
+    "emergency-challenge-cards"
+  ]) {
+    if (byId(id)) clearChildren(byId(id));
+  }
+  if (byId("emergency-resume-banner")) byId("emergency-resume-banner").hidden = true;
+  renderEmergencyOwnerCard();
+  renderGuardianPassesCard();
+  if (byId("guardian-requester-note")) byId("guardian-requester-note").hidden = true;
+  if (byId("guardian-verification-question-box")) byId("guardian-verification-question-box").hidden = true;
+  if (byId("guardian-sas-card")) byId("guardian-sas-card").hidden = false;
+  if (byId("guardian-sas-confirmed")) {
+    byId("guardian-sas-confirmed").checked = false;
+    byId("guardian-sas-confirmed").disabled = false;
+  }
+  if (byId("guardian-issued-token-box")) byId("guardian-issued-token-box").hidden = true;
+  if (byId("guardian-inspection-panel")) byId("guardian-inspection-panel").hidden = true;
+}
+
+/**
+ * Renders the owner's `Trusted Contact Emergency Recovery` card in Preferences (`#emergency-owner-card`).
+ * Inputs: None.
+ * @returns {void} Updates badge, policy summary, enrolled contact roster, and button labels.
+ */
+function renderEmergencyOwnerCard() {
+  const status = emergencyStatusState;
+  const badge = byId("emergency-status-badge");
+  const summary = byId("emergency-status-summary");
+  const roster = byId("emergency-guardian-roster");
+  const setupBtn = byId("open-emergency-setup");
+  const disableBtn = byId("open-emergency-disable");
+  if (!badge || !summary || !roster || !setupBtn || !disableBtn) return;
+  clearChildren(roster);
+  if (!status?.active) {
+    badge.textContent = "Not configured";
+    badge.classList.remove("ready-badge");
+    summary.textContent = "Split an encrypted recovery capsule across trusted contacts inside your synced Vault Data Folder—protected by a 4-Word Safety Phrase live-call check, mandatory waiting timer, and automatic post-recovery channel rotation.";
+    roster.hidden = true;
+    setupBtn.textContent = "Configure Trusted Contacts…";
+    disableBtn.hidden = true;
+    return;
+  }
+  const modeLabel = `${status.threshold} of ${status.total_guardians} Contact${status.total_guardians === 1 ? "" : "s"}`;
+  const waitLabel = status.cooldown_hours > 0 ? `${status.cooldown_hours}h waiting timer` : "Immediate after live call";
+  badge.textContent = `Active · ${modeLabel}`;
+  badge.classList.add("ready-badge");
+  summary.textContent = `Policy epoch #${status.policy_epoch} · ${modeLabel} required · ${waitLabel}.${status.verification_question ? ` Live-call question: "${status.verification_question}"` : ""}`;
+  setupBtn.textContent = "Configure / Update Trusted Contacts…";
+  disableBtn.hidden = false;
+  for (const guardian of status.guardians || []) {
+    const row = document.createElement("div");
+    row.className = "card slot-card";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `Contact #${guardian.guardian_index} · ${guardian.label}`;
+    const fp = document.createElement("p");
+    fp.className = "fingerprint";
+    fp.textContent = formatGroupedFingerprint(guardian.fingerprint);
+    info.append(title, fp);
+    row.append(info, makeBadge("Enrolled", true));
+    roster.append(row);
+  }
+  roster.hidden = roster.children.length === 0;
+}
+
+/**
+ * Renders the contact's `Trusted Contact Passes You Hold` card in Preferences (`#guardian-pass-list`).
+ * Inputs: None.
+ * @returns {void} Rebuilds pass cards with waiting-timer badges and review/remove actions.
+ */
+function renderGuardianPassesCard() {
+  const countBadge = byId("guardian-passes-count-badge");
+  const list = byId("guardian-pass-list");
+  if (!countBadge || !list) return;
+  clearChildren(list);
+  const count = guardianPassesState.length;
+  countBadge.textContent = `${count} pass${count === 1 ? "" : "es"}`;
+  if (count === 0) return;
+  for (const pass of guardianPassesState) {
+    const card = document.createElement("div");
+    card.className = "card slot-card";
+    const content = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `${pass.owner_display_name} · Contact #${pass.guardian_index}`;
+    const badges = document.createElement("div");
+    badges.append(
+      makeBadge(`${pass.threshold} of ${pass.total_guardians} Trusted Contact${pass.total_guardians === 1 ? "" : "s"}`),
+      makeBadge(pass.cooldown_hours > 0 ? `${pass.cooldown_hours}h waiting timer` : "Immediate after call")
+    );
+    if (pass.active_claim) {
+      const claimBadge = makeBadge(
+        pass.active_claim.ready
+          ? "Timer complete · Ready to approve"
+          : `Waiting · Ready in ${formatWaitingCountdown(pass.active_claim.remaining_seconds)}`,
+        pass.active_claim.ready
+      );
+      if (!pass.active_claim.ready) claimBadge.classList.add("warning-badge");
+      badges.append(claimBadge);
+    }
+    const fp = document.createElement("p");
+    fp.textContent = `Accepted ${new Date(pass.accepted_at_unix * 1000).toLocaleDateString()}`;
+    content.append(title, badges, fp);
+    const actions = document.createElement("div");
+    actions.className = "security-actions";
+    const reviewBtn = makeButton("Review Recovery Request…", () => openGuardianApprovalModal(pass.pass_id), "primary");
+    const removeBtn = makeButton("Remove Pass", () => deleteGuardianPassById(pass.pass_id), "danger-subtle");
+    actions.append(reviewBtn, removeBtn);
+    card.append(content, actions);
+    list.append(card);
+  }
+}
+
+/**
+ * Fetches both `get_emergency_recovery_status` and `list_guardian_passes` in parallel (`O(1)` /
+ * `O(|passes| <= 64)` point-key lookups) guarded by `workspaceEpoch` and `emergencyRefreshSeq`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once both Preferences cards are synchronized.
+ */
+async function refreshEmergencyRecovery() {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++emergencyRefreshSeq;
+  try {
+    const [statusResp, passesResp] = await Promise.all([
+      invoke("get_emergency_recovery_status"),
+      invoke("list_guardian_passes")
+    ]);
+    if (epoch !== workspaceEpoch || seq !== emergencyRefreshSeq || sessionState !== "unlocked") return;
+    emergencyStatusState = statusResp?.status || null;
+    guardianPassesState = Array.isArray(passesResp?.passes)
+      ? passesResp.passes.map((pass) => stampGuardianPassFetchedAt(pass))
+      : [];
+    renderEmergencyOwnerCard();
+    renderGuardianPassesCard();
+  } catch (_error) {
+    // Silent during transient refresh; foreground actions surface explicit errors.
+  }
+}
+
+/**
+ * Exports the active vault's `.coyote-contact` public-key card via native save dialog.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after writing `.coyote-contact` outside `data_dir`.
+ */
+async function exportMyContactCard() {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const slug = activeProfileTitle().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "coyote";
+  const outPath = await invoke("choose_save_file", {
+    defaultName: `${slug}.coyote-contact`,
+    prompt: "Save your Coyote Contact Card (.coyote-contact) to share with a trusted contact",
+    enforceDefaultExtension: true
+  });
+  if (!outPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+  try {
+    await invoke("export_contact_card", { outPath });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify("Contact Card (.coyote-contact) saved. Send it to your vault owner and confirm your 32-character fingerprint.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Loads a `.coyote-contact` file into slot `slotIndex` of `#emergency-setup-modal` via native file
+ * dialog and `load_contact_card`, resetting that slot's fingerprint confirmation checkbox.
+ * @param {number} slotIndex - 0-based contact slot index (`0..2`).
+ * @returns {Promise<void>} Resolves after validating the contact card and re-rendering slots.
+ */
+async function chooseContactCardForSlot(slotIndex) {
+  const epoch = workspaceEpoch;
+  const inputPath = await invoke("choose_file", {
+    prompt: `Choose Contact #${slotIndex + 1}'s Coyote Contact Card (.coyote-contact)`
+  });
+  if (!inputPath || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "emergency-setup-modal") return;
+  try {
+    const loaded = await invoke("load_contact_card", { inputPath });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "emergency-setup-modal") return;
+    if (currentStatus?.public_key_fingerprint && loaded.fingerprint === currentStatus.public_key_fingerprint) {
+      formError("emergency-setup-error", "You cannot enroll your own vault as its own trusted contact.");
+      return;
+    }
+    const slot = emergencySetupSlots[slotIndex];
+    if (!slot) return;
+    if (!slot.label.trim() && loaded.label_hint) {
+      slot.label = loaded.label_hint;
+    }
+    slot.fingerprint = loaded.fingerprint;
+    slot.publicKey = loaded.public_key;
+    slot.verified = false;
+    byId("emergency-setup-error").hidden = true;
+    renderEmergencyContactSlots();
+  } catch (error) {
+    formError("emergency-setup-error", friendlyError(error));
+  }
+}
+
+/**
+ * Renders the 3 (`2of3` mode) or 1 (`1of1` mode) contact enrollment cards inside
+ * `#emergency-contact-slots` using `document.createElement` and `textContent`.
+ * Inputs: None.
+ * @returns {void} Rebuilds `#emergency-contact-slots` DOM controls.
+ */
+function renderEmergencyContactSlots() {
+  const container = byId("emergency-contact-slots");
+  if (!container) return;
+  clearChildren(container);
+  const { total } = resolveEmergencySetupQuorum();
+  const sampleNames = ["Alex", "Jordan", "Sam", "Taylor", "Morgan", "Casey", "Riley", "Avery"];
+  for (let idx = 0; idx < total; idx += 1) {
+    const slot = emergencySetupSlots[idx];
+    const card = document.createElement("div");
+    card.className = "emergency-contact-slot";
+    card.dataset.slotIndex = String(idx);
+
+    const header = document.createElement("div");
+    header.className = "emergency-slot-header";
+    const heading = document.createElement("strong");
+    heading.textContent = total === 1 ? "Trusted Contact (1 of 1)" : `Trusted Contact #${idx + 1}`;
+    const loadBtn = makeButton("Load Contact Card (.coyote-contact)…", () => chooseContactCardForSlot(idx), "secondary");
+    loadBtn.id = `emergency-load-contact-${idx}`;
+    header.append(heading, loadBtn);
+
+    const nameLabel = document.createElement("label");
+    nameLabel.textContent = "Contact name";
+    const nameInput = document.createElement("input");
+    nameInput.id = `emergency-contact-name-${idx}`;
+    nameInput.maxLength = 64;
+    nameInput.autocomplete = "off";
+    nameInput.placeholder = sampleNames[idx] || `Contact ${idx + 1}`;
+    nameInput.value = slot.label;
+    nameInput.addEventListener("input", () => {
+      slot.label = nameInput.value;
+    });
+    nameLabel.append(nameInput);
+
+    const fpBox = document.createElement("div");
+    fpBox.id = `emergency-contact-fp-${idx}`;
+    fpBox.className = `emergency-fingerprint-pill${slot.fingerprint ? " loaded" : ""}`;
+    fpBox.textContent = slot.fingerprint
+      ? `Fingerprint: ${formatGroupedFingerprint(slot.fingerprint)}`
+      : "Load this contact's .coyote-contact card to display their 32-character post-quantum key fingerprint.";
+
+    const verifyLabel = document.createElement("label");
+    verifyLabel.className = "check";
+    const verifyCheck = document.createElement("input");
+    verifyCheck.id = `emergency-contact-verified-${idx}`;
+    verifyCheck.type = "checkbox";
+    verifyCheck.checked = Boolean(slot.fingerprint && slot.verified);
+    verifyCheck.disabled = !slot.fingerprint;
+    verifyCheck.addEventListener("change", () => {
+      slot.verified = verifyCheck.checked;
+    });
+    const verifyText = document.createElement("span");
+    verifyText.textContent = " Verified fingerprint with contact";
+    verifyLabel.append(verifyCheck, verifyText);
+
+    card.append(header, nameLabel, fpBox, verifyLabel);
+    container.append(card);
+  }
+}
+
+/**
+ * Switches `#emergency-setup-modal` among `"2of3"`, `"1of1"`, `"3of5"`, and `"custom"` (`M of N`
+ * up to `8` contacts), updating tab `aria-selected` states and re-rendering contact slots.
+ * @param {string} mode - `"2of3"`, `"1of1"`, `"3of5"`, or `"custom"`.
+ * @returns {void} Updates `emergencySetupMode` and calls `renderEmergencyContactSlots()`.
+ */
+function setEmergencySetupMode(mode) {
+  emergencySetupMode = ["1of1", "3of5", "custom"].includes(mode) ? mode : "2of3";
+  for (const [id, tabMode] of [
+    ["emergency-mode-2of3", "2of3"],
+    ["emergency-mode-1of1", "1of1"],
+    ["emergency-mode-3of5", "3of5"],
+    ["emergency-mode-custom", "custom"]
+  ]) {
+    const btn = byId(id);
+    if (btn) {
+      const selected = emergencySetupMode === tabMode;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-selected", String(selected));
+    }
+  }
+  const customRow = byId("emergency-custom-quorum-row");
+  if (customRow) {
+    customRow.hidden = emergencySetupMode !== "custom";
+  }
+  if (emergencySetupMode === "custom") {
+    syncEmergencyCustomQuorumControls();
+  }
+  renderEmergencyContactSlots();
+}
+
+/**
+ * Initializes `#emergency-setup-modal` from `emergencyStatusState` (preserving arbitrary `1..=8`
+ * contact rosters and `M of N` thresholds without truncation, or defaulting to `2-of-3` + `48h`)
+ * and mounts `#current-auth-fields` into `#emergency-setup-form`.
+ * Inputs: None.
+ * @returns {void} Opens `#emergency-setup-modal`.
+ */
+function openEmergencySetupModal() {
+  if (sessionState !== "unlocked") return;
+  emergencySetupSlots = createBlankEmergencySlots();
+  const active = emergencyStatusState?.active ? emergencyStatusState : null;
+  if (active && Array.isArray(active.guardians)) {
+    for (let idx = 0; idx < Math.min(8, active.guardians.length); idx += 1) {
+      const g = active.guardians[idx];
+      emergencySetupSlots[idx] = {
+        label: g.label || "",
+        fingerprint: g.fingerprint || "",
+        publicKey: g.public_key || null,
+        verified: true
+      };
+    }
+  }
+  let initialMode = "2of3";
+  if (active) {
+    if (active.total_guardians === 1 && active.threshold === 1) {
+      initialMode = "1of1";
+    } else if (active.total_guardians === 3 && active.threshold === 2) {
+      initialMode = "2of3";
+    } else if (active.total_guardians === 5 && active.threshold === 3) {
+      initialMode = "3of5";
+    } else {
+      initialMode = "custom";
+      emergencyCustomTotal = active.total_guardians;
+      emergencyCustomThreshold = active.threshold;
+    }
+  } else {
+    emergencyCustomTotal = 3;
+    emergencyCustomThreshold = 2;
+  }
+  byId("emergency-cooldown-hours").value = String(active ? active.cooldown_hours : 48);
+  byId("emergency-owner-label").value = active?.owner_display_name || activeProfileTitle();
+  byId("emergency-verification-question").value = active?.verification_question || "";
+  byId("emergency-setup-error").hidden = true;
+  byId("emergency-setup-error").textContent = "";
+  setEmergencySetupMode(initialMode);
+  openModal("emergency-setup-modal", "emergency-setup-form");
+}
+
+/**
+ * Renders the newly minted `CYGI1-...` Guardian Passes inside `#emergency-invites-modal` with
+ * per-contact `.coyote-guardian` save and concealed clipboard copy actions.
+ * Inputs: None.
+ * @returns {void} Populates `#emergency-issued-invites-list`.
+ */
+function renderIssuedGuardianInvitesModal() {
+  const list = byId("emergency-issued-invites-list");
+  if (!list) return;
+  clearChildren(list);
+  for (const invite of issuedGuardianInvites) {
+    const card = document.createElement("div");
+    card.className = "card slot-card";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `Contact #${invite.guardian_index} · ${invite.label}`;
+    const fp = document.createElement("p");
+    fp.className = "fingerprint";
+    fp.textContent = formatGroupedFingerprint(invite.fingerprint);
+    const statusPill = makeBadge("Not yet exported");
+    info.append(title, fp, statusPill);
+
+    const actions = document.createElement("div");
+    actions.className = "security-actions";
+    const slug = String(invite.label || `contact-${invite.guardian_index}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || `contact-${invite.guardian_index}`;
+    const saveBtn = makeButton("Save Guardian Pass (.coyote-guardian)…", async () => {
+      const tokenToSave = invite.invite_token;
+      if (!tokenToSave) return;
+      const epoch = workspaceEpoch;
+      const outPath = await invoke("choose_save_file", {
+        defaultName: `${slug}.coyote-guardian`,
+        prompt: `Save sealed Guardian Pass for ${invite.label} — outside your Vault Data Folder`,
+        enforceDefaultExtension: true
+      });
+      if (!outPath || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "emergency-invites-modal") return;
+      try {
+        await invoke("save_guardian_invite", {
+          inviteToken: tokenToSave,
+          outPath
+        });
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "emergency-invites-modal") return;
+        saveBtn.textContent = "Saved (.coyote-guardian)";
+        statusPill.textContent = "Saved to file";
+        statusPill.classList.add("ready-badge");
+        notify(`Guardian Pass saved for ${invite.label}.`);
+      } catch (error) {
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+        notify(friendlyError(error), true);
+      }
+    }, "primary");
+    const copyBtn = makeButton("Copy Invite Code", async () => {
+      if (!invite.invite_token || sessionState !== "unlocked" || activeModal !== "emergency-invites-modal") return;
+      await copy_secret(
+        invite.invite_token,
+        `Guardian Pass invite code for ${invite.label} copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`
+      );
+      statusPill.textContent = "Copied to clipboard";
+      statusPill.classList.add("ready-badge");
+    }, "secondary");
+    actions.append(saveBtn, copyBtn);
+    card.append(info, actions);
+    list.append(card);
+  }
+}
+
+/**
+ * Validates all visible contact slots in `#emergency-setup-form`, submits
+ * `configure_emergency_recovery` with non-biometric human Step-Up credentials, updates the owner
+ * card, and opens `#emergency-invites-modal` to export per-contact `.coyote-guardian` passes.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once configuration succeeds or displays an inline error.
+ */
+async function handleEmergencySetupSubmit(event) {
+  event.preventDefault();
+  const { threshold, total } = resolveEmergencySetupQuorum();
+  const seenFingerprints = new Set();
+  const guardians = [];
+  for (let idx = 0; idx < total; idx += 1) {
+    const slot = emergencySetupSlots[idx];
+    const label = String(slot?.label || "").trim();
+    if (!label) {
+      formError("emergency-setup-error", `Enter a name for Trusted Contact #${idx + 1}.`);
+      return;
+    }
+    if (!slot?.publicKey || !slot?.fingerprint) {
+      formError("emergency-setup-error", `Load a .coyote-contact card for ${label}.`);
+      return;
+    }
+    if (currentStatus?.public_key_fingerprint && slot.fingerprint === currentStatus.public_key_fingerprint) {
+      formError("emergency-setup-error", "You cannot enroll your own vault as its own trusted contact.");
+      return;
+    }
+    if (seenFingerprints.has(slot.fingerprint)) {
+      formError("emergency-setup-error", "Each trusted contact must have a distinct Coyote public key.");
+      return;
+    }
+    if (!slot.verified) {
+      formError("emergency-setup-error", `Confirm that you verified ${label}'s 32-character fingerprint.`);
+      return;
+    }
+    seenFingerprints.add(slot.fingerprint);
+    guardians.push({
+      label,
+      public_key: slot.publicKey
+    });
+  }
+  const cooldownHours = Number(byId("emergency-cooldown-hours").value);
+  const ownerDisplayName = optional(byId("emergency-owner-label").value);
+  const verificationQuestion = optional(byId("emergency-verification-question").value);
+  await runForm(event.target, "Sealing 512 KiB Emergency Capsule…", async () => {
+    const epoch = workspaceEpoch;
+    const response = await invoke("configure_emergency_recovery", {
+      ownerDisplayName,
+      threshold,
+      cooldownHours,
+      verificationQuestion,
+      guardians,
+      ...currentAuthArgs()
+    });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    emergencyStatusState = response.status;
+    issuedGuardianInvites = Array.isArray(response.invites) ? response.invites : [];
+    renderEmergencyOwnerCard();
+    await syncGenerationAfterLocalMutation();
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    closeModal(true);
+    renderIssuedGuardianInvitesModal();
+    openModal("emergency-invites-modal");
+    notify("Emergency Capsule published to your Vault Data Folder. Export each contact's sealed Guardian Pass.");
+  });
+}
+
+/**
+ * Opens `#emergency-disable-modal` with `#current-auth-fields` mounted for human Step-Up.
+ * Inputs: None.
+ * @returns {void} Opens `#emergency-disable-modal`.
+ */
+function openEmergencyDisableModal() {
+  if (sessionState !== "unlocked") return;
+  openModal("emergency-disable-modal", "emergency-disable-form");
+}
+
+/**
+ * Submits `disable_emergency_recovery` with non-biometric human Step-Up credentials and refreshes
+ * the owner card.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves after disabling Emergency Recovery.
+ */
+async function handleEmergencyDisableSubmit(event) {
+  event.preventDefault();
+  await runForm(event.target, "Retiring Emergency Capsule…", async () => {
+    const epoch = workspaceEpoch;
+    const response = await invoke("disable_emergency_recovery", { ...currentAuthArgs() });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    emergencyStatusState = response.status;
+    closeModal();
+    renderEmergencyOwnerCard();
+    await syncGenerationAfterLocalMutation();
+    notify("Trusted Contact Emergency Recovery disabled.");
+  });
+}
+
+/**
+ * Imports a `.coyote-guardian` file via native file picker and `accept_guardian_invite_from_path`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after storing the `GuardianPass` and refreshing the list.
+ */
+async function acceptGuardianPassFromFile() {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const inputPath = await invoke("choose_file", {
+    prompt: "Choose a Coyote Guardian Pass (.coyote-guardian)"
+  });
+  if (!inputPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+  try {
+    const response = await invoke("accept_guardian_invite_from_path", { inputPath });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    await Promise.all([refreshEmergencyRecovery(), syncGenerationAfterLocalMutation()]);
+    notify(`Guardian Pass accepted for ${response.pass.owner_display_name} (Contact #${response.pass.guardian_index}).`);
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Opens `#accept-guardian-pass-modal` for pasting an armored `CYGI1-...` Guardian Invite code.
+ * Inputs: None.
+ * @returns {void} Clears input/errors and opens `#accept-guardian-pass-modal`.
+ */
+function openPasteGuardianPassModal() {
+  if (sessionState !== "unlocked") return;
+  byId("accept-guardian-token-input").value = "";
+  byId("accept-guardian-error").hidden = true;
+  byId("accept-guardian-error").textContent = "";
+  openModal("accept-guardian-pass-modal");
+}
+
+/**
+ * Submits `accept_guardian_invite` from `#accept-guardian-pass-form` and refreshes held passes.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once the pasted Guardian Pass is accepted.
+ */
+async function handleAcceptGuardianPassSubmit(event) {
+  event.preventDefault();
+  const inviteToken = byId("accept-guardian-token-input").value.trim();
+  if (!inviteToken) {
+    formError("accept-guardian-error", "Paste a CYGI1 Guardian Pass invite code.");
+    return;
+  }
+  await runForm(event.target, "Decrypting Guardian Pass…", async () => {
+    const epoch = workspaceEpoch;
+    const response = await invoke("accept_guardian_invite", { inviteToken });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    closeModal();
+    await Promise.all([refreshEmergencyRecovery(), syncGenerationAfterLocalMutation()]);
+    notify(`Guardian Pass accepted for ${response.pass.owner_display_name} (Contact #${response.pass.guardian_index}).`);
+  });
+}
+
+/**
+ * Deletes a stored Guardian Pass (`passId`) from the active vault and refreshes `#guardian-pass-list`.
+ * @param {string} passId - Target `GuardianPass` UUID.
+ * @returns {Promise<void>} Resolves once the pass is deleted.
+ */
+async function deleteGuardianPassById(passId) {
+  if (sessionState !== "unlocked" || !passId) return;
+  const epoch = workspaceEpoch;
+  try {
+    await invoke("delete_guardian_pass", { passId });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    await Promise.all([refreshEmergencyRecovery(), syncGenerationAfterLocalMutation()]);
+    notify("Guardian Pass removed from your vault.");
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Looks up the currently selected `GuardianPassView` for `activeGuardianPassId`.
+ * Inputs: None.
+ * @returns {Object|null} Active `GuardianPassView` or `null`.
+ */
+function findActiveGuardianPass() {
+  if (!activeGuardianPassId) return null;
+  return guardianPassesState.find((entry) => entry.pass_id === activeGuardianPassId) || null;
+}
+
+/**
+ * Annotates a daemon `PendingGuardianClaimView` with a local receipt timestamp so live countdowns
+ * enforce both `remaining_seconds` (daemon monotonic timer) and `unlocks_at_unix`.
+ * @param {Object|null|undefined} claim - `PendingGuardianClaimView` returned by `coyoted`.
+ * @returns {Object|null} Annotated claim view or `null`.
+ */
+function stampGuardianClaimFetchedAt(claim) {
+  if (!claim || typeof claim !== "object") return null;
+  claim._fetchedAtMs = Date.now();
+  return claim;
+}
+
+/**
+ * Stamps `_fetchedAtMs` onto `pass.active_claim` when hydrating `GuardianPassView` records.
+ * @param {Object|null|undefined} pass - `GuardianPassView` returned by `coyoted`.
+ * @returns {Object|null} Annotated `GuardianPassView` or `null`.
+ */
+function stampGuardianPassFetchedAt(pass) {
+  if (pass?.active_claim) stampGuardianClaimFetchedAt(pass.active_claim);
+  return pass || null;
+}
+
+/**
+ * Computes the live remaining waiting-timer seconds for an active guardian claim, taking the
+ * maximum of `coyoted`'s monotonic `remaining_seconds` countdown and client `unlocks_at_unix`.
+ * @param {Object|null} claim - `PendingGuardianClaimView` from pass or inspection state.
+ * @returns {number} Remaining seconds (`0` when ready or absent).
+ */
+function claimRemainingSeconds(claim) {
+  if (!claim) return 0;
+  if (claim.ready && Number(claim.remaining_seconds || 0) === 0) {
+    return 0;
+  }
+  const fetchedAtMs = Number(claim._fetchedAtMs || 0);
+  const elapsedSecs = fetchedAtMs > 0 ? Math.max(0, Math.floor((Date.now() - fetchedAtMs) / 1000)) : 0;
+  const byDaemon = Math.max(0, Number(claim.remaining_seconds || 0) - elapsedSecs);
+  const byClock = Math.max(0, Number(claim.unlocks_at_unix || 0) - Math.floor(Date.now() / 1000));
+  return Math.max(byDaemon, byClock);
+}
+
+/**
+ * Switches the post-timer release tab inside `#guardian-approval-modal` between `"locator"`
+ * (`Step A · Copy Locator Token (CYEL1)`) and `"share"` (`Step B · Copy Recovery Code (CYRS1)`).
+ * @param {string} step - `"locator"` or `"share"`.
+ * @returns {void} Updates tab classes, Step B ticket input visibility, and primary action button state.
+ */
+function setGuardianReleaseStep(step) {
+  guardianReleaseStep = step === "share" ? "share" : "locator";
+  const locTab = byId("guardian-step-locator-tab");
+  const shareTab = byId("guardian-step-share-tab");
+  const isLocator = guardianReleaseStep === "locator";
+  if (locTab && shareTab) {
+    locTab.classList.toggle("active", isLocator);
+    locTab.setAttribute("aria-selected", String(isLocator));
+    shareTab.classList.toggle("active", !isLocator);
+    shareTab.setAttribute("aria-selected", String(!isLocator));
+  }
+  byId("guardian-step-locator-desc").hidden = byId("guardian-release-tabs").hidden || !isLocator;
+  byId("guardian-step-share-fields").hidden = byId("guardian-release-tabs").hidden || isLocator;
+  syncGuardianApprovalActionState();
+}
+
+/**
+ * Updates the waiting-timer countdown banner, release tabs, 1-click cancel button, and primary
+ * Step-Up submit button inside `#guardian-approval-modal`.
+ * Inputs: None.
+ * @returns {void} Synchronizes `#guardian-approval-modal` timer and submit button state.
+ */
+function syncGuardianApprovalActionState() {
+  const pass = findActiveGuardianPass();
+  if (!pass) return;
+  const inspection = guardianInspectionState;
+  const rawRequestToken = byId("guardian-request-token").value.trim();
+  const hasUnverifiedRequestInput = Boolean(rawRequestToken) && (!inspection || guardianInspectedToken !== rawRequestToken);
+  const claim = (inspection && inspection.matches_active_claim ? inspection.active_claim : null) || pass.active_claim || null;
+  const hasInspectedRequest = Boolean(inspection) && !hasUnverifiedRequestInput;
+  const matchesClaim = Boolean(claim && !hasUnverifiedRequestInput && (!hasInspectedRequest || inspection.matches_active_claim));
+  const cooldownHours = Number(pass.cooldown_hours || 0);
+  const remaining = matchesClaim ? claimRemainingSeconds(claim) : 0;
+  const timerReady = matchesClaim && remaining === 0;
+  const immediateMode = cooldownHours === 0 && !hasUnverifiedRequestInput && (hasInspectedRequest || Boolean(claim));
+
+  const banner = byId("guardian-timer-banner");
+  const headline = byId("guardian-timer-headline");
+  const detail = byId("guardian-timer-detail");
+  const cancelBtn = byId("cancel-guardian-claim-btn");
+  const releaseTabs = byId("guardian-release-tabs");
+  const submitBtn = byId("guardian-action-submit");
+  const sasConfirmed = byId("guardian-sas-confirmed").checked;
+
+  banner.classList.remove("counting", "ready");
+  cancelBtn.hidden = !pass.active_claim;
+
+  if (matchesClaim && remaining > 0) {
+    banner.classList.add("counting");
+    headline.textContent = `Ready in ${formatWaitingCountdown(remaining)}`;
+    detail.textContent = `Mandatory ${cooldownHours}-hour waiting period unlocks ${new Date(claim.unlocks_at_unix * 1000).toLocaleString()}.`;
+    releaseTabs.hidden = true;
+    byId("guardian-step-locator-desc").hidden = true;
+    byId("guardian-step-share-fields").hidden = true;
+    submitBtn.textContent = `Waiting Timer Active · Ready in ${formatWaitingCountdown(remaining)}`;
+    submitBtn.disabled = true;
+    return;
+  }
+
+  if (timerReady || immediateMode) {
+    banner.classList.add("ready");
+    headline.textContent = cooldownHours > 0
+      ? `${cooldownHours}-hour waiting period complete`
+      : "Immediate approval enabled after live-call check";
+    detail.textContent = "Step A provides the Locator Token (needed from any 1 contact). Step B unwraps your recovery share once your contact sends their CYEC1 ticket (zero second wait).";
+    releaseTabs.hidden = false;
+    const isLocator = guardianReleaseStep === "locator";
+    byId("guardian-step-locator-desc").hidden = !isLocator;
+    byId("guardian-step-share-fields").hidden = isLocator;
+    if (isLocator) {
+      const hasReqToken = Boolean(byId("guardian-request-token").value.trim());
+      submitBtn.textContent = hasReqToken
+        ? "Verify Master Password & Copy Locator Token (CYEL1)"
+        : "Paste CYER1 Request Code Above for Step A (or Select Step B)";
+      submitBtn.disabled = !sasConfirmed || !hasReqToken;
+    } else {
+      const hasChallenge = Boolean(byId("guardian-challenge-token").value.trim());
+      const hasVerifiedReq = Boolean(byId("guardian-request-token").value.trim()) && hasInspectedRequest;
+      const canStartAndApprove = matchesClaim || (cooldownHours === 0 && hasVerifiedReq);
+      submitBtn.textContent = "Verify Master Password & Copy Recovery Code (CYRS1)";
+      submitBtn.disabled = !sasConfirmed || !hasChallenge || !canStartAndApprove;
+    }
+    return;
+  }
+
+  releaseTabs.hidden = true;
+  byId("guardian-step-locator-desc").hidden = true;
+  byId("guardian-step-share-fields").hidden = true;
+  headline.textContent = `${cooldownHours}-hour mandatory waiting period required`;
+  detail.textContent = pass.active_claim && hasInspectedRequest && !inspection.matches_active_claim
+    ? "This request carries a different recovery key; starting its timer will replace the previous pending claim."
+    : `Confirm all 4 Safety Phrase words on a live call before starting the ${cooldownHours}-hour waiting timer.`;
+  submitBtn.textContent = `Verify Master Password & Start ${cooldownHours}-Hour Waiting Timer`;
+  submitBtn.disabled = !sasConfirmed || !hasInspectedRequest;
+}
+
+/**
+ * Renders the 4-Word Safety Phrase, requester note, optional owner verification question, and
+ * countdown controls inside `#guardian-approval-modal` from `guardianInspectionState` or an
+ * existing `pass.active_claim`.
+ * Inputs: None.
+ * @returns {void} Updates `#guardian-inspection-panel` visibility and contents.
+ */
+function renderGuardianInspectionPanel() {
+  const pass = findActiveGuardianPass();
+  if (!pass) return;
+  const inspection = guardianInspectionState;
+  const claim = pass.active_claim;
+  const rawRequestToken = byId("guardian-request-token").value.trim();
+  const hasUnverifiedRequestInput = Boolean(rawRequestToken) && (!inspection || guardianInspectedToken !== rawRequestToken);
+  const panel = byId("guardian-inspection-panel");
+  const sasCard = byId("guardian-sas-card");
+  const sasConfirm = byId("guardian-sas-confirmed");
+  if ((!inspection && !claim) || (hasUnverifiedRequestInput && !claim)) {
+    byId("guardian-sas-phrase").textContent = "";
+    byId("guardian-requester-note").textContent = "";
+    byId("guardian-requester-note").hidden = true;
+    byId("guardian-verification-question-text").textContent = "";
+    byId("guardian-verification-question-box").hidden = true;
+    if (sasCard) sasCard.hidden = false;
+    sasConfirm.checked = false;
+    sasConfirm.disabled = false;
+    panel.hidden = true;
+    byId("guardian-action-submit").disabled = true;
+    return;
+  }
+  panel.hidden = false;
+  if (hasUnverifiedRequestInput && claim) {
+    byId("guardian-sas-phrase").textContent = "";
+    if (sasCard) sasCard.hidden = true;
+    byId("guardian-requester-note").textContent = "";
+    byId("guardian-requester-note").hidden = true;
+    sasConfirm.checked = false;
+    sasConfirm.disabled = true;
+  } else {
+    if (sasCard) sasCard.hidden = false;
+    sasConfirm.disabled = false;
+    const sasWords = inspection?.sas_words || claim?.sas_words || [];
+    byId("guardian-sas-phrase").textContent = sasWords.join(" · ");
+    const noteText = inspection?.requester_note || claim?.requester_note || "";
+    const noteEl = byId("guardian-requester-note");
+    noteEl.hidden = !noteText;
+    noteEl.textContent = noteText ? `Note from requester: "${noteText}"` : "";
+  }
+
+  const question = (!hasUnverifiedRequestInput && inspection?.verification_question) || pass.verification_question || "";
+  const qBox = byId("guardian-verification-question-box");
+  qBox.hidden = !question;
+  byId("guardian-verification-question-text").textContent = question;
+  syncGuardianApprovalActionState();
+}
+
+/**
+ * Opens `#guardian-approval-modal` for Guardian Pass `passId`, starting a foreground 1-second
+ * countdown ticker while the modal is open and mounting `#current-auth-fields` into
+ * `#guardian-action-form`.
+ * @param {string} passId - Target `GuardianPass` UUID.
+ * @returns {void} Configures and opens `#guardian-approval-modal`.
+ */
+function openGuardianApprovalModal(passId) {
+  if (sessionState !== "unlocked") return;
+  activeGuardianPassId = passId;
+  const pass = findActiveGuardianPass();
+  if (!pass) return;
+  guardianInspectSeq += 1;
+  guardianInspectedToken = "";
+  guardianInspectionState = null;
+  guardianReleaseStep = "locator";
+  byId("guardian-request-token").value = "";
+  byId("guardian-challenge-token").value = "";
+  byId("guardian-issued-token").value = "";
+  byId("guardian-issued-token-box").hidden = true;
+  byId("guardian-sas-confirmed").checked = false;
+  byId("guardian-approval-error").hidden = true;
+  byId("guardian-approval-error").textContent = "";
+  byId("guardian-approval-threshold-badge").textContent = `${pass.threshold} of ${pass.total_guardians} Trusted Contact${pass.total_guardians === 1 ? "" : "s"}`;
+  byId("guardian-approval-owner").textContent = `Helping recover: ${pass.owner_display_name} (Pass #${pass.guardian_index})`;
+  renderGuardianInspectionPanel();
+  setGuardianReleaseStep("locator");
+  stopGuardianCountdownTimer();
+  guardianCountdownTimer = setInterval(() => {
+    if (activeModal !== "guardian-approval-modal" || sessionState !== "unlocked") {
+      stopGuardianCountdownTimer();
+      return;
+    }
+    syncGuardianApprovalActionState();
+  }, 1000);
+  openModal("guardian-approval-modal", "guardian-action-form");
+}
+
+/**
+ * Inspects the pasted `CYER1-...` recovery request in `#guardian-request-token` via
+ * `inspect_emergency_recovery_request` and displays the 4-Word Safety Phrase.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once inspection state is rendered.
+ */
+async function inspectCurrentGuardianRequest() {
+  if (sessionState !== "unlocked" || !activeGuardianPassId) return;
+  const requestToken = byId("guardian-request-token").value.trim();
+  if (!requestToken) {
+    formError("guardian-approval-error", "Paste or load a CYER1 recovery request code first.");
+    return;
+  }
+  const epoch = workspaceEpoch;
+  const seq = ++guardianInspectSeq;
+  const targetPassId = activeGuardianPassId;
+  guardianInspectedToken = "";
+  guardianInspectionState = null;
+  byId("guardian-sas-confirmed").checked = false;
+  byId("guardian-issued-token").value = "";
+  byId("guardian-issued-token-box").hidden = true;
+  renderGuardianInspectionPanel();
+  try {
+    const response = await invoke("inspect_emergency_recovery_request", {
+      passId: targetPassId,
+      requestToken
+    });
+    if (
+      epoch !== workspaceEpoch
+      || seq !== guardianInspectSeq
+      || sessionState !== "unlocked"
+      || activeGuardianPassId !== targetPassId
+      || activeModal !== "guardian-approval-modal"
+      || byId("guardian-request-token").value.trim() !== requestToken
+    ) {
+      return;
+    }
+    if (response?.inspection?.active_claim) {
+      stampGuardianClaimFetchedAt(response.inspection.active_claim);
+    }
+    guardianInspectionState = response.inspection;
+    guardianInspectedToken = requestToken;
+    byId("guardian-sas-confirmed").checked = false;
+    byId("guardian-issued-token").value = "";
+    byId("guardian-issued-token-box").hidden = true;
+    byId("guardian-approval-error").hidden = true;
+    renderGuardianInspectionPanel();
+  } catch (error) {
+    if (seq !== guardianInspectSeq || activeModal !== "guardian-approval-modal") return;
+    formError("guardian-approval-error", friendlyError(error));
+  }
+}
+
+/**
+ * Loads a `CYER1-...` recovery request file into `#guardian-request-token` via native picker and
+ * immediately runs `inspectCurrentGuardianRequest()`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after loading and inspecting the request file.
+ */
+async function loadGuardianRequestFile() {
+  if (sessionState !== "unlocked" || !activeGuardianPassId) return;
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_file", { prompt: "Choose a Coyote Recovery Request file (CYER1)" });
+  if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+  try {
+    const token = await invoke("read_emergency_token_file", { path: selected });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+    byId("guardian-request-token").value = token;
+    await inspectCurrentGuardianRequest();
+  } catch (error) {
+    formError("guardian-approval-error", friendlyError(error));
+  }
+}
+
+/**
+ * Loads a Step-2 `CYEC1-...` per-contact challenge ticket file into `#guardian-challenge-token`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after reading the challenge ticket file.
+ */
+async function loadGuardianChallengeFile() {
+  if (sessionState !== "unlocked" || !activeGuardianPassId) return;
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_file", { prompt: "Choose your Coyote Contact Ticket file (CYEC1)" });
+  if (!selected || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+  try {
+    const token = await invoke("read_emergency_token_file", { path: selected });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+    byId("guardian-challenge-token").value = token;
+    byId("guardian-approval-error").hidden = true;
+    syncGuardianApprovalActionState();
+  } catch (error) {
+    formError("guardian-approval-error", friendlyError(error));
+  }
+}
+
+/**
+ * Cancels the active waiting-timer recovery claim on `activeGuardianPassId` in 1 click without
+ * requiring Step-Up authentication.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after cancelling the claim and refreshing pass state.
+ */
+async function cancelCurrentGuardianClaim() {
+  if (sessionState !== "unlocked" || !activeGuardianPassId) return;
+  const epoch = workspaceEpoch;
+  const passId = activeGuardianPassId;
+  try {
+    const response = await invoke("cancel_guardian_recovery_claim", { passId });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    const idx = guardianPassesState.findIndex((entry) => entry.pass_id === passId);
+    if (idx >= 0 && response?.pass) guardianPassesState[idx] = response.pass;
+    if (guardianInspectionState) {
+      guardianInspectionState.active_claim = null;
+      guardianInspectionState.matches_active_claim = false;
+    }
+    byId("guardian-issued-token").value = "";
+    byId("guardian-issued-token-box").hidden = true;
+    renderGuardianPassesCard();
+    renderGuardianInspectionPanel();
+    await syncGenerationAfterLocalMutation();
+    notify("Recovery request cancelled. Zero tokens or shares were released.");
+  } catch (error) {
+    formError("guardian-approval-error", friendlyError(error));
+  }
+}
+
+/**
+ * Handles `#guardian-action-form` submission across all three guardian approval modes (starting
+ * the waiting timer, exporting Step-A `CYEL1` Locator Token, or approving Step-B `CYRS1` Recovery
+ * Code) using human Step-Up credentials.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once the daemon operation completes and updates the modal.
+ */
+async function handleGuardianActionSubmit(event) {
+  event.preventDefault();
+  const pass = findActiveGuardianPass();
+  if (!pass || sessionState !== "unlocked") return;
+  if (!byId("guardian-sas-confirmed").checked) {
+    formError("guardian-approval-error", "Confirm the 4-Word Safety Phrase on a live call before proceeding.");
+    return;
+  }
+  const passId = pass.pass_id;
+  const inspection = guardianInspectionState;
+  const requestToken = byId("guardian-request-token").value.trim();
+  const hasUnverifiedRequestInput = Boolean(requestToken) && (!inspection || guardianInspectedToken !== requestToken);
+  if (hasUnverifiedRequestInput) {
+    formError("guardian-approval-error", "Verify the pasted CYER1 recovery request code and confirm its 4-Word Safety Phrase first.");
+    return;
+  }
+  const claim = (inspection && inspection.matches_active_claim ? inspection.active_claim : null) || pass.active_claim || null;
+  const matchesClaim = Boolean(claim && (!inspection || inspection.matches_active_claim));
+  const cooldownHours = Number(pass.cooldown_hours || 0);
+  const remaining = matchesClaim ? claimRemainingSeconds(claim) : 0;
+  const timerReady = matchesClaim && remaining === 0;
+  const immediateMode = cooldownHours === 0 && (Boolean(inspection) || Boolean(claim));
+
+  if (!timerReady && !immediateMode) {
+    if (!requestToken || !inspection || guardianInspectedToken !== requestToken) {
+      formError("guardian-approval-error", "Verify the pasted CYER1 recovery request code and confirm its 4-Word Safety Phrase first.");
+      return;
+    }
+    await runForm(event.target, "Starting waiting timer…", async () => {
+      const epoch = workspaceEpoch;
+      const response = await invoke("start_guardian_recovery_claim", {
+        passId,
+        requestToken,
+        ...currentAuthArgs()
+      });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      const idx = guardianPassesState.findIndex((entry) => entry.pass_id === passId);
+      if (idx >= 0 && response?.pass) guardianPassesState[idx] = stampGuardianPassFetchedAt(response.pass);
+      if (guardianInspectionState && response?.pass?.active_claim) {
+        guardianInspectionState.active_claim = response.pass.active_claim;
+        guardianInspectionState.matches_active_claim = true;
+      }
+      byId("current-password").value = "";
+      renderGuardianPassesCard();
+      await syncGenerationAfterLocalMutation();
+      notify(`${cooldownHours}-hour waiting timer started.`);
+    });
+    if (activeModal === "guardian-approval-modal" && sessionState === "unlocked") {
+      renderGuardianInspectionPanel();
+    }
+    return;
+  }
+
+  if (guardianReleaseStep === "locator") {
+    if (!requestToken || (Boolean(inspection) && guardianInspectedToken !== requestToken)) {
+      formError("guardian-approval-error", "Paste and verify the CYER1 recovery request code to seal the Locator Token.");
+      return;
+    }
+    await runForm(event.target, "Sealing Locator Token…", async () => {
+      const epoch = workspaceEpoch;
+      const auth = currentAuthArgs();
+      if (!matchesClaim && cooldownHours === 0) {
+        if (!inspection || guardianInspectedToken !== requestToken) {
+          throw new Error("Verify the CYER1 recovery request code and confirm its 4-Word Safety Phrase first.");
+        }
+        const started = await invoke("start_guardian_recovery_claim", {
+          passId,
+          requestToken,
+          ...auth
+        });
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+        const idx = guardianPassesState.findIndex((entry) => entry.pass_id === passId);
+        if (idx >= 0 && started?.pass) guardianPassesState[idx] = stampGuardianPassFetchedAt(started.pass);
+        if (guardianInspectionState && started?.pass?.active_claim) {
+          guardianInspectionState.active_claim = started.pass.active_claim;
+          guardianInspectionState.matches_active_claim = true;
+        }
+      }
+      const issued = await invoke("export_guardian_locator_token", {
+        passId,
+        requestToken,
+        ...auth
+      });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      byId("current-password").value = "";
+      byId("guardian-issued-token-label").textContent = "STEP A · LOCATOR TOKEN (CYEL1) READY";
+      byId("guardian-issued-token").value = issued.token;
+      byId("guardian-issued-token-box").hidden = false;
+      renderGuardianPassesCard();
+      await syncGenerationAfterLocalMutation();
+      await copy_secret(
+        issued.token,
+        `Locator Token (CYEL1) copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`
+      );
+    });
+    if (activeModal === "guardian-approval-modal" && sessionState === "unlocked") {
+      renderGuardianInspectionPanel();
+    }
+    return;
+  }
+
+  const challengeToken = byId("guardian-challenge-token").value.trim();
+  if (!challengeToken) {
+    formError("guardian-approval-error", "Paste your contact's Step-2 CYEC1 ticket first.");
+    return;
+  }
+  if (!matchesClaim && !(cooldownHours === 0 && requestToken && inspection && guardianInspectedToken === requestToken)) {
+    formError("guardian-approval-error", "Paste and verify the CYER1 recovery request code (and confirm the 4-Word Safety Phrase) before approving a recovery share.");
+    return;
+  }
+  await runForm(event.target, "Sealing Recovery Code…", async () => {
+    const epoch = workspaceEpoch;
+    const auth = currentAuthArgs();
+    if (!matchesClaim && cooldownHours === 0 && requestToken) {
+      if (!inspection || guardianInspectedToken !== requestToken) {
+        throw new Error("Verify the CYER1 recovery request code and confirm its 4-Word Safety Phrase first.");
+      }
+      const started = await invoke("start_guardian_recovery_claim", {
+        passId,
+        requestToken,
+        ...auth
+      });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      const idx = guardianPassesState.findIndex((entry) => entry.pass_id === passId);
+      if (idx >= 0 && started?.pass) guardianPassesState[idx] = stampGuardianPassFetchedAt(started.pass);
+      if (guardianInspectionState && started?.pass?.active_claim) {
+        guardianInspectionState.active_claim = started.pass.active_claim;
+        guardianInspectionState.matches_active_claim = true;
+      }
+    }
+    const issued = await invoke("approve_guardian_recovery_share", {
+      passId,
+      challengeToken,
+      ...auth
+    });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    byId("current-password").value = "";
+    byId("guardian-issued-token-label").textContent = "STEP B · RECOVERY CODE (CYRS1) READY";
+    byId("guardian-issued-token").value = issued.token;
+    byId("guardian-issued-token-box").hidden = false;
+    await syncGenerationAfterLocalMutation();
+    await copy_secret(
+      issued.token,
+      `Recovery Code (CYRS1) copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`
+    );
+  });
+  if (activeModal === "guardian-approval-modal" && sessionState === "unlocked") {
+    renderGuardianInspectionPanel();
+  }
+}
+
+/**
+ * Copies the issued `CYEL1-...` or `CYRS1-...` token from `#guardian-issued-token` into the
+ * concealed OS clipboard.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the token is copied.
+ */
+async function copyGuardianIssuedToken() {
+  const token = byId("guardian-issued-token").value.trim();
+  if (!token) return;
+  await copy_secret(
+    token,
+    `Token copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`
+  );
+}
+
+/**
+ * Saves the issued `CYEL1-...` or `CYRS1-...` token from `#guardian-issued-token` to an external
+ * file via `save_emergency_token_file`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after writing the token file.
+ */
+async function saveGuardianIssuedToken() {
+  if (sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+  const token = byId("guardian-issued-token").value.trim();
+  if (!token) return;
+  const epoch = workspaceEpoch;
+  const defaultName = token.startsWith("CYEL1-") ? "coyote-locator-reply.txt" : "coyote-recovery-share.txt";
+  const outPath = await invoke("choose_save_file", {
+    defaultName,
+    prompt: "Save emergency recovery token file — outside your Vault Data Folder",
+    enforceDefaultExtension: true
+  });
+  if (!outPath || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "guardian-approval-modal") return;
+  if (byId("guardian-issued-token").value.trim() !== token) return;
+  try {
+    await invoke("save_emergency_token_file", { token, outPath });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify("Emergency token file saved.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Synchronizes the disabled state of `#complete-emergency-recovery-submit` based on threshold
+ * share readiness (`emergencyCeremonyState?.ready_to_complete`) and new Master Password presence.
+ * Inputs: None.
+ * @returns {void} Updates `#complete-emergency-recovery-submit.disabled`.
+ */
+function syncEmergencyCompleteSubmitState() {
+  const ready = Boolean(emergencyCeremonyState?.active && emergencyCeremonyState?.ready_to_complete);
+  const pw = byId("emergency-new-password").value;
+  const confirmPw = byId("emergency-confirm-password").value;
+  byId("complete-emergency-recovery-submit").disabled = !ready || !pw || pw !== confirmPw;
+}
+
+/**
+ * Renders the 3-step clean-device recovery wizard (`#emergency-recover-modal`) from
+ * `emergencyCeremonyState`, restoring any saved `data_dir`, 4-Word Safety Phrase, `CYEC1` contact
+ * ticket cards, and `k of t` share collection counters across restarts.
+ * @param {Object|null} ceremony - `EmergencyCeremonyView` returned by `coyoted`.
+ * @returns {void} Synchronizes all wizard step panels and challenge cards.
+ */
+function renderEmergencyCeremonyState(ceremony) {
+  emergencyCeremonyState = ceremony && ceremony.active ? ceremony : null;
+  const active = Boolean(emergencyCeremonyState);
+  byId("cancel-emergency-ceremony-btn").hidden = !active;
+  byId("emergency-ceremony-active-panel").hidden = !active;
+  byId("emergency-recover-step2-form").hidden = !active;
+  byId("begin-emergency-ceremony-submit").textContent = active
+    ? "Start Over With Selected Folder"
+    : "Generate Request Code & Safety Phrase";
+
+  if (!active) {
+    byId("recover-sas-phrase").textContent = "";
+    clearChildren(byId("emergency-challenge-cards"));
+    byId("emergency-recover-step3-panel").hidden = true;
+    syncEmergencyCompleteSubmitState();
+    return;
+  }
+
+  if (emergencyCeremonyState.data_dir) {
+    setPathInput("emergency-recover-data-dir", emergencyCeremonyState.data_dir);
+  }
+  if (emergencyCeremonyState.requester_note != null) {
+    byId("emergency-recover-note").value = emergencyCeremonyState.requester_note;
+  }
+  byId("recover-sas-phrase").textContent = (emergencyCeremonyState.sas_words || []).join(" · ");
+
+  const cards = byId("emergency-challenge-cards");
+  clearChildren(cards);
+  for (const ch of emergencyCeremonyState.challenges || []) {
+    const card = document.createElement("div");
+    card.className = "card slot-card";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `Ticket for Contact #${ch.guardian_index}`;
+    const fp = document.createElement("p");
+    fp.className = "fingerprint";
+    fp.textContent = `Contact key: ${formatGroupedFingerprint(ch.recipient_fingerprint)}`;
+    info.append(title, fp);
+    if (ch.reply_received) {
+      info.append(makeBadge("Recovery code received", true));
+    }
+    const actions = document.createElement("div");
+    actions.className = "security-actions";
+    const copyBtn = makeButton(`Copy Ticket for Contact #${ch.guardian_index} (CYEC1)`, async () => {
+      await copyPublicText(
+        ch.challenge_token,
+        `Ticket for Contact #${ch.guardian_index} (CYEC1) copied. Send it to Contact #${ch.guardian_index}.`
+      );
+    }, "primary");
+    const saveBtn = makeButton("Save Ticket…", async () => {
+      const epoch = workspaceEpoch;
+      const outPath = await invoke("choose_save_file", {
+        defaultName: `coyote-contact-${ch.guardian_index}-ticket.txt`,
+        prompt: `Save Contact #${ch.guardian_index} Ticket (CYEC1) — outside your Vault Data Folder`,
+        enforceDefaultExtension: true
+      });
+      if (!outPath || epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+      try {
+        await invoke("save_emergency_token_file", { token: ch.challenge_token, outPath });
+        if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+        notify(`Ticket saved for Contact #${ch.guardian_index}.`);
+      } catch (error) {
+        if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+        notify(friendlyError(error), true);
+      }
+    }, "secondary");
+    actions.append(copyBtn, saveBtn);
+    card.append(info, actions);
+    cards.append(card);
+  }
+
+  const locatorApplied = Boolean(emergencyCeremonyState.locator_applied);
+  byId("emergency-recover-step3-panel").hidden = !locatorApplied;
+  if (locatorApplied) {
+    const collected = (emergencyCeremonyState.collected_guardian_indices || []).length;
+    const required = Number(emergencyCeremonyState.threshold || 1);
+    const ready = Boolean(emergencyCeremonyState.ready_to_complete);
+    const progress = byId("emergency-share-progress");
+    progress.textContent = ready ? `${collected} of ${required} ready` : `${collected} of ${required} collected`;
+    progress.classList.toggle("ready-badge", ready);
+  }
+  syncEmergencyCompleteSubmitState();
+}
+
+/**
+ * Opens `#emergency-recover-modal` from `#connect-vault-modal`, configuring platform credential
+ * store / biometric controls and resuming any saved `<state_dir>/emergency-recovery/active.bin`
+ * ceremony automatically.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `#emergency-recover-modal` is opened and hydrated.
+ */
+async function openEmergencyRecoverWizard() {
+  const inheritedDir = pathValue("connect-data-dir") || findProfile(selectedProfileId())?.data_dir || inspection?.data_dir || "";
+  const inheritedName = byId("connect-display-name").value || findProfile(selectedProfileId())?.display_name || "";
+  closeModal(true);
+  setPathInput("emergency-recover-data-dir", inheritedDir);
+  byId("emergency-recover-note").value = "";
+  byId("emergency-locator-input").value = "";
+  byId("emergency-share-reply-input").value = "";
+  byId("emergency-recover-display-name").value = inheritedName;
+  byId("emergency-new-password").value = "";
+  byId("emergency-confirm-password").value = "";
+  const useKeychain = bootstrap.keychain_available !== false;
+  byId("emergency-use-keychain").checked = useKeychain;
+  byId("emergency-use-keychain").disabled = bootstrap.keychain_available === false;
+  byId("emergency-use-keychain-label").textContent = `Seal new 512-bit Device Key in ${keychainName()}`;
+  byId("emergency-manual-keyfile-row").hidden = useKeychain;
+  setPathInput("emergency-new-keyfile", "");
+  byId("emergency-biometric-row").hidden = !inspection?.biometric_available;
+  byId("emergency-biometric-label").textContent = `Enable ${biometricName()} on this device`;
+  byId("emergency-enable-biometric").checked = false;
+  byId("emergency-recover-error").hidden = true;
+  byId("emergency-recover-error").textContent = "";
+  renderEmergencyCeremonyState(null);
+  openModal("emergency-recover-modal");
+  const epoch = workspaceEpoch;
+  try {
+    const resumed = await invoke("resume_emergency_recovery_ceremony");
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    renderEmergencyCeremonyState(resumed?.ceremony || null);
+  } catch (_error) {
+    // Keep Step 1 ready when no prior ceremony is saved.
+  }
+}
+
+/**
+ * Chooses the Vault Data Folder for `#emergency-recover-modal` Step 1 via native folder dialog.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after updating `#emergency-recover-data-dir`.
+ */
+async function chooseEmergencyRecoverFolder() {
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_folder", { prompt: "Choose your Coyote Vault Data Folder" });
+  if (selected && epoch === workspaceEpoch && activeModal === "emergency-recover-modal") {
+    setPathInput("emergency-recover-data-dir", selected);
+    byId("emergency-recover-error").hidden = true;
+  }
+}
+
+/**
+ * Starts a new clean-device recovery ceremony via `begin_emergency_recovery_ceremony` and renders
+ * the 4-Word Safety Phrase and `CYER1` Request Code controls.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once Step 1 ceremony state is persisted and rendered.
+ */
+async function handleBeginEmergencyCeremonySubmit(event) {
+  event.preventDefault();
+  const dataDir = pathValue("emergency-recover-data-dir");
+  if (!dataDir) {
+    formError("emergency-recover-error", "Choose your Coyote Vault Data Folder first.");
+    return;
+  }
+  const epoch = workspaceEpoch;
+  const submit = byId("begin-emergency-ceremony-submit");
+  submit.disabled = true;
+  try {
+    const response = await invoke("begin_emergency_recovery_ceremony", {
+      dataDir,
+      requesterNote: optional(byId("emergency-recover-note").value)
+    });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    byId("emergency-recover-error").hidden = true;
+    renderEmergencyCeremonyState(response.ceremony);
+    refreshLockedCeremonyResumeBanner();
+    notify("Recovery ceremony started. Send the CYER1 Request Code to your trusted contacts and read your 4-Word Safety Phrase on a live call.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    formError("emergency-recover-error", friendlyError(error));
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+/**
+ * Copies the active ceremony's `CYER1-...` Request Code to the clipboard.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `CYER1` is copied.
+ */
+async function copyEmergencyRequestCode() {
+  const token = emergencyCeremonyState?.request_token;
+  if (!token) return;
+  await copyPublicText(token, "Request Code (CYER1) copied. Send it to your trusted contacts.");
+}
+
+/**
+ * Saves the active ceremony's `CYER1-...` Request Code to an external text file.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once the request file is written.
+ */
+async function saveEmergencyRequestFile() {
+  const token = emergencyCeremonyState?.request_token;
+  if (!token || activeModal !== "emergency-recover-modal") return;
+  const epoch = workspaceEpoch;
+  const outPath = await invoke("choose_save_file", {
+    defaultName: "coyote-recovery-request.txt",
+    prompt: "Save Recovery Request Code (CYER1) — outside your Vault Data Folder",
+    enforceDefaultExtension: true
+  });
+  if (!outPath || epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+  try {
+    await invoke("save_emergency_token_file", { token, outPath });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    notify("Recovery Request file saved.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    formError("emergency-recover-error", friendlyError(error));
+  }
+}
+
+/**
+ * Loads a `CYEL1-...` Locator Token file into `#emergency-locator-input`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after reading the Locator Token file.
+ */
+async function loadEmergencyLocatorFile() {
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_file", { prompt: "Choose a Locator Token file (CYEL1)" });
+  if (!selected || epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+  try {
+    const token = await invoke("read_emergency_token_file", { path: selected });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    byId("emergency-locator-input").value = token;
+    byId("emergency-recover-error").hidden = true;
+  } catch (error) {
+    formError("emergency-recover-error", friendlyError(error));
+  }
+}
+
+/**
+ * Applies a Step-2 `CYEL1-...` Locator Token via `apply_emergency_locator_token`, scanning
+ * `data_dir` locally for `<0x07>.bin` and rendering per-contact `CYEC1` challenge cards.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once challenge cards are extracted and displayed.
+ */
+async function handleApplyEmergencyLocatorSubmit(event) {
+  event.preventDefault();
+  const locatorToken = byId("emergency-locator-input").value.trim();
+  if (!locatorToken) {
+    formError("emergency-recover-error", "Paste or load a CYEL1 Locator Token from any 1 trusted contact.");
+    return;
+  }
+  const epoch = workspaceEpoch;
+  const submit = byId("apply-emergency-locator-submit");
+  submit.disabled = true;
+  try {
+    const response = await invoke("apply_emergency_locator_token", { locatorToken });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    byId("emergency-locator-input").value = "";
+    byId("emergency-recover-error").hidden = true;
+    renderEmergencyCeremonyState(response.ceremony);
+    refreshLockedCeremonyResumeBanner();
+    notify("Emergency Capsule located locally. Copy each contact's CYEC1 ticket for Step 3.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    formError("emergency-recover-error", friendlyError(error));
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+/**
+ * Loads a Step-3 `CYRS1-...` Share Reply file into `#emergency-share-reply-input`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after reading the Share Reply file.
+ */
+async function loadEmergencyShareFile() {
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_file", { prompt: "Choose a Contact Recovery Code file (CYRS1)" });
+  if (!selected || epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+  try {
+    const token = await invoke("read_emergency_token_file", { path: selected });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    byId("emergency-share-reply-input").value = token;
+    byId("emergency-recover-error").hidden = true;
+  } catch (error) {
+    formError("emergency-recover-error", friendlyError(error));
+  }
+}
+
+/**
+ * Submits a Step-3 `CYRS1-...` Share Reply token via `submit_emergency_share_reply` and updates
+ * `k of t` progress.
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once the share reply is validated and recorded.
+ */
+async function handleSubmitEmergencyShareSubmit(event) {
+  event.preventDefault();
+  const replyToken = byId("emergency-share-reply-input").value.trim();
+  if (!replyToken) {
+    formError("emergency-recover-error", "Paste or load a CYRS1 recovery code from a trusted contact.");
+    return;
+  }
+  const epoch = workspaceEpoch;
+  const submit = byId("submit-emergency-share-btn");
+  submit.disabled = true;
+  try {
+    const response = await invoke("submit_emergency_share_reply", { replyToken });
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    byId("emergency-share-reply-input").value = "";
+    byId("emergency-recover-error").hidden = true;
+    renderEmergencyCeremonyState(response.ceremony);
+    refreshLockedCeremonyResumeBanner();
+    const collected = (response.ceremony?.collected_guardian_indices || []).length;
+    const required = Number(response.ceremony?.threshold || 1);
+    notify(response.ceremony?.ready_to_complete
+      ? `All ${required} required recovery codes verified! Choose a new Master Password below.`
+      : `Recovery code verified (${collected} of ${required} collected).`);
+  } catch (error) {
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    formError("emergency-recover-error", friendlyError(error));
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+/**
+ * Completes clean-device recovery via `complete_emergency_recovery`, cuts over to a fresh blind
+ * sync channel + refreshed `0x07` capsule under the new Master Password, unlocks the recovered
+ * workspace, and opens `#recovery-qr-preview-modal` in rotation-finalization mode so saving/closing
+ * purges the old channel (`finalize_recovery_kit_rotation`).
+ * @param {Event} event - Form submit event.
+ * @returns {Promise<void>} Resolves once recovery cutover completes and the new CYQ1 sheet opens.
+ */
+async function handleCompleteEmergencyRecoverySubmit(event) {
+  event.preventDefault();
+  if (!emergencyCeremonyState?.ready_to_complete) {
+    formError("emergency-recover-error", "Collect all required CYRS1 recovery codes before completing recovery.");
+    return;
+  }
+  const newPassword = byId("emergency-new-password").value;
+  if (!newPassword || newPassword !== byId("emergency-confirm-password").value) {
+    formError("emergency-recover-error", "New Master Password entries must match.");
+    return;
+  }
+  const rememberInKeychain = byId("emergency-use-keychain").checked;
+  const keyfilePath = rememberInKeychain ? null : (pathValue("emergency-new-keyfile") || null);
+  const biometricRequested = Boolean(byId("emergency-enable-biometric").checked);
+  const submit = byId("complete-emergency-recovery-submit");
+  submit.disabled = true;
+  submit.textContent = "Reconstructing vault & rotating blind sync channel…";
+  try {
+    const response = await invoke("complete_emergency_recovery", {
+      displayName: optional(byId("emergency-recover-display-name").value),
+      newMasterPassword: newPassword,
+      rememberInKeychain,
+      keyfilePath,
+      enrollBiometric: biometricRequested
+    });
+    if (response.used_keychain) {
+      setPathInput("unlock-keyfile", "");
+      setPathInput("current-keyfile", "");
+    } else if (response.keyfile_path) {
+      rememberKeyfile(response.keyfile_path);
+    }
+    closeModal();
+    userSwitchedVault = false;
+    byId("unlock-profile-id").value = response.profile.profile_id;
+    const postEpoch = workspaceEpoch;
+    await Promise.all([refreshProfiles(), refreshStatus(), inspectSelectedProfile()]);
+    if (postEpoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    pendingRotatedKitNeedsFinalize = true;
+    if (!response.used_keychain && response.keyfile_path) {
+      showEmergency({
+        stored_in_keychain: false,
+        keyfile_path: response.keyfile_path,
+        recovery_qr: response.recovery_qr
+      });
+    } else {
+      showRecoveryKit(response.recovery_qr);
+    }
+    notify(`Vault recovered (${response.imported_items} item(s), ${response.imported_files} encrypted file(s)). Save your new CYQ1 Recovery Kit to retire the old sync channel.`);
+  } catch (error) {
+    formError("emergency-recover-error", friendlyError(error));
+  } finally {
+    byId("emergency-new-password").value = "";
+    byId("emergency-confirm-password").value = "";
+    submit.textContent = "Recover Vault & Mint New CYQ1 Kit";
+    syncEmergencyCompleteSubmitState();
+  }
+}
+
+/**
+ * Cancels the active clean-device recovery ceremony (`cancel_emergency_recovery_ceremony`),
+ * zero-wiping `<state_dir>/emergency-recovery/active.bin` and resetting the wizard to Step 1.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `active.bin` is cleared.
+ */
+async function cancelActiveEmergencyCeremony() {
+  const epoch = workspaceEpoch;
+  try {
+    await invoke("cancel_emergency_recovery_ceremony");
+    if (epoch !== workspaceEpoch) return;
+    if (byId("emergency-resume-banner")) byId("emergency-resume-banner").hidden = true;
+    if (activeModal === "emergency-recover-modal") {
+      byId("emergency-locator-input").value = "";
+      byId("emergency-share-reply-input").value = "";
+      renderEmergencyCeremonyState(null);
+    }
+    notify("Saved recovery ceremony cleared from this device.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || activeModal !== "emergency-recover-modal") return;
+    formError("emergency-recover-error", friendlyError(error));
+  }
+}
+
+emergencySetupSlots = createBlankEmergencySlots();
+byId("open-emergency-setup").addEventListener("click", openEmergencySetupModal);
+byId("export-contact-card-action").addEventListener("click", exportMyContactCard);
+byId("open-emergency-disable").addEventListener("click", openEmergencyDisableModal);
+byId("emergency-mode-2of3").addEventListener("click", () => setEmergencySetupMode("2of3"));
+byId("emergency-mode-1of1").addEventListener("click", () => setEmergencySetupMode("1of1"));
+byId("emergency-mode-3of5").addEventListener("click", () => setEmergencySetupMode("3of5"));
+byId("emergency-mode-custom").addEventListener("click", () => setEmergencySetupMode("custom"));
+byId("emergency-custom-total").addEventListener("change", () => {
+  emergencyCustomTotal = Number(byId("emergency-custom-total").value) || 3;
+  syncEmergencyCustomQuorumControls();
+  renderEmergencyContactSlots();
+});
+byId("emergency-custom-threshold").addEventListener("change", () => {
+  emergencyCustomThreshold = Number(byId("emergency-custom-threshold").value) || 1;
+});
+byId("emergency-setup-form").addEventListener("submit", handleEmergencySetupSubmit);
+byId("emergency-disable-form").addEventListener("submit", handleEmergencyDisableSubmit);
+byId("accept-guardian-pass-file").addEventListener("click", acceptGuardianPassFromFile);
+byId("open-paste-guardian-pass").addEventListener("click", openPasteGuardianPassModal);
+byId("accept-guardian-pass-form").addEventListener("submit", handleAcceptGuardianPassSubmit);
+byId("load-guardian-request-file").addEventListener("click", loadGuardianRequestFile);
+byId("inspect-guardian-request-btn").addEventListener("click", inspectCurrentGuardianRequest);
+byId("guardian-request-token").addEventListener("input", () => {
+  guardianInspectSeq += 1;
+  guardianInspectedToken = "";
+  guardianInspectionState = null;
+  byId("guardian-sas-confirmed").checked = false;
+  const compactVal = byId("guardian-request-token").value.replace(/\s+/g, "");
+  if (compactVal.startsWith("CYER1-") && compactVal.length > 32) {
+    inspectCurrentGuardianRequest();
+  } else {
+    renderGuardianInspectionPanel();
+  }
+});
+byId("guardian-sas-confirmed").addEventListener("change", syncGuardianApprovalActionState);
+byId("cancel-guardian-claim-btn").addEventListener("click", cancelCurrentGuardianClaim);
+byId("guardian-step-locator-tab").addEventListener("click", () => setGuardianReleaseStep("locator"));
+byId("guardian-step-share-tab").addEventListener("click", () => setGuardianReleaseStep("share"));
+byId("load-guardian-challenge-file").addEventListener("click", loadGuardianChallengeFile);
+byId("guardian-challenge-token").addEventListener("input", syncGuardianApprovalActionState);
+byId("copy-guardian-issued-token").addEventListener("click", copyGuardianIssuedToken);
+byId("save-guardian-issued-token").addEventListener("click", saveGuardianIssuedToken);
+byId("guardian-action-form").addEventListener("submit", handleGuardianActionSubmit);
+byId("open-emergency-recover-wizard").addEventListener("click", openEmergencyRecoverWizard);
+if (byId("resume-emergency-ceremony-btn")) {
+  byId("resume-emergency-ceremony-btn").addEventListener("click", openEmergencyRecoverWizard);
+}
+byId("cancel-emergency-ceremony-btn").addEventListener("click", cancelActiveEmergencyCeremony);
+byId("choose-emergency-recover-dir").addEventListener("click", chooseEmergencyRecoverFolder);
+byId("emergency-recover-step1-form").addEventListener("submit", handleBeginEmergencyCeremonySubmit);
+byId("copy-emergency-request-code").addEventListener("click", copyEmergencyRequestCode);
+byId("save-emergency-request-file").addEventListener("click", saveEmergencyRequestFile);
+byId("load-emergency-locator-file").addEventListener("click", loadEmergencyLocatorFile);
+byId("emergency-recover-step2-form").addEventListener("submit", handleApplyEmergencyLocatorSubmit);
+byId("load-emergency-share-file").addEventListener("click", loadEmergencyShareFile);
+byId("emergency-submit-share-form").addEventListener("submit", handleSubmitEmergencyShareSubmit);
+byId("emergency-use-keychain").addEventListener("change", () => {
+  byId("emergency-manual-keyfile-row").hidden = byId("emergency-use-keychain").checked;
+});
+byId("emergency-new-password").addEventListener("input", syncEmergencyCompleteSubmitState);
+byId("emergency-confirm-password").addEventListener("input", syncEmergencyCompleteSubmitState);
+byId("emergency-complete-form").addEventListener("submit", handleCompleteEmergencyRecoverySubmit);
+
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
   if (!event.target.closest("#folder-context-menu") && !event.target.closest(".folder-more-btn")) closeFolderContextMenu();
@@ -13031,9 +14992,17 @@ async function start() {
  * @returns {void} Resumes foreground status synchronization after startup.
  */
 function syncForegroundState() {
+  const wasBackgrounded = windowBackgrounded;
   windowBackgrounded = false;
   if (!startupComplete) return;
-  refreshStatus();
+  refreshStatus().then(() => {
+    if (!wasBackgrounded) return;
+    if (sessionState === "unlocked" && currentView === "security") {
+      refreshEmergencyRecovery();
+    } else if (windowRole === "main" && sessionState !== "unlocked") {
+      refreshLockedCeremonyResumeBanner();
+    }
+  });
   if (sessionState === "unlocked" && totpRevealed && currentItem?.has_totp && Date.now() >= totpExpiresAtMs - 1000) refreshTotpCode();
 }
 
@@ -13067,6 +15036,7 @@ function scrubTransientSecretsForBackground() {
   scrubRecoveryQr();
   clearGenerator();
   clearLargeType();
+  scrubEmergencyRecoveryDomAndState();
   if (byId("item-form").hidden && currentItem && sessionState === "unlocked") {
     revealedInspectorFields.clear();
     startTotp();

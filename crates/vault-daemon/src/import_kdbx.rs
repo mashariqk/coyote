@@ -1690,6 +1690,8 @@ mod imp {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         })
     }
 }
@@ -2126,6 +2128,8 @@ mod tests {
             shared_folder: None,
             file: None,
             integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
         };
         let item_id = vault.add_item(&login).expect("add login");
         vault

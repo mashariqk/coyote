@@ -40,6 +40,7 @@
 //! | Module | Responsibility |
 //! | :--- | :--- |
 //! | [`crypto`] | `Argon2id` slot KDF, `BLAKE3` session subkeys/commitments, `XChaCha20-Poly1305` record sealing, and `HKDF-SHA384` + `AES-256-GCM` slot/sync envelopes. |
+//! | [`emergency`] | Trusted Contact Emergency Recovery (`0x07` blind capsules, table-free `GF(2^8)` Shamir Secret Sharing, 4-word EFF SAS, and `CY*1-` exchange tokens). |
 //! | [`envelope`] | `VaultRecord`, `ItemType`, `ItemDetails`, `SlotsManifest`, and 512-byte uniform plaintext block padding. |
 //! | [`error`] | Opaque [`VaultError`] hierarchy collapsing all cryptographic or integrity mismatches to [`VaultError::AuthenticationFailed`]. |
 //! | [`files`] | Content-addressed 64 KiB `XChaCha20-Poly1305` attachment and standalone file chunking (up to 12 MiB per file) with decoy block chaff. |
@@ -110,6 +111,8 @@
 //!     shared_folder: None,
 //!     file: None,
 //!     integration_settings: None,
+//!     emergency_policy: None,
+//!     guardian_pass: None,
 //! };
 //! let item_id = vault.add_item(&login)?;
 //! drop(vault);
@@ -146,6 +149,7 @@
 )]
 
 pub mod crypto;
+pub mod emergency;
 pub mod envelope;
 pub mod error;
 #[doc(hidden)]

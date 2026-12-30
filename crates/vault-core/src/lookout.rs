@@ -454,7 +454,7 @@ pub mod compact_breach_cache {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
-    use crate::envelope::INTEGRATION_SETTINGS_RECORD_ID;
+    use crate::envelope::is_reserved_system_record_id;
 
     use super::{MAX_BREACH_NAMES_PER_ITEM, MAX_CACHED_BREACH_ENTRIES, PersistedBreachEntry};
 
@@ -691,7 +691,7 @@ pub mod compact_breach_cache {
         let mut title_indices: HashMap<&str, u16> = HashMap::new();
         let mut seen_ids: HashSet<Uuid> = HashSet::with_capacity(entries.len());
         for entry in entries {
-            if entry.item_id == INTEGRATION_SETTINGS_RECORD_ID {
+            if is_reserved_system_record_id(&entry.item_id) {
                 return Err(S::Error::custom(
                     "reserved system record ID cannot appear in breach cache",
                 ));
@@ -890,7 +890,7 @@ pub mod compact_breach_cache {
                 .try_into()
                 .map_err(|_| D::Error::custom("invalid breach entry UUID"))?;
             let item_id = Uuid::from_bytes(id_bytes);
-            if item_id == INTEGRATION_SETTINGS_RECORD_ID || !seen_ids.insert(item_id) {
+            if is_reserved_system_record_id(&item_id) || !seen_ids.insert(item_id) {
                 return Err(D::Error::custom(
                     "duplicate or reserved item_id in compact breach cache",
                 ));
@@ -977,7 +977,7 @@ pub mod compact_breach_cache {
 ///
 /// `()` after ordering, deduplicating, and bounding `entries`.
 pub fn sanitize_and_fit_breach_cache_entries(entries: &mut Vec<PersistedBreachEntry>) {
-    entries.retain(|entry| entry.item_id != crate::envelope::INTEGRATION_SETTINGS_RECORD_ID);
+    entries.retain(|entry| !crate::envelope::is_reserved_system_record_id(&entry.item_id));
     for entry in entries.iter_mut() {
         entry
             .site_breach_names
@@ -1236,7 +1236,7 @@ impl VaultSecurityState {
             20usize
         };
         for entry in &self.breach_cache {
-            if entry.item_id == crate::envelope::INTEGRATION_SETTINGS_RECORD_ID
+            if crate::envelope::is_reserved_system_record_id(&entry.item_id)
                 || !seen_breach_ids.insert(entry.item_id)
                 || entry.site_breach_names.len() > MAX_BREACH_NAMES_PER_ITEM
                 || entry.account_breach_names.len() > MAX_BREACH_NAMES_PER_ITEM

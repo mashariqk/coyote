@@ -55,6 +55,29 @@ pub struct HybridPublicKey {
 }
 
 impl HybridPublicKey {
+    /// Computes the raw 128-bit (`16`-byte) domain-separated `SHA-384` fingerprint prefix over
+    /// `coyote:v1:cnsa2:pubkey-fingerprint: || x25519_pk || mlkem1024_pk`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`HybridPublicKey`] to fingerprint.
+    ///
+    /// # Returns
+    ///
+    /// Returns the leading 16 bytes (`[u8; 16]`) of the `SHA-384` public-key digest.
+    pub fn fingerprint_bytes(&self) -> [u8; 16] {
+        let mut hasher = Sha384::new();
+        hasher.update(PUBKEY_FINGERPRINT_DOMAIN);
+        hasher.update(self.x25519_pk);
+        hasher.update(self.mlkem1024_pk.as_slice());
+        let digest = hasher.finalize();
+        let mut out = [0u8; 16];
+        if let Some(prefix) = digest.get(..16) {
+            out.copy_from_slice(prefix);
+        }
+        out
+    }
+
     /// Computes the 128-bit (`32`-hex-character) domain-separated `SHA-384` fingerprint over
     /// `coyote:v1:cnsa2:pubkey-fingerprint: || x25519_pk || mlkem1024_pk`.
     ///
@@ -67,16 +90,7 @@ impl HybridPublicKey {
     /// Returns a 32-character lowercase hexadecimal `String` encoding the leading 16 bytes of the
     /// `SHA-384` digest.
     pub fn short_fingerprint(&self) -> String {
-        let mut hasher = Sha384::new();
-        hasher.update(PUBKEY_FINGERPRINT_DOMAIN);
-        hasher.update(self.x25519_pk);
-        hasher.update(self.mlkem1024_pk.as_slice());
-        hasher
-            .finalize()
-            .iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::sync::hex_lower(&self.fingerprint_bytes())
     }
 }
 

@@ -59,6 +59,9 @@ struct Arguments {
     /// Disables encrypted soft-lock biometric resume capsules for the daemon process.
     #[arg(long)]
     no_soft_biometric: bool,
+    /// Keeps the daemon unlocked when the OS console screen locks (for SSH or headless use; enabled by default).
+    #[arg(long)]
+    no_lock_on_screen_lock: bool,
     /// Hidden internal flag selecting isolated stdio `.1pux` or `.kdbx` archive-worker mode.
     #[arg(long, hide = true)]
     internal_parse_archive: Option<String>,
@@ -109,6 +112,7 @@ fn main() -> anyhow::Result<()> {
     config.idle_timeout = Duration::from_secs(arguments.idle_timeout_secs);
     config.max_lifetime = Duration::from_secs(arguments.max_lifetime_secs);
     config.allow_soft_biometric = !arguments.no_soft_biometric;
+    config.lock_on_screen_lock = !arguments.no_lock_on_screen_lock;
     let mut server =
         DaemonServer::start_system(config, state_dir).context("failed to start coyoted")?;
     server.wait_for_shutdown();
