@@ -10998,10 +10998,21 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
 
     let (mut owner_a, owner_key) = init_vault(&owner_a_path, OLD_PASSWORD);
     fs::copy(&owner_a_path, &owner_b_path).unwrap();
-    let mut owner_b = open_vault(&owner_b_path, OLD_PASSWORD, &owner_key).unwrap();
-    let (mut contact1, _c1_key) = init_vault(&contact1_path, OLD_PASSWORD);
-    let (contact2, _c2_key) = init_vault(&contact2_path, OLD_PASSWORD);
-    let (contact3, _c3_key) = init_vault(&contact3_path, OLD_PASSWORD);
+    // Extract contact public-key bundles and close idle Vault handles immediately so peak
+    // simultaneously pinned 64 KiB `LockedBuffer` pages stay well within Windows `VirtualLock`
+    // working-set quotas (`ERROR_WORKING_SET_QUOTA` / `os error 1453`).
+    let (c1_bundle, c1_key) = {
+        let (c1, key) = init_vault(&contact1_path, OLD_PASSWORD);
+        (RecipientKeyBundle::from_public_key(c1.public_key()), key)
+    };
+    let (c2_bundle, c2_key) = {
+        let (c2, key) = init_vault(&contact2_path, OLD_PASSWORD);
+        (RecipientKeyBundle::from_public_key(c2.public_key()), key)
+    };
+    let c3_bundle = {
+        let (c3, _key) = init_vault(&contact3_path, OLD_PASSWORD);
+        RecipientKeyBundle::from_public_key(c3.public_key())
+    };
 
     let owner_pw = SecretString::from(OLD_PASSWORD.to_owned());
     let owner_key_factor = derive_keyfile_slices_factor(&[owner_key.as_bytes()]).unwrap();
@@ -11045,21 +11056,15 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
                     guardians: vec![
                         GuardianEnrollmentInput {
                             label: "C1".into(),
-                            public_key_bundle: RecipientKeyBundle::from_public_key(
-                                contact1.public_key()
-                            ),
+                            public_key_bundle: c1_bundle.clone(),
                         },
                         GuardianEnrollmentInput {
                             label: "C1 Again".into(),
-                            public_key_bundle: RecipientKeyBundle::from_public_key(
-                                contact1.public_key()
-                            ),
+                            public_key_bundle: c1_bundle.clone(),
                         },
                         GuardianEnrollmentInput {
                             label: "C3".into(),
-                            public_key_bundle: RecipientKeyBundle::from_public_key(
-                                contact3.public_key()
-                            ),
+                            public_key_bundle: c3_bundle.clone(),
                         },
                     ],
                 },
@@ -11080,21 +11085,15 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
                 guardians: vec![
                     GuardianEnrollmentInput {
                         label: "Contact 1".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact1.public_key(),
-                        ),
+                        public_key_bundle: c1_bundle.clone(),
                     },
                     GuardianEnrollmentInput {
                         label: "Contact 2".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact2.public_key(),
-                        ),
+                        public_key_bundle: c2_bundle.clone(),
                     },
                     GuardianEnrollmentInput {
                         label: "Contact 3".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact3.public_key(),
-                        ),
+                        public_key_bundle: c3_bundle.clone(),
                     },
                 ],
             },
@@ -11168,6 +11167,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
 
     // Sync `EmergencyPolicyRecord` via `0x02` delta to paired `owner_b` and verify `owner_b` can
     // run `prepare_recovery_kit_rotation` and automatically emit a refreshed `0x07` capsule at `policy_epoch + 1`!
+    let mut owner_b = open_vault(&owner_b_path, OLD_PASSWORD, &owner_key).unwrap();
     let empty_blobs = BTreeMap::<[u8; 16], CloudSyncFrame>::new();
     let mut epoch1_frames = Vec::new();
     while let Some(delta) = reopened_a.export_sync_delta().unwrap() {
@@ -11197,6 +11197,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     )
     .unwrap();
     assert_eq!(refreshed_body.policy_epoch, 2);
+    drop(prepared_rot);
 
     // Concurrent `EMERGENCY_POLICY_RECORD_ID` mutation between `prepare` and `commit` MUST abort
     // `commit_recovery_kit_rotation` (preventing TOCTOU rollback of disabled/updated policies!).
@@ -11212,6 +11213,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
             .is_err(),
         "commit_recovery_kit_rotation must fail closed if emergency policy mutated after prepare"
     );
+    drop(owner_b);
     // Upgrade same-roster cooldown on `reopened_a` (`2-of-3` -> `2-of-3` at `72h`, `epoch = 2`, same `relationship_id`).
     let upgraded = reopened_a
         .configure_emergency_recovery(
@@ -11224,21 +11226,15 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
                 guardians: vec![
                     GuardianEnrollmentInput {
                         label: "Contact 1".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact1.public_key(),
-                        ),
+                        public_key_bundle: c1_bundle,
                     },
                     GuardianEnrollmentInput {
                         label: "Contact 2".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact2.public_key(),
-                        ),
+                        public_key_bundle: c2_bundle,
                     },
                     GuardianEnrollmentInput {
                         label: "Contact 3".into(),
-                        public_key_bundle: RecipientKeyBundle::from_public_key(
-                            contact3.public_key(),
-                        ),
+                        public_key_bundle: c3_bundle,
                     },
                 ],
             },
@@ -11253,6 +11249,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
 
     // Contact 1 accepts GuardianPass: excluded from `item_count()`, `list_summaries()`, and
     // `audit_lookout()`, and preserves `items_mutation_epoch`!
+    let mut contact1 = open_vault(&contact1_path, OLD_PASSWORD, &c1_key).unwrap();
     let c1_item = contact1
         .add_item(&record(
             "Contact1 Login",
@@ -11292,8 +11289,10 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     assert_eq!(passes[0].0, pass_id);
     assert_eq!(passes[0].1.owner_display_name, "Owner Primary");
 
-    let rec_seed = LockedHybridSeed::generate().unwrap();
-    let rec_pk = derive_public_key_from_seed(&rec_seed);
+    let rec_pk = {
+        let rec_seed = LockedHybridSeed::generate().unwrap();
+        derive_public_key_from_seed(&rec_seed)
+    };
     let req =
         EmergencyRecoveryRequest::new(&rec_pk, Some(accepted_pass.relationship_id), None).unwrap();
     let sas_static = req.sas_words(&rec_pk);
@@ -11344,6 +11343,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
         .delete_guardian_pass(&pass_id, 1_700_010_810)
         .unwrap();
     assert!(contact1.list_guardian_passes().unwrap().is_empty());
+    drop(contact1);
 
     // Cutover rollback hardening: if `<old_channel>` frames carry only stale `policy_epoch == 1`
     // while recovery consumed a newer `recovered_policy_epoch == 3` (cloud-withheld `0x02` delta),
@@ -11398,6 +11398,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     )
     .unwrap();
     assert!(!reopened_cutover.emergency_policy().unwrap().unwrap().active);
+    drop(reopened_cutover);
 
     // Cutover quantization & `non_chaff_rows` check when `<old_channel>` has NO `EmergencyPolicy`
     // `0x02` delta row at all (`existing_policy_row == None` -> `INSERT INTO vault_items` must
@@ -11444,6 +11445,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
             .policy_epoch,
         6
     );
+    drop(reopened_missing);
 
     // Missing `0x04` CAS attachment slice during emergency recovery cutover MUST tombstone the
     // unmaterialized `RecordKind::File` row cleanly instead of failing `prepare_recovery_kit_rotation_for_cutover`
@@ -11465,6 +11467,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
         frames_with_missing_cas.extend(delta.frames.clone());
         reopened_a.commit_sync_delta(&delta.token).unwrap();
     }
+    drop(reopened_a);
     let missing_cas_cutover_path = directory.path().join("cutover_missing_cas.vault");
     let (mut missing_cas_vault, missing_cas_prepared, _) =
         Vault::bootstrap_and_prepare_emergency_cutover(
@@ -11494,15 +11497,17 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
         1,
         "0-byte file must materialize while unmaterialized missing-CAS file is tombstoned cleanly during emergency cutover"
     );
+    drop(missing_cas_vault);
+    drop(owner_key_factor);
 
     // Paired-device `GuardianPass` CRDT merge must order by `(policy_epoch, hlc, revision)` so an
     // offline edit on an older `policy_epoch == 1` pass with a higher HLC never rolls back `72h`!
-    let mut g_dev_a = open_vault(&contact2_path, OLD_PASSWORD, &_c2_key).unwrap();
+    let mut g_dev_a = open_vault(&contact2_path, OLD_PASSWORD, &c2_key).unwrap();
     fs::copy(&contact2_path, directory.path().join("contact2-b.vault")).unwrap();
     let mut g_dev_b = open_vault(
         &directory.path().join("contact2-b.vault"),
         OLD_PASSWORD,
-        &_c2_key,
+        &c2_key,
     )
     .unwrap();
     let (g2_pid_a, _) = g_dev_a

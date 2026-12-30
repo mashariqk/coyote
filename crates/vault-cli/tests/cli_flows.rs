@@ -1578,6 +1578,8 @@ fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
     assert!(String::from_utf8_lossy(&status_out.stdout).contains("ACTIVE (1 of 1 contacts"));
 
     owner_srv.stop();
+    drop(owner_client);
+    drop(owner_srv);
 
     let invite_file = std::fs::read_dir(&invites_dir)
         .unwrap()
@@ -1732,6 +1734,9 @@ fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
         "approve-share failed: {}",
         String::from_utf8_lossy(&share_out.stderr)
     );
+    c1_srv.stop();
+    drop(c1_client);
+    drop(c1_srv);
 
     let step3_out = run_coyote(
         &rec_state,
@@ -1781,6 +1786,5 @@ fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
         "CLI-Super-Secret-Item-Value!"
     );
 
-    c1_srv.stop();
     rec_srv.stop();
 }

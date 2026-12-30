@@ -16227,6 +16227,26 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             (srv, cli, kc)
         };
 
+    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(pw),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+    let hard_lock = |cli: &DaemonClient| {
+        cli.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    };
+    let unlock_node = |cli: &DaemonClient, pw: &str, kp: &Path| {
+        cli.request(&DaemonRequest::UnlockWithFactors {
+            profile_id: None,
+            credentials: make_creds(pw, kp),
+            target_slot_id: None,
+        })
+        .unwrap();
+    };
+
     let (mut owner_srv, owner_cli, _) = start_node(&owner_root);
     let (mut c1_srv, c1_cli, _) = start_node(&c1_root);
     let (mut c2_srv, c2_cli, _) = start_node(&c2_root);
@@ -16244,6 +16264,11 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         Some(owner_key.clone()),
         false,
     );
+    // Initialize each contact, export its Contact Card, and cold-lock immediately so idle daemons
+    // do not accumulate unlocked `Vault` `LockedBuffer` pages against Windows `VirtualLock` quotas.
+    let c1_card_path = exchange_dir.join("c1.coyote-contact");
+    let c2_card_path = exchange_dir.join("c2.coyote-contact");
+    let c3_card_path = exchange_dir.join("c3.coyote-contact");
     let (_, _, _) = initialize_in_data_dir(
         &c1_cli,
         &c1_root,
@@ -16251,6 +16276,13 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         Some(c1_key.clone()),
         false,
     );
+    c1_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c1_card_path.clone(),
+        })
+        .unwrap();
+    hard_lock(&c1_cli);
+
     let (_, _, _) = initialize_in_data_dir(
         &c2_cli,
         &c2_root,
@@ -16258,6 +16290,13 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         Some(c2_key.clone()),
         false,
     );
+    c2_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c2_card_path.clone(),
+        })
+        .unwrap();
+    hard_lock(&c2_cli);
+
     let (_, _, _) = initialize_in_data_dir(
         &c3_cli,
         &c3_root,
@@ -16265,15 +16304,12 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         Some(c3_key.clone()),
         false,
     );
-
-    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
-        master_password: SensitiveString::new(pw),
-        keyfile_paths: vec![kp.to_path_buf()],
-        default_keyfile_path: None,
-        use_yubikey: false,
-        yubikey_serial: None,
-        fido2_pin: None,
-    };
+    c3_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c3_card_path.clone(),
+        })
+        .unwrap();
+    hard_lock(&c3_cli);
 
     // Populate Owner's vault with personal items, a 64 KiB encrypted file attachment (`0x04` CAS),
     // and a post-quantum SharedFolder synced with Contact #1.
@@ -16329,26 +16365,6 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         _ => unreachable!(),
     };
 
-    // Export Contact Cards from Contacts #1, #2, #3.
-    let c1_card_path = exchange_dir.join("c1.coyote-contact");
-    let c2_card_path = exchange_dir.join("c2.coyote-contact");
-    let c3_card_path = exchange_dir.join("c3.coyote-contact");
-    c1_cli
-        .request(&DaemonRequest::ExportContactCardToPath {
-            out_path: c1_card_path.clone(),
-        })
-        .unwrap();
-    c2_cli
-        .request(&DaemonRequest::ExportContactCardToPath {
-            out_path: c2_card_path.clone(),
-        })
-        .unwrap();
-    c3_cli
-        .request(&DaemonRequest::ExportContactCardToPath {
-            out_path: c3_card_path.clone(),
-        })
-        .unwrap();
-
     let load_bundle = |path: &Path| match owner_cli
         .request(&DaemonRequest::LoadContactCardFromPath {
             input_path: path.to_path_buf(),
@@ -16403,6 +16419,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             shared_dir: Some(shared_sync_dir.clone()),
         })
         .unwrap();
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
     c1_cli
         .request(&DaemonRequest::AcceptFolderInviteFromPath {
             input_path: folder_invite_path,
@@ -16414,6 +16431,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             shared_dir: Some(shared_sync_dir.clone()),
         })
         .unwrap();
+    hard_lock(&c1_cli);
 
     // Configure 2-of-3 Trusted Contact Emergency Recovery (`cooldown_hours = 48`).
     let invite_out_dir = exchange_dir.join("invites");
@@ -16469,9 +16487,15 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             _ => unreachable!(),
         }
     };
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
     let c1_pass_id = accept_pass(&c1_cli, configured_invites[0].invite_token.as_str());
+    hard_lock(&c1_cli);
+    unlock_node(&c2_cli, HUMAN_PASSWORD, &c2_key);
     let c2_pass_id = accept_pass(&c2_cli, configured_invites[1].invite_token.as_str());
+    hard_lock(&c2_cli);
+    unlock_node(&c3_cli, HUMAN_PASSWORD, &c3_key);
     let c3_pass_id = accept_pass(&c3_cli, configured_invites[2].invite_token.as_str());
+    hard_lock(&c3_cli);
 
     // Owner rotates Master Password AND rotates CYQ1 Recovery Kit (`<orig_channel> -> <rot_channel>`)
     // WITHOUT re-issuing Guardian Invites!
@@ -16509,6 +16533,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
 
     // Simulate total loss: destroy owner's daemon + `state_dir` + `.key` + forgotten password + lost CYQ1!
     owner_srv.stop();
+    drop(owner_cli);
+    drop(owner_srv);
     fs::remove_dir_all(&owner_root).unwrap();
 
     // Start clean-device recovery ceremony on `rec1_root`, then reboot `DaemonServer` mid-ceremony
@@ -16551,6 +16577,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
 
     // Reboot `DaemonServer` mid-ceremony and verify `ResumeEmergencyRecoveryCeremony`.
     rec1_srv.stop();
+    drop(rec1_cli);
+    drop(rec1_srv);
     let (mut rec1_srv, rec1_cli) = start_rec1(rec1_kc.clone());
     let resumed = match rec1_cli
         .request(&DaemonRequest::ResumeEmergencyRecoveryCeremony)
@@ -16564,6 +16592,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     assert_eq!(resumed.sas_words.as_ref(), Some(&expected_sas));
 
     // Contacts #1 and #3 inspect `CYER1` and start their 48-hour waiting timers.
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
+    unlock_node(&c3_cli, HUMAN_PASSWORD, &c3_key);
     for (cli, pass_id) in [(&c1_cli, c1_pass_id), (&c3_cli, c3_pass_id)] {
         match cli
             .request(&DaemonRequest::InspectEmergencyRecoveryRequest {
@@ -16627,6 +16657,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     // must preserve the `20h` pre-restart progress (`remaining_seconds <= 28h`, NOT reset to `48h`)
     // and never trigger a false-positive clock-rollback error on the second idempotent call!
     c3_srv.stop();
+    drop(c3_cli);
+    drop(c3_srv);
     let (mut c3_srv, c3_cli, _) = start_node(&c3_root);
     c3_cli
         .request(&DaemonRequest::UnlockWithFactors {
@@ -16679,6 +16711,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    hard_lock(&c1_cli);
+    hard_lock(&c3_cli);
 
     // Apply `CYEL1` on clean device -> probes `<owner_data_dir>/<pre_loss_channel>/*.bin`, opens the
     // `policy_epoch == 2` refreshed `0x07` capsule, and extracts per-guardian `CYEC1` tickets.
@@ -16710,6 +16744,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
 
     // Contacts #1 and #3 immediately release `CYRS1` without a second 48h wait!
     // Also verify Contact #2 (who did NOT start a 48h timer!) CANNOT bypass the 48h wait for `CYEC1`!
+    unlock_node(&c2_cli, HUMAN_PASSWORD, &c2_key);
     assert!(
         c2_cli
             .request_detailed(&DaemonRequest::ApproveGuardianRecoveryShare {
@@ -16720,7 +16755,9 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             .is_err(),
         "contact without an elapsed waiting claim must not release CYRS1"
     );
+    hard_lock(&c2_cli);
 
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
     let cyrs1_c1 = match c1_cli
         .request(&DaemonRequest::ApproveGuardianRecoveryShare {
             pass_id: c1_pass_id,
@@ -16732,6 +16769,9 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    hard_lock(&c1_cli);
+
+    unlock_node(&c3_cli, HUMAN_PASSWORD, &c3_key);
     let cyrs1_c3 = match c3_cli
         .request(&DaemonRequest::ApproveGuardianRecoveryShare {
             pass_id: c3_pass_id,
@@ -16743,6 +16783,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    hard_lock(&c3_cli);
 
     // Submit 1st share (`1 of 2` collected -> premature `CompleteEmergencyRecovery` MUST fail!).
     let after_one = match rec1_cli
@@ -16878,6 +16919,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     // fresh Shamir secret `K_emg'` rejects old `CYRS1` tokens AND allows a second clean-device
     // recovery by Contacts #2 and #3 WITHOUT re-inviting contacts!
     rec1_srv.stop();
+    drop(rec1_cli);
+    drop(rec1_srv);
     let rec2_root = root.path().join("clean-device-2");
     let (mut rec2_srv, rec2_cli, _) = start_node(&rec2_root);
     let begun_2 = match rec2_cli
@@ -16892,6 +16935,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     };
     let cyer1_2 = begun_2.request_token.clone().unwrap();
     let second_start_offset = 100 * 3600;
+    unlock_node(&c2_cli, HUMAN_PASSWORD, &c2_key);
+    unlock_node(&c3_cli, HUMAN_PASSWORD, &c3_key);
     c2_srv.set_simulated_clock_offset_for_testing(second_start_offset);
     c3_srv.set_simulated_clock_offset_for_testing(second_start_offset);
     c2_cli
@@ -16965,6 +17010,12 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    c2_srv.stop();
+    drop(c2_cli);
+    drop(c2_srv);
+    c3_srv.stop();
+    drop(c3_cli);
+    drop(c3_srv);
     rec2_cli
         .request(&DaemonRequest::SubmitEmergencyShareReply {
             reply_token: cyrs1_2_c2,
@@ -17010,6 +17061,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
         _ => unreachable!(),
     };
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
     let partner_pass_24 = accept_pass(&c1_cli, one_of_one_24[0].invite_token.as_str());
 
     let rec3_root = root.path().join("clean-device-3");
@@ -17133,6 +17185,8 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     };
     let partner_pass_0 = accept_pass(&c1_cli, one_of_one_0[0].invite_token.as_str());
     rec2_srv.stop();
+    drop(rec2_cli);
+    drop(rec2_srv);
 
     let cyer1_0 = match rec3_cli
         .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
@@ -17226,6 +17280,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    hard_lock(&c1_cli);
     let sub_0 = match rec3_cli
         .request(&DaemonRequest::SubmitEmergencyShareReply {
             reply_token: cyrs1_0,
@@ -17282,6 +17337,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
         _ => unreachable!(),
     };
+    unlock_node(&c1_cli, HUMAN_PASSWORD, &c1_key);
     let disable_pass_id = accept_pass(&c1_cli, disable_test_invites[0].invite_token.as_str());
     let rec4_root = root.path().join("clean-device-4");
     let (mut rec4_srv, rec4_cli, _) = start_node(&rec4_root);
@@ -17315,6 +17371,9 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
         _ => unreachable!(),
     };
+    c1_srv.stop();
+    drop(c1_cli);
+    drop(c1_srv);
 
     // Simulate `<data_dir>` being temporarily offline/unmounted during `DisableEmergencyRecovery`
     // by moving `<final_channel>` aside so `DisableEmergencyRecovery` commits SQLite state without
@@ -17353,9 +17412,6 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
 
     rec4_srv.stop();
     rec3_srv.stop();
-    c1_srv.stop();
-    c2_srv.stop();
-    c3_srv.stop();
 }
 
 #[test]
@@ -17506,6 +17562,9 @@ fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_mani
             invite_token: peer_invites[0].invite_token.clone(),
         })
         .unwrap();
+    peer_srv.stop();
+    drop(peer_cli);
+    drop(peer_srv);
 
     // Perform item add, update, trash, sync, and `CompactDataDirectory` to prove `locator_key` is
     // preserved across `CachedManifestState` (`LockedBuffer<160>`) commits and `0x07` survives compaction!
@@ -17701,7 +17760,8 @@ fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_mani
         .request(&DaemonRequest::Lock { hard: true })
         .unwrap();
     main_srv.stop();
-    peer_srv.stop();
+    drop(main_cli);
+    drop(main_srv);
 
     let pw = SecretString::from(HUMAN_PASSWORD);
     let kf = coyote_vault_core::keyfile::derive_keyfiles_factor(&[main_key.as_path()]).unwrap();
@@ -18106,6 +18166,9 @@ fn distress_pin_during_guardian_approval_or_recovery_cutover_shreds_and_wipes_ce
         ),
         "guardian SQLite unlock headers must remain shredded even against an off-disk USB .key copy"
     );
+    guardian_srv.stop();
+    drop(guardian_cli);
+    drop(guardian_srv);
 
     // Part B: Pause `CompleteEmergencyRecovery` on `CoreFailpoint::AfterSqliteCommit`, fire Distress
     // concurrently on `victim_profile`, and verify staged keys/caches roll back AND `active.bin` +
@@ -18220,6 +18283,9 @@ fn distress_pin_during_guardian_approval_or_recovery_cutover_shreds_and_wipes_ce
         DaemonResponse::Status { ref status } => assert_eq!(status.state, SessionState::ColdLocked),
         _ => unreachable!(),
     }
+    cutover_srv.stop();
+    drop(cutover_cli);
+    drop(cutover_srv);
 
     drop(_fp);
 
@@ -18299,6 +18365,4 @@ fn distress_pin_during_guardian_approval_or_recovery_cutover_shreds_and_wipes_ce
     );
 
     owner_srv.stop();
-    guardian_srv.stop();
-    cutover_srv.stop();
 }
