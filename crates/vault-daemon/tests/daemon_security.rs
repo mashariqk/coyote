@@ -17224,12 +17224,21 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
     let noisy_after_dir = owner_data_dir.join("f".repeat(64));
     fs::create_dir_all(&noisy_before_dir).unwrap();
     fs::create_dir_all(&noisy_after_dir).unwrap();
-    let seed_512k = exchange_dir.join("seed-512k.bin");
-    fs::write(&seed_512k, vec![0xA5u8; 524_288]).unwrap();
+    // Shard hard links across 33 x 512 KiB seed files (`<= 513` links/file) so NTFS (`1,024`
+    // max hard links per MFT record, `os error 1142`) never hits `TooManyLinks`.
+    let seed_payload = vec![0xA5u8; 524_288];
+    let seed_files: Vec<_> = (0..33u32)
+        .map(|shard| {
+            let path = exchange_dir.join(format!("seed-512k-{shard}.bin"));
+            fs::write(&path, &seed_payload).unwrap();
+            path
+        })
+        .collect();
     for idx in 0..8_195u32 {
+        let seed_512k = &seed_files[(idx / 256) as usize];
         let fname = format!("{idx:032x}.bin");
-        fs::hard_link(&seed_512k, noisy_before_dir.join(&fname)).unwrap();
-        fs::hard_link(&seed_512k, noisy_after_dir.join(&fname)).unwrap();
+        fs::hard_link(seed_512k, noisy_before_dir.join(&fname)).unwrap();
+        fs::hard_link(seed_512k, noisy_after_dir.join(&fname)).unwrap();
     }
 
     let loc_0 = match rec3_cli
