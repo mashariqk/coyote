@@ -109,7 +109,7 @@ jobs:
 
   build-archives:
     needs: verify-release
-    timeout-minutes: 35
+    timeout-minutes: 55
     strategy:
       fail-fast: true
       matrix:
