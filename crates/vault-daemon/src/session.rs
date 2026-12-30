@@ -2945,6 +2945,15 @@ impl Session {
         now: Instant,
     ) -> Result<PathBuf, VaultError> {
         self.enforce_timeouts(now);
+        if matches!(
+            &self.state,
+            State::Unlocked {
+                profile: resident,
+                ..
+            } if resident.profile_id == profile.profile_id
+        ) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let now_unix = wall_to_unix_seconds(SystemTime::now());
         if self.is_profile_master_password_required(profile, now_unix) {
             return Err(VaultError::AuthenticationFailed);
@@ -2973,6 +2982,15 @@ impl Session {
         now: Instant,
     ) -> Result<(Uuid, usize), VaultError> {
         self.enforce_timeouts(now);
+        if matches!(
+            &self.state,
+            State::Unlocked {
+                profile: resident,
+                ..
+            } if resident.profile_id == profile.profile_id
+        ) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let now_unix = wall_to_unix_seconds(SystemTime::now());
         if self.is_profile_master_password_required(&profile, now_unix) {
             return Err(VaultError::AuthenticationFailed);
@@ -3923,6 +3941,92 @@ impl Session {
             return Err(MonitoredAccessError::HarvestLocked);
         }
         let record = vault.get_item(&item_id)?;
+        harvest_monitor.record_decrypted(
+            policy,
+            now,
+            now_unix,
+            target,
+            item_id,
+            record.title.clone(),
+            Some(record.item_type),
+            false,
+            access_kind,
+        );
+        let recent = harvest_monitor.active_count(now, policy.secret_burst_window);
+        self.activity_notifier.on_secret_access(recent);
+        let result = operation(vault, record)?;
+        self.touch(now);
+        Ok(result)
+    }
+
+    /// Decrypts `item_id` inside an unlocked session bound to `expected_profile_id`, checking the
+    /// anti-harvesting velocity guard before decryption and recording secret access strictly after
+    /// `pre_monitor_check` confirms the decrypted [`VaultRecord`] is eligible for release.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
+    /// * `item_id` - Target item [`Uuid`] about to be decrypted.
+    /// * `expected_profile_id` - Profile [`Uuid`] bound to the authenticated caller pairing.
+    /// * `access_kind` - [`SecretAccessKind`] classifying the secret access.
+    /// * `pre_monitor_check` - Eligibility gate evaluated on `&VaultRecord` before charging `HarvestMonitor` or firing secret-access notifications.
+    /// * `operation` - Closure receiving the open `&Vault` and verified [`VaultRecord`].
+    ///
+    /// # Returns
+    /// * `Ok(T)` produced by `operation`, `Err(MonitoredAccessError::HarvestLocked)` if the velocity guard cold-locked the session pre-decryption, or `Err(MonitoredAccessError::Vault(_))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_vault_monitored_item_if<T>(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        item_id: Uuid,
+        expected_profile_id: Uuid,
+        access_kind: SecretAccessKind,
+        pre_monitor_check: impl FnOnce(&VaultRecord) -> Result<(), VaultError>,
+        operation: impl FnOnce(&Vault, VaultRecord) -> Result<T, VaultError>,
+    ) -> Result<T, MonitoredAccessError> {
+        self.enforce_timeouts(now);
+        let policy = self.anti_harvest_policy;
+        let target = HarvestKey {
+            kind: SecretTargetKind::Item,
+            id: item_id,
+        };
+        let State::Unlocked {
+            vault,
+            profile,
+            harvest_monitor,
+            ..
+        } = &mut self.state
+        else {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        };
+        let active_profile_id = profile.profile_id;
+        if active_profile_id != expected_profile_id {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        }
+        if let Err(incident) =
+            harvest_monitor.check_before_decrypt(policy, now, now_unix, target, item_id, None)
+        {
+            let _ = vault.record_harvest_incident(incident);
+            self.biometric_locked_profiles.insert(active_profile_id);
+            self.pending_forced_password_profiles
+                .insert(active_profile_id);
+            self.last_lock_reason = Some((
+                Some(active_profile_id),
+                LockReasonView::HarvestGuard {
+                    detected_at_unix: now_unix,
+                },
+            ));
+            let _ = self.replace_state(State::ColdLocked);
+            self.sync_notifier_locked_if_needed();
+            return Err(MonitoredAccessError::HarvestLocked);
+        }
+        let record = vault.get_item(&item_id)?;
+        pre_monitor_check(&record)?;
         harvest_monitor.record_decrypted(
             policy,
             now,

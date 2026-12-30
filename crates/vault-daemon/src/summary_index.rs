@@ -30,8 +30,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::{
-    CategoryCountView, ItemQueryPageView, ItemQueryParams, ItemQueryScope, ItemSummaryView,
-    LinkedItemEdgeView, PersonalFolderCountView, SidebarMetricsView, TagCountView,
+    BrowserAutofillCandidateView, CategoryCountView, ItemQueryPageView, ItemQueryParams,
+    ItemQueryScope, ItemSummaryView, LinkedItemEdgeView, PersonalFolderCountView,
+    SidebarMetricsView, TagCountView,
 };
 
 /// Maximum page size returned by a single [`ItemQueryParams`] request.
@@ -46,6 +47,8 @@ pub const MAX_SEARCH_QUERY_TOKENS: usize = 24;
 pub const MAX_GET_ITEM_SUMMARIES_IDS: usize = 512;
 /// Maximum combined outgoing + incoming linked items returned by `DaemonRequest::GetLinkedItems`.
 pub const MAX_LINKED_ITEMS_RETURNED: usize = 256;
+/// Maximum autofill candidate login items returned for a single browser or OS autofill origin query.
+pub const MAX_AUTOFILL_CANDIDATES: usize = 64;
 /// Maximum item count returned in a single unpaged `DaemonRequest::ListItems` IPC response (`131,072`).
 pub const MAX_LIST_ITEMS_SINGLE_FRAME_COUNT: usize = 131_072;
 /// Maximum estimated raw JSON payload bytes (`90 MiB`) allowed for unpaged `DaemonRequest::ListItems`
@@ -1936,6 +1939,146 @@ impl VaultSummaryIndex {
         Ok(links)
     }
 
+    /// Ranks active, non-trashed, non-expired [`ItemType::Login`] entries against `origin` in
+    /// `0` SQLite decryptions and zero per-entry heap allocations using the warm in-memory
+    /// [`VaultSummaryIndex`].
+    ///
+    /// # Arguments
+    /// * `origin` - Validated HTTPS, loopback HTTP, or signed Android request origin.
+    /// * `search_query` - Optional case-insensitive filter matched against title, username, subtitle, or URL.
+    /// * `now_unix` - Current Unix timestamp in seconds for excluding expired credentials.
+    /// * `limit` - Maximum candidates to return (clamped to `1..=MAX_AUTOFILL_CANDIDATES`).
+    ///
+    /// # Returns
+    /// * `Vec<BrowserAutofillCandidateView>` ordered by `(match_rank desc, favorite desc, updated_at desc, natural title asc, id asc)`.
+    pub(crate) fn autofill_candidates(
+        &self,
+        origin: &coyote_vault_core::autofill::ParsedAutofillOrigin,
+        search_query: Option<&str>,
+        now_unix: i64,
+        limit: usize,
+    ) -> Vec<BrowserAutofillCandidateView> {
+        use coyote_vault_core::autofill::{
+            AutofillMatchRank, ParsedAutofillOrigin, match_stored_url_against_origin,
+            registrable_domain,
+        };
+
+        let capped_limit = limit.clamp(1, MAX_AUTOFILL_CANDIDATES);
+        let needle: Option<Zeroizing<String>> = search_query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| Zeroizing::new(q.to_lowercase()));
+
+        let web_reg_domain: Option<&str> = match origin {
+            ParsedAutofillOrigin::Web { host, .. } => registrable_domain(host),
+            ParsedAutofillOrigin::AndroidApp { .. } => None,
+        };
+
+        let mut ranked: Vec<(AutofillMatchRank, usize)> = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let summary = &entry.summary;
+            if summary.item_type != ItemType::Login
+                || summary.trashed_at_unix.is_some()
+                || summary.expires_at_unix.is_some_and(|exp| exp <= now_unix)
+            {
+                continue;
+            }
+            let Some(url) = summary.url.as_deref() else {
+                continue;
+            };
+            // Zero-allocation pre-filter over `norm_blob` spans so 100,000-item scans skip
+            // non-matching domains without parsing URLs or allocating heap strings.
+            match origin {
+                ParsedAutofillOrigin::Web { host: req_host, .. } => {
+                    let entry_host = entry.span_str(entry.host_span);
+                    if let Some(reg_dom) = web_reg_domain {
+                        let suffix_ok = entry_host == reg_dom
+                            || entry_host
+                                .strip_suffix(reg_dom)
+                                .is_some_and(|prefix| prefix.ends_with('.'));
+                        if !suffix_ok {
+                            continue;
+                        }
+                    } else if req_host.starts_with('[') {
+                        if !entry_host.contains(':') {
+                            continue;
+                        }
+                    } else if entry_host != req_host.as_str() {
+                        continue;
+                    }
+                }
+                ParsedAutofillOrigin::AndroidApp { .. } => {
+                    if !entry.span_str(entry.url_span).starts_with("android://") {
+                        continue;
+                    }
+                }
+            }
+            let Some(rank) = match_stored_url_against_origin(url, origin) else {
+                continue;
+            };
+            if let Some(ref q) = needle {
+                let q_str = q.as_str();
+                let matches_filter = entry.span_str(entry.title_span).contains(q_str)
+                    || entry.span_str(entry.username_span).contains(q_str)
+                    || entry.span_str(entry.subtitle_span).contains(q_str)
+                    || entry.span_str(entry.url_span).contains(q_str);
+                if !matches_filter {
+                    continue;
+                }
+            }
+            ranked.push((rank, idx));
+        }
+
+        let compare_candidates =
+            |&(rank_a, idx_a): &(AutofillMatchRank, usize),
+             &(rank_b, idx_b): &(AutofillMatchRank, usize)| {
+                rank_b.cmp(&rank_a).then_with(|| {
+                    match (self.entries.get(idx_a), self.entries.get(idx_b)) {
+                        (Some(a), Some(b)) => b
+                            .summary
+                            .favorite
+                            .cmp(&a.summary.favorite)
+                            .then_with(|| b.summary.updated_at_unix.cmp(&a.summary.updated_at_unix))
+                            .then_with(|| {
+                                natural_case_insensitive_cmp(&a.summary.title, &b.summary.title)
+                            })
+                            .then_with(|| a.summary.id.cmp(&b.summary.id)),
+                        _ => idx_a.cmp(&idx_b),
+                    }
+                })
+            };
+
+        if ranked.len() > capped_limit {
+            let _ = ranked.select_nth_unstable_by(capped_limit - 1, compare_candidates);
+            ranked.truncate(capped_limit);
+        }
+        ranked.sort_unstable_by(compare_candidates);
+
+        let mut out = Vec::with_capacity(ranked.len().min(capped_limit));
+        for (rank, idx) in ranked.into_iter().take(capped_limit) {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            let rank_str = match rank {
+                AutofillMatchRank::ExactOrigin => "exact_origin",
+                AutofillMatchRank::Subdomain => "subdomain",
+                AutofillMatchRank::RegistrableDomain => "registrable_domain",
+            };
+            out.push(BrowserAutofillCandidateView {
+                item_id: entry.summary.id,
+                title: entry.summary.title.clone(),
+                username: entry.summary.username.clone(),
+                subtitle: entry.summary.subtitle.clone(),
+                url: entry.summary.url.clone(),
+                has_password: entry.summary.has_password,
+                has_totp: entry.summary.has_totp,
+                favorite: entry.summary.favorite,
+                match_rank: rank_str.to_owned(),
+            });
+        }
+        out
+    }
+
     /// Computes or reuses the cached entry-index permutation ordered by `sort_mode`.
     ///
     /// # Arguments
@@ -2782,5 +2925,64 @@ mod tests {
             .list_all_bounded(None)
             .expect_err("131,073 items must reject single-frame ListItems before cloning");
         assert!(over_err.to_string().contains("QueryItems"));
+    }
+
+    #[test]
+    fn autofill_candidates_zero_alloc_prefilter_natural_order_and_ipv6_loopback() {
+        use coyote_vault_core::autofill::ParsedAutofillOrigin;
+
+        let mut items = Vec::with_capacity(10_010);
+        for i in 0..10_000u128 {
+            items.push(sample_summary(
+                i + 1,
+                &format!("Noise Item #{i}"),
+                Some("https://noise.example.org/login"),
+                false,
+            ));
+        }
+        let mut acct_10 = sample_summary(50_010, "Account 10", Some("https://github.com"), false);
+        acct_10.updated_at_unix = 1_700_000_000;
+        let mut acct_2 = sample_summary(50_002, "Account 2", Some("https://github.com"), false);
+        acct_2.updated_at_unix = 1_700_000_000;
+        let mut acct_sub = sample_summary(
+            50_003,
+            "Gist Account",
+            Some("https://gist.github.com"),
+            false,
+        );
+        acct_sub.updated_at_unix = 1_700_000_000;
+        let ipv6_dev = sample_summary(
+            50_004,
+            "IPv6 Dev Server",
+            Some("http://[::1]:8080/auth"),
+            true,
+        );
+        items.extend([acct_10, acct_2, acct_sub, ipv6_dev]);
+
+        let index = VaultSummaryIndex::from_parts(items, &[], &[], 1, 1);
+
+        // Natural title sorting orders "Account 2" ahead of "Account 10" at identical rank/timestamp,
+        // and ranks exact origin ahead of registrable_domain sibling (`gist.github.com`).
+        let gh_origin = ParsedAutofillOrigin::parse("https://github.com/login").unwrap();
+        let gh_candidates = index.autofill_candidates(&gh_origin, None, 1_700_100_000, 10);
+        assert_eq!(gh_candidates.len(), 3);
+        assert_eq!(gh_candidates[0].title, "Account 2");
+        assert_eq!(gh_candidates[0].match_rank, "exact_origin");
+        assert_eq!(gh_candidates[1].title, "Account 10");
+        assert_eq!(gh_candidates[1].match_rank, "exact_origin");
+        assert_eq!(gh_candidates[2].title, "Gist Account");
+        assert_eq!(gh_candidates[2].match_rank, "registrable_domain");
+
+        // Pre-lowercased `norm_blob` span filter matches case-insensitively.
+        let filtered = index.autofill_candidates(&gh_origin, Some("  GIST "), 1_700_100_000, 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Gist Account");
+
+        // Bracketed IPv6 loopback origin matches `http://[::1]:8080/auth` cleanly despite unbracketed `host_span`.
+        let ipv6_origin = ParsedAutofillOrigin::parse("http://[::1]:8080/").unwrap();
+        let ipv6_candidates = index.autofill_candidates(&ipv6_origin, None, 1_700_100_000, 10);
+        assert_eq!(ipv6_candidates.len(), 1);
+        assert_eq!(ipv6_candidates[0].title, "IPv6 Dev Server");
+        assert_eq!(ipv6_candidates[0].match_rank, "exact_origin");
     }
 }

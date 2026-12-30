@@ -1,0 +1,22 @@
+[package]
+name = "coyote-vault-browser-wasm"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/coyote-vault-browser-wasm"
+rust-version.workspace = true
+readme = "../../README.md"
+description = "Zero-knowledge pure-Rust WebAssembly form classifier and honeypot detector for Coyote browser extensions"
+keywords = ["password-manager", "wasm", "webextension", "autofill", "security"]
+categories = ["wasm", "web-programming"]
+
+[lib]
+name = "coyote_vault_browser_wasm"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

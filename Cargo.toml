@@ -5,8 +5,10 @@ members = [
     "crates/vault-integrations",
     "crates/vault-daemon",
     "crates/vault-cli",
+    "crates/vault-nm-host",
+    "crates/vault-browser-wasm",
 ]
-exclude = ["apps/coyote-desktop/src-tauri"]
+exclude = ["apps/coyote-desktop/src-tauri", "crates/vault-uniffi"]
 
 [workspace.package]
 version = "0.2.7"

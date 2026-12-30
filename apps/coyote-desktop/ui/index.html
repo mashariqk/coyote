@@ -611,6 +611,35 @@
             <div class="actions"><button id="save-integrations-btn" class="primary" type="submit">Save integration settings</button></div>
           </form>
         </article>
+        <article id="browser-extensions-card" class="panel security-card" data-pref-section="integrations" data-vault-only>
+          <p class="eyebrow">ZERO-KNOWLEDGE NATIVE MESSAGING BRIDGE</p>
+          <div class="section-title"><h2>Browser Extensions (Chrome &amp; Firefox)</h2><span id="browser-pairings-badge" class="badge">0 paired</span></div>
+          <p class="muted">Coyote's Chrome and Firefox extensions hold zero vault databases or encryption keys—they authenticate to this unlocked app over OS Native Messaging with per-origin HMAC verification and 10-in-10s Velocity Guard protection.</p>
+          <form id="browser-pairing-form" class="integrations-block">
+            <div class="form-grid">
+              <label for="browser-pairing-label">Browser nickname<input id="browser-pairing-label" maxlength="64" value="Chrome / Firefox" required autocomplete="off"></label>
+            </div>
+            <div class="actions">
+              <button id="generate-browser-pairing-btn" class="primary" type="submit">Generate 4-Word Pairing Code</button>
+            </div>
+            <div id="browser-pairing-ticket-box" class="callout" hidden>
+              <strong id="browser-pairing-code-value" class="backup-code"></strong>
+              <p id="browser-pairing-ticket-meta" class="subtle-tip">Enter this 4-word code inside the Coyote browser extension within 2 minutes.</p>
+              <div class="security-actions"><button id="copy-browser-pairing-code" class="secondary" type="button">Copy Pairing Code</button></div>
+            </div>
+          </form>
+          <div id="browser-pairings-list" class="card-list" hidden></div>
+          <details class="advanced">
+            <summary>Register Native Messaging Host Manifests</summary>
+            <form id="browser-native-host-form">
+              <div class="form-grid">
+                <label for="browser-chrome-ext-id">Chrome / Brave / Edge Extension ID <span class="muted">(32 a–p characters)</span><input id="browser-chrome-ext-id" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="abcdefghijklmnopabcdefghijklmnop"></label>
+                <label for="browser-firefox-ext-id">Firefox Add-on ID<input id="browser-firefox-ext-id" maxlength="128" value="coyote-vault@coyote.security" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
+              </div>
+              <div class="actions"><button id="install-browser-host-btn" class="secondary" type="submit">Register Browser Bridge Manifests</button></div>
+            </form>
+          </details>
+        </article>
         <article class="panel security-card import-card" data-pref-section="migration" data-vault-only><div><p class="eyebrow">MOVE WITHOUT STARTING OVER</p><h2>Bring your 1Password vault</h2><p class="muted">Import logins, cards, identities, keys, links, history, and attachments from a .1pux export.</p></div><button id="import-1pux-open" class="primary" type="button">Import from 1Password (.1pux)</button></article>
         <article class="panel security-card import-card" data-pref-section="migration" data-vault-only><div><p class="eyebrow">ENCRYPTED ARCHIVE MIGRATION</p><h2>Bring your KeePassXC vault</h2><p class="muted">Import logins, custom fields, 2FA, tags, history, and attachments directly from an encrypted .kdbx v3 or v4 database.</p></div><button id="import-kdbx-open" class="primary" type="button">Import from KeePassXC (.kdbx)</button></article>
         <article class="panel security-card import-card" data-pref-section="migration" data-vault-only><div><p class="eyebrow">PORTABLE · ZERO LOCK-IN</p><h2>Export your vault</h2><p class="muted">Export your vault in encrypted KeePass (.kdbx v4.0), 1Password (.1pux), or standard CSV (.csv) format after step-up confirmation.</p></div><button id="export-vault-open" class="secondary" type="button">Export Vault…</button></article>

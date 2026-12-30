@@ -61,13 +61,16 @@ impl<const N: usize> LockedBuffer<N> {
             assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
         }
         let mut page = Box::new(IsolatedPage { data: [0u8; N] });
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let guard = match region::lock(page.data.as_ptr(), N) {
-            Ok(guard) => guard,
+            Ok(guard) => Some(guard),
             Err(error) => {
                 page.data.zeroize();
                 return Err(VaultError::MemoryLock(error.to_string()));
             }
         };
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let guard = region::lock(page.data.as_ptr(), N).ok();
         if getrandom::fill(page.data.as_mut_slice()).is_err() {
             page.data.zeroize();
             drop(guard);
@@ -75,7 +78,7 @@ impl<const N: usize> LockedBuffer<N> {
         }
         Ok(Self {
             page,
-            _guard: Some(guard),
+            _guard: guard,
         })
     }
 
@@ -98,19 +101,22 @@ impl<const N: usize> LockedBuffer<N> {
             assert!(N > 0 && N <= ISOLATED_PAGE_ALIGN);
         }
         let mut page = Box::new(IsolatedPage { data: [0u8; N] });
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let guard = match region::lock(page.data.as_ptr(), N) {
-            Ok(guard) => guard,
+            Ok(guard) => Some(guard),
             Err(error) => {
                 page.data.zeroize();
                 source.zeroize();
                 return Err(VaultError::MemoryLock(error.to_string()));
             }
         };
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let guard = region::lock(page.data.as_ptr(), N).ok();
         page.data.copy_from_slice(source);
         source.zeroize();
         Ok(Self {
             page,
-            _guard: Some(guard),
+            _guard: guard,
         })
     }
 

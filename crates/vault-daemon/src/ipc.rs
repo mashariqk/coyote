@@ -354,6 +354,8 @@ struct ServerInner {
     emergency_ceremony_epoch: AtomicU64,
     /// Prevents concurrent `CompleteEmergencyRecovery` invocations from minting duplicate `<new_channel>` pools.
     emergency_ceremony_completing: AtomicBool,
+    /// Coordinates OS-Keychain-sealed browser extension pairings, 4-word tickets, and HMAC replay caches.
+    browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator,
     /// Deterministic test-only wall-clock and waiting-timer offset in seconds (`0` in production).
     simulated_clock_offset_secs: AtomicI64,
 }
@@ -871,6 +873,7 @@ impl DaemonServer {
             emergency_ceremony_lock: Mutex::new(()),
             emergency_ceremony_epoch: AtomicU64::new(1),
             emergency_ceremony_completing: AtomicBool::new(false),
+            browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator::new(),
             simulated_clock_offset_secs: AtomicI64::new(0),
         });
         {
@@ -890,6 +893,7 @@ impl DaemonServer {
             cancel_breach.request_cancel();
             lock_idle_provider.on_session_locked();
             if let Some(live_inner) = lock_inner.upgrade() {
+                live_inner.browser_bridge.clear_pending_ticket();
                 live_inner.last_sampled_idle_secs.store(0, Ordering::SeqCst);
                 live_inner.outbound_dirty.store(false, Ordering::SeqCst);
                 live_inner
@@ -2577,6 +2581,7 @@ fn process_request_inner(
             | DaemonRequest::CompleteEmergencyRecovery { .. }
             | DaemonRequest::UnlockWithFactors { .. }
             | DaemonRequest::UnlockWithBiometric { .. }
+            | DaemonRequest::BrowserUnlockWithBiometric { .. }
     );
     if unlocks {
         inner.distress_epoch.fetch_add(1, Ordering::SeqCst);
@@ -4454,6 +4459,118 @@ fn process_request_inner(
         DaemonRequest::CancelEmergencyRecoveryCeremony => {
             Ok(cancel_emergency_recovery_ceremony(inner)?)
         }
+        DaemonRequest::BeginBrowserPairing { ref label } => {
+            Ok(begin_browser_pairing(inner, label, now)?)
+        }
+        DaemonRequest::ListBrowserPairings => Ok(list_browser_pairings(inner, now)?),
+        DaemonRequest::RevokeBrowserPairing { pairing_id } => {
+            Ok(revoke_browser_pairing(inner, pairing_id, now)?)
+        }
+        DaemonRequest::InstallBrowserNativeHost {
+            ref chrome_extension_ids,
+            ref firefox_extension_ids,
+        } => Ok(install_browser_native_host(
+            inner,
+            chrome_extension_ids,
+            firefox_extension_ids,
+            now,
+        )?),
+        DaemonRequest::BrowserBridgeStatus {
+            ref extension_origin,
+            ref auth,
+        } => Ok(browser_bridge_status(
+            inner,
+            extension_origin,
+            auth.as_ref(),
+            now,
+        )?),
+        DaemonRequest::CompleteBrowserPairing {
+            ref extension_origin,
+            ref pairing_code,
+            ref browser_label,
+        } => Ok(complete_browser_pairing(
+            inner,
+            extension_origin,
+            pairing_code.as_str(),
+            browser_label.as_deref(),
+            now,
+        )?),
+        DaemonRequest::BrowserUnlockWithBiometric {
+            ref extension_origin,
+            ref auth,
+        } => Ok(browser_unlock_with_biometric(
+            inner,
+            extension_origin,
+            auth,
+            now,
+        )?),
+        DaemonRequest::BrowserListAutofillCandidates {
+            ref extension_origin,
+            ref auth,
+            ref tab_origin,
+            ref search_query,
+        } => Ok(browser_list_autofill_candidates(
+            inner,
+            extension_origin,
+            auth,
+            tab_origin,
+            search_query.as_deref(),
+            now,
+        )?),
+        DaemonRequest::BrowserFillAutofillCredential {
+            ref extension_origin,
+            ref auth,
+            ref tab_origin,
+            item_id,
+        } => Ok(browser_fill_autofill_credential(
+            inner,
+            extension_origin,
+            auth,
+            tab_origin,
+            item_id,
+            now,
+        )?),
+        DaemonRequest::BrowserGenerateSecret {
+            ref extension_origin,
+            ref auth,
+            kind,
+        } => Ok(browser_generate_secret(
+            inner,
+            extension_origin,
+            auth,
+            kind,
+            now,
+        )?),
+        DaemonRequest::BrowserCreateEmailAlias {
+            ref extension_origin,
+            ref auth,
+            ref tab_origin,
+            kind,
+        } => Ok(browser_create_email_alias(
+            inner,
+            extension_origin,
+            auth,
+            tab_origin,
+            kind,
+            now,
+        )?),
+        DaemonRequest::BrowserSaveLogin {
+            ref extension_origin,
+            ref auth,
+            ref tab_origin,
+            ref title,
+            ref username,
+            ref password,
+        } => Ok(browser_save_login(
+            inner,
+            extension_origin,
+            auth,
+            tab_origin,
+            title,
+            username,
+            password,
+            now,
+        )?),
     })();
     let (maintenance_warning, pending_forced) = {
         let mut session = inner
@@ -4814,6 +4931,10 @@ fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant)
         distress::wipe_emergency_ceremony_artifacts(&inner.state_dir, inner.keychain.as_ref());
         inner.bump_distress_wipe_epoch();
     }
+    inner
+        .browser_bridge
+        .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
+    inner.bump_distress_wipe_epoch();
     if !active {
         inner.clear_external_distress_lease();
     }
@@ -4981,6 +5102,10 @@ fn execute_matched_distress(
         distress::wipe_emergency_ceremony_artifacts(&inner.state_dir, inner.keychain.as_ref());
         inner.bump_distress_wipe_epoch();
     }
+    inner
+        .browser_bridge
+        .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
+    inner.bump_distress_wipe_epoch();
     inner.drain_displaced_distress_targets(&mut drain_pids, &mut Vec::new());
     inner.wait_for_inflight_sync_bounded(&drain_pids, Duration::from_millis(250));
     VaultError::AuthenticationFailed
@@ -5328,8 +5453,10 @@ fn reset_runtime_sync_posture_on_adopt(
 ) {
     if !inner.has_any_active_distress() {
         inner.watcher_paused.store(false, Ordering::SeqCst);
+        inner.browser_bridge.reset_distress_after_clean_unlock();
         if inner.has_any_active_distress() {
             inner.watcher_paused.store(true, Ordering::SeqCst);
+            inner.browser_bridge.rearm_distress_wiped();
         }
     }
     inner
@@ -9266,6 +9393,7 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
             | DaemonRequest::ExportGuardianLocatorToken { .. }
             | DaemonRequest::ApproveGuardianRecoveryShare { .. }
             | DaemonRequest::CancelGuardianRecoveryClaim { .. }
+            | DaemonRequest::BrowserSaveLogin { .. }
     )
 }
 
@@ -9294,6 +9422,7 @@ fn note_local_mutation(inner: &Arc<ServerInner>, response: &DaemonResponse) {
             | DaemonResponse::VaultConnected { .. }
             | DaemonResponse::EmergencyRecoveryCompleted { .. }
             | DaemonResponse::Unlocked { .. }
+            | DaemonResponse::BrowserBridgeState { .. }
             | DaemonResponse::RecoveryKitRotated { .. }
     ) && !inner.is_watcher_paused()
     {
@@ -16486,6 +16615,918 @@ fn complete_emergency_recovery(
         keyfile_path: effective_disk_key_path,
         biometric_enrolled,
     })
+}
+
+/// Returns the daemon's effective UTC Unix timestamp in milliseconds, incorporating any test clock offset.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` owning `simulated_clock_offset_secs`.
+///
+/// # Returns
+/// * `Ok(i64)` effective Unix timestamp in milliseconds, or `Err(VaultError::Crypto)` on clock error.
+fn server_unix_millis(inner: &ServerInner) -> Result<i64, VaultError> {
+    let base_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| VaultError::Crypto("system clock is before the Unix epoch"))?
+        .as_millis();
+    let base_i64 =
+        i64::try_from(base_ms).map_err(|_| VaultError::Crypto("system timestamp exceeds range"))?;
+    let offset_ms = inner
+        .simulated_clock_offset_secs
+        .load(Ordering::SeqCst)
+        .checked_mul(1_000)
+        .ok_or(VaultError::Crypto("system timestamp exceeds range"))?;
+    base_i64
+        .checked_add(offset_ms)
+        .ok_or(VaultError::Crypto("system timestamp exceeds range"))
+}
+
+/// Resolves the daemon's currently active (unlocked or soft-locked) or selected (`profiles.json`
+/// most-recent) vault profile UUID for profile-bound browser pairing enforcement.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for session timeout enforcement.
+///
+/// # Returns
+/// * `Ok(Some(Uuid))` for the resident or selected profile, `Ok(None)` if no profiles exist, or
+///   `Err(VaultError)` on lock or registry I/O error.
+fn active_or_selected_browser_profile_id(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+) -> Result<Option<Uuid>, VaultError> {
+    let resident = {
+        let mut session = lock_session(inner)?;
+        session.enforce_timeouts(now);
+        session.peek_resident_profile_and_keyfiles().0
+    };
+    if let Some(pid) = resident {
+        return Ok(Some(pid));
+    }
+    Ok(resolve_requested_profile(&inner.state_dir, None)?.map(|p| p.profile_id))
+}
+
+/// Mints a 120-second one-time 4-word EFF browser pairing code bound to the currently unlocked
+/// `(profile_id, unlock_epoch)` session.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `raw_label` - Human-readable browser label supplied by Desktop or CLI.
+/// * `now` - Monotonic timestamp anchor.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserPairingTicketIssued)` when unlocked, or `Err(VaultError)`.
+fn begin_browser_pairing(
+    inner: &Arc<ServerInner>,
+    raw_label: &str,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused()
+        || inner.has_any_active_distress()
+        || inner.shutdown.load(Ordering::SeqCst)
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let (profile_entry, unlock_epoch) = {
+        let mut session = lock_session(inner)?;
+        if inner.is_watcher_paused()
+            || inner.has_any_active_distress()
+            || inner.shutdown.load(Ordering::SeqCst)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let pair = session
+            .unlocked_profile_with_epoch_background(now)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        inner.browser_bridge.reset_distress_after_clean_unlock();
+        pair
+    };
+    let now_unix = server_unix_seconds(inner)?;
+    let (pairing_code, expires_at_unix, label) = inner.browser_bridge.begin_pairing(
+        raw_label,
+        profile_entry.profile_id,
+        unlock_epoch,
+        now,
+        now_unix,
+    )?;
+    Ok(DaemonResponse::BrowserPairingTicketIssued {
+        pairing_code,
+        expires_at_unix,
+        label,
+    })
+}
+
+/// Lists all paired browser extensions bound strictly to the currently `Unlocked` vault profile.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `now` - Monotonic timestamp for session timeout enforcement.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserPairings)` or `Err(VaultError::AuthenticationFailed)` when locked.
+fn list_browser_pairings(
+    inner: &Arc<ServerInner>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let profile_id = {
+        let mut session = lock_session(inner)?;
+        session
+            .unlocked_profile_with_epoch_background(now)
+            .map(|(entry, _)| entry.profile_id)
+            .ok_or(VaultError::AuthenticationFailed)?
+    };
+    let pairings = inner.browser_bridge.list_pairings(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        profile_id,
+    )?;
+    Ok(DaemonResponse::BrowserPairings { pairings })
+}
+
+/// Revokes a paired browser extension by UUID strictly while the owning vault profile is `Unlocked`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `pairing_id` - Paired browser UUID to revoke.
+/// * `now` - Monotonic timestamp for session timeout enforcement.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::Ack)` once removed, or `Err(VaultError)` when locked or owned by another profile.
+fn revoke_browser_pairing(
+    inner: &Arc<ServerInner>,
+    pairing_id: Uuid,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let profile_id = {
+        let mut session = lock_session(inner)?;
+        session
+            .unlocked_profile_with_epoch_background(now)
+            .map(|(entry, _)| entry.profile_id)
+            .ok_or(VaultError::AuthenticationFailed)?
+    };
+    inner.browser_bridge.revoke_pairing(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        profile_id,
+        pairing_id,
+    )?;
+    Ok(DaemonResponse::Ack)
+}
+
+/// Installs per-user Chrome/Chromium/Brave/Edge and Firefox Native Messaging host JSON manifests
+/// pointing strictly to the daemon-resolved `coyote-nm-host` sibling binary while `Unlocked`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state verifying an active unlocked session.
+/// * `chrome_extension_ids` - Allowlisted 32-character Chrome extension IDs.
+/// * `firefox_extension_ids` - Allowlisted Mozilla Gecko add-on IDs.
+/// * `now` - Monotonic timestamp for session timeout enforcement.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserNativeHostInstalled)` when unlocked, or `Err(VaultError)`.
+fn install_browser_native_host(
+    inner: &Arc<ServerInner>,
+    chrome_extension_ids: &[String],
+    firefox_extension_ids: &[String],
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    {
+        let mut session = lock_session(inner)?;
+        if session
+            .unlocked_profile_with_epoch_background(now)
+            .is_none()
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    }
+    let (host_binary_path, written_manifests) =
+        crate::browser_bridge::install_native_messaging_manifests(
+            chrome_extension_ids,
+            firefox_extension_ids,
+            None,
+            None,
+        )?;
+    Ok(DaemonResponse::BrowserNativeHostInstalled {
+        host_binary_path,
+        written_manifests,
+    })
+}
+
+/// Projects the browser-extension bridge posture (`BrowserBridgeState`), disclosing pairing label,
+/// biometric unlock availability, active profile name, and SimpleLogin readiness strictly when the
+/// daemon's active or selected profile matches `verified_pairing.profile_id`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin (`chrome-extension://...`, `moz-extension://...`, or `moz-addon://...`).
+/// * `auth` - Optional signed [`crate::protocol::BrowserRequestAuth`] header.
+/// * `now` - Monotonic timestamp for session and replay evaluation.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserBridgeState)` or `Err(VaultError)` if `extension_origin` is invalid.
+fn browser_bridge_status(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: Option<&crate::protocol::BrowserRequestAuth>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let _ = crate::browser_bridge::validate_extension_origin(extension_origin)?;
+    let now_ms = server_unix_millis(inner)?;
+    let status_fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "status",
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let verified_pairing = if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        None
+    } else {
+        auth.and_then(|signed| {
+            inner
+                .browser_bridge
+                .verify_authenticated_request(
+                    &inner.state_dir,
+                    inner.keychain.as_ref(),
+                    extension_origin,
+                    signed,
+                    &status_fields,
+                    now_ms,
+                )
+                .ok()
+        })
+        .filter(|pairing| {
+            VaultProfileRegistry::load(&inner.state_dir)
+                .ok()
+                .and_then(|reg| reg.get(&pairing.profile_id).cloned())
+                .is_some()
+        })
+    };
+
+    let (current_state, resident_pid, unlocked_profile_name, unlocked_sl) = {
+        let mut session = lock_session(inner)?;
+        session.enforce_timeouts(now);
+        let st = session.state();
+        let res_pid = session.peek_resident_profile_and_keyfiles().0;
+        if let Some(ref pairing) = verified_pairing
+            && st == SessionState::Unlocked
+            && res_pid == Some(pairing.profile_id)
+        {
+            let profile_name = session
+                .active_profile(now)
+                .ok()
+                .filter(|p| p.profile_id == pairing.profile_id)
+                .map(|p| p.display_name.clone());
+            let has_sl = session
+                .with_vault_background(now, |vault| {
+                    let settings = vault.integration_settings()?;
+                    Ok(
+                        settings.simplelogin_mode == crate::protocol::ProviderMode::Byok
+                            && settings
+                                .simplelogin_api_key
+                                .as_deref()
+                                .is_some_and(|k| !k.trim().is_empty()),
+                    )
+                })
+                .unwrap_or(false);
+            (st, res_pid, profile_name, has_sl)
+        } else {
+            (st, res_pid, None, false)
+        }
+    };
+
+    let Some(pairing) = verified_pairing else {
+        return Ok(DaemonResponse::BrowserBridgeState {
+            state: SessionState::ColdLocked,
+            paired: false,
+            pairing_label: None,
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        });
+    };
+
+    let selected_pid = match resident_pid {
+        Some(pid) => Some(pid),
+        None => resolve_requested_profile(&inner.state_dir, None)?.map(|p| p.profile_id),
+    };
+    if selected_pid != Some(pairing.profile_id) {
+        // Another vault profile is currently selected or unlocked; report locked posture without
+        // leaking the other profile's display name, lock state, or SimpleLogin configuration.
+        return Ok(DaemonResponse::BrowserBridgeState {
+            state: SessionState::ColdLocked,
+            paired: true,
+            pairing_label: Some(pairing.label.clone()),
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        });
+    }
+
+    let biometric_unlock_available = if current_state != SessionState::Unlocked {
+        match inspect_profile(inner, Some(pairing.profile_id)) {
+            Ok(DaemonResponse::VaultInspection { ref inspection }) => {
+                inspection.valid_vault
+                    && inspection.biometric_available
+                    && inspection.biometric_enrolled
+                    && !inspection.biometric_requires_yubikey
+                    && !inspection.biometric_requires_fido2
+                    && !inspection.master_password_required
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    Ok(DaemonResponse::BrowserBridgeState {
+        state: current_state,
+        paired: true,
+        pairing_label: Some(pairing.label.clone()),
+        biometric_unlock_available,
+        active_profile_name: unlocked_profile_name,
+        simplelogin_configured: unlocked_sl,
+    })
+}
+
+/// Redeems an unlocked 4-word browser pairing ticket from `extension_origin` and returns the
+/// bound `profile_id` alongside the one-time 256-bit HMAC secret.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `pairing_code` - Submitted 4-word EFF pairing code.
+/// * `browser_label` - Optional fallback browser label.
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserPairingCompleted)` or `Err(VaultError::AuthenticationFailed)`.
+fn complete_browser_pairing(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    pairing_code: &str,
+    browser_label: Option<&str>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let current_epoch = {
+        let mut session = lock_session(inner)?;
+        session
+            .unlocked_profile_with_epoch_background(now)
+            .map(|(entry, epoch)| (entry.profile_id, epoch))
+    };
+    let now_unix = server_unix_seconds(inner)?;
+    let (pairing, pairing_secret_base64) = inner.browser_bridge.complete_pairing(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        pairing_code,
+        browser_label,
+        current_epoch,
+        now,
+        now_unix,
+    )?;
+    Ok(DaemonResponse::BrowserPairingCompleted {
+        profile_id: pairing.profile_id,
+        pairing,
+        pairing_secret_base64,
+    })
+}
+
+/// Triggers an OS biometric unlock (Touch ID / Windows Hello / Linux Secret Service) strictly for
+/// `pairing.profile_id` when it is the daemon's active/selected locked profile, short-circuiting
+/// without touching `HarvestMonitor` or `active_keyfile_paths` if already `Unlocked`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "unlock_biometric"`).
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserBridgeState)` reflecting the post-unlock session state, or `Err(VaultError)`.
+fn browser_unlock_with_biometric(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let start_distress_epoch = inner.distress_wipe_epoch.load(Ordering::SeqCst);
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "unlock_biometric",
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+
+    let pre_unlocked_epoch = {
+        let mut session = lock_session(inner)?;
+        session.enforce_timeouts(now);
+        let resident_pid = session.peek_resident_profile_and_keyfiles().0;
+        if let Some(pid) = resident_pid {
+            if pid != pairing.profile_id {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            session
+                .unlocked_profile_with_epoch_background(now)
+                .map(|(_, epoch)| epoch)
+        } else {
+            drop(session);
+            let selected_pid =
+                resolve_requested_profile(&inner.state_dir, None)?.map(|p| p.profile_id);
+            if selected_pid != Some(pairing.profile_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            None
+        }
+    };
+
+    if pre_unlocked_epoch.is_none() {
+        let _ = unlock_with_biometric(inner, Some(pairing.profile_id), None, None, &None, now)?;
+    }
+
+    let post_now = Instant::now().max(now);
+    let (state, active_profile_name, simplelogin_configured) = {
+        let mut session = lock_session(inner)?;
+        session.enforce_timeouts(post_now);
+        if bootstrap_interrupted_by_distress(inner, start_distress_epoch)
+            || inner.shutdown.load(Ordering::SeqCst)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let Some((active_entry, post_epoch)) =
+            session.unlocked_profile_with_epoch_background(post_now)
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        let expected_epoch = pre_unlocked_epoch.unwrap_or(post_epoch);
+        if active_entry.profile_id != pairing.profile_id
+            || !session.matches_unlocked_epoch(post_now, pairing.profile_id, expected_epoch)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let has_sl = session
+            .with_vault_bound(
+                post_now,
+                pairing.profile_id,
+                expected_epoch,
+                false,
+                |vault| {
+                    let settings = vault.integration_settings()?;
+                    Ok(
+                        settings.simplelogin_mode == crate::protocol::ProviderMode::Byok
+                            && settings
+                                .simplelogin_api_key
+                                .as_deref()
+                                .is_some_and(|k| !k.trim().is_empty()),
+                    )
+                },
+            )
+            .unwrap_or(false);
+        (
+            SessionState::Unlocked,
+            Some(active_entry.display_name),
+            has_sl,
+        )
+    };
+    Ok(DaemonResponse::BrowserBridgeState {
+        state,
+        paired: true,
+        pairing_label: Some(pairing.label.clone()),
+        biometric_unlock_available: false,
+        active_profile_name,
+        simplelogin_configured,
+    })
+}
+
+/// Lists origin-matched active login autofill candidates for `tab_origin` in `0` SQLite decryptions
+/// after verifying the paired browser extension's HMAC signature and bound `profile_id`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "list_candidates"`).
+/// * `tab_origin` - Active browser tab URL or origin (must be HTTPS or loopback HTTP).
+/// * `search_query` - Optional filter query typed inside the extension popup/popover.
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserAutofillCandidates)` or `Err(VaultError)` when locked, profile-mismatched, or HTTP non-loopback.
+fn browser_list_autofill_candidates(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    tab_origin: &str,
+    search_query: Option<&str>,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    if search_query.is_some_and(|q| q.len() > crate::summary_index::MAX_SEARCH_QUERY_BYTES) {
+        return Err(VaultError::Crypto(
+            "autofill search query exceeds maximum allowed length",
+        ));
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "list_candidates",
+        tab_origin,
+        search_query: search_query.unwrap_or(""),
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let canonical_origin = parsed_origin.canonical_origin();
+    let now_unix = now_ms / 1000;
+    let mut session = lock_session(inner)?;
+    let Some((active_entry, _)) = session.unlocked_profile_with_epoch_background(now) else {
+        return Err(VaultError::AuthenticationFailed);
+    };
+    if active_entry.profile_id != pairing.profile_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let candidates = session.with_summary_index(now, |_vault, index| {
+        Ok(index.autofill_candidates(
+            &parsed_origin,
+            search_query,
+            now_unix,
+            crate::summary_index::MAX_AUTOFILL_CANDIDATES,
+        ))
+    })?;
+    Ok(DaemonResponse::BrowserAutofillCandidates {
+        origin: canonical_origin,
+        candidates,
+    })
+}
+
+/// Decrypts and returns a single login credential (`username`, `password`, and optional current
+/// 6-digit TOTP code) strictly after verifying the paired browser extension's HMAC signature,
+/// bound `profile_id`, pre-decrypt `10-in-10s` Velocity Guard bound, and pre-monitor origin match
+/// on the decrypted `VaultRecord`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "fill_credential"`).
+/// * `tab_origin` - Active browser tab URL or origin (must be HTTPS or loopback HTTP).
+/// * `item_id` - Requested login item UUID.
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserAutofillPayload)` or `Err(RequestError)` on Velocity Guard lock,
+///   profile/origin mismatch, trashed/non-login item, or authentication failure.
+fn browser_fill_autofill_credential(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    tab_origin: &str,
+    item_id: Uuid,
+    now: Instant,
+) -> Result<DaemonResponse, RequestError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(RequestError::from(VaultError::AuthenticationFailed));
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let target_str = item_id.to_string();
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "fill_credential",
+        tab_origin,
+        target_id: &target_str,
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let now_unix = now_ms / 1000;
+
+    let (title, username, password, totp_code) = lock_session(inner)?
+        .with_vault_monitored_item_if(
+            now,
+            now_unix,
+            item_id,
+            pairing.profile_id,
+            SecretAccessKind::AutofillFill,
+            |record| {
+                if record.item_type != ItemType::Login
+                    || record.trashed_at_unix.is_some()
+                    || coyote_vault_core::autofill::record_matches_autofill_origin(
+                        record,
+                        &parsed_origin,
+                    )
+                    .is_none()
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                Ok(())
+            },
+            |_vault, record| {
+                let totp_code = match record.totp.as_deref() {
+                    Some(raw_totp) if !raw_totp.trim().is_empty() => {
+                        coyote_vault_core::totp::TotpConfig::parse(raw_totp)
+                            .ok()
+                            .and_then(|cfg| {
+                                cfg.generate_at(u64::try_from(now_unix).unwrap_or(0)).ok()
+                            })
+                            .map(|snap| SensitiveString::new(snap.code.as_str()))
+                    }
+                    _ => None,
+                };
+                Ok((
+                    record.title.clone(),
+                    record.username.clone(),
+                    SensitiveString::new(record.password.as_str()),
+                    totp_code,
+                ))
+            },
+        )?;
+
+    Ok(DaemonResponse::BrowserAutofillPayload {
+        item_id,
+        title,
+        username,
+        password,
+        totp_code,
+    })
+}
+
+/// Generates an unbiased CSPRNG random password or EFF passphrase in Rust for an HMAC-authenticated
+/// paired browser extension bound to the daemon's active/selected profile.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "generate_secret"`).
+/// * `kind` - Requested [`crate::protocol::BrowserSecretGeneratorKind`] parameters.
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::SecretValue)` or `Err(VaultError)`.
+fn browser_generate_secret(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    kind: crate::protocol::BrowserSecretGeneratorKind,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let spec_str = crate::browser_bridge::canonical_generator_spec(kind);
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "generate_secret",
+        generator_spec: &spec_str,
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    if active_or_selected_browser_profile_id(inner, now)? != Some(pairing.profile_id) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let generated = match kind {
+        crate::protocol::BrowserSecretGeneratorKind::Password {
+            length,
+            uppercase,
+            lowercase,
+            digits,
+            symbols,
+        } => coyote_vault_core::autofill::generate_random_password(
+            &coyote_vault_core::autofill::PasswordGeneratorSpec {
+                length: usize::from(length),
+                lowercase,
+                uppercase,
+                digits,
+                symbols,
+            },
+        )?,
+        crate::protocol::BrowserSecretGeneratorKind::Passphrase {
+            word_count,
+            capitalize,
+            include_digit,
+        } => coyote_vault_core::autofill::generate_eff_passphrase(
+            &coyote_vault_core::autofill::PassphraseGeneratorSpec {
+                words: usize::from(word_count),
+                separator: '-',
+                capitalize,
+                include_number: include_digit,
+            },
+        )?,
+    };
+    Ok(DaemonResponse::SecretValue {
+        value: SensitiveString::new(generated.as_str()),
+    })
+}
+
+/// Mints a SimpleLogin random email alias for `tab_origin` on behalf of an HMAC-authenticated
+/// paired browser extension while `pairing.profile_id` remains `Unlocked` at the same epoch,
+/// sharing only `registrable_domain(host)` when `settings.simplelogin_share_hostname` is opted in.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "create_alias"`).
+/// * `tab_origin` - Active browser tab URL or origin.
+/// * `kind` - Requested [`crate::protocol::RandomAliasKind`] (`Word` or `Uuid`).
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::AliasCreated)` or `Err(VaultError)`.
+fn browser_create_email_alias(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    tab_origin: &str,
+    kind: crate::protocol::RandomAliasKind,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    let start_distress_epoch = inner.distress_wipe_epoch.load(Ordering::SeqCst);
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let alias_kind_str = match kind {
+        crate::protocol::RandomAliasKind::Word => "word",
+        crate::protocol::RandomAliasKind::Uuid => "uuid",
+    };
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "create_alias",
+        tab_origin,
+        alias_kind: alias_kind_str,
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let (bound_unlock_epoch, settings) = {
+        let mut session = lock_session(inner)?;
+        let (active_entry, epoch) = session
+            .unlocked_profile_with_epoch_background(now)
+            .ok_or(VaultError::AuthenticationFailed)?;
+        if active_entry.profile_id != pairing.profile_id {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let cfg = session.with_vault_bound(
+            now,
+            pairing.profile_id,
+            epoch,
+            false,
+            Vault::integration_settings,
+        )?;
+        (epoch, cfg)
+    };
+    let note = if settings.simplelogin_share_hostname {
+        parsed_origin
+            .web_host()
+            .and_then(coyote_vault_core::autofill::registrable_domain)
+            .map(|reg_domain| format!("Coyote Browser Extension ({reg_domain})"))
+    } else {
+        None
+    };
+    let created =
+        execute_create_random_alias(&inner.provider_registry, &settings, kind, note.as_deref())?;
+    drop(settings);
+
+    let post_now = Instant::now().max(now);
+    {
+        let mut session = lock_session(inner)?;
+        if bootstrap_interrupted_by_distress(inner, start_distress_epoch)
+            || inner.shutdown.load(Ordering::SeqCst)
+            || !session.matches_unlocked_epoch(post_now, pairing.profile_id, bound_unlock_epoch)
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    }
+    Ok(DaemonResponse::AliasCreated { created })
+}
+
+/// Saves a newly submitted login credential from `tab_origin` into the unlocked vault strictly when
+/// `pairing.profile_id` matches the resident unlocked profile, updating `VaultSummaryIndex` in `O(1)`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] envelope (`operation = "save_login"`).
+/// * `tab_origin` - Validated HTTPS or loopback HTTP origin where the login occurred.
+/// * `title` - Optional/derived login title (`<= 256` chars; defaults to origin hostname when blank).
+/// * `username` - Submitted username or email (`<= 512` chars).
+/// * `password` - Submitted password (`1..=4096` bytes).
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::ItemAdded { id })` or `Err(VaultError)`.
+#[allow(clippy::too_many_arguments)]
+fn browser_save_login(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    tab_origin: &str,
+    title: &str,
+    username: &str,
+    password: &SensitiveString,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    if username.len() > 512 || password.as_str().is_empty() || password.as_str().len() > 4096 {
+        return Err(VaultError::Crypto(
+            "saved browser login credentials must be non-empty and within field length limits",
+        ));
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "save_login",
+        tab_origin,
+        title,
+        username,
+        password: password.as_str(),
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let canonical_url = parsed_origin.canonical_origin();
+    let trimmed_title = title.trim();
+    let effective_title = if trimmed_title.is_empty() {
+        parsed_origin.web_host().unwrap_or("Saved Login").to_owned()
+    } else if trimmed_title.chars().count() > 256 {
+        trimmed_title.chars().take(256).collect()
+    } else {
+        trimmed_title.to_owned()
+    };
+
+    let mut record = new_record(
+        effective_title,
+        username.trim().to_owned(),
+        SensitiveString::new(password.as_str()),
+        Some(canonical_url),
+        None,
+        None,
+    )?;
+    record.item_type = ItemType::Login;
+    let mut session = lock_session(inner)?;
+    let (active_entry, bound_epoch) = session
+        .unlocked_profile_with_epoch_background(now)
+        .ok_or(VaultError::AuthenticationFailed)?;
+    if active_entry.profile_id != pairing.profile_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let id =
+        session.with_vault_mut_bound(now, pairing.profile_id, bound_epoch, false, |vault| {
+            vault.add_item(&record)
+        })?;
+    session.sync_summary_index_items(&[id]);
+    Ok(DaemonResponse::ItemAdded { id })
 }
 
 use serde::Serialize;

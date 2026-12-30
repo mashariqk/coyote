@@ -1,0 +1,78 @@
+# Copyright 2026 Mashariq Khan and Coyote Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# XcodeGen specification for Coyote Vault on iOS (`CoyoteVault` main SwiftUI app +
+# `CoyoteAutoFill` Credential Provider Extension backed by `CoyoteMobileCore.xcframework`).
+
+name: CoyoteVault
+options:
+  bundleIdPrefix: security.coyote
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    MARKETING_VERSION: "0.2.7"
+    CURRENT_PROJECT_VERSION: "207"
+    SWIFT_VERSION: "5.10"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  CoyoteVault:
+    type: application
+    platform: iOS
+    sources:
+      - path: Generated/coyote_mobile.swift
+      - path: CoyoteVault
+        excludes:
+          - "**/*.entitlements"
+    entitlements:
+      path: CoyoteVault/CoyoteVault.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios
+        INFOPLIST_KEY_CFBundleDisplayName: "Coyote Vault"
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Coyote uses Face ID to unlock your hardware-sealed biometric split-secret slot."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Coyote uses the camera locally to scan CYQ1 Recovery Kits and TOTP QR codes."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
+    dependencies:
+      - target: CoyoteAutoFill
+        embed: true
+      - framework: Frameworks/CoyoteMobileCore.xcframework
+        embed: false
+
+  CoyoteAutoFill:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Generated/coyote_mobile.swift
+      - path: CoyoteVault/Security/KeychainSecureStore.swift
+      - path: AutoFillExtension
+        excludes:
+          - "**/*.entitlements"
+    entitlements:
+      path: AutoFillExtension/CoyoteAutoFill.entitlements
+    info:
+      path: AutoFillExtension/Info.plist
+      properties:
+        CFBundleDisplayName: "Coyote AutoFill"
+        NSFaceIDUsageDescription: "Coyote AutoFill uses Face ID to unlock matching credentials."
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).CredentialProviderViewController"
+          NSExtensionAttributes:
+            ASCredentialProviderExtensionCapabilities:
+              ProvidesPasswords: true
+              ShowsConfigurationUI: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios.autofill
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
+    dependencies:
+      - framework: Frameworks/CoyoteMobileCore.xcframework
+        embed: false

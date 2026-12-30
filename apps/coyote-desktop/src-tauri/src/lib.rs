@@ -8424,6 +8424,98 @@ async fn cancel_emergency_recovery_ceremony(
     })
 }
 
+/// Issues a one-time 4-word EFF browser extension pairing code (`120s` TTL) while the active vault
+/// session is unlocked.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] IPC handle.
+/// * `label` - Human-readable browser label (`1..=64` printable characters).
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::BrowserPairingTicketIssued`), or `Err(String)`.
+#[tauri::command]
+async fn begin_browser_pairing(
+    state: State<'_, DesktopState>,
+    label: String,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        send(&state, DaemonRequest::BeginBrowserPairing { label })
+    })
+}
+
+/// Lists all paired Chrome and Firefox browser extensions enrolled with `coyoted` while unlocked.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] IPC handle.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::BrowserPairings`), or `Err(String)`.
+#[tauri::command]
+async fn list_browser_pairings(state: State<'_, DesktopState>) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        send(&state, DaemonRequest::ListBrowserPairings)
+    })
+}
+
+/// Revokes a paired browser extension by UUID while unlocked.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] IPC handle.
+/// * `pairing_id` - Paired browser UUID string to revoke.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::Ack`), or `Err(String)`.
+#[tauri::command]
+async fn revoke_browser_pairing(
+    state: State<'_, DesktopState>,
+    pairing_id: Uuid,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        send(&state, DaemonRequest::RevokeBrowserPairing { pairing_id })
+    })
+}
+
+/// Installs per-user Chrome/Chromium/Brave/Edge and Firefox Native Messaging host manifests pointing
+/// at `coyote-nm-host`.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] IPC handle.
+/// * `chrome_extension_id` - Optional 32-character Chrome extension ID.
+/// * `firefox_extension_id` - Optional Mozilla Gecko add-on ID.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::BrowserNativeHostInstalled`), or `Err(String)`.
+#[tauri::command]
+async fn install_browser_native_host(
+    state: State<'_, DesktopState>,
+    chrome_extension_id: Option<String>,
+    firefox_extension_id: Option<String>,
+) -> Result<DaemonResponse, String> {
+    let chrome_extension_ids = chrome_extension_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    let firefox_extension_ids = firefox_extension_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    desktop_command!(state, {
+        require_unlocked_session(&state)?;
+        send(
+            &state,
+            DaemonRequest::InstallBrowserNativeHost {
+                chrome_extension_ids,
+                firefox_extension_ids,
+            },
+        )
+    })
+}
+
 /// Decodes a Base64-encoded `CYQ1` Recovery QR PNG (`<= 8 MiB`), verifies its 8-byte PNG magic
 /// signature, and writes it to a brand-new `0600` `.png` file outside `state_dir`, `runtime_dir`,
 /// and every Vault Data Folder (`data_dir`).
@@ -10720,7 +10812,11 @@ pub fn run() -> Result<(), tauri::Error> {
             apply_emergency_locator_token,
             submit_emergency_share_reply,
             complete_emergency_recovery,
-            cancel_emergency_recovery_ceremony
+            cancel_emergency_recovery_ceremony,
+            begin_browser_pairing,
+            list_browser_pairings,
+            revoke_browser_pairing,
+            install_browser_native_host
         ])
         .build(tauri::generate_context!())?;
     app.run(|app_handle, event| {

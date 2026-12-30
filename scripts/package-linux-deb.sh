@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Packages `Coyote Vault` on Linux into a single installable Debian package
-# (`coyote-<version>-<target>.deb`) bundling `coyote-desktop`, `coyoted`, and `coyote`
-# side-by-side under `/usr/lib/coyote-vault/` with `/usr/bin/{coyote-vault,coyote}` symlinks,
-# FreeDesktop `.desktop` launcher, 512x512 icon, and Apache-2.0 attribution files.
+# (`coyote-<version>-<target>.deb`) bundling `coyote-desktop`, `coyoted`, `coyote`, and
+# `coyote-nm-host` side-by-side under `/usr/lib/coyote-vault/` with
+# `/usr/bin/{coyote-vault,coyote,coyote-nm-host}` symlinks, FreeDesktop `.desktop` launcher,
+# 512x512 icon, `DEBIAN/md5sums`, and Apache-2.0 attribution files.
 
 set -euo pipefail
 umask 022
@@ -46,9 +47,10 @@ if [[ "${1:-}" == "--build" ]]; then
   else
     OUT_DIR="${REPO_ROOT}/target/deb"
   fi
-  printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
+  printf '==> Building release binaries (coyoted, coyote, coyote-nm-host, coyote-desktop) for %s\n' "${TARGET}"
   cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
   cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+  cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target "${TARGET}"
   cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
 elif [[ "$#" -eq 3 ]]; then
   TARGET="$1"
@@ -87,8 +89,9 @@ fi
 DESKTOP_BIN="${DESKTOP_TARGET_DIR}/${TARGET}/release/coyote-desktop"
 DAEMON_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyoted"
 CLI_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote"
+NM_HOST_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote-nm-host"
 
-for required_file in "${TAURI_CONF}" "${ICON_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+for required_file in "${TAURI_CONF}" "${ICON_PNG}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "${NM_HOST_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then
     printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
     exit 1
@@ -119,10 +122,12 @@ mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}" "${DOC_DIR}" "${D
 cp "${DESKTOP_BIN}" "${LIB_DIR}/coyote-desktop"
 cp "${DAEMON_BIN}" "${LIB_DIR}/coyoted"
 cp "${CLI_BIN}" "${LIB_DIR}/coyote"
-chmod 0755 "${LIB_DIR}/coyote-desktop" "${LIB_DIR}/coyoted" "${LIB_DIR}/coyote"
+cp "${NM_HOST_BIN}" "${LIB_DIR}/coyote-nm-host"
+chmod 0755 "${LIB_DIR}/coyote-desktop" "${LIB_DIR}/coyoted" "${LIB_DIR}/coyote" "${LIB_DIR}/coyote-nm-host"
 
 ln -s ../lib/coyote-vault/coyote-desktop "${BIN_DIR}/coyote-vault"
 ln -s ../lib/coyote-vault/coyote "${BIN_DIR}/coyote"
+ln -s ../lib/coyote-vault/coyote-nm-host "${BIN_DIR}/coyote-nm-host"
 
 cp "${ICON_PNG}" "${ICON_DIR}/coyote-vault.png"
 cp LICENSE "${DOC_DIR}/copyright"
@@ -160,11 +165,31 @@ Maintainer: Mashariq Khan and Coyote Contributors <noreply@github.com>
 Homepage: https://github.com/mashariqk/coyote
 Description: Zero-knowledge, post-quantum password manager
  Coyote Vault bundles the native desktop app (coyote-desktop),
- local background daemon (coyoted), and command-line client (coyote)
- in one package with zero binary juggling.
+ local background daemon (coyoted), Native Messaging browser host
+ (coyote-nm-host), and command-line client (coyote) in one package
+ with zero binary juggling.
 EOF
+if command -v md5sum >/dev/null 2>&1; then
+  (
+    cd "${STAGE_DIR}"
+    LC_ALL=C find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > "${DEBIAN_DIR}/md5sums"
+  )
+else
+  python3 - "${STAGE_DIR}" "${DEBIAN_DIR}/md5sums" <<'PY'
+import hashlib, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+files = sorted(
+    p for p in (stage / "usr").rglob("*") if p.is_file() and not p.is_symlink()
+)
+lines = [
+    f"{hashlib.md5(p.read_bytes()).hexdigest()}  {p.relative_to(stage).as_posix()}\n"
+    for p in files
+]
+pathlib.Path(sys.argv[2]).write_text("".join(lines), encoding="utf-8")
+PY
+fi
 chmod 0755 "${DEBIAN_DIR}"
-chmod 0644 "${DEBIAN_DIR}/control"
+chmod 0644 "${DEBIAN_DIR}/control" "${DEBIAN_DIR}/md5sums"
 find "${STAGE_DIR}" -type d -exec chmod 0755 {} +
 
 DEB_FILENAME="coyote-${VERSION_LABEL}-${TARGET}.deb"

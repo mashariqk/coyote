@@ -349,6 +349,7 @@ pub enum SecretAccessKind {
     TotpCode,
     PasswordHistory,
     FileRead,
+    AutofillFill,
 }
 
 /// Velocity threshold that tripped an immediate anti-harvesting cold lock.

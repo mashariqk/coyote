@@ -1,0 +1,87 @@
+[graph]
+targets = [
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "aarch64-apple-ios" },
+    { triple = "aarch64-apple-ios-sim" },
+    { triple = "x86_64-apple-ios" },
+    { triple = "aarch64-linux-android" },
+    { triple = "x86_64-linux-android" },
+]
+all-features = true
+
+[advisories]
+version = 2
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "Transitive via build-time bindgen-cli -> uniffi_bindgen -> askama_derive (no upstream upgrade in uniffi 0.29); excluded from shipped mobile runtime libraries." },
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_bindgen"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_core"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_internal_macros"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_macros"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_meta"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_pipeline"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "uniffi_udl"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+skip = [
+    { name = "getrandom", version = "0.2", reason = "Required by rustls -> ring while Coyote directly uses getrandom 0.4." },
+    { name = "syn", version = "2.0", reason = "Required by UniFFI and proc-macro transitive dependencies alongside syn 3.0." },
+    { name = "windows-link", version = "0.2", reason = "Required by windows-sys 0.61 alongside newer Windows target bindings." },
+    { name = "windows-link", version = "0.100", reason = "Required by transitive Windows target bindings alongside windows-link 0.101." },
+    { name = "windows-sys", version = "0.61", reason = "Required by rustls-platform-verifier and UniFFI bindgen alongside windows-sys 0.101." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

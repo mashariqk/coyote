@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coyote Vault</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-row">
+      <img src="icons/icon-32.png" alt="" width="24" height="24" class="brand-icon">
+      <div>
+        <strong class="brand-title">Coyote Vault</strong>
+        <span id="status-subtitle" class="brand-sub">Zero-Knowledge Bridge</span>
+      </div>
+    </div>
+    <span id="status-pill" class="pill">Checking…</span>
+  </header>
+
+  <p id="error-banner" class="error-banner" hidden role="alert"></p>
+
+  <section id="offline-view" class="card" hidden>
+    <h2>Open Coyote Vault</h2>
+    <p class="muted">This extension holds zero vault files or encryption keys. Start Coyote Vault Desktop (or <code>coyoted</code>) on your computer to connect.</p>
+    <button id="retry-connection-btn" type="button" class="primary full-width">Retry Connection</button>
+  </section>
+
+  <section id="pairing-view" class="card" hidden>
+    <h2>Pair Browser Extension</h2>
+    <p class="muted">In Coyote Vault Desktop, open <strong>Preferences → Integrations → Browser Extensions</strong> and generate a 4-word pairing code.</p>
+    <form id="pairing-form">
+      <label for="pairing-label-input">Browser nickname
+        <input id="pairing-label-input" type="text" maxlength="64" value="Browser Extension" autocomplete="off">
+      </label>
+      <label for="pairing-code-input">4-word pairing code
+        <input id="pairing-code-input" type="text" maxlength="96" placeholder="acorn-brisk-cobalt-ember" required autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <button id="complete-pairing-btn" type="submit" class="primary full-width">Connect Extension</button>
+    </form>
+  </section>
+
+  <section id="locked-view" class="card" hidden>
+    <h2>Vault is Locked</h2>
+    <p class="muted">Unlock Coyote Vault to view matching logins, generate passwords, or create email aliases.</p>
+    <button id="biometric-unlock-btn" type="button" class="primary full-width" hidden>Unlock with Biometrics</button>
+    <button id="refresh-locked-btn" type="button" class="secondary full-width">Check Status</button>
+  </section>
+
+  <main id="unlocked-view" hidden>
+    <nav class="tabs" role="tablist">
+      <button id="tab-autofill" type="button" role="tab" class="tab active" aria-selected="true">Logins</button>
+      <button id="tab-generator" type="button" role="tab" class="tab" aria-selected="false">Generator</button>
+      <button id="tab-alias" type="button" role="tab" class="tab" aria-selected="false">Email Alias</button>
+    </nav>
+
+    <section id="panel-autofill" class="tab-panel">
+      <div class="origin-bar">
+        <span class="origin-label">Active site</span>
+        <strong id="active-origin-host" class="origin-host">—</strong>
+      </div>
+      <input id="candidate-search" type="search" class="search-input" placeholder="Filter matching logins…" autocomplete="off" spellcheck="false">
+      <div id="candidate-list" class="candidate-list"></div>
+    </section>
+
+    <section id="panel-generator" class="tab-panel" hidden>
+      <div class="segmented">
+        <button id="gen-mode-password" type="button" class="seg-btn active">Password</button>
+        <button id="gen-mode-passphrase" type="button" class="seg-btn">Passphrase (EFF)</button>
+      </div>
+      <div id="gen-password-controls" class="control-stack">
+        <label class="range-row" for="gen-length"><span>Length: <strong id="gen-length-val">24</strong></span><input id="gen-length" type="range" min="12" max="64" value="24"></label>
+        <div class="toggle-grid">
+          <label class="check"><input id="gen-upper" type="checkbox" checked> A–Z</label>
+          <label class="check"><input id="gen-digits" type="checkbox" checked> 0–9</label>
+          <label class="check"><input id="gen-symbols" type="checkbox" checked> Symbols</label>
+        </div>
+      </div>
+      <div id="gen-passphrase-controls" class="control-stack" hidden>
+        <label class="range-row" for="gen-words"><span>Words: <strong id="gen-words-val">5</strong></span><input id="gen-words" type="range" min="4" max="10" value="5"></label>
+        <div class="toggle-grid">
+          <label class="check"><input id="gen-capitalize" type="checkbox" checked> Capitalize</label>
+          <label class="check"><input id="gen-number" type="checkbox" checked> Add digit</label>
+        </div>
+      </div>
+      <div id="generated-output" class="secret-preview">Click Generate to sample from Rust CSPRNG</div>
+      <div class="button-row">
+        <button id="generate-secret-btn" type="button" class="primary">Generate</button>
+        <button id="copy-generated-btn" type="button" class="secondary" disabled>Copy</button>
+      </div>
+    </section>
+
+    <section id="panel-alias" class="tab-panel" hidden>
+      <p id="alias-status-note" class="muted">Mint a private SimpleLogin forwarding alias scoped to the active website.</p>
+      <div class="button-row">
+        <button id="create-word-alias-btn" type="button" class="primary">Create Word Alias</button>
+        <button id="create-uuid-alias-btn" type="button" class="secondary">UUID Alias</button>
+      </div>
+      <div id="created-alias-box" class="secret-preview" hidden></div>
+    </section>
+
+    <footer class="footer-bar">
+      <span id="paired-label-footer" class="muted">Paired</span>
+      <button id="disconnect-pairing-btn" type="button" class="link-btn">Disconnect</button>
+    </footer>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

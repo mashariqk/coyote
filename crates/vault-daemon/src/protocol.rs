@@ -208,6 +208,84 @@ pub struct RecoveryQrInspectionView {
     pub version: u8,
 }
 
+/// Non-secret summary of an approved browser WebExtension Native Messaging pairing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPairingView {
+    #[zeroize(skip)]
+    pub pairing_id: Uuid,
+    #[zeroize(skip)]
+    pub profile_id: Uuid,
+    pub label: String,
+    pub browser_family: String,
+    pub extension_origin: String,
+    #[zeroize(skip)]
+    pub created_at_unix: i64,
+    #[zeroize(skip)]
+    pub last_used_at_unix: Option<i64>,
+}
+
+/// Per-request replay-protected WebCrypto `HMAC-SHA256` authentication header submitted by a
+/// paired Chrome or Firefox extension via `coyote-nm-host`.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRequestAuth {
+    #[zeroize(skip)]
+    pub pairing_id: Uuid,
+    pub extension_origin: String,
+    #[zeroize(skip)]
+    pub seq: u64,
+    #[zeroize(skip)]
+    pub timestamp_ms: i64,
+    pub nonce_hex: String,
+    pub signature_base64: SensitiveString,
+}
+
+/// Non-secret autofill candidate login summary matched against a validated HTTPS or loopback origin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAutofillCandidateView {
+    #[zeroize(skip)]
+    pub item_id: Uuid,
+    pub title: String,
+    pub username: String,
+    pub subtitle: String,
+    pub url: Option<String>,
+    #[zeroize(skip)]
+    pub has_password: bool,
+    #[zeroize(skip)]
+    pub has_totp: bool,
+    #[zeroize(skip)]
+    pub favorite: bool,
+    pub match_rank: String,
+}
+
+/// Secret generator variant requested by a paired browser extension (`Password` or `Passphrase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrowserSecretGeneratorKind {
+    /// Unbiased CSPRNG random character password (`12..=128` characters).
+    Password {
+        length: u8,
+        #[serde(default = "default_true")]
+        uppercase: bool,
+        #[serde(default = "default_true")]
+        lowercase: bool,
+        #[serde(default = "default_true")]
+        digits: bool,
+        #[serde(default = "default_true")]
+        symbols: bool,
+    },
+    /// Unbiased CSPRNG EFF short-wordlist passphrase (`4..=12` words).
+    Passphrase {
+        word_count: u8,
+        #[serde(default = "default_true")]
+        capitalize: bool,
+        #[serde(default = "default_true")]
+        include_digit: bool,
+    },
+}
+
 /// Enrolled trusted contact entry submitted when configuring `ADR-036` Emergency Recovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1730,6 +1808,66 @@ pub enum DaemonRequest {
         enroll_biometric: bool,
     },
     CancelEmergencyRecoveryCeremony,
+    BeginBrowserPairing {
+        label: String,
+    },
+    ListBrowserPairings,
+    RevokeBrowserPairing {
+        pairing_id: Uuid,
+    },
+    InstallBrowserNativeHost {
+        #[serde(default)]
+        chrome_extension_ids: Vec<String>,
+        #[serde(default)]
+        firefox_extension_ids: Vec<String>,
+    },
+    BrowserBridgeStatus {
+        extension_origin: String,
+        #[serde(default)]
+        auth: Option<BrowserRequestAuth>,
+    },
+    CompleteBrowserPairing {
+        extension_origin: String,
+        pairing_code: SensitiveString,
+        #[serde(default)]
+        browser_label: Option<String>,
+    },
+    BrowserUnlockWithBiometric {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+    },
+    BrowserListAutofillCandidates {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        #[serde(default)]
+        search_query: Option<String>,
+    },
+    BrowserFillAutofillCredential {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        item_id: Uuid,
+    },
+    BrowserGenerateSecret {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        kind: BrowserSecretGeneratorKind,
+    },
+    BrowserCreateEmailAlias {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        kind: RandomAliasKind,
+    },
+    BrowserSaveLogin {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        title: String,
+        username: String,
+        password: SensitiveString,
+    },
 }
 
 /// Tagged IPC response envelope returned by `coyoted` for a completed [`DaemonRequest`].
@@ -1970,6 +2108,42 @@ pub enum DaemonResponse {
         used_keychain: bool,
         keyfile_path: Option<PathBuf>,
         biometric_enrolled: bool,
+    },
+    BrowserPairingTicketIssued {
+        pairing_code: SensitiveString,
+        expires_at_unix: i64,
+        label: String,
+    },
+    BrowserPairings {
+        pairings: Vec<BrowserPairingView>,
+    },
+    BrowserNativeHostInstalled {
+        host_binary_path: PathBuf,
+        written_manifests: Vec<PathBuf>,
+    },
+    BrowserBridgeState {
+        state: SessionState,
+        paired: bool,
+        pairing_label: Option<String>,
+        biometric_unlock_available: bool,
+        active_profile_name: Option<String>,
+        simplelogin_configured: bool,
+    },
+    BrowserPairingCompleted {
+        profile_id: Uuid,
+        pairing: BrowserPairingView,
+        pairing_secret_base64: SensitiveString,
+    },
+    BrowserAutofillCandidates {
+        origin: String,
+        candidates: Vec<BrowserAutofillCandidateView>,
+    },
+    BrowserAutofillPayload {
+        item_id: Uuid,
+        title: String,
+        username: String,
+        password: SensitiveString,
+        totp_code: Option<SensitiveString>,
     },
     Ack,
     Shutdown,
@@ -2346,6 +2520,91 @@ impl Drop for DaemonRequest {
                 display_name.zeroize();
                 new_master_password.zeroize();
             }
+            Self::BeginBrowserPairing { label } => {
+                label.zeroize();
+            }
+            Self::InstallBrowserNativeHost {
+                chrome_extension_ids,
+                firefox_extension_ids,
+                ..
+            } => {
+                chrome_extension_ids.zeroize();
+                firefox_extension_ids.zeroize();
+            }
+            Self::BrowserBridgeStatus {
+                extension_origin,
+                auth,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+            }
+            Self::CompleteBrowserPairing {
+                extension_origin,
+                pairing_code,
+                browser_label,
+            } => {
+                extension_origin.zeroize();
+                pairing_code.zeroize();
+                browser_label.zeroize();
+            }
+            Self::BrowserUnlockWithBiometric {
+                extension_origin,
+                auth,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+            }
+            Self::BrowserListAutofillCandidates {
+                extension_origin,
+                auth,
+                tab_origin,
+                search_query,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                search_query.zeroize();
+            }
+            Self::BrowserFillAutofillCredential {
+                extension_origin,
+                auth,
+                tab_origin,
+                ..
+            }
+            | Self::BrowserCreateEmailAlias {
+                extension_origin,
+                auth,
+                tab_origin,
+                ..
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+            }
+            Self::BrowserGenerateSecret {
+                extension_origin,
+                auth,
+                kind,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                kind.zeroize();
+            }
+            Self::BrowserSaveLogin {
+                extension_origin,
+                auth,
+                tab_origin,
+                title,
+                username,
+                password,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                title.zeroize();
+                username.zeroize();
+                password.zeroize();
+            }
             Self::Ping
             | Self::Status
             | Self::ListProfiles
@@ -2402,7 +2661,9 @@ impl Drop for DaemonRequest {
             | Self::DeleteGuardianPass { .. }
             | Self::CancelGuardianRecoveryClaim { .. }
             | Self::ResumeEmergencyRecoveryCeremony
-            | Self::CancelEmergencyRecoveryCeremony => {}
+            | Self::CancelEmergencyRecoveryCeremony
+            | Self::ListBrowserPairings
+            | Self::RevokeBrowserPairing { .. } => {}
         }
     }
 }
@@ -2565,6 +2826,49 @@ impl Drop for DaemonResponse {
                 profile.blind_channel_id.zeroize();
                 recovery_qr.zeroize();
             }
+            Self::BrowserPairingTicketIssued {
+                pairing_code,
+                label,
+                ..
+            } => {
+                pairing_code.zeroize();
+                label.zeroize();
+            }
+            Self::BrowserPairings { pairings } => {
+                pairings.zeroize();
+            }
+            Self::BrowserBridgeState {
+                pairing_label,
+                active_profile_name,
+                ..
+            } => {
+                pairing_label.zeroize();
+                active_profile_name.zeroize();
+            }
+            Self::BrowserPairingCompleted {
+                pairing,
+                pairing_secret_base64,
+                ..
+            } => {
+                pairing.zeroize();
+                pairing_secret_base64.zeroize();
+            }
+            Self::BrowserAutofillCandidates { origin, candidates } => {
+                origin.zeroize();
+                candidates.zeroize();
+            }
+            Self::BrowserAutofillPayload {
+                title,
+                username,
+                password,
+                totp_code,
+                ..
+            } => {
+                title.zeroize();
+                username.zeroize();
+                password.zeroize();
+                totp_code.zeroize();
+            }
             Self::Error { message, .. } => message.zeroize(),
             Self::PasswordRotated { .. }
             | Self::RecoveryQrInspection { .. }
@@ -2590,6 +2894,7 @@ impl Drop for DaemonResponse {
             | Self::DistressPinVerified { .. }
             | Self::VaultActivity { .. }
             | Self::IntegrationCapabilities { .. }
+            | Self::BrowserNativeHostInstalled { .. }
             | Self::Ack
             | Self::Shutdown => {}
         }

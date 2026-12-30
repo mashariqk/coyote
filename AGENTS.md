@@ -20,6 +20,9 @@ Coyote is a zero-knowledge, post-quantum password manager written in Rust 2024 u
 - `crates/vault-daemon` (`coyoted`): Authenticated local IPC, `profiles.json` registry, sessions, OS Keychain / DPAPI / Secret Service, biometric split-secrets, background `data_dir` watching, Anti-Harvesting Velocity Guard, and Distress PIN execution.
 - `crates/vault-cli`: Thin `coyote` TTY client. Secrets use `rpassword` or explicit zeroizing `stdin` flows—never CLI arguments or environment variables. Preserve default and `--no-default-features` builds.
 - `apps/coyote-desktop`: Zero-knowledge Tauri bridge and air-gapped ES-module WebView (`src-tauri/Cargo.toml` isolated outside the root workspace; holds zero `Vault`, raw DEKs, or SQLite connections).
+- `crates/vault-nm-host` (`coyote-nm-host`): `#![forbid(unsafe_code)]` Native Messaging `stdio` firewall (`<= 64 KiB` in / `<= 256 KiB` out) binding browser `argv` origins to `coyoted` browser RPCs (zero `Vault`, DEK, or `.key`).
+- `crates/vault-browser-wasm` & `apps/coyote-extension`: Pure-Rust `wasm32` DOM/honeypot classifier (`#![forbid(unsafe_code)]` non-`wasm32`/`classifier`, `#![deny(unsafe_code)]` `wasm32`, zero `unsafe {}`) + Chrome/Firefox MV3 extension (`HMAC-SHA256`, zero vault crypto).
+- `crates/vault-uniffi`, `apps/coyote-ios` & `apps/coyote-android`: Isolated `UniFFI` mobile controller (`#[forbid(unsafe_code)]` on `keystore`/`mobile_sync`/`coyote-uniffi-bindgen`, zero handwritten `unsafe {}`) + thin SwiftUI/Compose AutoFill shells (zero DEK/SQLite/ciphers).
 
 Load @.agents/rules/vault-core-crypto.md, @.agents/rules/daemon-cli-ipc.md, and @.agents/rules/desktop-webview-tauri.md for touched crates, plus @.agents/rules/blind-pool-and-cyq1-spec.md and @.agents/rules/auth-coercion-and-device-key.md for cross-cutting security work.
 

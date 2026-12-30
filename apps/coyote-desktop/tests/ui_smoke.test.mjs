@@ -2436,6 +2436,29 @@ function createTauriHarness(doc) {
       case "cancel_emergency_recovery_ceremony":
         state.emergencyCeremony = null;
         return null;
+      case "begin_browser_pairing":
+        return {
+          result: "browser_pairing_ticket_issued",
+          pairing_code: "acorn-brisk-cobalt-ember",
+          expires_at_unix: 1798700120,
+          label: args.label || "Chrome / Firefox",
+        };
+      case "list_browser_pairings":
+        return {
+          result: "browser_pairings",
+          pairings: state.browserPairings || [],
+        };
+      case "revoke_browser_pairing":
+        state.browserPairings = (state.browserPairings || []).filter(
+          (item) => item.pairing_id !== args.pairingId
+        );
+        return { result: "ack" };
+      case "install_browser_native_host":
+        return {
+          result: "browser_native_host_installed",
+          host_binary_path: "/usr/local/bin/coyote-nm-host",
+          written_manifests: ["/Users/test/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyote.vault.nm.json"],
+        };
       default:
         throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
     }
@@ -5793,5 +5816,77 @@ test("trusted contact emergency recovery setup, guardian waiting timer, clean-de
     finalizeBefore + 1,
     "Closing the post-recovery CYQ1 preview must finalize rotation and purge the superseded sync channel"
   );
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("browser extension pairing ticket copy_secret, roster rendering, background scrub, and lock scrub", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  // Ensure vault is unlocked into the workspace
+  if (byId("auth-view").hidden === false) {
+    byId("show-password-unlock").click();
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-submit").click();
+    await harness.flushAsync();
+  }
+  assert.equal(byId("vault-view").hidden, false);
+
+  harness.state.browserPairings = [
+    {
+      pairing_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      profile_id: harness.state.profiles[0].profile_id,
+      label: "Firefox MacBook",
+      browser_family: "firefox",
+      extension_origin: "moz-addon://coyote-vault@coyote.security",
+      created_at_unix: 1798700000,
+      last_used_at_unix: 1798700050,
+    },
+  ];
+
+  // Open Preferences -> Integrations and verify paired browser roster renders cleanly
+  document.querySelector('[data-view="security"]').click();
+  await harness.flushAsync();
+  document.querySelector('[data-pref-tab="integrations"]').click();
+  await harness.flushAsync();
+
+  assert.equal(byId("browser-pairings-badge").textContent, "1 paired");
+  assert.equal(byId("browser-pairings-badge").classList.contains("ready-badge"), true);
+  assert.equal(byId("browser-pairings-list").hidden, false);
+  assert.equal(byId("browser-pairings-list").children.length, 1);
+
+  // Mint a 4-word pairing code and copy via concealed `copy_secret`
+  byId("browser-pairing-label").value = "Brave Workstation";
+  byId("browser-pairing-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("browser-pairing-ticket-box").hidden, false);
+  assert.equal(byId("browser-pairing-code-value").textContent, "acorn-brisk-cobalt-ember");
+
+  const copySecretBefore = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  byId("copy-browser-pairing-code").click();
+  await harness.flushAsync();
+  const copySecretCalls = harness.calls.filter((c) => c.cmd === "copy_secret");
+  assert.equal(copySecretCalls.length, copySecretBefore + 1);
+  assert.equal(copySecretCalls.at(-1).args.secret, "acorn-brisk-cobalt-ember");
+
+  // Menu-bar / Tray backgrounding (`coyote-window-backgrounded`) scrubs the visible 4-word pairing ticket
+  harness.tauriEvents.get("coyote-window-backgrounded")?.();
+  assert.equal(byId("browser-pairing-ticket-box").hidden, true);
+  assert.equal(byId("browser-pairing-code-value").textContent, "");
+  assert.equal(byId("browser-pairing-ticket-meta").textContent, "");
+
+  // Re-mint a pairing ticket, then lock the vault and verify full badge/list/ticket scrub
+  byId("browser-pairing-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("browser-pairing-ticket-box").hidden, false);
+
+  byId("lock-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("browser-pairing-ticket-box").hidden, true);
+  assert.equal(byId("browser-pairing-code-value").textContent, "");
+  assert.equal(byId("browser-pairings-badge").textContent, "0 paired");
+  assert.equal(byId("browser-pairings-badge").classList.contains("ready-badge"), false);
+  assert.equal(byId("browser-pairings-list").children.length, 0);
+  assert.equal(byId("browser-pairings-list").hidden, true);
   assert.deepEqual(unhandledRejections, []);
 });

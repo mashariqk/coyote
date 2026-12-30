@@ -119,9 +119,15 @@ jobs:
           cargo fetch \
             --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml \
             --locked
+          cargo fetch \
+            --manifest-path crates/vault-uniffi/Cargo.toml \
+            --locked
           cargo metadata --locked --offline --no-deps --format-version 1 >/dev/null
           cargo metadata \
             --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml \
+            --locked --offline --no-deps --format-version 1 >/dev/null
+          cargo metadata \
+            --manifest-path crates/vault-uniffi/Cargo.toml \
             --locked --offline --no-deps --format-version 1 >/dev/null
           echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
 

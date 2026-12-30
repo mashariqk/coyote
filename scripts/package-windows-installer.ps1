@@ -6,19 +6,21 @@
     Packages Coyote Vault on Windows into a single per-user NSIS installer executable.
 .DESCRIPTION
     File Purpose: Assembles `coyote-<version>-<target>-setup.exe` bundling `coyote-desktop.exe`,
-    `coyoted.exe`, and `coyote.exe` side-by-side under `%LOCALAPPDATA%\Programs\Coyote Vault`
-    with Start Menu and Desktop shortcuts, Windows Installed Apps uninstaller metadata, and
-    Apache-2.0 `LICENSE`/`NOTICE` attribution files.
+    `coyoted.exe`, `coyote.exe`, and `coyote-nm-host.exe` side-by-side under
+    `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts, Windows Installed
+    Apps uninstaller metadata (including per-user Chrome/Chromium/Brave/Edge/Firefox Native Messaging
+    manifest and `HKCU` registry cleanup), and Apache-2.0 `LICENSE`/`NOTICE` attribution files.
 .PARAMETER Build
-    Compile release binaries (`coyoted`, `coyote`, `coyote-desktop`) for `-Target` before packaging.
+    Compile release binaries (`coyoted`, `coyote`, `coyote-nm-host`, `coyote-desktop`) for `-Target`
+    before packaging.
 .PARAMETER Target
     Rust target triple to package (defaults to `x86_64-pc-windows-msvc`).
 .PARAMETER VersionLabel
     Release tag label such as `v0.2.7` (defaults to `v<version>` from `tauri.conf.json`).
 .PARAMETER OutDir
-    Destination directory for the generated `-setup.exe` and `.sha256` checksum sidecar.
+    Destination directory for the generated `-setup.exe` installer executable.
 .OUTPUTS
-    Writes `<OutDir>\coyote-<VersionLabel>-<Target>-setup.exe` and its `.sha256` digest file.
+    Writes `<OutDir>\coyote-<VersionLabel>-<Target>-setup.exe`.
 #>
 
 [CmdletBinding()]
@@ -60,11 +62,13 @@ if ([string]::IsNullOrWhiteSpace($VersionLabel)) {
 }
 
 if ($Build) {
-    Write-Host "==> Building release binaries (coyoted, coyote, coyote-desktop) for $Target"
+    Write-Host "==> Building release binaries (coyoted, coyote, coyote-nm-host, coyote-desktop) for $Target"
     & cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build coyoted failed ($LASTEXITCODE)" }
     & cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build coyote failed ($LASTEXITCODE)" }
+    & cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target $Target
+    if ($LASTEXITCODE -ne 0) { throw "cargo build coyote-nm-host failed ($LASTEXITCODE)" }
     & cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build coyote-desktop failed ($LASTEXITCODE)" }
 }
@@ -72,11 +76,12 @@ if ($Build) {
 $DesktopBin = Join-Path $DesktopTargetDir "$Target/release/coyote-desktop.exe"
 $DaemonBin = Join-Path $WorkspaceTargetDir "$Target/release/coyoted.exe"
 $CliBin = Join-Path $WorkspaceTargetDir "$Target/release/coyote.exe"
+$NmHostBin = Join-Path $WorkspaceTargetDir "$Target/release/coyote-nm-host.exe"
 $LicensePath = Join-Path $RepoRoot "LICENSE"
 $NoticePath = Join-Path $RepoRoot "NOTICE"
 $ReadmePath = Join-Path $RepoRoot "README.md"
 
-foreach ($Required in @($IconIcoPath, $DesktopBin, $DaemonBin, $CliBin, $LicensePath, $NoticePath, $ReadmePath)) {
+foreach ($Required in @($IconIcoPath, $DesktopBin, $DaemonBin, $CliBin, $NmHostBin, $LicensePath, $NoticePath, $ReadmePath)) {
     if (-not (Test-Path -LiteralPath $Required -PathType Leaf)) {
         throw "Required packaging input missing: $Required"
     }
@@ -120,7 +125,7 @@ while ($VersionParts.Count -lt 4) { $VersionParts += "0" }
 $FourPartVersion = ($VersionParts[0..3] -join ".")
 
 $TotalBytes = 0L
-foreach ($File in @($DesktopBin, $DaemonBin, $CliBin, $IconIcoPath, $LicensePath, $NoticePath, $ReadmePath)) {
+foreach ($File in @($DesktopBin, $DaemonBin, $CliBin, $NmHostBin, $IconIcoPath, $LicensePath, $NoticePath, $ReadmePath)) {
     $TotalBytes += (Get-Item -LiteralPath $File).Length
 }
 $EstimatedSizeKb = [Math]::Max(1, [int][Math]::Ceiling($TotalBytes / 1024.0))
@@ -132,6 +137,7 @@ try {
     Copy-Item -LiteralPath $DesktopBin -Destination (Join-Path $WorkDir "coyote-desktop.exe")
     Copy-Item -LiteralPath $DaemonBin -Destination (Join-Path $WorkDir "coyoted.exe")
     Copy-Item -LiteralPath $CliBin -Destination (Join-Path $WorkDir "coyote.exe")
+    Copy-Item -LiteralPath $NmHostBin -Destination (Join-Path $WorkDir "coyote-nm-host.exe")
     Copy-Item -LiteralPath $IconIcoPath -Destination (Join-Path $WorkDir "icon.ico")
     Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $WorkDir "LICENSE")
     Copy-Item -LiteralPath $NoticePath -Destination (Join-Path $WorkDir "NOTICE")
@@ -183,6 +189,7 @@ VIAddVersionKey /LANG=`${LANG_ENGLISH} "ProductVersion" "`${PRODUCT_VERSION}"
 Section "Install"
   SetShellVarContext current
   nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-desktop.exe'
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-nm-host.exe'
   IfFileExists "`$INSTDIR\coyote.exe" 0 +2
     nsExec::ExecToLog '"`$INSTDIR\coyote.exe" daemon stop'
   nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyoted.exe'
@@ -191,6 +198,7 @@ Section "Install"
   File "coyote-desktop.exe"
   File "coyoted.exe"
   File "coyote.exe"
+  File "coyote-nm-host.exe"
   File "icon.ico"
   File "LICENSE"
   File "NOTICE"
@@ -218,6 +226,7 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-desktop.exe'
+  nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyote-nm-host.exe'
   IfFileExists "`$INSTDIR\coyote.exe" 0 +2
     nsExec::ExecToLog '"`$INSTDIR\coyote.exe" daemon stop'
   nsExec::ExecToLog '"`$SYSDIR\taskkill.exe" /F /IM coyoted.exe'
@@ -229,6 +238,7 @@ Section "Uninstall"
   Delete "`$INSTDIR\coyote-desktop.exe"
   Delete "`$INSTDIR\coyoted.exe"
   Delete "`$INSTDIR\coyote.exe"
+  Delete "`$INSTDIR\coyote-nm-host.exe"
   Delete "`$INSTDIR\icon.ico"
   Delete "`$INSTDIR\LICENSE"
   Delete "`$INSTDIR\NOTICE"
@@ -236,6 +246,16 @@ Section "Uninstall"
   Delete "`$INSTDIR\Uninstall.exe"
   RMDir "`$INSTDIR"
 
+  Delete "`$LOCALAPPDATA\Coyote\NativeMessaging\chromium.com.coyote.vault.nm.json"
+  Delete "`$LOCALAPPDATA\Coyote\NativeMessaging\firefox.com.coyote.vault.nm.json"
+  RMDir "`$LOCALAPPDATA\Coyote\NativeMessaging"
+  RMDir "`$LOCALAPPDATA\Coyote"
+
+  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.coyote.vault.nm"
+  DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm"
+  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm"
   DeleteRegKey HKCU "`${UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\CoyoteVault"
 SectionEnd

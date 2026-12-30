@@ -557,6 +557,11 @@ enum Command {
         #[command(subcommand)]
         command: EmergencyCommand,
     },
+    /// Pair Chrome or Firefox browser extensions, list or revoke pairings, and install Native Messaging manifests.
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
 }
 
 /// Subcommands for managing encrypted Trash items and files.
@@ -960,6 +965,32 @@ enum DaemonCommand {
     },
 }
 
+/// Subcommands for managing Chrome and Firefox WebExtension pairings and Native Messaging manifests.
+#[derive(Debug, Subcommand)]
+enum BrowserCommand {
+    /// Generate a 120-second one-time 4-word pairing code from an unlocked `coyoted` session.
+    Pair {
+        #[arg(long, default_value = "Browser Extension")]
+        label: String,
+    },
+    /// List all paired browser extensions registered with `coyoted`.
+    List,
+    /// Revoke an existing browser extension pairing by UUID.
+    Revoke { pairing_id: Uuid },
+    /// Install per-user Chrome/Chromium/Brave/Edge and Firefox Native Messaging host manifests.
+    InstallHost {
+        /// Allowlisted 32-character Chrome/Chromium extension ID (`a`–`p`). Repeatable.
+        #[arg(long = "chrome-extension-id")]
+        chrome_extension_ids: Vec<String>,
+        /// Allowlisted Firefox Gecko add-on ID (defaults to `coyote-vault@coyote.security`). Repeatable.
+        #[arg(long = "firefox-extension-id")]
+        firefox_extension_ids: Vec<String>,
+        /// Optional explicit path to the `coyote-nm-host` executable.
+        #[arg(long)]
+        host_binary: Option<PathBuf>,
+    },
+}
+
 /// Borrowed parameters describing a new human or YubiKey-bound unlock slot for `coyote slot add`.
 struct NewSlotOptions<'a> {
     label: &'a str,
@@ -1139,6 +1170,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Command::Biometric { command } => biometric_command(cli, command),
         Command::Distress { command } => distress_command(cli, command),
         Command::Emergency { command } => emergency_command(cli, command),
+        Command::Browser { command } => browser_command(cli, command),
         Command::Daemon { command } => daemon_command(cli, command),
         Command::Sync { command } => sync_command(cli, command.as_ref()),
         Command::Folder { command } => folder_command(cli, command),
@@ -10953,6 +10985,119 @@ fn emergency_recover_cli(cli: &Cli, opts: EmergencyRecoverCliOptions<'_>) -> any
             Ok(())
         }
         _ => bail!("unexpected daemon response"),
+    }
+}
+
+/// Dispatches `coyote browser` subcommands (`pair`, `list`, `revoke`, and `install-host`).
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments providing `--runtime-dir` when specified.
+/// * `command` - Target [`BrowserCommand`] variant.
+///
+/// # Returns
+/// * `Ok(())` on completion, or an `anyhow::Error` if `coyoted` is offline/locked or manifest installation fails.
+fn browser_command(cli: &Cli, command: &BrowserCommand) -> anyhow::Result<()> {
+    match command {
+        BrowserCommand::InstallHost {
+            chrome_extension_ids,
+            firefox_extension_ids,
+            host_binary,
+        } => {
+            let (resolved_bin, written) =
+                coyote_vault_daemon::browser_bridge::install_native_messaging_manifests(
+                    chrome_extension_ids,
+                    firefox_extension_ids,
+                    host_binary.as_deref(),
+                    None,
+                )?;
+            println!(
+                "Native Messaging host binary: {}",
+                sanitize_terminal_line(&resolved_bin.display().to_string())
+            );
+            for manifest_path in written {
+                println!(
+                    "Wrote manifest: {}",
+                    sanitize_terminal_line(&manifest_path.display().to_string())
+                );
+            }
+            Ok(())
+        }
+        BrowserCommand::Pair { label } => {
+            let runtime_dir = cli
+                .runtime_dir
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(default_runtime_dir)?;
+            let client = DaemonClient::connect(&runtime_dir)
+                .context("failed to connect to coyoted (start and unlock coyoted first)")?;
+            match client.request(&DaemonRequest::BeginBrowserPairing {
+                label: label.clone(),
+            })? {
+                DaemonResponse::BrowserPairingTicketIssued {
+                    ref pairing_code,
+                    expires_at_unix,
+                    ref label,
+                } => {
+                    println!(
+                        "Browser pairing code for '{}': {}",
+                        sanitize_terminal_line(label),
+                        pairing_code.as_str()
+                    );
+                    println!(
+                        "Expires at Unix {} (valid for 120 seconds; enter inside the Coyote browser extension).",
+                        expires_at_unix
+                    );
+                    Ok(())
+                }
+                _ => bail!("unexpected daemon response"),
+            }
+        }
+        BrowserCommand::List => {
+            let runtime_dir = cli
+                .runtime_dir
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(default_runtime_dir)?;
+            let client = DaemonClient::connect(&runtime_dir)
+                .context("failed to connect to coyoted (unlock coyoted first)")?;
+            match client.request(&DaemonRequest::ListBrowserPairings)? {
+                DaemonResponse::BrowserPairings { ref pairings } => {
+                    if pairings.is_empty() {
+                        println!("No paired browser extensions.");
+                    } else {
+                        for item in pairings {
+                            println!(
+                                "{}  [{}]  {}  ({})",
+                                item.pairing_id,
+                                sanitize_terminal_line(&item.browser_family),
+                                sanitize_terminal_line(&item.label),
+                                sanitize_terminal_line(&item.extension_origin),
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                _ => bail!("unexpected daemon response"),
+            }
+        }
+        BrowserCommand::Revoke { pairing_id } => {
+            let runtime_dir = cli
+                .runtime_dir
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(default_runtime_dir)?;
+            let client = DaemonClient::connect(&runtime_dir)
+                .context("failed to connect to coyoted (unlock coyoted first)")?;
+            match client.request(&DaemonRequest::RevokeBrowserPairing {
+                pairing_id: *pairing_id,
+            })? {
+                DaemonResponse::Ack => {
+                    println!("Revoked browser extension pairing {}", pairing_id);
+                    Ok(())
+                }
+                _ => bail!("unexpected daemon response"),
+            }
+        }
     }
 }
 

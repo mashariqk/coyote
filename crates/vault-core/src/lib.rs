@@ -39,6 +39,7 @@
 //!
 //! | Module | Responsibility |
 //! | :--- | :--- |
+//! | [`autofill`] | Phishing-resistant web/Android origin matching (`eTLD+1`, HTTPS/port guards) and unbiased CSPRNG password/EFF-passphrase generators. |
 //! | [`crypto`] | `Argon2id` slot KDF, `BLAKE3` session subkeys/commitments, `XChaCha20-Poly1305` record sealing, and `HKDF-SHA384` + `AES-256-GCM` slot/sync envelopes. |
 //! | [`emergency`] | Trusted Contact Emergency Recovery (`0x07` blind capsules, table-free `GF(2^8)` Shamir Secret Sharing, 4-word EFF SAS, and `CY*1-` exchange tokens). |
 //! | [`envelope`] | `VaultRecord`, `ItemType`, `ItemDetails`, `SlotsManifest`, and 512-byte uniform plaintext block padding. |
@@ -148,6 +149,7 @@
     )
 )]
 
+pub mod autofill;
 pub mod crypto;
 pub mod emergency;
 pub mod envelope;

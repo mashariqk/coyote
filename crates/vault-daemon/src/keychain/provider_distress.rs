@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::{DISTRESS_PEPPER_SERVICE, EMERGENCY_CEREMONY_SERVICE};
+use super::{BROWSER_PAIRING_SERVICE, DISTRESS_PEPPER_SERVICE, EMERGENCY_CEREMONY_SERVICE};
 use super::{KeychainProvider, SystemKeychainProvider, keychain_directory};
 
 /// Derives a deterministic 32-character lowercase hexadecimal OS keychain `account` identifier
@@ -42,6 +42,31 @@ fn ceremony_account_id(state_dir: &Path) -> String {
         .unwrap_or_else(|_| state_dir.to_path_buf());
     let mut hasher = Sha384::new();
     hasher.update(b"coyote:v1:cnsa2:emergency-ceremony-state-dir:");
+    hasher.update(resolved.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut prefix = [0u8; 16];
+    if let Some(src) = digest.get(..16) {
+        prefix.copy_from_slice(src);
+    }
+    coyote_vault_core::sync::hex_lower(&prefix)
+}
+
+/// Derives a deterministic 32-character lowercase hexadecimal OS keychain `account` identifier
+/// from the ancestor-resolved `state_dir` path so independent `--state-dir` roots never overwrite
+/// or delete each other's browser extension pairing registry keys.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// 32-character lowercase hexadecimal `SHA-384` prefix bound to `state_dir`.
+fn browser_pairing_account_id(state_dir: &Path) -> String {
+    use sha2::{Digest, Sha384};
+
+    let resolved = crate::profiles::resolve_with_existing_ancestor(state_dir)
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut hasher = Sha384::new();
+    hasher.update(b"coyote:v1:cnsa2:browser-pairing-state-dir:");
     hasher.update(resolved.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let mut prefix = [0u8; 16];
@@ -353,9 +378,12 @@ pub(crate) fn ceremony_fallback_load(state_dir: &Path) -> Result<Zeroizing<[u8; 
         return Err(VaultError::AuthenticationFailed);
     }
     let bytes = Zeroizing::new(std::fs::read(path)?);
-    let key =
-        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?;
-    Ok(Zeroizing::new(key))
+    if bytes.len() != 32 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(bytes.as_slice());
+    Ok(key)
 }
 
 /// Zero-wipes and deletes `state_dir/keychain/emergency-ceremony-v1.bin`, treating `NotFound` as `Ok(())`.
@@ -435,6 +463,165 @@ pub(super) fn delete_ceremony_system(provider: &SystemKeychainProvider) -> Resul
         Ok(())
     };
     let fallback_res = ceremony_fallback_delete(&provider.state_dir);
+    primary_res?;
+    fallback_res
+}
+
+/// Resolves the private `0600` file fallback path `state_dir/keychain/browser-pairing-v1.bin`
+/// used strictly when no OS keychain backend is available.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `PathBuf` pointing to `state_dir/keychain/browser-pairing-v1.bin`.
+pub(crate) fn browser_pairing_fallback_path(state_dir: &Path) -> PathBuf {
+    keychain_directory(state_dir).join("browser-pairing-v1.bin")
+}
+
+/// Atomically writes a 32-byte browser pairing registry key to `state_dir/keychain/browser-pairing-v1.bin`
+/// (`0600`) when no active OS keychain is available, zero-wiping temporary staging files on error.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+/// * `key` - Raw 32-byte browser pairing registry key to persist.
+///
+/// # Returns
+/// `Ok(())` once atomically replaced into place, or a `VaultError` on symlink or I/O failure.
+pub(crate) fn browser_pairing_fallback_store(
+    state_dir: &Path,
+    key: &[u8; 32],
+) -> Result<(), VaultError> {
+    let destination = browser_pairing_fallback_path(state_dir);
+    let directory = destination.parent().ok_or(VaultError::Crypto(
+        "invalid browser pairing fallback directory",
+    ))?;
+    super::super::biometrics::create_private_directory(directory)?;
+    if destination
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(VaultError::Crypto("invalid browser pairing fallback path"));
+    }
+    let temporary = directory.join(format!(".browser-pairing-key-{}.tmp", uuid::Uuid::new_v4()));
+    let outcome = (|| {
+        crate::ipc::write_new_private_file(&temporary, key)?;
+        crate::atomic_fs::replace_file(&temporary, &destination)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = super::super::biometrics::zero_wipe_and_remove_file(&temporary);
+    }
+    outcome
+}
+
+/// Loads a 32-byte browser pairing registry key from `state_dir/keychain/browser-pairing-v1.bin`,
+/// rejecting symlinks, non-regular files, or unexpected lengths.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte key, or `VaultError::Io` / `VaultError::AuthenticationFailed`.
+pub(crate) fn browser_pairing_fallback_load(
+    state_dir: &Path,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let path = browser_pairing_fallback_path(state_dir);
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 32 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let bytes = Zeroizing::new(std::fs::read(path)?);
+    if bytes.len() != 32 {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(bytes.as_slice());
+    Ok(key)
+}
+
+/// Zero-wipes and deletes `state_dir/keychain/browser-pairing-v1.bin`, treating `NotFound` as `Ok(())`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state root directory.
+///
+/// # Returns
+/// `Ok(())` when wiped and removed (or already absent), or a `VaultError` on removal failure.
+pub(crate) fn browser_pairing_fallback_delete(state_dir: &Path) -> Result<(), VaultError> {
+    match super::super::biometrics::zero_wipe_and_remove_file(&browser_pairing_fallback_path(
+        state_dir,
+    )) {
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Stores the 32-byte browser pairing registry key via `SystemKeychainProvider` (or the private
+/// `0600` fallback strictly when `!provider.is_available()`) and verifies constant-time read-back.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+/// * `key` - Raw 32-byte browser pairing registry key bytes.
+///
+/// # Returns
+/// `Ok(())` once persisted and read-back verified, or a `VaultError` on failure.
+pub(super) fn store_browser_pairing_system(
+    provider: &SystemKeychainProvider,
+    key: &[u8; 32],
+) -> Result<(), VaultError> {
+    if provider.is_available() {
+        platform::store_browser_pairing(provider, key)?;
+    } else {
+        browser_pairing_fallback_store(&provider.state_dir, key)?;
+    }
+    let read_back = if provider.is_available() {
+        platform::load_browser_pairing(provider)?
+    } else {
+        browser_pairing_fallback_load(&provider.state_dir)?
+    };
+    if !bool::from(read_back.as_slice().ct_eq(key)) {
+        return Err(VaultError::Crypto("browser pairing key read-back failed"));
+    }
+    Ok(())
+}
+
+/// Loads the 32-byte browser pairing registry key from `SystemKeychainProvider` or its headless fallback.
+///
+/// # Arguments
+/// * `provider` - Concrete `SystemKeychainProvider` owning `state_dir` and availability state.
+///
+/// # Returns
+/// `Ok(Zeroizing<[u8; 32]>)` containing the loaded key, or a `VaultError` if absent or invalid.
+pub(super) fn load_browser_pairing_system(
+    provider: &SystemKeychainProvider,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if provider.is_available() {
+        platform::load_browser_pairing(provider)
+            .or_else(|_| browser_pairing_fallback_load(&provider.state_dir))
+    } else {
+        browser_pairing_fallback_load(&provider.state_dir)
+            .or_else(|_| platform::load_browser_pairing(provider))
+    }
+}
+
+/// Deletes the 32-byte browser pairing registry key from both the active OS credential backend and
+/// any private `0600` fallback file under `state_dir/keychain/`.
+///
+/// # Arguments
+/// * `provider` - `SystemKeychainProvider` owning `state_dir` and availability state.
+///
+/// # Returns
+/// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
+pub(super) fn delete_browser_pairing_system(
+    provider: &SystemKeychainProvider,
+) -> Result<(), VaultError> {
+    let primary_res = if provider.is_available() {
+        platform::delete_browser_pairing(provider)
+    } else {
+        let _ = platform::delete_browser_pairing(provider);
+        Ok(())
+    };
+    let fallback_res = browser_pairing_fallback_delete(&provider.state_dir);
     primary_res?;
     fallback_res
 }
@@ -631,6 +818,90 @@ mod platform {
             ))
         }
     }
+
+    /// Stores the unpadded Base64 browser pairing registry key in the macOS Keychain under
+    /// `BROWSER_PAIRING_SERVICE` scoped to `provider.state_dir` via `/usr/bin/security -i` `stdin`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte browser pairing registry key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` when `security add-generic-password -U` succeeds, or a `VaultError` otherwise.
+    pub fn store_browser_pairing(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let command = Zeroizing::new(format!(
+            "add-generic-password -U -s \"{BROWSER_PAIRING_SERVICE}\" -a \"{account}\" -l \"Coyote Browser Pairing Key\" -w \"{}\"\n",
+            encoded.as_str()
+        ));
+        let _ = super::super::command_output(
+            Command::new("/usr/bin/security").arg("-i"),
+            Some(command.as_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Loads and decodes the 32-byte browser pairing registry key from the macOS Keychain.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded key, or a `VaultError` on failure.
+    pub fn load_browser_pairing(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let output = super::super::command_output(
+            Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", BROWSER_PAIRING_SERVICE, "-a"])
+                .arg(&account)
+                .arg("-w"),
+            None,
+        )?;
+        decode_distress_pepper(output.as_slice())
+    }
+
+    /// Deletes the browser pairing registry key item from the macOS Keychain, treating `44` as `Ok(())`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent (`44`), or a `VaultError` on failure.
+    pub fn delete_browser_pairing(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let mut find_cmd = Command::new("/usr/bin/security");
+        find_cmd
+            .args(["find-generic-password", "-s", BROWSER_PAIRING_SERVICE, "-a"])
+            .arg(&account);
+        let find_out = run_command_with_timeout(&mut find_cmd, None, NON_INTERACTIVE_TIMEOUT)
+            .map_err(VaultError::Io)?;
+        if find_out.status.success() {
+            let _ = super::super::command_output(
+                Command::new("/usr/bin/security")
+                    .args([
+                        "delete-generic-password",
+                        "-s",
+                        BROWSER_PAIRING_SERVICE,
+                        "-a",
+                    ])
+                    .arg(&account),
+                None,
+            )?;
+            Ok(())
+        } else if find_out.status.code() == Some(44) {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
+    }
 }
 
 /// Windows per-user DPAPI backend for Distress PIN peppers stored under `state_dir/keychain/`.
@@ -801,6 +1072,89 @@ mod platform {
     /// `Ok(())` when removed or already absent, or a `VaultError` on failure.
     pub fn delete_ceremony(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
         match super::super::zero_wipe_and_remove_file(&ceremony_path(provider)) {
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Builds the Windows DPAPI blob path `state_dir/keychain/browser-pairing-<account>.dpapi`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `PathBuf` pointing to the `.dpapi` blob file.
+    fn browser_pairing_path(provider: &SystemKeychainProvider) -> PathBuf {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        keychain_directory(&provider.state_dir).join(format!("browser-pairing-{account}.dpapi"))
+    }
+
+    /// Encrypts the Base64-encoded browser pairing registry key under Windows `CurrentUser` DPAPI and
+    /// atomically writes the `.dpapi` file.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte browser pairing registry key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` once atomically replaced into place, or a `VaultError` on failure.
+    pub fn store_browser_pairing(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let directory = keychain_directory(&provider.state_dir);
+        super::super::create_private_directory(&directory)?;
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let entropy = format!("coyote:v1:cnsa2:browser-pairing-dpapi:{account}");
+        let protected = super::super::dpapi_protect(encoded.as_bytes(), &entropy)?;
+        let destination = browser_pairing_path(provider);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(VaultError::InvalidKeyfile(
+                "browser pairing key blob path must not be a symlink".into(),
+            ));
+        }
+        let temporary = directory.join(format!(
+            ".browser-pairing-dpapi-{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        crate::ipc::write_new_private_file(&temporary, &protected)?;
+        if let Err(error) = crate::atomic_fs::replace_file(&temporary, &destination) {
+            let _ = super::super::zero_wipe_and_remove_file(&temporary);
+            return Err(VaultError::Io(error));
+        }
+        Ok(())
+    }
+
+    /// Reads and unprotects the Windows `CurrentUser` DPAPI blob for the browser pairing registry key.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded key, or a `VaultError` on failure.
+    pub fn load_browser_pairing(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let encrypted = super::super::read_bounded_dpapi_blob(&browser_pairing_path(provider))?;
+        let entropy = format!("coyote:v1:cnsa2:browser-pairing-dpapi:{account}");
+        let plaintext = super::super::dpapi_unprotect(&encrypted, &entropy)?;
+        decode_distress_pepper(plaintext.as_slice())
+    }
+
+    /// Zero-wipes and deletes the Windows DPAPI browser pairing registry key blob, treating `NotFound` as `Ok(())`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` on failure.
+    pub fn delete_browser_pairing(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        match super::super::zero_wipe_and_remove_file(&browser_pairing_path(provider)) {
             Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
@@ -992,6 +1346,93 @@ mod platform {
             let _ = super::super::command_output(
                 Command::new(bin)
                     .args(["clear", "service", EMERGENCY_CEREMONY_SERVICE, "account"])
+                    .arg(&account),
+                None,
+            )?;
+            Ok(())
+        } else if find_out.status.code().is_some() && find_out.stderr.trim_ascii().is_empty() {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidKeyfile(
+                "system keychain lookup failed".into(),
+            ))
+        }
+    }
+
+    /// Stores the unpadded Base64 browser pairing registry key in the Linux Secret Service keyring
+    /// under `BROWSER_PAIRING_SERVICE` scoped to `provider.state_dir` via `secret-tool store` `stdin`.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    /// * `key` - Raw 32-byte browser pairing registry key bytes.
+    ///
+    /// # Returns
+    /// `Ok(())` when `secret-tool store` succeeds, or a `VaultError` on failure.
+    pub fn store_browser_pairing(
+        provider: &SystemKeychainProvider,
+        key: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let encoded = encode_distress_pepper(key);
+        let _ = super::super::command_output(
+            Command::new(super::super::linux_secret_tool_bin()?)
+                .args([
+                    "store",
+                    "--label=Coyote Browser Pairing Key",
+                    "service",
+                    BROWSER_PAIRING_SERVICE,
+                    "account",
+                ])
+                .arg(&account),
+            Some(encoded.as_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Queries `secret-tool lookup` and decodes the 32-byte browser pairing registry key on Linux.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the decoded key, or a `VaultError` on failure.
+    pub fn load_browser_pairing(
+        provider: &SystemKeychainProvider,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let output = super::super::command_output(
+            Command::new(super::super::linux_secret_tool_bin()?)
+                .args(["lookup", "service", BROWSER_PAIRING_SERVICE, "account"])
+                .arg(&account),
+            None,
+        )?;
+        decode_distress_pepper(output.as_slice())
+    }
+
+    /// Clears the browser pairing registry key item from the Linux Secret Service keyring.
+    ///
+    /// # Arguments
+    /// * `provider` - `SystemKeychainProvider` owning `state_dir`.
+    ///
+    /// # Returns
+    /// `Ok(())` when cleared or already absent, or a `VaultError` on failure.
+    pub fn delete_browser_pairing(provider: &SystemKeychainProvider) -> Result<(), VaultError> {
+        let account = browser_pairing_account_id(&provider.state_dir);
+        let bin = super::super::linux_secret_tool_bin()?;
+        let mut find_cmd = Command::new(bin);
+        find_cmd
+            .args(["lookup", "service", BROWSER_PAIRING_SERVICE, "account"])
+            .arg(&account);
+        let find_out = crate::subprocess::run_command_with_timeout(
+            &mut find_cmd,
+            None,
+            crate::subprocess::NON_INTERACTIVE_TIMEOUT,
+        )
+        .map_err(VaultError::Io)?;
+        if find_out.status.success() || !find_out.stdout.trim_ascii().is_empty() {
+            let _ = super::super::command_output(
+                Command::new(bin)
+                    .args(["clear", "service", BROWSER_PAIRING_SERVICE, "account"])
                     .arg(&account),
                 None,
             )?;

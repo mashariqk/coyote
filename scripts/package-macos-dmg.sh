@@ -46,9 +46,10 @@ if [[ "${1:-}" == "--build" ]]; then
   else
     OUT_DIR="${REPO_ROOT}/target/dmg"
   fi
-  printf '==> Building release binaries (coyoted, coyote, coyote-desktop) for %s\n' "${TARGET}"
+  printf '==> Building release binaries (coyoted, coyote, coyote-nm-host, coyote-desktop) for %s\n' "${TARGET}"
   cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
   cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+  cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target "${TARGET}"
   cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
 elif [[ "$#" -eq 3 ]]; then
   TARGET="$1"
@@ -69,9 +70,10 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 DESKTOP_BIN="${DESKTOP_TARGET_DIR}/${TARGET}/release/coyote-desktop"
 DAEMON_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyoted"
 CLI_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote"
+NM_HOST_BIN="${WORKSPACE_TARGET_DIR}/${TARGET}/release/coyote-nm-host"
 BUILD_ROOT="${WORKSPACE_TARGET_DIR}/${TARGET}/release/build"
 
-for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "LICENSE" "NOTICE" "README.md"; do
+for required_file in "${TAURI_CONF}" "${ENTITLEMENTS_PLIST}" "${ICON_ICNS}" "${DESKTOP_BIN}" "${DAEMON_BIN}" "${CLI_BIN}" "${NM_HOST_BIN}" "LICENSE" "NOTICE" "README.md"; do
   if [[ ! -f "${required_file}" ]]; then
     printf 'Error: required packaging input missing: %s\n' "${required_file}" >&2
     exit 1
@@ -134,7 +136,8 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${HELPER_MACOS_DIR}" "${HELPER_RESOU
 cp "${DESKTOP_BIN}" "${MACOS_DIR}/coyote-desktop"
 cp "${DAEMON_BIN}" "${MACOS_DIR}/coyoted"
 cp "${CLI_BIN}" "${MACOS_DIR}/coyote"
-chmod 0755 "${MACOS_DIR}/coyote-desktop" "${MACOS_DIR}/coyoted" "${MACOS_DIR}/coyote"
+cp "${NM_HOST_BIN}" "${MACOS_DIR}/coyote-nm-host"
+chmod 0755 "${MACOS_DIR}/coyote-desktop" "${MACOS_DIR}/coyoted" "${MACOS_DIR}/coyote" "${MACOS_DIR}/coyote-nm-host"
 
 # Stage the exact compile-time `build.rs` Touch ID helper payloads embedded inside `${DAEMON_BIN}`
 # (using `--internal-stage-touchid-helper` on native host targets and Cargo `OUT_DIR` subslice
@@ -347,6 +350,7 @@ sys.exit(1)
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${HELPER_APP_DIR}"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyote"
+  /usr/bin/codesign --force --options runtime --timestamp --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${MACOS_DIR}/coyote-nm-host"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --keychain "${TEMP_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_DIR}"
 elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "${APPLE_SIGNING_IDENTITY}" != "-" ]]; then
   LOCAL_SIGN_ID="$(python3 -c 'import os; s = os.environ["APPLE_SIGNING_IDENTITY"].strip(); print(s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'\''" else s)')"
@@ -354,6 +358,7 @@ elif [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "${APPLE_SIGNING_IDENTITY}" != "-" ]
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${HELPER_APP_DIR}"
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyote"
+  /usr/bin/codesign --force --options runtime --timestamp --sign "${LOCAL_SIGN_ID}" "${MACOS_DIR}/coyote-nm-host"
   /usr/bin/codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --sign "${LOCAL_SIGN_ID}" "${APP_DIR}"
 else
   printf '==> Ad-hoc signing %s.app (local build without Apple Developer ID credentials)\n' "${PRODUCT_NAME}"
@@ -363,6 +368,7 @@ else
   fi
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyoted"
   /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyote"
+  /usr/bin/codesign --force --sign - "${MACOS_DIR}/coyote-nm-host"
   /usr/bin/codesign --force --entitlements "${ENTITLEMENTS_PLIST}" --sign - "${APP_DIR}"
 fi
 

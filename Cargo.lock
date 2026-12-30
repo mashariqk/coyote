@@ -534,6 +534,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "coyote-vault-browser-wasm"
+version = "0.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "coyote-vault-cli"
 version = "0.2.7"
 dependencies = [
@@ -634,6 +642,19 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ureq",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "coyote-vault-nm-host"
+version = "0.2.7"
+dependencies = [
+ "coyote-vault-core",
+ "coyote-vault-daemon",
+ "serde",
+ "serde_json",
+ "tempfile",
  "uuid",
  "zeroize",
 ]

@@ -21,3 +21,12 @@ coyoted.auth
 .git-sha1-backup/
 /apps/coyote-desktop/src-tauri/target/
 /apps/coyote-desktop/src-tauri/gen/
+/crates/vault-uniffi/target/
+/apps/coyote-ios/Frameworks/
+/apps/coyote-ios/*.xcodeproj/
+/apps/coyote-ios/*.xcworkspace/
+/apps/coyote-android/.gradle/
+/apps/coyote-android/build/
+/apps/coyote-android/app/build/
+/apps/coyote-android/local.properties
+/apps/coyote-android/app/src/main/jniLibs/

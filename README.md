@@ -9,7 +9,7 @@
 [![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#how-coyote-protects-your-vault)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license--attribution)
 
-Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, and the terminal**. It pairs a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), `XChaCha20-Poly1305` on-demand decryption, blind BYO-cloud sync, `10-in-10s` anti-harvesting circuit breakers, an **Emergency Distress (duress) PIN** that wipes local unlock keys while preserving clean-device recovery, built-in **SimpleLogin email aliasing** and breach checks, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
+Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, browsers, mobile, and the terminal**. It pairs a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), `XChaCha20-Poly1305` on-demand decryption, blind BYO-cloud sync, `10-in-10s` anti-harvesting circuit breakers, **post-quantum `M-of-N` Trusted Contact Emergency Recovery**, an **Emergency Distress (duress) PIN** that wipes local unlock keys while preserving clean-device recovery, built-in **SimpleLogin email aliasing** and breach checks, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
 
 ---
 
@@ -20,7 +20,7 @@ Most password managers force a trade-off between **hosted SaaS convenience** (tr
 - **Cloud-Vault UX, Zero Vendor Cloud:** Point Coyote at any folder in iCloud Drive, Dropbox, OneDrive, Syncthing, a NAS, or local disk. Field-level Hybrid Logical Clock (HLC) CRDTs merge concurrent offline edits automatically, while your sync provider sees only uniform, magic-free **`512 KiB` `.bin` objects** quantized with CSPRNG decoy chaff.
 - **Built for the Infostealer & Rogue-Agent Era:** No full decrypted vault blob ever sits in RAM. `coyoted` pins keys in `mlock`/`VirtualLock` pages, decrypts a single record on demand, signals secret reads with a configurable `2s` amber menu-bar/tray ring and subtle OS system chime, and **cold-locks before secret #10 in 10 seconds**—saving encrypted forensics so you know which 9 items to rotate.
 - **Post-Quantum & Key-Committed Today:** `XChaCha20-Poly1305` per-row and per-chunk encryption with `BLAKE3` key commitments, `256 MiB` `Argon2id` paired with a mandatory 512-bit Device Key (`.key` sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service), additive YubiKey/FIDO2 presence, and hybrid **`X25519` + `ML-KEM-1024` (FIPS 203)** shared folders.
-- **Physical Coercion Defense & Reprint-Free Recovery:** An optional **Emergency Distress PIN** wipes local keychain secrets, biometric split-keys, and `.key` files and shreds SQLite cache headers—while leaving your synced Vault Data Folder untouched for clean-device recovery. Your printed 37-byte **`CYQ1` Recovery Kit** holds zero password oracle and remains valid across Master Password changes.
+- **Physical Coercion Defense, Reprint-Free Paper Kit & Trusted Contacts:** An optional **Emergency Distress PIN** wipes local keychain secrets, biometric split-keys, and `.key` files and shreds SQLite cache headers—while leaving your synced Vault Data Folder untouched for clean-device recovery. Your printed 37-byte **`CYQ1` Recovery Kit** holds zero password oracle and remains valid across Master Password changes, and optional **`M-of-N` Trusted Contact Emergency Recovery** (`2-of-3` with a `48h` timer or `1-of-1` partner mode) recovers total credential + paper-kit loss without ever trusting contacts with vault data.
 - **Built-In Privacy & Developer Stack:** Native **SimpleLogin** email alias creation, **Have I Been Pwned (HIBP)** `k`-anonymity or 100% offline raw-dump breach audits, live RFC 6238 TOTP 2FA, SSH key generation/inspection, and encrypted attachments up to **12 MB**.
 - **`O(1)` at 100,000+ Items & Zero Lock-In:** Primary-key delta sync and `O(1)` single-item mutations scale cleanly past 50k–131k items, with built-in KeePass (`.kdbx` v3/v4) and 1Password (`.1pux`) import and export.
 
@@ -38,9 +38,10 @@ Most password managers force a trade-off between **hosted SaaS convenience** (tr
 | **Post-Quantum Folder Sharing** | Classical RSA/ECDH (or none) | None (symmetric file only) | **Hybrid `X25519` + `ML-KEM-1024` (FIPS 203)** with forward-secure member revocation |
 | **Duress / Seizure Protection** | Manual account deletion or none | None native | **Emergency Distress PIN** (bricks local keys & SQLite headers; preserves clean-device `CYQ1` recovery) |
 | **Paper Recovery Kit** | Vendor-coupled Secret Key sheet | Raw keyfile copy | **Passwordless 37-byte `CYQ1` QR** (zero offline password oracle; survives password changes) |
+| **Social / Emergency Access** | Vendor-brokered account takeover | None | **Post-quantum `M-of-N` Shamir (`0x07` blind capsule + 4-word SAS + causal timer + clean-slate cutover)** |
 | **Aliases & Offline Breach Audits** | Cloud-coupled add-ons | Third-party plugins | **Built-in SimpleLogin aliases + HIBP `k`-anonymity & zero-network raw-dump search** |
 
-*(Trade-off: KeePass and hosted cloud managers have mature mobile/browser ecosystems today, whereas Coyote's browser Native Messaging bridge and mobile clients are on the Phase 4 roadmap, and a fresh Coyote cache pre-allocates decoy buckets—~1 MiB locally and `4 MiB` in the blind sync pool—to mask vault size from day one.)*
+*(Trade-off: A fresh Coyote cache pre-allocates decoy buckets—~1 MiB locally and `4 MiB` in the blind sync pool—to mask vault size from day one, and browser autofill pairs strictly through a local Native Messaging bridge to `coyoted` rather than syncing decrypted vault databases into a cloud browser session.)*
 
 ---
 
@@ -50,16 +51,28 @@ Most password managers force a trade-off between **hosted SaaS convenience** (tr
 
 ---
 
+## How Trusted Contact Emergency Recovery Works
+
+Even if you lose every enrolled device, forget your Master Password, **and** lose your printed `CYQ1` Recovery Kit at the same time, Coyote can recover your vault on a clean device through trusted friends, family, or a partner—**without ever giving your contacts access to your vault or trusting a central server**:
+
+![How Trusted Contact Emergency Recovery Works](docs/trusted-contact-recovery.webp)
+
+1. **One-Time Setup (`2-of-3` Default or `1-of-1` Partner Mode):** Contacts export public-only `.coyote-contact` cards (`X25519 + ML-KEM-1024`). Coyote writes a uniform `512 KiB` `0x07` Emergency Capsule into your Vault Data Folder—wrapping bootstrap keys under a random 256-bit `K_emg` split via `GF(2^8)` Shamir Secret Sharing into per-contact post-quantum grants—and issues `CYGI1` Guardian Invites carrying only the 256-bit `K_loc` capsule locator. Rotating your Master Password or `CYQ1` Recovery Kit automatically keeps enrolled contacts valid with zero re-invitation.
+2. **4-Word SAS Verification & Cancelable Waiting Period:** On a clean device, pointing Coyote at your synced Vault Data Folder generates an ephemeral post-quantum recovery keypair, a `CYER1` request token, and a **4-word EFF Short Authentication String (SAS)**. Contacts verify the 4 words out-of-band (by voice or in person) before starting the owner-configured waiting timer (`48h` default; `0h / 24h / 48h / 72h`), which resists backward clock rollback and can be canceled in one click if unauthorized.
+3. **Zero-Collusion Threshold Combine & Clean-Slate Cutover:** Once the waiting timer elapses, 1 contact releases `CYEL1` so the clean device locates `0x07` and issues individual `CYEC1` share tickets (omitting the bootstrap ciphertext so even all `N` contacts colluding can never recover your vault without your Vault Data Folder). After `M` contacts return `CYRS1` shares, Coyote reconstructs your personal items, 12 MB attachments, and PQ shared folders, **immediately cuts over** to a brand-new Master Password, 512-bit `.key`, `CYQ1` kit, fresh `<blind_channel_id>`, and refreshed `0x07` (`policy_epoch + 1`), and purges the old channel.
+
+---
+
 ## Install Coyote Desktop & CLI
 
 ### Single-File Installers for macOS (`.dmg`), Windows (`-setup.exe`), and Linux (`.deb`)
 
-Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), and the full-hardware `coyote` CLI together with zero binary juggling:
+Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), the Native Messaging browser bridge (`coyote-nm-host`), and the full-hardware `coyote` CLI together with zero binary juggling:
 
 - **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.7-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
 - **macOS (Intel):** `coyote-v0.2.7-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
 - **Windows (x86_64):** `coyote-v0.2.7-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
-- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.7-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.7-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, and the desktop launcher)
+- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.7-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.7-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
 
 On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`:
 
@@ -85,14 +98,14 @@ The desktop app runs in an isolated Cargo workspace (`apps/coyote-desktop/src-ta
 Always build in `--release` mode (`Argon2id` at 256 MiB is intentionally slow in unoptimized debug builds):
 
 ```bash
-# 1. Build the background daemon (`coyoted`) and CLI (`coyote`)
+# 1. Build the background daemon (`coyoted`), Native Messaging host (`coyote-nm-host`), and CLI (`coyote`)
 cargo build --release
 
 # 2. Launch the Coyote Desktop App (auto-discovers ./target/release/coyoted)
 cargo run --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
 ```
 
-#### Build Local Single-File Installers
+#### Build Local Single-File Installers & Browser Extensions
 
 ```bash
 # Standalone binary (apps/coyote-desktop/src-tauri/target/release/coyote-desktop)
@@ -106,6 +119,9 @@ pwsh -NoProfile -File scripts/package-windows-installer.ps1 -Build
 
 # Linux single-file .deb package (requires dpkg-deb)
 bash scripts/package-linux-deb.sh --build
+
+# Chrome (.zip) & Firefox (.xpi) Manifest V3 browser extensions + pure-Rust WASM classifier
+bash scripts/package-browser-extensions.sh
 ```
 
 </details>
@@ -128,13 +144,17 @@ bash scripts/package-linux-deb.sh --build
 
 ### 3. Blind BYO-Cloud Sync & Post-Quantum Shared Folders
 - **Mandatory Vault Data Folder & Private Cache:** Every vault pairs a user-selected Vault Data Folder with a private local SQLite cache in `0700` `state_dir/vaults/`. Both personal vaults and shared folders sync through flat `<blind_channel_id>/<object_id>.bin` pools of uniform `512 KiB` (`524,288`-byte) AEAD objects quantized to multiples of `8` with at least `3` decoys—hiding operation kinds, attachment boundaries, and item counts from cloud providers.
-- **Immutable 37-Byte `CYQ1` Recovery Kit:** A single 37-byte QR/text code (`version = 1` + 256-bit `recovery_seed` + `CRC-32`) pairs new devices and recovers from lost local device keys via `"Connect Existing Vault Folder"`. Master Password rotation re-wraps only the blind pool's two-layer Setup Capsule under a fresh `.bin` filename, invalidating the old password immediately without reprinting your paper kit.
+- **Immutable 37-Byte `CYQ1` Recovery Kit & Post-Quantum Trusted Contacts:** A single 37-byte QR/text code (`version = 1` + 256-bit `recovery_seed` + `CRC-32`) pairs new devices and recovers from lost local device keys via `"Connect Existing Vault Folder"`. Master Password rotation re-wraps only the blind pool's two-layer Setup Capsule under a fresh `.bin` filename without reprinting your paper kit, while optional `M-of-N` Shamir **Trusted Contact Emergency Recovery** (`0x07` blind capsule + 4-word SAS + causal waiting period) protects against total loss of both password and paper kit.
 - **Hybrid Post-Quantum Shared Folders:** Share folders using hybrid `X25519` + `ML-KEM-1024` (FIPS 203) key encapsulation with anonymous recipient grants, grantless `0x05` single-item delta updates, and forward-secure epoch key rotation on member revocation.
 
 ### 4. Email Aliases, Breach Intelligence & Portable Migration
 - **SimpleLogin Email Aliases:** Auto-saves and verifies your BYOK API key on blur (loading destination mailboxes immediately with zero manual refresh/save steps) and generates random (`word`/`uuid`) or custom signed-suffix SimpleLogin aliases directly inside the Login Composer—complete with advanced domain filtering (`Custom` vs `Public`), multi-mailbox forwarding, custom `From:` display names, editable alias notes, and `?hostname=` redaction by default.
 - **HIBP Online `k`-Anonymity & Offline Raw-Dump Audits:** Opt-in `Lookout` breach scans check deduplicated password hashes via padded, shuffled HIBP `k`-anonymity range queries or a zero-`mmap` positioned-read local HIBP raw dump, cross-reference domains against the HIBP breach catalog, and support paced BYOK email breach checks.
 - **Multi-Format Import & Export (`.kdbx`, `.1pux`, `.csv`):** Preview (`--dry-run`) and atomically import up to `131,072` entries per archive from KeePass (`.kdbx` v3.1/v4.x) and 1Password (`.1pux`), or export anytime to encrypted **KeePass KDBX 4.0**, **1Password `.1pux`**, or disclosure-guarded **RFC 4180 `.csv`**.
+
+### 5. Zero-Knowledge Browser Extensions (Chrome & Firefox) & `UniFFI` Mobile Apps (iOS & Android)
+- **Native Messaging Browser Firewall (`coyote-nm-host`) & Pure-Rust WASM Classifier:** Manifest V3 extensions for **Chrome/Brave/Edge** and **Firefox** (`apps/coyote-extension`) hold **zero** vault databases, `DEK`s, `.key` files, or cipher logic. A pure-Rust `wasm32-unknown-unknown` classifier (`crates/vault-browser-wasm`, enforcing `#![forbid(unsafe_code)]` on non-`wasm32` and `classifier`, `#![deny(unsafe_code)]` on `wasm32`, and zero `unsafe {}` blocks outside its 3 `#[unsafe(no_mangle)]` exports) scores login/2FA fields and filters `0x0` / invisible CSS honeypots, while `#![forbid(unsafe_code)]` `coyote-nm-host` (`<= 64 KiB` inbound / `<= 256 KiB` outbound frames) enforces the browser-supplied extension origin (`argv`) and forwards WebCrypto `HMAC-SHA256`-authenticated requests to `coyoted` (paired via a `120s` 4-word EFF pairing ticket in Desktop Preferences or `coyote browser pair`, subject to the `10-in-10s` Velocity Guard, and wiped automatically on Emergency Distress PIN).
+- **100%-Rust `UniFFI` iOS & Android Apps (`crates/vault-uniffi`):** Thin **SwiftUI** (`apps/coyote-ios` + `ASCredentialProviderViewController`) and **Jetpack Compose** (`apps/coyote-android` + `CoyoteAutofillService`) UI shells keep 100% of vault cryptography, SQLite storage, `512 KiB` blind-pool sync (over iOS security-scoped iCloud Drive folders and Android Storage Access Framework `DocumentFile` trees), signed Android APK certificate binding (`android://<64-hex-sha256>@<package>`), `< 20 MB` RAM split-secret biometric AutoFill slots, `10-in-10s` Velocity Guard, Distress PIN, and Trusted Contact Emergency Recovery inside memory-safe Rust (`#[forbid(unsafe_code)]` on `keystore`, `mobile_sync`, `controller`, `models`, and `coyote-uniffi-bindgen`, with zero handwritten `unsafe {}` outside `uniffi::setup_scaffolding!` FFI bindings).
 
 ---
 
@@ -168,19 +188,27 @@ See [`SECURITY.md`](SECURITY.md) and [`docs/architecture/CURRENT_ARCHITECTURE.md
 
 ```text
 coyote/
-├── apps/coyote-desktop/  # Isolated Tauri v2 desktop UI (zero npm)
+├── apps/
+│   ├── coyote-desktop/     # Isolated Tauri v2 desktop UI (zero npm)
+│   ├── coyote-extension/   # Chrome & Firefox MV3 WebExtension (zero npm, zero vault crypto)
+│   ├── coyote-ios/         # Thin SwiftUI iOS app + AutoFill extension (UniFFI bindings)
+│   └── coyote-android/     # Thin Jetpack Compose Android app + AutofillService (UniFFI bindings)
 ├── crates/
-│   ├── vault-core/         # Headless zero-knowledge, PQC, O(1) index & SQLite engine
+│   ├── vault-core/         # Headless zero-knowledge, PQC, autofill origin, O(1) index & SQLite engine
 │   ├── vault-integrations/ # Open-core HIBP, raw-dump & SimpleLogin providers
-│   ├── vault-daemon/       # `coyoted` daemon, biometrics, keychain, Velocity Guard & AEAD IPC
-│   └── vault-cli/          # Headless `coyote` CLI & KDBX importer
-├── docs/                 # Architecture overview graphic & living specifications
-├── AGENTS.md             # Contributor & verified-commit policy
-└── SECURITY.md           # Security boundaries & disclosure policy
+│   ├── vault-daemon/       # `coyoted` daemon, biometrics, browser pairing, Velocity Guard & AEAD IPC
+│   ├── vault-cli/          # Headless `coyote` CLI & archive import dispatcher
+│   ├── vault-nm-host/      # `coyote-nm-host` Native Messaging stdio firewall proxy
+│   ├── vault-browser-wasm/ # Pure-Rust `wasm32-unknown-unknown` DOM form & honeypot classifier
+│   └── vault-uniffi/       # Isolated UniFFI mobile Rust controller (zero handwritten unsafe)
+├── docs/                   # Architecture & Trusted Contact recovery graphics & living specs
+├── AGENTS.md               # Contributor & verified-commit policy
+└── SECURITY.md             # Security boundaries & disclosure policy
 ```
 
-- [x] **Phase 1–3:** Core PQC engine, 16-slot key wrapping, quantized chaff, `O(1)` 100k-item delta sync, PQC shared folders, 12 MB encrypted file blocks, TOTP, rich item types, CRDT password history, `coyoted` daemon with `10-in-10s` Velocity Guard & Distress PIN, SimpleLogin & HIBP integrations, and single-file macOS/Windows/Linux desktop installers.
-- [ ] **Phase 4:** Origin-bound Native Messaging browser extensions (Chrome, Firefox, Safari), WebAuthn Passkeys, and `UniFFI`-backed iOS & Android apps.
+- [x] **Phase 1–3:** Core PQC engine, 16-slot key wrapping, quantized chaff, `O(1)` 100k-item delta sync, PQC shared folders, 12 MB encrypted file blocks, TOTP, rich item types, CRDT password history, `coyoted` daemon with `10-in-10s` Velocity Guard & Distress PIN, SimpleLogin & HIBP integrations, Trusted Contact Emergency Recovery, and single-file macOS/Windows/Linux desktop installers.
+- [x] **Phase 4:** Origin-bound Native Messaging browser extensions (Chrome/Chromium & Firefox via `coyote-nm-host` + pure-Rust WASM) and `UniFFI`-backed iOS (SwiftUI) & Android (Jetpack Compose) apps.
+- [ ] **Phase 5:** Safari App Extension wrapper and WebAuthn Passkey provider extensions.
 
 ---
 
@@ -266,17 +294,33 @@ coyote export --format csv --out ./coyote-export.csv [--include-trashed] [--biom
 coyote import-kdbx Passwords.kdbx [--kdbx-key-file key.bin] [--dry-run] [--include-recycle-bin]
 coyote import-1pux Export.1pux [--dry-run] [--skip-archived] [--skip-trashed]
 
-# Background daemon & biometrics
+# Background daemon, biometrics & browser Native Messaging bridge
 coyote daemon start | status | profiles | unlock [--biometric] | lock [--hard | --require-password] | stop
 coyote daemon list | get <ITEM_UUID> [--reveal] | totp <ITEM_UUID>
 coyote biometric status | enroll --label "MacBook" | unlock | revoke <SLOT_UUID>
+coyote browser install-host [--chrome-extension-id <32_CHAR_ID>] [--firefox-extension-id coyote-vault@coyote.security]
+coyote browser pair [--label "Firefox"]
+coyote browser list | revoke <PAIRING_UUID>
+
+# Post-quantum Trusted Contact Emergency Recovery (2-of-3 default or 1-of-1 partner mode)
+coyote emergency export-contact --out alice.coyote-contact
+coyote emergency setup --mode 2-of-3 --cooldown-hours 48 --contact "Alice=alice.coyote-contact" --contact "Bob=bob.coyote-contact" --contact "Carol=carol.coyote-contact" --invite-dir ./invites
+coyote emergency status | disable
+coyote emergency accept-invite ./invites/contact-1-alice.coyote-guardian
+coyote emergency passes | delete-pass <PASS_UUID> | cancel-claim <PASS_UUID>
+coyote emergency inspect-request --request-file recovery.cyer1 [--pass-id <PASS_UUID>]
+coyote emergency approve-locator <PASS_UUID> --request-file recovery.cyer1 --out locator.cyel1
+coyote emergency approve-share <PASS_UUID> --challenge-file contact-1.cyec1 --out reply-1.cyrs1
+coyote emergency recover --data-dir /path/to/vault-data-folder --request-out recovery.cyer1
+coyote emergency recover --data-dir /path/to/vault-data-folder --locator-file locator.cyel1 --challenges-dir ./tickets
+coyote emergency recover --data-dir /path/to/vault-data-folder --reply-file reply-1.cyrs1 --reply-file reply-2.cyrs1 --save-kit new-recovery.txt
 ```
 
 </details>
 
 ### Maintainer Release Automation
 
-To cut a verified SSH-signed release locally (updating all workspace/desktop manifests, lockfiles, guardrails, and docs, running the 10-stage `full-check.sh` gate, signing the commit on `main`, waiting for `CI` and `CodeQL` to turn green, and only then signing and pushing the annotated `vX.Y.Z` tag and watching `release.yml`):
+To cut a verified SSH-signed release locally (updating all three Cargo workspaces—root, isolated Tauri desktop, and isolated `UniFFI` mobile—plus browser extension and iOS/Android manifests, lockfiles, guardrails, and docs, running the 10-stage `full-check.sh` gate, signing the commit on `main`, waiting for `CI` and `CodeQL` to turn green, and only then signing and pushing the annotated `vX.Y.Z` tag and watching `release.yml`):
 
 ```bash
 ./scripts/release.sh vX.Y.Z

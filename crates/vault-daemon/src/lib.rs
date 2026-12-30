@@ -35,6 +35,7 @@
 //! | [`archive_worker`] | Sandboxed out-of-process worker for untrusted `.kdbx` and `.1pux` archive parsing under strict byte/time budgets. |
 //! | [`atomic_fs`] | Crash-safe temp-file creation, `0600`/`0700` permission enforcement, `sync_all`, and no-overwrite atomic publication. |
 //! | [`biometrics`] | Touch ID, Windows Hello, and Linux Secret Service split-secret enrollment and cryptographic soft-lock resume. |
+//! | [`browser_bridge`] | OS-Keychain-sealed browser extension pairing registry, replay-protected WebCrypto HMAC verifier, and Native Messaging manifest installer. |
 //! | [`distress`] | Keychain-peppered `Argon2id` Distress PIN enrollment, stealth credential destruction, and verified SQLite header shredding. |
 //! | [`export_vault`] | Step-up-authenticated `.kdbx` (KDBX 4), `.1pux`, and formula-hardened `.csv` vault exporters. |
 //! | [`hardware`] | `ykman` OTP challenge-response and optional CTAP2/FIDO2 `hmac-secret` hardware security key providers. |
@@ -89,6 +90,7 @@
 pub mod archive_worker;
 pub mod atomic_fs;
 pub mod biometrics;
+pub mod browser_bridge;
 pub mod distress;
 pub mod export_vault;
 pub mod hardware;

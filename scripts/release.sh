@@ -11,9 +11,10 @@
 #   1. Validates SemVer tag, signing key, branch (`main`), clean working tree, tag/release
 #      immutability, and crates.io index prerequisites (ensuring no brand-new crate is missing
 #      from crates.io before OIDC Trusted Publishing runs).
-#   2. Updates all workspace & isolated Tauri desktop manifests, tauri.conf.json, UI smoke test,
+#   2. Updates all 3 Cargo workspaces (root, isolated Tauri desktop, isolated UniFFI mobile),
+#      tauri.conf.json, browser extension manifests, iOS/Android mobile manifests, UI smoke test,
 #      architecture guardrails, CURRENT_ARCHITECTURE.md, README.md, and SECURITY.md, then refreshes
-#      both Cargo.lock files.
+#      all three Cargo.lock files.
 #   3. Runs the 10-stage `full-check.sh` gate (or fast fmt + guardrail checks with `--skip-checks`).
 #   4. Stages explicit release file paths only, creates an SSH-signed commit (`git commit -S`),
 #      and verifies the commit signature locally (`git verify-commit HEAD`).
@@ -110,10 +111,17 @@ RELEASE_FILES=(
   "crates/vault-integrations/Cargo.toml"
   "crates/vault-daemon/Cargo.toml"
   "crates/vault-cli/Cargo.toml"
+  "crates/vault-nm-host/Cargo.toml"
+  "crates/vault-uniffi/Cargo.toml"
+  "crates/vault-uniffi/Cargo.lock"
   "apps/coyote-desktop/src-tauri/Cargo.toml"
   "apps/coyote-desktop/src-tauri/Cargo.lock"
   "apps/coyote-desktop/src-tauri/tauri.conf.json"
   "apps/coyote-desktop/tests/ui_smoke.test.mjs"
+  "apps/coyote-extension/manifest.json"
+  "apps/coyote-extension/manifest.firefox.json"
+  "apps/coyote-ios/project.yml"
+  "apps/coyote-android/app/build.gradle.kts"
   "crates/vault-core/tests/architecture_guardrails.rs"
   "docs/architecture/CURRENT_ARCHITECTURE.md"
   "README.md"
@@ -221,6 +229,15 @@ import sys
 
 new_ver = sys.argv[1]
 semver = r"[0-9]+\.[0-9]+\.[0-9]+"
+major_s, minor_s, patch_s = new_ver.split(".")
+major, minor, patch = int(major_s), int(minor_s), int(patch_s)
+if minor >= 100 or patch >= 100:
+    raise SystemExit(
+        f"Error: SemVer minor/patch in {new_ver} must be < 100 for mobile versionCode (major*10000 + minor*100 + patch)"
+    )
+version_code = major * 10000 + minor * 100 + patch
+if version_code <= 0:
+    raise SystemExit(f"Error: computed mobile versionCode ({version_code}) must be > 0")
 
 def replace_checked(rel_path: str, patterns: list[tuple[str, str]]) -> None:
     path = pathlib.Path(rel_path)
@@ -252,6 +269,43 @@ replace_checked(
     [
         (rf'(coyote-vault-core = \{{ path = "\.\./vault-core", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
         (rf'(coyote-vault-daemon = \{{ path = "\.\./vault-daemon", version = )"{semver}"((?:,\s*default-features = false)?\s*\}})', rf'\1"{new_ver}"\2'),
+    ],
+)
+replace_checked(
+    "crates/vault-nm-host/Cargo.toml",
+    [
+        (rf'(coyote-vault-core = \{{ path = "\.\./vault-core", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
+        (rf'(coyote-vault-daemon = \{{ path = "\.\./vault-daemon", version = )"{semver}"((?:,\s*default-features = false)?\s*\}})', rf'\1"{new_ver}"\2'),
+    ],
+)
+replace_checked(
+    "crates/vault-uniffi/Cargo.toml",
+    [
+        (rf'^(name = "coyote-vault-uniffi"\nversion = )"{semver}"', rf'\1"{new_ver}"'),
+        (rf'(coyote-vault-core = \{{ path = "\.\./vault-core", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
+        (rf'(coyote-vault-integrations = \{{ path = "\.\./vault-integrations", version = )"{semver}"(\s*\}})', rf'\1"{new_ver}"\2'),
+    ],
+)
+replace_checked(
+    "apps/coyote-extension/manifest.json",
+    [(rf'^(\s*"version":\s*)"{semver}"', rf'\1"{new_ver}"')],
+)
+replace_checked(
+    "apps/coyote-extension/manifest.firefox.json",
+    [(rf'^(\s*"version":\s*)"{semver}"', rf'\1"{new_ver}"')],
+)
+replace_checked(
+    "apps/coyote-ios/project.yml",
+    [
+        (rf'^(\s*MARKETING_VERSION:\s*)"{semver}"', rf'\g<1>"{new_ver}"'),
+        (rf'^(\s*CURRENT_PROJECT_VERSION:\s*)"?[0-9]+"?', rf'\g<1>"{version_code}"'),
+    ],
+)
+replace_checked(
+    "apps/coyote-android/app/build.gradle.kts",
+    [
+        (rf'^(\s*versionCode\s*=\s*)[0-9]+', rf'\g<1>{version_code}'),
+        (rf'^(\s*versionName\s*=\s*)"{semver}"', rf'\g<1>"{new_ver}"'),
     ],
 )
 replace_checked(
@@ -288,24 +342,48 @@ replace_checked(
 
 m_cargo = re.search(r'^\[workspace\.package\]\nversion = "([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M)
 m_desktop = re.search(r'^name = "coyote-desktop"\nversion = "([^"]+)"', pathlib.Path("apps/coyote-desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"), re.M)
+m_uniffi = re.search(r'^name = "coyote-vault-uniffi"\nversion = "([^"]+)"', pathlib.Path("crates/vault-uniffi/Cargo.toml").read_text(encoding="utf-8"), re.M)
 cargo_ver = m_cargo.group(1) if m_cargo else ""
 desktop_ver = m_desktop.group(1) if m_desktop else ""
+uniffi_ver = m_uniffi.group(1) if m_uniffi else ""
 tauri_ver = json.loads(pathlib.Path("apps/coyote-desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
-if not (cargo_ver == desktop_ver == tauri_ver == new_ver):
+chrome_ext_ver = json.loads(pathlib.Path("apps/coyote-extension/manifest.json").read_text(encoding="utf-8"))["version"]
+firefox_ext_ver = json.loads(pathlib.Path("apps/coyote-extension/manifest.firefox.json").read_text(encoding="utf-8"))["version"]
+ios_txt = pathlib.Path("apps/coyote-ios/project.yml").read_text(encoding="utf-8")
+ios_marketing = re.findall(r'^\s*MARKETING_VERSION:\s*"([^"]+)"', ios_txt, re.M)
+ios_build = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([0-9]+)"?', ios_txt, re.M)
+android_txt = pathlib.Path("apps/coyote-android/app/build.gradle.kts").read_text(encoding="utf-8")
+m_and_name = re.search(r'^\s*versionName\s*=\s*"([^"]+)"', android_txt, re.M)
+m_and_code = re.search(r'^\s*versionCode\s*=\s*([0-9]+)', android_txt, re.M)
+and_name = m_and_name.group(1) if m_and_name else ""
+and_code = m_and_code.group(1) if m_and_code else ""
+if not (
+    cargo_ver == desktop_ver == uniffi_ver == tauri_ver == chrome_ext_ver == firefox_ext_ver == and_name == new_ver
+    and and_code == str(version_code)
+    and bool(ios_marketing)
+    and all(v == new_ver for v in ios_marketing)
+    and bool(ios_build)
+    and all(v == str(version_code) for v in ios_build)
+):
     raise SystemExit(
-        f"Error: version parity mismatch (Cargo={cargo_ver}, DesktopCargo={desktop_ver}, Tauri={tauri_ver}, Expected={new_ver})"
+        f"Error: version parity mismatch (Cargo={cargo_ver}, DesktopCargo={desktop_ver}, UniFFI={uniffi_ver}, "
+        f"Tauri={tauri_ver}, ChromeExt={chrome_ext_ver}, FirefoxExt={firefox_ext_ver}, "
+        f"iOS={ios_marketing}/{ios_build}, Android={and_name}/{and_code}, Expected={new_ver}/{version_code})"
     )
 PY
 
   cargo check --workspace --offline 2>/dev/null || cargo check --workspace
   cargo check --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --offline 2>/dev/null || \
     cargo check --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml
+  cargo check --manifest-path crates/vault-uniffi/Cargo.toml --offline 2>/dev/null || \
+    cargo check --manifest-path crates/vault-uniffi/Cargo.toml
 
   echo "==> [3/6] Running local verification checks"
   if [[ "$SKIP_CHECKS" -eq 1 ]]; then
     echo "    (--skip-checks enabled: running fmt + architecture_guardrails)"
     cargo fmt --all -- --check
     cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
+    cargo fmt --manifest-path crates/vault-uniffi/Cargo.toml --all -- --check
     cargo test -p coyote-vault-core --test architecture_guardrails --locked --release
   else
     bash .agents/skills/verify-and-commit/scripts/full-check.sh

@@ -1,0 +1,51 @@
+[workspace]
+
+[package]
+name = "coyote-vault-uniffi"
+version = "0.2.7"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mashariqk/coyote"
+rust-version = "1.89"
+description = "Zero-knowledge UniFFI Rust mobile controller for Coyote Vault on iOS and Android"
+
+[lib]
+name = "coyote_vault_uniffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "coyote-uniffi-bindgen"
+path = "src/bin/coyote-uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+coyote-vault-core = { path = "../vault-core", version = "0.2.7" }
+coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.7" }
+uniffi = { version = "0.29" }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.23"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
+secrecy = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = { version = "0.11", features = ["zeroize"] }
+subtle = "2.6"
+thiserror = "2.0"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

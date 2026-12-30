@@ -13,4 +13,10 @@
 /crates/vault-integrations/     @mashariqk
 /crates/vault-daemon/           @mashariqk
 /crates/vault-cli/              @mashariqk
+/crates/vault-nm-host/          @mashariqk
+/crates/vault-browser-wasm/     @mashariqk
+/crates/vault-uniffi/           @mashariqk
 /apps/coyote-desktop/           @mashariqk
+/apps/coyote-extension/         @mashariqk
+/apps/coyote-ios/               @mashariqk
+/apps/coyote-android/           @mashariqk

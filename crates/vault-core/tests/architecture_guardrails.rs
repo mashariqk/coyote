@@ -69,6 +69,12 @@ fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
+            if path
+                .file_name()
+                .is_some_and(|n| n == "target" || n == "node_modules")
+            {
+                continue;
+            }
             collect_rust_files(&path, files);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             files.push(path);
@@ -86,6 +92,12 @@ fn collect_all_files(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
+            if path
+                .file_name()
+                .is_some_and(|n| n == "target" || n == "node_modules")
+            {
+                continue;
+            }
             collect_all_files(&path, files);
         } else {
             files.push(path);
@@ -157,6 +169,9 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         root.join("crates/vault-integrations/Cargo.toml"),
         root.join("crates/vault-daemon/Cargo.toml"),
         root.join("crates/vault-cli/Cargo.toml"),
+        root.join("crates/vault-nm-host/Cargo.toml"),
+        root.join("crates/vault-browser-wasm/Cargo.toml"),
+        root.join("crates/vault-uniffi/Cargo.toml"),
         root.join("apps/coyote-desktop/src-tauri/Cargo.toml"),
     ] {
         let manifest = fs::read_to_string(path).unwrap();
@@ -171,11 +186,16 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     }
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(root_manifest.contains("rust-version = \"1.89\""));
-    assert!(root_manifest.contains("exclude = [\"apps/coyote-desktop/src-tauri\"]"));
+    assert!(
+        root_manifest
+            .contains("exclude = [\"apps/coyote-desktop/src-tauri\", \"crates/vault-uniffi\"]")
+    );
     let desktop_manifest =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
+    let uniffi_manifest = fs::read_to_string(root.join("crates/vault-uniffi/Cargo.toml")).unwrap();
     assert!(desktop_manifest.contains("rust-version = \"1.92\""));
     assert!(desktop_manifest.contains("[workspace]"));
+    assert!(uniffi_manifest.contains("[workspace]"));
     assert!(!desktop_manifest.contains("vault-core"));
     assert!(!desktop_manifest.contains("rusqlite"));
     for setting in [
@@ -189,6 +209,10 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         assert!(
             desktop_manifest.contains(setting),
             "desktop missing {setting}"
+        );
+        assert!(
+            uniffi_manifest.contains(setting),
+            "vault-uniffi missing {setting}"
         );
     }
     for zeroize_dep in [
@@ -215,6 +239,8 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         root.join("apps/coyote-desktop/src-tauri/deny.toml")
             .is_file()
     );
+    assert!(root.join("crates/vault-uniffi/deny.toml").is_file());
+    assert!(root.join("crates/vault-uniffi/Cargo.lock").is_file());
     let root_license = fs::read(root.join("LICENSE")).unwrap();
     let root_notice = fs::read(root.join("NOTICE")).unwrap();
     for crate_dir_name in [
@@ -222,6 +248,9 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         "vault-integrations",
         "vault-daemon",
         "vault-cli",
+        "vault-nm-host",
+        "vault-browser-wasm",
+        "vault-uniffi",
     ] {
         assert_eq!(
             fs::read(root.join("crates").join(crate_dir_name).join("LICENSE")).unwrap(),
@@ -526,7 +555,38 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         let source = fs::read_to_string(&path).unwrap();
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
-    for crate_name in ["vault-core", "vault-daemon", "vault-cli"] {
+    let nm_host_lib = fs::read_to_string(root.join("crates/vault-nm-host/src/lib.rs")).unwrap();
+    assert!(
+        nm_host_lib.contains("#![forbid(unsafe_code)]"),
+        "vault-nm-host missing #![forbid(unsafe_code)]"
+    );
+    let wasm_lib = fs::read_to_string(root.join("crates/vault-browser-wasm/src/lib.rs")).unwrap();
+    assert!(
+        wasm_lib.contains("#![cfg_attr(not(target_arch = \"wasm32\"), forbid(unsafe_code))]")
+            && wasm_lib.contains("#![cfg_attr(target_arch = \"wasm32\", deny(unsafe_code))]")
+            && wasm_lib.contains("#[forbid(unsafe_code)]\npub mod classifier;"),
+        "vault-browser-wasm missing strict unsafe_code gates"
+    );
+    let uniffi_lib = fs::read_to_string(root.join("crates/vault-uniffi/src/lib.rs")).unwrap();
+    assert!(
+        uniffi_lib.contains("#[forbid(unsafe_code)]\npub mod keystore;")
+            && uniffi_lib.contains("#[forbid(unsafe_code)]\npub mod mobile_sync;"),
+        "vault-uniffi missing #[forbid(unsafe_code)] on pure-Rust modules"
+    );
+    for crate_name in ["vault-nm-host", "vault-browser-wasm", "vault-uniffi"] {
+        for path in rust_files(&root.join("crates").join(crate_name).join("src")) {
+            assert_spdx(&path);
+            let source = fs::read_to_string(&path).unwrap();
+            assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+        }
+    }
+    for crate_name in [
+        "vault-core",
+        "vault-daemon",
+        "vault-cli",
+        "vault-nm-host",
+        "vault-uniffi",
+    ] {
         for path in rust_files(&root.join("crates").join(crate_name).join("tests")) {
             assert_spdx(&path);
         }
@@ -640,6 +700,11 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         readme_source.contains("In today's era of agentic coding"),
         "README.md must retain the original agentic-coding motivation section"
     );
+    assert!(
+        root.join("docs/trusted-contact-recovery.webp").is_file()
+            && readme_source.contains("docs/trusted-contact-recovery.webp"),
+        "README.md must embed docs/trusted-contact-recovery.webp"
+    );
     let core_crypto_source =
         fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
     assert!(core_crypto_source.contains("pub struct VaultRuntimeIndex"));
@@ -665,6 +730,13 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             fs::read_to_string(root.join("crates/vault-daemon/src/main.rs")).unwrap(),
         ),
         ("vault-cli", cli_source.clone()),
+        ("vault-nm-host", nm_host_lib.clone()),
+        (
+            "vault-nm-host-bin",
+            fs::read_to_string(root.join("crates/vault-nm-host/src/main.rs")).unwrap(),
+        ),
+        ("vault-browser-wasm", wasm_lib.clone()),
+        ("vault-uniffi", uniffi_lib.clone()),
         ("coyote-desktop", bridge.clone()),
     ] {
         for lint in [
@@ -986,6 +1058,13 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         })
         .unwrap();
     assert_eq!(workspace_version, "0.2.7");
+    let ver_parts: Vec<u32> = workspace_version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap())
+        .collect();
+    assert_eq!(ver_parts.len(), 3);
+    assert!(ver_parts[1] < 100 && ver_parts[2] < 100);
+    let expected_version_code = ver_parts[0] * 10_000 + ver_parts[1] * 100 + ver_parts[2];
     let integrations_manifest =
         fs::read_to_string(root.join("crates/vault-integrations/Cargo.toml")).unwrap();
     assert!(integrations_manifest.contains(&format!(
@@ -1005,9 +1084,62 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(cli_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
+    let nm_host_manifest =
+        fs::read_to_string(root.join("crates/vault-nm-host/Cargo.toml")).unwrap();
+    assert!(nm_host_manifest.contains(&format!(
+        "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
+    assert!(nm_host_manifest.contains(&format!(
+        "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
+    )));
+    let uniffi_manifest = fs::read_to_string(root.join("crates/vault-uniffi/Cargo.toml")).unwrap();
+    assert!(uniffi_manifest.contains(&format!(
+        "name = \"coyote-vault-uniffi\"\nversion = \"{workspace_version}\""
+    )));
+    assert!(uniffi_manifest.contains(&format!(
+        "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
+    )));
+    assert!(uniffi_manifest.contains(&format!(
+        "coyote-vault-integrations = {{ path = \"../vault-integrations\", version = \"{workspace_version}\" }}"
+    )));
+    for ext_manifest_rel in [
+        "apps/coyote-extension/manifest.json",
+        "apps/coyote-extension/manifest.firefox.json",
+    ] {
+        let ext_manifest = fs::read_to_string(root.join(ext_manifest_rel)).unwrap();
+        assert!(
+            ext_manifest.contains(&format!("\"version\": \"{workspace_version}\"")),
+            "{ext_manifest_rel} version must match workspace version"
+        );
+    }
+    let android_gradle =
+        fs::read_to_string(root.join("apps/coyote-android/app/build.gradle.kts")).unwrap();
+    assert!(
+        android_gradle.contains(&format!("versionName = \"{workspace_version}\"")),
+        "apps/coyote-android/app/build.gradle.kts versionName must match workspace version"
+    );
+    assert!(
+        android_gradle.contains(&format!("versionCode = {expected_version_code}")),
+        "apps/coyote-android/app/build.gradle.kts versionCode must match computed {expected_version_code}"
+    );
+    let ios_project = fs::read_to_string(root.join("apps/coyote-ios/project.yml")).unwrap();
+    if ios_project.contains("MARKETING_VERSION:") {
+        assert!(
+            ios_project.contains(&format!("MARKETING_VERSION: \"{workspace_version}\"")),
+            "apps/coyote-ios/project.yml MARKETING_VERSION must match workspace version"
+        );
+        assert!(
+            ios_project.contains(&format!(
+                "CURRENT_PROJECT_VERSION: \"{expected_version_code}\""
+            )),
+            "apps/coyote-ios/project.yml CURRENT_PROJECT_VERSION must match computed {expected_version_code}"
+        );
+    }
     let desktop_manifest =
         fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
-    assert!(desktop_manifest.contains(&format!("version = \"{workspace_version}\"")));
+    assert!(desktop_manifest.contains(&format!(
+        "name = \"coyote-desktop\"\nversion = \"{workspace_version}\""
+    )));
     assert!(desktop_manifest.contains("\"custom-protocol\""));
     assert!(desktop_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
@@ -1094,6 +1226,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(codeql.contains("label: rust-linux"));
     assert!(codeql.contains("label: rust-windows"));
     assert!(codeql.contains("apps/coyote-desktop/src-tauri/Cargo.toml"));
+    assert!(codeql.contains("crates/vault-uniffi/Cargo.toml"));
 
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
         .unwrap()
@@ -1106,8 +1239,13 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
     assert!(!ci.contains("macos-latest"));
     assert!(
-        ci.matches("--document-private-items").count() >= 2,
-        "ci.yml must run cargo doc with --document-private-items across workspace and desktop"
+        ci.matches("--document-private-items").count() >= 3,
+        "ci.yml must run cargo doc with --document-private-items across workspace, UniFFI, and desktop"
+    );
+    assert!(
+        ci.contains("crates/vault-uniffi/Cargo.toml --all-targets --all-features")
+            && ci.contains("COYOTE_TEST_WASM_PATH"),
+        "ci.yml must check vault-uniffi --all-features and run extension_smoke.test.mjs with freshly built COYOTE_TEST_WASM_PATH"
     );
     assert!(ci.contains(
         "if: runner.os == 'Windows'\n        shell: bash\n        run: echo \"RUST_TEST_THREADS=1\" >> \"$GITHUB_ENV\""
@@ -1132,7 +1270,9 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(root.join("scripts/release.sh").is_file());
     assert!(release.contains("build-linux-deb:"));
     assert!(release.contains("scripts/package-linux-deb.sh"));
-    assert!(release.contains("Expected 15 release archives"));
+    assert!(release.contains("build-browser-extensions:"));
+    assert!(release.contains("scripts/package-browser-extensions.sh"));
+    assert!(release.contains("Expected 17 release archives"));
     assert!(release.contains("x86_64-apple-darwin"));
     assert!(!release.contains("macos-15-intel"));
 
@@ -1148,7 +1288,13 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "/crates/vault-integrations/",
         "/crates/vault-daemon/",
         "/crates/vault-cli/",
+        "/crates/vault-nm-host/",
+        "/crates/vault-browser-wasm/",
+        "/crates/vault-uniffi/",
         "/apps/coyote-desktop/",
+        "/apps/coyote-extension/",
+        "/apps/coyote-ios/",
+        "/apps/coyote-android/",
     ] {
         assert!(codeowners.contains(protected));
     }
@@ -1303,10 +1449,15 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         full_check_source.contains(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"),
         "full-check.sh must invoke deterministic pre-commit self-audit.py gate"
     );
-    for required_target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
+    for required_target in [
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "wasm32-unknown-unknown",
+        "COYOTE_TEST_WASM_PATH",
+    ] {
         assert!(
             full_check_source.contains(required_target),
-            "full-check.sh missing cross-target Clippy gate for {required_target}"
+            "full-check.sh missing cross-target/WASM gate for {required_target}"
         );
     }
     #[cfg(unix)]
@@ -1767,6 +1918,9 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         "crates/vault-integrations/src",
         "crates/vault-daemon/src",
         "crates/vault-cli/src",
+        "crates/vault-nm-host/src",
+        "crates/vault-browser-wasm/src",
+        "crates/vault-uniffi/src",
         "apps/coyote-desktop/src-tauri/src",
     ] {
         for path in rust_files(&root.join(src_dir)) {
@@ -1779,7 +1933,12 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     ] {
         assert_rust_file_and_method_documentation(&root.join(build_script), true);
     }
-    for test_dir in ["crates/vault-daemon/tests", "crates/vault-cli/tests"] {
+    for test_dir in [
+        "crates/vault-daemon/tests",
+        "crates/vault-cli/tests",
+        "crates/vault-nm-host/tests",
+        "crates/vault-uniffi/tests",
+    ] {
         for path in rust_files(&root.join(test_dir)) {
             assert_rust_file_and_method_documentation(&path, false);
         }
@@ -1853,6 +2012,8 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         ("scripts/package-macos-dmg.sh", "# "),
         ("scripts/package-linux-deb.sh", "# "),
         ("scripts/package-windows-installer.ps1", "<#"),
+        ("scripts/build-browser-wasm.sh", "# "),
+        ("scripts/package-browser-extensions.sh", "# "),
         ("scripts/release.sh", "# "),
         (
             ".agents/skills/verify-and-commit/scripts/full-check.sh",
@@ -2068,4 +2229,66 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             && self_audit_src.contains("\"emergency_policy\""),
         "self-audit.py must gate complete_emergency_recovery and O(1) emergency helpers"
     );
+
+    // ADR-037 structural invariants: browser extensions + mobile Swift/Kotlin shells remain 100%
+    // free of core vault cipher tokens and DOM XSS sinks.
+    assert!(
+        root.join("apps/coyote-extension/wasm/coyote_browser_wasm.wasm")
+            .is_file(),
+        "compiled pure-Rust browser form classifier WASM must be present"
+    );
+    assert!(
+        root.join("apps/coyote-ios/Generated/coyote_mobile.swift")
+            .is_file()
+            && root
+                .join("apps/coyote-android/app/src/main/java/uniffi/coyote_mobile/coyote_mobile.kt")
+                .is_file(),
+        "generated Swift and Kotlin UniFFI bindings must be present"
+    );
+    for ext_js in [
+        "apps/coyote-extension/background.js",
+        "apps/coyote-extension/content.js",
+        "apps/coyote-extension/popup.js",
+        "apps/coyote-extension/wasm_loader.js",
+    ] {
+        let js_src = fs::read_to_string(root.join(ext_js)).unwrap();
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "XChaCha20",
+            "Argon2id",
+            "ML-KEM",
+            "rusqlite",
+        ] {
+            assert!(
+                !js_src.contains(forbidden),
+                "{forbidden} found in zero-knowledge browser extension {ext_js}"
+            );
+        }
+    }
+    for mobile_dir in [
+        "apps/coyote-ios/CoyoteVault",
+        "apps/coyote-ios/AutoFillExtension",
+        "apps/coyote-android/app/src/main/java/security/coyote/vault",
+    ] {
+        for path in all_files(&root.join(mobile_dir)) {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "swift" && ext != "kt" {
+                continue;
+            }
+            assert_spdx(&path);
+            let src = fs::read_to_string(&path).unwrap();
+            for forbidden in ["XChaCha20", "Argon2id", "ML-KEM-1024", "rusqlite"] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{forbidden} found in thin mobile UI shell {path:?}"
+                );
+            }
+        }
+    }
 }

@@ -27,6 +27,8 @@ SANCTIONED_CREATE_NEW_FILES = {
     "crates/vault-daemon/src/biometrics.rs",
     "crates/vault-daemon/src/export_vault.rs",
     "crates/vault-daemon/src/sync_transport.rs",
+    "crates/vault-uniffi/src/keystore.rs",
+    "crates/vault-uniffi/src/mobile_sync.rs",
 }
 
 SESSION_CREATION_IPC_FNS = {
@@ -497,10 +499,15 @@ def gate_2_and_3_rust_headers_safety_and_docs(
         ("crates/vault-integrations/src", True),
         ("crates/vault-daemon/src", True),
         ("crates/vault-cli/src", True),
+        ("crates/vault-nm-host/src", True),
+        ("crates/vault-browser-wasm/src", True),
+        ("crates/vault-uniffi/src", True),
         ("apps/coyote-desktop/src-tauri/src", True),
         ("crates/vault-core/tests", False),
         ("crates/vault-daemon/tests", False),
         ("crates/vault-cli/tests", False),
+        ("crates/vault-nm-host/tests", False),
+        ("crates/vault-uniffi/tests", False),
     ]
     extra_files = [
         ("crates/vault-daemon/build.rs", True),
@@ -648,6 +655,45 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
             errors.append(
                 f"{rel_js}:{idx + 1}: JSDoc on `{fn_name}` must include `@param`/`Inputs:` and `@returns`/`Outputs:`"
             )
+
+    ext_dir = root / "apps/coyote-extension"
+    for ext_file in sorted(ext_dir.glob("*.js")):
+        rel = ext_file.relative_to(root).as_posix()
+        txt = ext_file.read_text(encoding="utf-8")
+        for tok in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "XChaCha20",
+            "Argon2id",
+            "ML-KEM",
+            "rusqlite",
+        ):
+            if tok in txt:
+                errors.append(f"{rel}: browser extension JS contains forbidden token `{tok}`")
+
+    for mobile_glob, lang_label in (
+        ((root / "apps/coyote-ios/CoyoteVault").rglob("*.swift"), "iOS Swift"),
+        ((root / "apps/coyote-ios/AutoFillExtension").rglob("*.swift"), "iOS AutoFill Swift"),
+        (
+            (root / "apps/coyote-android/app/src/main/java/security/coyote/vault").rglob("*.kt"),
+            "Android Kotlin",
+        ),
+    ):
+        for m_path in sorted(mobile_glob):
+            rel = m_path.relative_to(root).as_posix()
+            txt = m_path.read_text(encoding="utf-8")
+            m_lines = txt.splitlines()
+            if len(m_lines) < 2 or m_lines[0] != COPYRIGHT_LINE or m_lines[1] != SPDX_LINE:
+                errors.append(f"{rel}:1: missing two-line Coyote Apache-2.0 SPDX header")
+            for forbidden_crypto in ("XChaCha20", "Argon2id", "ML-KEM-1024", "rusqlite"):
+                if forbidden_crypto in txt:
+                    errors.append(
+                        f"{rel}: {lang_label} UI shell must remain free of core vault cipher `{forbidden_crypto}`"
+                    )
+
     return len(seen_fns)
 
 
@@ -1089,9 +1135,23 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
                     f"{rel}:{line_no}: multi-command `cargo` `run: |` step on Windows-capable job must declare `shell: bash` + `set -euo pipefail`"
                 )
 
-    for sh_rel in ("scripts/package-macos-dmg.sh", "scripts/package-linux-deb.sh"):
-        if "umask 022" not in (root / sh_rel).read_text(encoding="utf-8"):
+    for sh_rel in (
+        "scripts/package-macos-dmg.sh",
+        "scripts/package-linux-deb.sh",
+        "scripts/build-browser-wasm.sh",
+        "scripts/package-browser-extensions.sh",
+        "scripts/generate-mobile-bindings.sh",
+        "scripts/build-ios-xcframework.sh",
+        "scripts/build-android-jni.sh",
+    ):
+        sh_path = root / sh_rel
+        if sh_path.is_file() and "umask 022" not in sh_path.read_text(encoding="utf-8"):
             errors.append(f"{sh_rel}: missing `umask 022`")
+    deb_txt = (root / "scripts/package-linux-deb.sh").read_text(encoding="utf-8")
+    if "${DEBIAN_DIR}/md5sums" not in deb_txt or "coyote-nm-host" not in deb_txt:
+        errors.append(
+            "scripts/package-linux-deb.sh: must bundle `coyote-nm-host` and generate `${DEBIAN_DIR}/md5sums` before `dpkg-deb --build`"
+        )
     dmg_txt = (root / "scripts/package-macos-dmg.sh").read_text(encoding="utf-8")
     if (
         "--internal-stage-touchid-helper" not in dmg_txt
@@ -1103,9 +1163,34 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             "scripts/package-macos-dmg.sh: must deterministically stage and subslice-verify the build.rs embedded Touch ID helper without recompiling via clang"
         )
     ps1_txt = (root / "scripts/package-windows-installer.ps1").read_text(encoding="utf-8")
-    if "taskkill.exe" not in ps1_txt or "coyoted.exe" not in ps1_txt:
+    if (
+        "taskkill.exe" not in ps1_txt
+        or "coyoted.exe" not in ps1_txt
+        or "coyote-nm-host.exe" not in ps1_txt
+    ):
         errors.append(
-            "scripts/package-windows-installer.ps1: NSIS installer must terminate running `coyoted.exe` / `coyote-desktop.exe` before overwrite"
+            "scripts/package-windows-installer.ps1: NSIS installer must bundle and terminate running `coyoted.exe`, `coyote-nm-host.exe`, and `coyote-desktop.exe` before overwrite"
+        )
+    uninst_section = (
+        ps1_txt.split('Section "Uninstall"', 1)[1]
+        if 'Section "Uninstall"' in ps1_txt
+        else ""
+    )
+    required_uninst_tokens = (
+        "coyote-nm-host.exe",
+        r"Coyote\NativeMessaging\chromium.com.coyote.vault.nm.json",
+        r"Coyote\NativeMessaging\firefox.com.coyote.vault.nm.json",
+        r'RMDir "`$LOCALAPPDATA\Coyote\NativeMessaging"',
+        r'RMDir "`$LOCALAPPDATA\Coyote"',
+        r'DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm"',
+    )
+    if any(tok not in uninst_section for tok in required_uninst_tokens):
+        errors.append(
+            r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyote.vault.nm.json`, and all 5 HKCU `NativeMessagingHosts\com.coyote.vault.nm` browser keys'
         )
 
 

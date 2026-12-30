@@ -677,8 +677,12 @@ impl HardenedHttpClient {
         // initializing native OS trust-store verification (`ClientConfig`), even when `ureq`'s
         // `TlsConfig` also receives an explicit provider instance. Installing `ring` idempotently
         // prevents `CryptoProvider::get_default()` from panicking on the first `https://` request.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+        #[allow(deprecated)]
+        let crypto_provider = {
+            let provider = rustls::crypto::ring::default_provider();
+            let _ = provider.clone().install_default();
+            Arc::new(provider)
+        };
         let tls_config = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)

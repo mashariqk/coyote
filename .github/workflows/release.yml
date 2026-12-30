@@ -47,7 +47,7 @@ jobs:
           fi
           git config --local --unset-all http.https://github.com/.extraheader || true
 
-      - name: Verify signed tag, signed commit, and Cargo.toml version
+      - name: Verify signed tag, signed commit, and manifest version parity
         id: verify
         shell: bash
         env:
@@ -59,13 +59,55 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$REF_TYPE" == "tag" ]]; then
-            cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-            desktop_cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("apps/coyote-desktop/src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
-            desktop_tauri_version="$(python3 -c 'import json; print(json.load(open("apps/coyote-desktop/src-tauri/tauri.conf.json", "rb"))["version"])')"
-            if [[ "v$cargo_version" != "$TAG_NAME" || "$desktop_cargo_version" != "$cargo_version" || "$desktop_tauri_version" != "$cargo_version" ]]; then
-              printf 'Tag %s does not match workspace/desktop versions (Cargo=%s, DesktopCargo=%s, Tauri=%s).\n' "$TAG_NAME" "$cargo_version" "$desktop_cargo_version" "$desktop_tauri_version" >&2
-              exit 1
-            fi
+            expected_version="${TAG_NAME#v}"
+            python3 - "$TAG_NAME" "$expected_version" <<'PY'
+          import json, pathlib, re, sys, tomllib
+
+          tag_name, expected = sys.argv[1], sys.argv[2]
+          if f"v{expected}" != tag_name or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
+              raise SystemExit(f"Release tag {tag_name!r} must match strict vX.Y.Z SemVer.")
+          major, minor, patch = (int(part) for part in expected.split("."))
+          expected_code = str(major * 10000 + minor * 100 + patch)
+
+          cargo_ver = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          desktop_cargo_ver = tomllib.load(open("apps/coyote-desktop/src-tauri/Cargo.toml", "rb"))["package"]["version"]
+          desktop_tauri_ver = json.load(open("apps/coyote-desktop/src-tauri/tauri.conf.json", "rb"))["version"]
+          uniffi_ver = tomllib.load(open("crates/vault-uniffi/Cargo.toml", "rb"))["package"]["version"]
+          chrome_ext_ver = json.load(open("apps/coyote-extension/manifest.json", "rb"))["version"]
+          firefox_ext_ver = json.load(open("apps/coyote-extension/manifest.firefox.json", "rb"))["version"]
+
+          ios_txt = pathlib.Path("apps/coyote-ios/project.yml").read_text(encoding="utf-8")
+          ios_marketing = re.findall(r'^\s*MARKETING_VERSION:\s*"([^"]+)"', ios_txt, re.M)
+          ios_project_ver = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([0-9]+)"?', ios_txt, re.M)
+
+          android_txt = pathlib.Path("apps/coyote-android/app/build.gradle.kts").read_text(encoding="utf-8")
+          m_and_name = re.search(r'^\s*versionName\s*=\s*"([^"]+)"', android_txt, re.M)
+          m_and_code = re.search(r'^\s*versionCode\s*=\s*([0-9]+)', android_txt, re.M)
+          android_ver = m_and_name.group(1) if m_and_name else ""
+          android_code = m_and_code.group(1) if m_and_code else ""
+
+          if not (
+              cargo_ver
+              == desktop_cargo_ver
+              == desktop_tauri_ver
+              == uniffi_ver
+              == chrome_ext_ver
+              == firefox_ext_ver
+              == android_ver
+              == expected
+              and android_code == expected_code
+              and bool(ios_marketing)
+              and all(v == expected for v in ios_marketing)
+              and bool(ios_project_ver)
+              and all(v == expected_code for v in ios_project_ver)
+          ):
+              raise SystemExit(
+                  f"Tag {tag_name} version parity mismatch: Cargo={cargo_ver}, DesktopCargo={desktop_cargo_ver}, "
+                  f"Tauri={desktop_tauri_ver}, UniFFI={uniffi_ver}, ChromeExt={chrome_ext_ver}, "
+                  f"FirefoxExt={firefox_ext_ver}, iOS={ios_marketing}/{ios_project_ver}, "
+                  f"Android={android_ver}/{android_code}, Expected={expected}/{expected_code}"
+              )
+          PY
 
             obj_type="$(git cat-file -t "refs/tags/$TAG_NAME")"
             if [[ "$obj_type" != "tag" ]]; then
@@ -99,12 +141,16 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
       - run: cargo deny --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml check
+      - run: cargo deny --manifest-path crates/vault-uniffi/Cargo.toml check
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - run: cargo audit
       - name: cargo-audit (desktop sub-workspace)
         working-directory: apps/coyote-desktop/src-tauri
+        run: cargo audit
+      - name: cargo-audit (mobile UniFFI sub-workspace)
+        working-directory: crates/vault-uniffi
         run: cargo audit
 
   build-archives:
@@ -238,8 +284,9 @@ jobs:
           for target in ${{ matrix.build_targets }}; do
             cargo build -p coyote-vault-cli --bin coyote --locked --release --target "${target}" ${{ matrix.cargo_args }}
             cargo build -p coyote-vault-daemon --bin coyoted --locked --release --target "${target}" ${{ matrix.cargo_args }}
+            cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target "${target}"
             if [[ "${target}" == *-musl ]]; then
-              for binary in coyote coyoted; do
+              for binary in coyote coyoted coyote-nm-host; do
                 if readelf -d "target/${target}/release/${binary}" | grep -q '(NEEDED)'; then
                   printf 'Error: expected static musl binary without NEEDED shared libraries for %s\n' "${binary}" >&2
                   readelf -d "target/${target}/release/${binary}" >&2
@@ -256,6 +303,7 @@ jobs:
             elif [[ "${target}" == "x86_64-apple-darwin" ]]; then
               [[ "$(/usr/bin/lipo -archs "target/${target}/release/coyote")" == "x86_64" ]]
               [[ "$(/usr/bin/lipo -archs "target/${target}/release/coyoted")" == "x86_64" ]]
+              [[ "$(/usr/bin/lipo -archs "target/${target}/release/coyote-nm-host")" == "x86_64" ]]
             fi
           done
 
@@ -285,10 +333,12 @@ jobs:
             if [[ "$EXT" == "zip" ]]; then
               cp "target/${target}/release/coyote.exe" "dist/${stem}/coyote.exe"
               cp "target/${target}/release/coyoted.exe" "dist/${stem}/coyoted.exe"
+              cp "target/${target}/release/coyote-nm-host.exe" "dist/${stem}/coyote-nm-host.exe"
             else
               cp "target/${target}/release/coyote" "dist/${stem}/coyote"
               cp "target/${target}/release/coyoted" "dist/${stem}/coyoted"
-              chmod 0755 "dist/${stem}/coyote" "dist/${stem}/coyoted"
+              cp "target/${target}/release/coyote-nm-host" "dist/${stem}/coyote-nm-host"
+              chmod 0755 "dist/${stem}/coyote" "dist/${stem}/coyoted" "dist/${stem}/coyote-nm-host"
             fi
             cp LICENSE NOTICE README.md "dist/${stem}/"
             if [[ "$EXT" == "zip" ]]; then
@@ -354,12 +404,14 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${target}"
             cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${target}"
+            cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target "${target}"
             cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${target}"
           done
           "target/aarch64-apple-darwin/release/coyote" notice >/dev/null
           "target/aarch64-apple-darwin/release/coyoted" --version >/dev/null
           [[ "$(/usr/bin/lipo -archs "target/x86_64-apple-darwin/release/coyote")" == "x86_64" ]]
           [[ "$(/usr/bin/lipo -archs "target/x86_64-apple-darwin/release/coyoted")" == "x86_64" ]]
+          [[ "$(/usr/bin/lipo -archs "target/x86_64-apple-darwin/release/coyote-nm-host")" == "x86_64" ]]
           [[ "$(/usr/bin/lipo -archs "apps/coyote-desktop/src-tauri/target/x86_64-apple-darwin/release/coyote-desktop")" == "x86_64" ]]
 
       - name: Sign, package, notarize, and staple macOS DMGs (ARM64 + x86_64)
@@ -463,6 +515,7 @@ jobs:
           cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target x86_64-pc-windows-msvc
           cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target x86_64-pc-windows-msvc
           cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target x86_64-pc-windows-msvc
+          cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target x86_64-pc-windows-msvc
           cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target x86_64-pc-windows-msvc
           pwsh -NoProfile -File scripts/package-windows-installer.ps1 \
             -Target x86_64-pc-windows-msvc \
@@ -544,6 +597,7 @@ jobs:
           cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release --target "${TARGET}"
           cargo build -p coyote-vault-daemon --bin coyoted --locked --release --all-features --target "${TARGET}"
           cargo build -p coyote-vault-cli --bin coyote --locked --release --all-features --target "${TARGET}"
+          cargo build -p coyote-vault-nm-host --bin coyote-nm-host --locked --release --target "${TARGET}"
           cargo build --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --bin coyote-desktop --locked --release --target "${TARGET}"
           bash scripts/package-linux-deb.sh "${TARGET}" "$version_label" release-out
 
@@ -554,9 +608,75 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  build-browser-extensions:
+    needs: verify-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          VERIFIED_COMMIT: ${{ needs.verify-release.outputs.verified_commit }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
+              "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            git checkout --force "refs/tags/$REF_NAME"
+          else
+            git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin \
+              '+refs/heads/*:refs/remotes/origin/*'
+            git checkout --force "$CHECKOUT_SHA"
+          fi
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Build pure-Rust WASM classifier, run smoke tests, and package Chrome & Firefox extensions
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version_label="$REF_NAME"
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            version_label="dryrun-${SHORT_SHA:0:12}"
+          fi
+          bash scripts/package-browser-extensions.sh target/extensions
+          test -s target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm
+          COYOTE_TEST_WASM_PATH="$PWD/target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm" \
+            node --test apps/coyote-extension/tests/extension_smoke.test.mjs
+          mkdir -p release-out
+          mv target/extensions/coyote-chrome-extension.zip "release-out/coyote-${version_label}-chrome-extension.zip"
+          mv target/extensions/coyote-firefox-extension.xpi "release-out/coyote-${version_label}-firefox-extension.xpi"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7
+        with:
+          name: asset-browser-extensions
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 5
+
   publish:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [verify-release, build-archives, build-macos-dmg, build-windows-installer, build-linux-deb]
+    needs: [verify-release, build-archives, build-macos-dmg, build-windows-installer, build-linux-deb, build-browser-extensions]
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 25
@@ -598,8 +718,8 @@ jobs:
           set -euo pipefail
           cd release-assets
           archive_count="$(find . -maxdepth 1 -type f -name 'coyote-*' | wc -l | tr -d ' ')"
-          if [[ "$archive_count" -ne 15 ]]; then
-            printf 'Expected 15 release archives, found %s.\n' "$archive_count" >&2
+          if [[ "$archive_count" -ne 17 ]]; then
+            printf 'Expected 17 release archives, found %s.\n' "$archive_count" >&2
             ls -la >&2
             exit 1
           fi
@@ -650,6 +770,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -659,11 +780,13 @@ jobs:
           notes_file="$RUNNER_TEMP/release-header.md"
           {
             printf '### Choosing Your Download\n'
-            printf -- '- **macOS Desktop Installer (`coyote-%s-aarch64-apple-darwin.dmg` for Apple Silicon, `coyote-%s-x86_64-apple-darwin.dmg` for Intel)**: Signed and Apple-notarized `.dmg` containing **Coyote Vault.app** (bundling `coyote-desktop`, `coyoted`, and the full-hardware `coyote` CLI inside `Contents/MacOS/`). Drag **Coyote Vault** to `/Applications` and launch.\n' "$TAG_NAME" "$TAG_NAME"
-            printf -- '- **Windows Desktop Installer (`coyote-%s-x86_64-pc-windows-msvc-setup.exe`)**: Single-file per-user Windows setup executable installing **Coyote Vault** (`coyote-desktop.exe`, `coyoted.exe`, and `coyote.exe` side-by-side) with Start Menu and Desktop shortcuts.\n' "$TAG_NAME"
-            printf -- '- **Linux Desktop Package (`coyote-%s-x86_64-unknown-linux-gnu.deb` for x86_64, `coyote-%s-aarch64-unknown-linux-gnu.deb` for ARM64)**: Single-file Debian/Ubuntu `.deb` package installing **Coyote Vault** (`/usr/bin/coyote-vault`, bundled `coyoted`, `/usr/bin/coyote`, and desktop launcher).\n' "$TAG_NAME" "$TAG_NAME"
-            printf -- '- **Standard CLI & Daemon (`coyote-%s-<target>`)**: Recommended headless archive. Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
-            printf -- '- **Full Hardware CLI & Daemon (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n\n' "$TAG_NAME"
+            printf -- '- **macOS Desktop Installer (`coyote-%s-aarch64-apple-darwin.dmg` for Apple Silicon, `coyote-%s-x86_64-apple-darwin.dmg` for Intel)**: Signed and Apple-notarized `.dmg` containing **Coyote Vault.app** (bundling `coyote-desktop`, `coyoted`, `coyote-nm-host`, and the full-hardware `coyote` CLI inside `Contents/MacOS/`). Drag **Coyote Vault** to `/Applications` and launch.\n' "$TAG_NAME" "$TAG_NAME"
+            printf -- '- **Windows Desktop Installer (`coyote-%s-x86_64-pc-windows-msvc-setup.exe`)**: Single-file per-user Windows setup executable installing **Coyote Vault** (`coyote-desktop.exe`, `coyoted.exe`, `coyote-nm-host.exe`, and `coyote.exe` side-by-side) with Start Menu and Desktop shortcuts.\n' "$TAG_NAME"
+            printf -- '- **Linux Desktop Package (`coyote-%s-x86_64-unknown-linux-gnu.deb` for x86_64, `coyote-%s-aarch64-unknown-linux-gnu.deb` for ARM64)**: Single-file Debian/Ubuntu `.deb` package installing **Coyote Vault** (`/usr/bin/coyote-vault`, bundled `coyoted` & `/usr/bin/coyote-nm-host`, `/usr/bin/coyote`, and desktop launcher).\n' "$TAG_NAME" "$TAG_NAME"
+            printf -- '- **Browser Extensions (`coyote-%s-chrome-extension.zip` for Chrome/Brave/Edge, `coyote-%s-firefox-extension.xpi` for Firefox)**: Zero-knowledge Manifest V3 browser extensions backed by a pure-Rust WebAssembly form classifier and paired to `coyoted` via `coyote-nm-host`.\n' "$TAG_NAME" "$TAG_NAME"
+            printf -- '- **Standard CLI, Daemon & Browser Host (`coyote-%s-<target>`)**: Recommended headless archive (`coyote`, `coyoted`, and `coyote-nm-host`). Includes keyfile/multi-keyfile unlock, YubiKey OTP (`ykman`), and KeePassXC `.kdbx` import. Linux archives are static `musl` binaries with no external shared-library dependencies.\n' "$TAG_NAME"
+            printf -- '- **Full Hardware CLI, Daemon & Browser Host (`coyote-%s-<target>-fido2`)**: Adds direct USB HID CTAP2 FIDO2 `hmac-secret` (`--yubikey-fido2`). Links `libudev` dynamically on Linux (`gnu`) and typically requires Linux FIDO `udev` rules or an elevated Administrator shell on Windows.\n' "$TAG_NAME"
+            printf -- '- **Supply-Chain Verification**: Audited across all three Cargo workspaces (`Cargo.toml`, isolated `apps/coyote-desktop/src-tauri`, and isolated `crates/vault-uniffi`) with `cargo-deny`, `cargo-audit`, and SLSA build provenance attestations.\n\n'
             printf '### Verify Checksums & Build Provenance\n'
             printf '```bash\n'
             printf 'sha256sum -c SHA256SUMS.txt --ignore-missing\n'

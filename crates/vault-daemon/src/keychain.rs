@@ -56,6 +56,8 @@ pub const SLOT_KEY_SERVICE: &str = "coyote.vault.slot-key.v1";
 pub const DISTRESS_PEPPER_SERVICE: &str = "coyote.vault.distress-pepper.v1";
 /// Keychain / Secret Service `service` identifier for active pre-auth emergency recovery ceremonies.
 pub const EMERGENCY_CEREMONY_SERVICE: &str = "coyote-emergency-ceremony";
+/// Keychain / Secret Service `service` identifier for paired browser extension HMAC registries.
+pub const BROWSER_PAIRING_SERVICE: &str = "coyote-browser-pairings";
 pub(crate) mod provider_distress;
 
 /// Expands the shared `SystemKeychainProvider` Distress PIN pepper and emergency ceremony key trait
@@ -139,6 +141,40 @@ macro_rules! system_distress_methods {
         /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
         fn delete_emergency_ceremony_key(&self) -> Result<(), VaultError> {
             provider_distress::delete_ceremony_system(self)
+        }
+
+        /// Stores the 256-bit AEAD key protecting `<state_dir>/browser-pairings/registry.bin` in
+        /// the OS credential backend (or private `0600` fallback when unavailable) and verifies read-back.
+        ///
+        /// # Arguments
+        /// * `key` - Raw 32-byte browser pairing registry sealing key.
+        ///
+        /// # Returns
+        /// `Ok(())` once persisted and verified, or a `VaultError` if storage or read-back fails.
+        fn store_browser_pairing_key(&self, key: &[u8; 32]) -> Result<(), VaultError> {
+            provider_distress::store_browser_pairing_system(self, key)
+        }
+
+        /// Loads the 256-bit AEAD key protecting `<state_dir>/browser-pairings/registry.bin`.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte key, or a `VaultError` if absent or unreadable.
+        fn load_browser_pairing_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+            provider_distress::load_browser_pairing_system(self)
+        }
+
+        /// Deletes the 256-bit browser pairing registry key from the OS credential backend and fallback store.
+        ///
+        /// # Arguments
+        /// * None.
+        ///
+        /// # Returns
+        /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
+        fn delete_browser_pairing_key(&self) -> Result<(), VaultError> {
+            provider_distress::delete_browser_pairing_system(self)
         }
     };
 }
@@ -312,6 +348,33 @@ pub trait KeychainProvider: Send + Sync {
     /// # Returns
     /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
     fn delete_emergency_ceremony_key(&self) -> Result<(), VaultError>;
+
+    /// Stores the 256-bit AEAD key sealing `<state_dir>/browser-pairings/registry.bin`.
+    ///
+    /// # Arguments
+    /// * `key` - Raw 32-byte browser pairing registry sealing key.
+    ///
+    /// # Returns
+    /// `Ok(())` once stored and read-back verified, or a `VaultError` on failure.
+    fn store_browser_pairing_key(&self, key: &[u8; 32]) -> Result<(), VaultError>;
+
+    /// Loads the 256-bit AEAD key sealing `<state_dir>/browser-pairings/registry.bin`.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` containing the 32-byte key, or a `VaultError` if absent or unreadable.
+    fn load_browser_pairing_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError>;
+
+    /// Deletes any stored 256-bit browser pairing registry key, treating absence as idempotent success.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` when removed or already absent, or a `VaultError` if deletion fails.
+    fn delete_browser_pairing_key(&self) -> Result<(), VaultError>;
 }
 
 /// Returns the private keychain storage directory (`state_dir/keychain`) used for Windows DPAPI
@@ -1342,6 +1405,7 @@ pub struct SimulatedKeychainProvider {
     relay_token: Mutex<Option<Zeroizing<String>>>,
     distress_peppers: Mutex<BTreeMap<String, Zeroizing<[u8; 32]>>>,
     emergency_ceremony_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    browser_pairing_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
 }
 
 impl SimulatedKeychainProvider {
@@ -1363,6 +1427,7 @@ impl SimulatedKeychainProvider {
             relay_token: Mutex::new(None),
             distress_peppers: Mutex::new(BTreeMap::new()),
             emergency_ceremony_key: Mutex::new(None),
+            browser_pairing_key: Mutex::new(None),
         }
     }
 
@@ -1576,6 +1641,60 @@ impl KeychainProvider for SimulatedKeychainProvider {
     /// `Ok(())` once cleared, or `VaultError::Io` if the mutex is poisoned.
     fn delete_emergency_ceremony_key(&self) -> Result<(), VaultError> {
         *self.emergency_ceremony_key.lock().map_err(|_| {
+            VaultError::Io(std::io::Error::other("simulated keychain lock failed"))
+        })? = None;
+        Ok(())
+    }
+
+    /// Stores a zeroizing copy of the 32-byte browser pairing registry key inside the simulated keychain.
+    ///
+    /// # Arguments
+    /// * `key` - Raw 32-byte browser pairing registry sealing key.
+    ///
+    /// # Returns
+    /// `Ok(())` when stored, or `VaultError::InvalidKeyfile` / `VaultError::Io` if unavailable or poisoned.
+    fn store_browser_pairing_key(&self, key: &[u8; 32]) -> Result<(), VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        *self.browser_pairing_key.lock().map_err(|_| {
+            VaultError::Io(std::io::Error::other("simulated keychain lock failed"))
+        })? = Some(Zeroizing::new(*key));
+        Ok(())
+    }
+
+    /// Loads a zeroizing copy of the 32-byte browser pairing registry key from the simulated keychain.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(Zeroizing<[u8; 32]>)` if stored, or `VaultError::InvalidKeyfile` / `VaultError::AuthenticationFailed`.
+    fn load_browser_pairing_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        if !self.is_available() {
+            return Err(VaultError::InvalidKeyfile(
+                "system keychain is unavailable".into(),
+            ));
+        }
+        self.browser_pairing_key
+            .lock()
+            .map_err(|_| VaultError::Io(std::io::Error::other("simulated keychain lock failed")))?
+            .as_ref()
+            .map(|key| Zeroizing::new(**key))
+            .ok_or(VaultError::AuthenticationFailed)
+    }
+
+    /// Clears any simulated browser pairing registry key in memory.
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// `Ok(())` once cleared, or `VaultError::Io` if the mutex is poisoned.
+    fn delete_browser_pairing_key(&self) -> Result<(), VaultError> {
+        *self.browser_pairing_key.lock().map_err(|_| {
             VaultError::Io(std::io::Error::other("simulated keychain lock failed"))
         })? = None;
         Ok(())

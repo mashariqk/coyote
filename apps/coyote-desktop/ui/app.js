@@ -178,6 +178,9 @@ let guardianInspectionState = null;
 let guardianReleaseStep = "locator";
 let guardianCountdownTimer = null;
 let emergencyCeremonyState = null;
+let browserPairingsRefreshSeq = 0;
+let browserPairingsState = [];
+let activeBrowserPairingTicket = null;
 let pendingUnsavedDiscardAction = null;
 let aliasDomainFilter = "all";
 let activeFolderMenuTrigger = null;
@@ -1590,6 +1593,17 @@ function scrubAllSecrets() {
   pendingClearHibpKey = false;
   pendingClearRawDumpPath = false;
   lastAutoSavedSimpleLoginSignature = "";
+  browserPairingsRefreshSeq += 1;
+  browserPairingsState = [];
+  scrubBrowserPairingTicketDom();
+  if (byId("browser-pairings-badge")) {
+    byId("browser-pairings-badge").textContent = "0 paired";
+    byId("browser-pairings-badge").classList.remove("ready-badge");
+  }
+  if (byId("browser-pairings-list")) {
+    clearChildren(byId("browser-pairings-list"));
+    byId("browser-pairings-list").hidden = true;
+  }
   pendingUnsavedDiscardAction = null;
   clearPendingLinkFilterTimers();
   if (byId("preferences-draft-return-bar")) byId("preferences-draft-return-bar").hidden = true;
@@ -8166,6 +8180,7 @@ function accessKindLabel(kind) {
     totp_code: "2FA code",
     password_history: "Password history",
     file_read: "Encrypted file",
+    autofill_fill: "Browser or OS autofill",
     metadata_scrape: "Item details (no password returned)"
   })[kind] || "Accessed";
 }
@@ -13368,10 +13383,12 @@ async function refreshEmergencyRecovery() {
   if (sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
   const seq = ++emergencyRefreshSeq;
+  const browserSeq = ++browserPairingsRefreshSeq;
   try {
-    const [statusResp, passesResp] = await Promise.all([
+    const [statusResp, passesResp, browserResp] = await Promise.all([
       invoke("get_emergency_recovery_status"),
-      invoke("list_guardian_passes")
+      invoke("list_guardian_passes"),
+      invoke("list_browser_pairings").catch(() => ({ pairings: [] }))
     ]);
     if (epoch !== workspaceEpoch || seq !== emergencyRefreshSeq || sessionState !== "unlocked") return;
     emergencyStatusState = statusResp?.status || null;
@@ -13380,6 +13397,10 @@ async function refreshEmergencyRecovery() {
       : [];
     renderEmergencyOwnerCard();
     renderGuardianPassesCard();
+    if (browserSeq === browserPairingsRefreshSeq) {
+      browserPairingsState = Array.isArray(browserResp?.pairings) ? browserResp.pairings : [];
+      renderBrowserPairingsCard();
+    }
   } catch (_error) {
     // Silent during transient refresh; foreground actions surface explicit errors.
   }
@@ -14826,6 +14847,161 @@ async function cancelActiveEmergencyCeremony() {
   }
 }
 
+/**
+ * Renders the paired Chrome and Firefox extensions roster inside Preferences (`#browser-extensions-card`).
+ * Inputs: None.
+ * @returns {void} Updates badge count, ticket display, and per-browser revoke buttons.
+ */
+function renderBrowserPairingsCard() {
+  const badge = byId("browser-pairings-badge");
+  const list = byId("browser-pairings-list");
+  if (!badge || !list) return;
+  clearChildren(list);
+  const count = browserPairingsState.length;
+  badge.textContent = `${count} paired`;
+  badge.classList.toggle("ready-badge", count > 0);
+  if (count === 0) {
+    list.hidden = true;
+    return;
+  }
+  for (const item of browserPairingsState) {
+    const row = document.createElement("div");
+    row.className = "card slot-card";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    const familyLabel = item.browser_family === "firefox" ? "Firefox" : "Chromium";
+    title.textContent = `${item.label} · ${familyLabel}`;
+    const originText = document.createElement("p");
+    originText.className = "fingerprint";
+    originText.textContent = item.extension_origin;
+    info.append(title, originText);
+    const revokeBtn = document.createElement("button");
+    revokeBtn.type = "button";
+    revokeBtn.className = "danger-subtle";
+    revokeBtn.textContent = "Revoke";
+    revokeBtn.addEventListener("click", () => {
+      revokeBrowserPairingById(item.pairing_id);
+    });
+    row.append(info, revokeBtn);
+    list.append(row);
+  }
+  list.hidden = false;
+}
+
+/**
+ * Refreshes the paired browser extensions list from `coyoted` while unlocked.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves once `browserPairingsState` and `#browser-pairings-list` update.
+ */
+async function refreshBrowserPairings() {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++browserPairingsRefreshSeq;
+  try {
+    const resp = await invoke("list_browser_pairings");
+    if (epoch !== workspaceEpoch || seq !== browserPairingsRefreshSeq || sessionState !== "unlocked") return;
+    browserPairingsState = Array.isArray(resp?.pairings) ? resp.pairings : [];
+    renderBrowserPairingsCard();
+  } catch (_error) {
+    // Non-blocking background refresh.
+  }
+}
+
+/**
+ * Requests a 120-second 4-word EFF browser extension pairing code from `coyoted`.
+ * @param {SubmitEvent} event - Submit event from `#browser-pairing-form`.
+ * @returns {Promise<void>} Displays the issued pairing code inside `#browser-pairing-ticket-box`.
+ */
+async function handleBeginBrowserPairingSubmit(event) {
+  event.preventDefault();
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const label = (byId("browser-pairing-label")?.value || "").trim() || "Browser Extension";
+  try {
+    const resp = await invoke("begin_browser_pairing", { label });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    activeBrowserPairingTicket = resp?.pairing_code || "";
+    byId("browser-pairing-code-value").textContent = activeBrowserPairingTicket;
+    byId("browser-pairing-ticket-meta").textContent = `Active for "${resp?.label || label}" · expires in 2 minutes (5-attempt limit).`;
+    byId("browser-pairing-ticket-box").hidden = false;
+    notify("4-word browser pairing code generated. Enter it in the Coyote browser extension.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Scrubs any active 4-word browser extension pairing ticket from JS memory and hides
+ * `#browser-pairing-ticket-box`.
+ * Inputs: None.
+ * @returns {void} Zeroes `activeBrowserPairingTicket` and clears `#browser-pairing-code-value` and `#browser-pairing-ticket-meta`.
+ */
+function scrubBrowserPairingTicketDom() {
+  activeBrowserPairingTicket = null;
+  if (byId("browser-pairing-ticket-box")) byId("browser-pairing-ticket-box").hidden = true;
+  if (byId("browser-pairing-code-value")) byId("browser-pairing-code-value").textContent = "";
+  if (byId("browser-pairing-ticket-meta")) byId("browser-pairing-ticket-meta").textContent = "";
+}
+
+/**
+ * Copies the active 4-word browser pairing code to the concealed OS clipboard via `copy_secret`.
+ * Inputs: None.
+ * @returns {Promise<void>} Resolves after copying the pairing ticket and starting the auto-clear countdown.
+ */
+async function copyActiveBrowserPairingCode() {
+  if (!activeBrowserPairingTicket || sessionState !== "unlocked") return;
+  await copy_secret(
+    activeBrowserPairingTicket,
+    `Pairing code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`
+  );
+}
+
+/**
+ * Revokes an enrolled browser extension pairing by UUID and refreshes the pairings card.
+ * @param {string} pairingId - Paired browser UUID to revoke.
+ * @returns {Promise<void>} Resolves once revoked.
+ */
+async function revokeBrowserPairingById(pairingId) {
+  if (!pairingId || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  try {
+    await invoke("revoke_browser_pairing", { pairingId });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    scrubBrowserPairingTicketDom();
+    await refreshBrowserPairings();
+    notify("Browser extension pairing revoked.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Registers Chrome/Chromium/Brave/Edge and Firefox Native Messaging host JSON manifests on this OS account.
+ * @param {SubmitEvent} event - Submit event from `#browser-native-host-form`.
+ * @returns {Promise<void>} Resolves after `install_browser_native_host` completes.
+ */
+async function handleInstallBrowserNativeHostSubmit(event) {
+  event.preventDefault();
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const chromeExtensionId = (byId("browser-chrome-ext-id")?.value || "").trim() || null;
+  const firefoxExtensionId = (byId("browser-firefox-ext-id")?.value || "").trim() || null;
+  try {
+    const resp = await invoke("install_browser_native_host", {
+      chromeExtensionId,
+      firefoxExtensionId
+    });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    const count = Array.isArray(resp?.written_manifests) ? resp.written_manifests.length : 0;
+    notify(`Registered ${count} Native Messaging host manifest${count === 1 ? "" : "s"} for Coyote Browser Bridge.`);
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+  }
+}
+
 emergencySetupSlots = createBlankEmergencySlots();
 byId("open-emergency-setup").addEventListener("click", openEmergencySetupModal);
 byId("export-contact-card-action").addEventListener("click", exportMyContactCard);
@@ -14889,6 +15065,9 @@ byId("emergency-use-keychain").addEventListener("change", () => {
 byId("emergency-new-password").addEventListener("input", syncEmergencyCompleteSubmitState);
 byId("emergency-confirm-password").addEventListener("input", syncEmergencyCompleteSubmitState);
 byId("emergency-complete-form").addEventListener("submit", handleCompleteEmergencyRecoverySubmit);
+byId("browser-pairing-form").addEventListener("submit", handleBeginBrowserPairingSubmit);
+byId("copy-browser-pairing-code").addEventListener("click", copyActiveBrowserPairingCode);
+byId("browser-native-host-form").addEventListener("submit", handleInstallBrowserNativeHostSubmit);
 
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
@@ -15036,6 +15215,7 @@ function scrubTransientSecretsForBackground() {
   scrubRecoveryQr();
   clearGenerator();
   clearLargeType();
+  scrubBrowserPairingTicketDom();
   scrubEmergencyRecoveryDomAndState();
   if (byId("item-form").hidden && currentItem && sessionState === "unlocked") {
     revealedInspectorFields.clear();
