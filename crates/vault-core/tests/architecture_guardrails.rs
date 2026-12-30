@@ -105,8 +105,12 @@ fn collect_all_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+fn read_lf(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 fn assert_spdx(path: &Path) {
-    let source = fs::read_to_string(path).unwrap();
+    let source = read_lf(path);
     assert!(source.starts_with(COPYRIGHT), "missing copyright: {path:?}");
     assert!(
         source.lines().nth(1) == Some(SPDX),
@@ -116,7 +120,7 @@ fn assert_spdx(path: &Path) {
 
 #[test]
 fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
-    let lib = fs::read_to_string(crate_dir().join("src/lib.rs")).unwrap();
+    let lib = read_lf(crate_dir().join("src/lib.rs"));
     assert!(lib.contains("#![forbid(unsafe_code)]"));
     for lint in [
         "clippy::unwrap_used",
@@ -135,7 +139,7 @@ fn test_coyote_vault_core_forbids_unsafe_panics_indexing_and_io_pollution() {
 
     for path in rust_files(&crate_dir().join("src")) {
         assert_spdx(&path);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         for forbidden in [
             "std::process::Command",
             "std::env::var",
@@ -174,7 +178,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         root.join("crates/vault-uniffi/Cargo.toml"),
         root.join("apps/coyote-desktop/src-tauri/Cargo.toml"),
     ] {
-        let manifest = fs::read_to_string(path).unwrap();
+        let manifest = read_lf(path);
         assert!(
             manifest.contains("license = \"Apache-2.0\"")
                 || manifest.contains("license.workspace = true")
@@ -184,15 +188,14 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
         assert!(!manifest.contains("vendor/"));
         assert!(!manifest.contains("git ="));
     }
-    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let root_manifest = read_lf(root.join("Cargo.toml"));
     assert!(root_manifest.contains("rust-version = \"1.89\""));
     assert!(
         root_manifest
             .contains("exclude = [\"apps/coyote-desktop/src-tauri\", \"crates/vault-uniffi\"]")
     );
-    let desktop_manifest =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
-    let uniffi_manifest = fs::read_to_string(root.join("crates/vault-uniffi/Cargo.toml")).unwrap();
+    let desktop_manifest = read_lf(root.join("apps/coyote-desktop/src-tauri/Cargo.toml"));
+    let uniffi_manifest = read_lf(root.join("crates/vault-uniffi/Cargo.toml"));
     assert!(desktop_manifest.contains("rust-version = \"1.92\""));
     assert!(desktop_manifest.contains("[workspace]"));
     assert!(uniffi_manifest.contains("[workspace]"));
@@ -230,11 +233,7 @@ fn test_workspace_manifest_release_profile_and_no_patches() {
     }
     assert!(!root_manifest.contains("\"pure\""));
     assert!(!root_manifest.contains("reduced-round"));
-    assert!(
-        !fs::read_to_string(root.join("crates/vault-core/Cargo.toml"))
-            .unwrap()
-            .contains("reduced-round")
-    );
+    assert!(!read_lf(root.join("crates/vault-core/Cargo.toml")).contains("reduced-round"));
     assert!(
         root.join("apps/coyote-desktop/src-tauri/deny.toml")
             .is_file()
@@ -283,7 +282,7 @@ fn test_legacy_sync_recovery_and_device_key_removal_paths_are_absent() {
         paths.extend(all_files(&root.join(directory)));
     }
     for path in paths {
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         for forbidden in [
             "COY2",
             ".cys",
@@ -382,11 +381,7 @@ fn test_cryptographic_floor_constants_and_zero_metadata_schema() {
     let conn = Connection::open(&path).unwrap();
     let item_columns = table_columns(&conn, "vault_items");
     assert_eq!(item_columns, ["id", "nonce", "ciphertext"]);
-    assert!(
-        !fs::read_to_string(crate_dir().join("Cargo.toml"))
-            .unwrap()
-            .contains("keepass")
-    );
+    assert!(!read_lf(crate_dir().join("Cargo.toml")).contains("keepass"));
     assert_eq!(
         table_columns(&conn, "vault_key_slots"),
         [
@@ -488,7 +483,7 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
     let mut unsafe_count = 0usize;
     for path in files {
         assert_spdx(&path);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         unsafe_count += source.matches("unsafe").count();
         if source.contains("unsafe") {
             assert!(path.ends_with("main.rs"));
@@ -508,7 +503,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     if !is_monorepo(&root) {
         return;
     }
-    let daemon_build = fs::read_to_string(root.join("crates/vault-daemon/build.rs")).unwrap();
+    let daemon_build = read_lf(root.join("crates/vault-daemon/build.rs"));
     assert!(daemon_build.contains("touchid_helper.macho"));
     assert!(daemon_build.contains("fs::remove_dir_all(&staging_root)"));
     assert_spdx(&root.join("crates/vault-daemon/build.rs"));
@@ -516,7 +511,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(!daemon_files.is_empty());
     for path in daemon_files {
         assert_spdx(&path);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         let expected_mentions = if path.ends_with("main.rs") || path.ends_with("lib.rs") {
             1
         } else {
@@ -537,37 +532,35 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             }
         }
     }
-    let integrations_lib =
-        fs::read_to_string(root.join("crates/vault-integrations/src/lib.rs")).unwrap();
+    let integrations_lib = read_lf(root.join("crates/vault-integrations/src/lib.rs"));
     assert!(integrations_lib.contains("#![forbid(unsafe_code)]"));
     for path in rust_files(&root.join("crates/vault-integrations/src")) {
         assert_spdx(&path);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
     for relative in ["src/lib.rs", "src/main.rs"] {
-        let source =
-            fs::read_to_string(root.join("apps/coyote-desktop/src-tauri").join(relative)).unwrap();
+        let source = read_lf(root.join("apps/coyote-desktop/src-tauri").join(relative));
         assert!(source.contains("#![forbid(unsafe_code)]"));
     }
     for path in rust_files(&root.join("apps/coyote-desktop/src-tauri/src")) {
         assert_spdx(&path);
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
-    let nm_host_lib = fs::read_to_string(root.join("crates/vault-nm-host/src/lib.rs")).unwrap();
+    let nm_host_lib = read_lf(root.join("crates/vault-nm-host/src/lib.rs"));
     assert!(
         nm_host_lib.contains("#![forbid(unsafe_code)]"),
         "vault-nm-host missing #![forbid(unsafe_code)]"
     );
-    let wasm_lib = fs::read_to_string(root.join("crates/vault-browser-wasm/src/lib.rs")).unwrap();
+    let wasm_lib = read_lf(root.join("crates/vault-browser-wasm/src/lib.rs"));
     assert!(
         wasm_lib.contains("#![cfg_attr(not(target_arch = \"wasm32\"), forbid(unsafe_code))]")
             && wasm_lib.contains("#![cfg_attr(target_arch = \"wasm32\", deny(unsafe_code))]")
             && wasm_lib.contains("#[forbid(unsafe_code)]\npub mod classifier;"),
         "vault-browser-wasm missing strict unsafe_code gates"
     );
-    let uniffi_lib = fs::read_to_string(root.join("crates/vault-uniffi/src/lib.rs")).unwrap();
+    let uniffi_lib = read_lf(root.join("crates/vault-uniffi/src/lib.rs"));
     assert!(
         uniffi_lib.contains("#[forbid(unsafe_code)]\npub mod keystore;")
             && uniffi_lib.contains("#[forbid(unsafe_code)]\npub mod mobile_sync;"),
@@ -576,7 +569,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     for crate_name in ["vault-nm-host", "vault-browser-wasm", "vault-uniffi"] {
         for path in rust_files(&root.join("crates").join(crate_name).join("src")) {
             assert_spdx(&path);
-            let source = fs::read_to_string(&path).unwrap();
+            let source = read_lf(&path);
             assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
         }
     }
@@ -593,7 +586,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     }
     assert_spdx(&root.join("apps/coyote-desktop/src-tauri/build.rs"));
     for path in all_files(&root.join("apps/coyote-desktop/ui")) {
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         for forbidden in [
             "innerHTML",
             "outerHTML",
@@ -612,11 +605,11 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
         }
     }
-    let frontend = fs::read_to_string(root.join("apps/coyote-desktop/ui/app.js")).unwrap();
+    let frontend = read_lf(root.join("apps/coyote-desktop/ui/app.js"));
     assert!(!frontend.contains("status.status.state"));
     assert!(frontend.contains("return status.state;"));
     assert!(!frontend.contains("byId(\"current-keyfile-note\").textContent"));
-    let html = fs::read_to_string(root.join("apps/coyote-desktop/ui/index.html")).unwrap();
+    let html = read_lf(root.join("apps/coyote-desktop/ui/index.html"));
     assert!(html.contains("class=\"eye-toggle\" tabindex=\"-1\""));
     assert!(!html.contains(">Show</button>"));
     assert!(html.contains("<svg class=\"svg-sprite\" aria-hidden=\"true\">"));
@@ -626,7 +619,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(frontend.contains("existing_index:"));
     assert!(!frontend.contains("existingIndex:"));
     assert!(frontend.contains("byId(\"vault-content\").hidden = false;"));
-    let styles = fs::read_to_string(root.join("apps/coyote-desktop/ui/styles.css")).unwrap();
+    let styles = read_lf(root.join("apps/coyote-desktop/ui/styles.css"));
     assert!(styles.contains(".svg-sprite {"));
     assert!(styles.contains("z-index: 25"));
     assert!(styles.contains("#emergency-keyfile-modal { z-index: 20; }"));
@@ -646,15 +639,13 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         coyote_vault_core::sync::MAX_BATCH_REASSEMBLED_BYTES,
         448 * 1024 * 1024
     );
-    let envelope_source =
-        fs::read_to_string(root.join("crates/vault-core/src/envelope.rs")).unwrap();
+    let envelope_source = read_lf(root.join("crates/vault-core/src/envelope.rs"));
     assert!(
         envelope_source.contains("impl Drop for VaultRecord")
             && envelope_source.contains("self.zeroize();"),
         "VaultRecord must implement Drop calling self.zeroize() so filtered or unwound plaintexts never linger on heap"
     );
-    let profiles_source =
-        fs::read_to_string(root.join("crates/vault-daemon/src/profiles.rs")).unwrap();
+    let profiles_source = read_lf(root.join("crates/vault-daemon/src/profiles.rs"));
     for helper in [
         "pub fn resolve_with_existing_ancestor",
         "pub fn path_starts_with_mode",
@@ -668,34 +659,30 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             "missing shared path helper: {helper}"
         );
     }
-    let protocol_source =
-        fs::read_to_string(root.join("crates/vault-daemon/src/protocol.rs")).unwrap();
+    let protocol_source = read_lf(root.join("crates/vault-daemon/src/protocol.rs"));
     assert!(protocol_source.contains("StepUpRequired"));
     assert!(protocol_source.contains("RetrievePendingRecoveryKit"));
     assert!(protocol_source.contains("FinalizeRecoveryKitRotation"));
     assert!(protocol_source.contains("recent_secret_targets_in_window"));
-    let ipc_source = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    let ipc_source = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
     assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
     assert!(ipc_source.contains("require_human_step_up_for_shared_boundary"));
     assert!(ipc_source.contains("status_posture("));
     assert!(ipc_source.contains("first_dirty_mutation_ms"));
     assert!(ipc_source.contains("export_shared_folder_delta"));
     assert!(ipc_source.contains("coyoted-idle-probe"));
-    let daemon_integrations =
-        fs::read_to_string(root.join("crates/vault-daemon/src/integrations.rs")).unwrap();
+    let daemon_integrations = read_lf(root.join("crates/vault-daemon/src/integrations.rs"));
     assert!(!daemon_integrations.contains("BTreeSet<[u8; 20]>"));
     assert!(!daemon_integrations.contains("BTreeMap<String"));
-    let core_storage_source =
-        fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    let core_storage_source = read_lf(root.join("crates/vault-core/src/storage.rs"));
     assert!(core_storage_source.contains("PRAGMA fullfsync = ON;"));
     assert!(core_storage_source.contains("PRAGMA checkpoint_fullfsync = ON;"));
     assert!(core_storage_source.contains("pub fn prepare_recovery_kit_rotation("));
     assert!(core_storage_source.contains("pub fn commit_recovery_kit_rotation("));
     assert!(core_storage_source.contains("pub fn get_item_summary("));
-    let core_envelope_source =
-        fs::read_to_string(root.join("crates/vault-core/src/envelope.rs")).unwrap();
+    let core_envelope_source = read_lf(root.join("crates/vault-core/src/envelope.rs"));
     assert!(core_envelope_source.contains("pub fn decrypt_record_with_scratch("));
-    let readme_source = fs::read_to_string(root.join("README.md")).unwrap();
+    let readme_source = read_lf(root.join("README.md"));
     assert!(
         readme_source.contains("In today's era of agentic coding"),
         "README.md must retain the original agentic-coding motivation section"
@@ -705,35 +692,32 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             && readme_source.contains("docs/trusted-contact-recovery.webp"),
         "README.md must embed docs/trusted-contact-recovery.webp"
     );
-    let core_crypto_source =
-        fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
+    let core_crypto_source = read_lf(root.join("crates/vault-core/src/crypto.rs"));
     assert!(core_crypto_source.contains("pub struct VaultRuntimeIndex"));
-    let core_sync_binary =
-        fs::read_to_string(root.join("crates/vault-core/src/sync/binary.rs")).unwrap();
+    let core_sync_binary = read_lf(root.join("crates/vault-core/src/sync/binary.rs"));
     assert!(core_sync_binary.contains("pub file_cas_blobs:"));
-    let sync_transport_source =
-        fs::read_to_string(root.join("crates/vault-daemon/src/sync_transport.rs")).unwrap();
+    let sync_transport_source = read_lf(root.join("crates/vault-daemon/src/sync_transport.rs"));
     assert!(
         !sync_transport_source.contains("pub fn read_object_prefix"),
         "read_object_prefix must not be pub in sync_transport.rs"
     );
-    let cli_source = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    let cli_source = read_lf(root.join("crates/vault-cli/src/main.rs"));
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
-    let bridge = fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    let bridge = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
     for (crate_label, strict_source) in [
         (
             "vault-daemon",
-            fs::read_to_string(root.join("crates/vault-daemon/src/lib.rs")).unwrap(),
+            read_lf(root.join("crates/vault-daemon/src/lib.rs")),
         ),
         (
             "vault-daemon-bin",
-            fs::read_to_string(root.join("crates/vault-daemon/src/main.rs")).unwrap(),
+            read_lf(root.join("crates/vault-daemon/src/main.rs")),
         ),
         ("vault-cli", cli_source.clone()),
         ("vault-nm-host", nm_host_lib.clone()),
         (
             "vault-nm-host-bin",
-            fs::read_to_string(root.join("crates/vault-nm-host/src/main.rs")).unwrap(),
+            read_lf(root.join("crates/vault-nm-host/src/main.rs")),
         ),
         ("vault-browser-wasm", wasm_lib.clone()),
         ("vault-uniffi", uniffi_lib.clone()),
@@ -760,7 +744,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(bridge.contains("tauri::RunEvent::Reopen"));
     assert!(bridge.contains("fn reveal_auxiliary_window("));
     assert!(bridge.contains(".visible(false)"));
-    let core_ssh_source = fs::read_to_string(root.join("crates/vault-core/src/ssh.rs")).unwrap();
+    let core_ssh_source = read_lf(root.join("crates/vault-core/src/ssh.rs"));
     assert!(core_ssh_source.contains("EcdsaP256"));
     assert!(core_ssh_source.contains("EcdsaP384"));
     assert!(
@@ -783,8 +767,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         root.join("apps/coyote-desktop/src-tauri/entitlements.plist")
             .is_file()
     );
-    let entitlements =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/entitlements.plist")).unwrap();
+    let entitlements = read_lf(root.join("apps/coyote-desktop/src-tauri/entitlements.plist"));
     assert!(
         entitlements.contains("com.apple.security.device.camera"),
         "entitlements.plist must retain camera access for getUserMedia CYQ1 QR recovery"
@@ -803,7 +786,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         root.join("docs/architecture/DECISIONS.md"),
         root.join("apps/coyote-desktop/ui/styles.css"),
     ] {
-        let content = fs::read_to_string(&doc_path).unwrap().to_ascii_lowercase();
+        let content = read_lf(&doc_path).to_ascii_lowercase();
         for forbidden_brand_ux in [
             "1password-grade",
             "1password-style",
@@ -827,7 +810,7 @@ fn test_frontend_module_structure_and_consumer_features() {
         return;
     }
     let ui = root.join("apps/coyote-desktop/ui");
-    let html = fs::read_to_string(ui.join("index.html")).unwrap();
+    let html = read_lf(ui.join("index.html"));
     let mut ids = std::collections::BTreeSet::new();
     for id in html
         .split("id=\"")
@@ -836,7 +819,7 @@ fn test_frontend_module_structure_and_consumer_features() {
     {
         assert!(ids.insert(id), "duplicate element id: {id}");
     }
-    let app = fs::read_to_string(ui.join("app.js")).unwrap();
+    let app = read_lf(ui.join("app.js"));
     assert!(app.contains("function currentAuthArgs("));
     assert!(app.contains("document.querySelectorAll(\"[data-close-modal]\")"));
     for form in html.split("<form").skip(1) {
@@ -935,7 +918,7 @@ fn test_frontend_module_structure_and_consumer_features() {
         !html.contains("list-item-menu"),
         "index.html must not render list-item-menu"
     );
-    let styles = fs::read_to_string(ui.join("styles.css")).unwrap();
+    let styles = read_lf(ui.join("styles.css"));
     for forbidden_style in [
         ".row-copy-actions",
         ".item-row-menu-btn",
@@ -1019,22 +1002,22 @@ fn test_frontend_module_structure_and_consumer_features() {
     ] {
         assert!(ids.contains(id), "missing consumer surface: {id}");
     }
-    let wordlist = fs::read_to_string(ui.join("wordlist.js")).unwrap();
+    let wordlist = read_lf(ui.join("wordlist.js"));
     let count = wordlist
         .lines()
         .filter(|line| line.starts_with("  \"") && line.ends_with("\","))
         .count();
     assert!(count >= 1024, "curated wordlist has only {count} words");
     for path in all_files(&ui) {
-        let source = fs::read_to_string(path).unwrap().to_ascii_lowercase();
+        let source = read_lf(path).to_ascii_lowercase();
         assert!(!source.contains(&("watch".to_owned() + "tower")));
     }
     for path in rust_files(&root.join("crates")) {
-        let source = fs::read_to_string(path).unwrap();
+        let source = read_lf(path);
         assert!(!source.contains(&("Directory".to_owned() + "SyncTransport")));
         assert!(!source.contains(&(".coyote".to_owned() + "sync")));
     }
-    let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let workflow = read_lf(root.join(".github/workflows/ci.yml"));
     assert!(workflow.contains("node --check app.js"));
     assert!(workflow.contains("node --test ../tests/ui_smoke.test.mjs"));
 }
@@ -1049,7 +1032,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     if !is_monorepo(&root) {
         return;
     }
-    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let root_manifest = read_lf(root.join("Cargo.toml"));
     let workspace_version = root_manifest
         .lines()
         .find_map(|line| {
@@ -1065,34 +1048,32 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert_eq!(ver_parts.len(), 3);
     assert!(ver_parts[1] < 100 && ver_parts[2] < 100);
     let expected_version_code = ver_parts[0] * 10_000 + ver_parts[1] * 100 + ver_parts[2];
-    let integrations_manifest =
-        fs::read_to_string(root.join("crates/vault-integrations/Cargo.toml")).unwrap();
+    let integrations_manifest = read_lf(root.join("crates/vault-integrations/Cargo.toml"));
     assert!(integrations_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
     )));
-    let daemon_manifest = fs::read_to_string(root.join("crates/vault-daemon/Cargo.toml")).unwrap();
+    let daemon_manifest = read_lf(root.join("crates/vault-daemon/Cargo.toml"));
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
     )));
     assert!(daemon_manifest.contains(&format!(
         "coyote-vault-integrations = {{ path = \"../vault-integrations\", version = \"{workspace_version}\" }}"
     )));
-    let cli_manifest = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
+    let cli_manifest = read_lf(root.join("crates/vault-cli/Cargo.toml"));
     assert!(cli_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
     )));
     assert!(cli_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
-    let nm_host_manifest =
-        fs::read_to_string(root.join("crates/vault-nm-host/Cargo.toml")).unwrap();
+    let nm_host_manifest = read_lf(root.join("crates/vault-nm-host/Cargo.toml"));
     assert!(nm_host_manifest.contains(&format!(
         "coyote-vault-core = {{ path = \"../vault-core\", version = \"{workspace_version}\" }}"
     )));
     assert!(nm_host_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
-    let uniffi_manifest = fs::read_to_string(root.join("crates/vault-uniffi/Cargo.toml")).unwrap();
+    let uniffi_manifest = read_lf(root.join("crates/vault-uniffi/Cargo.toml"));
     assert!(uniffi_manifest.contains(&format!(
         "name = \"coyote-vault-uniffi\"\nversion = \"{workspace_version}\""
     )));
@@ -1106,14 +1087,13 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "apps/coyote-extension/manifest.json",
         "apps/coyote-extension/manifest.firefox.json",
     ] {
-        let ext_manifest = fs::read_to_string(root.join(ext_manifest_rel)).unwrap();
+        let ext_manifest = read_lf(root.join(ext_manifest_rel));
         assert!(
             ext_manifest.contains(&format!("\"version\": \"{workspace_version}\"")),
             "{ext_manifest_rel} version must match workspace version"
         );
     }
-    let android_gradle =
-        fs::read_to_string(root.join("apps/coyote-android/app/build.gradle.kts")).unwrap();
+    let android_gradle = read_lf(root.join("apps/coyote-android/app/build.gradle.kts"));
     assert!(
         android_gradle.contains(&format!("versionName = \"{workspace_version}\"")),
         "apps/coyote-android/app/build.gradle.kts versionName must match workspace version"
@@ -1122,7 +1102,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         android_gradle.contains(&format!("versionCode = {expected_version_code}")),
         "apps/coyote-android/app/build.gradle.kts versionCode must match computed {expected_version_code}"
     );
-    let ios_project = fs::read_to_string(root.join("apps/coyote-ios/project.yml")).unwrap();
+    let ios_project = read_lf(root.join("apps/coyote-ios/project.yml"));
     if ios_project.contains("MARKETING_VERSION:") {
         assert!(
             ios_project.contains(&format!("MARKETING_VERSION: \"{workspace_version}\"")),
@@ -1135,8 +1115,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
             "apps/coyote-ios/project.yml CURRENT_PROJECT_VERSION must match computed {expected_version_code}"
         );
     }
-    let desktop_manifest =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/Cargo.toml")).unwrap();
+    let desktop_manifest = read_lf(root.join("apps/coyote-desktop/src-tauri/Cargo.toml"));
     assert!(desktop_manifest.contains(&format!(
         "name = \"coyote-desktop\"\nversion = \"{workspace_version}\""
     )));
@@ -1144,8 +1123,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(desktop_manifest.contains(&format!(
         "coyote-vault-daemon = {{ path = \"../../../crates/vault-daemon\", version = \"{workspace_version}\", default-features = false }}"
     )));
-    let desktop_config =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json")).unwrap();
+    let desktop_config = read_lf(root.join("apps/coyote-desktop/src-tauri/tauri.conf.json"));
     assert!(desktop_config.contains(&format!("\"version\": \"{workspace_version}\"")));
     assert!(
         desktop_config.contains("\"contentProtected\": true")
@@ -1153,8 +1131,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "main desktop window must ship with contentProtected: true"
     );
     let desktop_capabilities =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/capabilities/default.json"))
-            .unwrap();
+        read_lf(root.join("apps/coyote-desktop/src-tauri/capabilities/default.json"));
     for required_window in ["\"main\"", "\"quick-access\"", "\"mini-item\""] {
         assert!(
             desktop_capabilities.contains(required_window),
@@ -1190,7 +1167,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     for workflow in expected_workflows {
         let path = root.join(".github/workflows").join(workflow);
         assert!(path.exists());
-        let source = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let source = read_lf(path);
         assert!(source.contains("permissions:\n  contents: read"));
         assert!(!source.contains("actions/checkout"));
         assert!(
@@ -1214,9 +1191,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         }
     }
 
-    let codeql = fs::read_to_string(root.join(".github/workflows/codeql.yml"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let codeql = read_lf(root.join(".github/workflows/codeql.yml"));
     assert!(codeql.contains("github/codeql-action/init@"));
     assert!(codeql.contains("github/codeql-action/analyze@"));
     assert!(codeql.contains("queries: +security-and-quality"));
@@ -1228,9 +1203,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(codeql.contains("apps/coyote-desktop/src-tauri/Cargo.toml"));
     assert!(codeql.contains("crates/vault-uniffi/Cargo.toml"));
 
-    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let ci = read_lf(root.join(".github/workflows/ci.yml"));
     assert!(ci.contains("on:\n  push:"));
     assert!(ci.contains("  pull_request:"));
     assert!(ci.contains("guardrails:"));
@@ -1251,9 +1224,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
         "if: runner.os == 'Windows'\n        shell: bash\n        run: echo \"RUST_TEST_THREADS=1\" >> \"$GITHUB_ENV\""
     ));
 
-    let release = fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let release = read_lf(root.join(".github/workflows/release.yml"));
     assert!(release.contains("export RUST_TEST_THREADS=1"));
     assert!(release.contains("--verify-tag"));
     assert!(release.contains("cp LICENSE NOTICE README.md"));
@@ -1278,7 +1249,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
 
     let codeowners_path = root.join(".github/CODEOWNERS");
     assert!(codeowners_path.exists());
-    let codeowners = fs::read_to_string(codeowners_path).unwrap();
+    let codeowners = read_lf(codeowners_path);
     for protected in [
         "/.github/",
         "/.cargo/",
@@ -1301,11 +1272,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
 
     let security_path = root.join("SECURITY.md");
     assert!(security_path.exists());
-    assert!(
-        fs::read_to_string(security_path)
-            .unwrap()
-            .contains("/security/advisories/new")
-    );
+    assert!(read_lf(security_path).contains("/security/advisories/new"));
 }
 
 fn read_context_markdown(path: &Path, maximum_bytes: u64) -> String {
@@ -1316,7 +1283,7 @@ fn read_context_markdown(path: &Path, maximum_bytes: u64) -> String {
         metadata.len() <= maximum_bytes,
         "context file exceeds {maximum_bytes} bytes: {path:?}"
     );
-    let source = fs::read_to_string(path).unwrap();
+    let source = read_lf(path);
     assert!(
         !source.contains("@["),
         "inline expansion link found in {path:?}"
@@ -1444,7 +1411,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     assert!(self_audit.is_file());
     assert!(fs::metadata(&full_check).unwrap().len() > 0);
     assert!(fs::metadata(&self_audit).unwrap().len() > 0);
-    let full_check_source = fs::read_to_string(&full_check).unwrap();
+    let full_check_source = read_lf(&full_check);
     assert!(
         full_check_source.contains(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"),
         "full-check.sh must invoke deterministic pre-commit self-audit.py gate"
@@ -1478,11 +1445,11 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     for document in ["CURRENT_ARCHITECTURE.md", "DECISIONS.md"] {
         let path = root.join("docs/architecture").join(document);
         assert!(path.is_file(), "missing architecture document: {path:?}");
-        assert!(!fs::read_to_string(path).unwrap().trim().is_empty());
+        assert!(!read_lf(path).trim().is_empty());
     }
 
     // Enforce ADR-026 greenfield symmetry, epoch-bound background workers, Step-Up ordering, and UI epoch guards.
-    let core_storage = fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    let core_storage = read_lf(root.join("crates/vault-core/src/storage.rs"));
     assert!(
         !core_storage.contains("unpopulated_legacy_trash")
             && !core_storage.contains("Unpopulated trash set"),
@@ -1509,7 +1476,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         "export_recovery_qr must verify current slot before unwrapping recovery_seed"
     );
 
-    let daemon_ipc = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    let daemon_ipc = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
     assert!(
         daemon_ipc.contains("struct SyncSessionBinding")
             && daemon_ipc.contains("ensure_sync_write_allowed")
@@ -1517,28 +1484,25 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && daemon_ipc.contains("list_all_bounded"),
         "daemon ipc.rs must bind sync/breach passes to (profile_id, unlock_epoch), hook lock cancellation, and bound ListItems"
     );
-    let daemon_integrations =
-        fs::read_to_string(root.join("crates/vault-daemon/src/integrations.rs")).unwrap();
+    let daemon_integrations = read_lf(root.join("crates/vault-daemon/src/integrations.rs"));
     assert!(
         daemon_integrations.contains("fn ct_opt_tag_eq(")
             && daemon_integrations.contains("check_sorted_sha1_cancellable("),
         "daemon integrations.rs must use constant-time HMAC tag checks and cancellable password breach providers"
     );
-    let export_vault =
-        fs::read_to_string(root.join("crates/vault-daemon/src/export_vault.rs")).unwrap();
+    let export_vault = read_lf(root.join("crates/vault-daemon/src/export_vault.rs"));
     assert!(
         export_vault.contains("zero_wipe_and_remove_file(dest_path)")
             && export_vault.contains("impl Drop for CollectedStructure"),
         "export_vault.rs must zero-wipe failed non-hardlink destinations and zeroize CollectedStructure on drop"
     );
-    let app_js = fs::read_to_string(root.join("apps/coyote-desktop/ui/app.js")).unwrap();
+    let app_js = read_lf(root.join("apps/coyote-desktop/ui/app.js"));
     assert!(
         app_js.contains("pending.epoch === workspaceEpoch")
             && app_js.contains("LINK_FILTER_DEBOUNCE_MS"),
         "ui/app.js must bind unsaved-draft continuations to workspaceEpoch and debounce link filter inputs"
     );
-    let tauri_lib =
-        fs::read_to_string(root.join("apps/coyote-desktop/src-tauri/src/lib.rs")).unwrap();
+    let tauri_lib = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
     assert!(
         tauri_lib.contains("CHIME_PREVIEW_ACTIVE"),
         "src-tauri/src/lib.rs must coalesce overlapping preview_system_chime requests"
@@ -1546,7 +1510,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
 
     // Enforce ADR-028 string-interned CYBC1, grant_seq invite parity, pre-write Windows DACLs,
     // READY-handshaked idle worker teardown, webcam track teardown, and single-pass 100k exports.
-    let core_lookout = fs::read_to_string(root.join("crates/vault-core/src/lookout.rs")).unwrap();
+    let core_lookout = read_lf(root.join("crates/vault-core/src/lookout.rs"));
     assert!(
         core_lookout.contains("pub const MAX_UNIQUE_BREACH_TITLES: usize = 8_192;")
             && core_lookout.contains("pub fn sanitize_and_fit_breach_cache_entries("),
@@ -1558,15 +1522,13 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && core_storage.contains("indexed_keys.sort_unstable_by(|left, right|"),
         "storage.rs must enforce grant_seq in accept_folder_invite, verify cached block partitions in list_files, and sort batch primary keys"
     );
-    let daemon_biometrics =
-        fs::read_to_string(root.join("crates/vault-daemon/src/biometrics.rs")).unwrap();
+    let daemon_biometrics = read_lf(root.join("crates/vault-daemon/src/biometrics.rs"));
     assert!(
         daemon_biometrics.contains("fn normalize_windows_icacls_path_str(")
             && daemon_biometrics.contains("pub fn create_new_private_file_sync("),
         "biometrics.rs must normalize Windows icacls paths and harden 0-byte handles before writing bytes"
     );
-    let daemon_session =
-        fs::read_to_string(root.join("crates/vault-daemon/src/session.rs")).unwrap();
+    let daemon_session = read_lf(root.join("crates/vault-daemon/src/session.rs"));
     assert!(
         daemon_session.contains("fn on_session_locked(&self)")
             && daemon_session.contains("[Console]::Out.WriteLine('READY')"),
@@ -1595,8 +1557,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && core_storage.contains("pub fn has_pending_outbound_sync("),
         "storage.rs must expose O(1) breach_cache_meta and has_pending_outbound_sync probes"
     );
-    let sync_transport =
-        fs::read_to_string(root.join("crates/vault-daemon/src/sync_transport.rs")).unwrap();
+    let sync_transport = read_lf(root.join("crates/vault-daemon/src/sync_transport.rs"));
     assert!(
         sync_transport.contains("fn ensure_sync_channel_directory(")
             && sync_transport.contains("fn write_new_sync_ciphertext_file(")
@@ -1609,9 +1570,8 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && daemon_biometrics.contains("fn resolve_bundled_helper_from_exe_path("),
         "biometrics.rs must cache hardened private directories, classify FAT32/exFAT exit codes, and prefer bundled macOS Touch ID helpers"
     );
-    let macos_helper_plist =
-        fs::read_to_string(root.join("crates/vault-daemon/macos/Info.plist")).unwrap();
-    let package_macos_dmg = fs::read_to_string(root.join("scripts/package-macos-dmg.sh")).unwrap();
+    let macos_helper_plist = read_lf(root.join("crates/vault-daemon/macos/Info.plist"));
+    let package_macos_dmg = read_lf(root.join("scripts/package-macos-dmg.sh"));
     assert!(
         macos_helper_plist.contains("<key>LSBackgroundOnly</key><true/>")
             && package_macos_dmg.contains("Coyote Vault Auth.app")
@@ -1627,8 +1587,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
 
     // Enforce ADR-030 persisted CloudSyncState shared-folder dirty queues, O(|compromised|)
     // breach projection + inline header stamps, Zone-1 vs Zone-3 DACL split, and bundled helper codesign.
-    let core_sync_bin =
-        fs::read_to_string(root.join("crates/vault-core/src/sync/binary.rs")).unwrap();
+    let core_sync_bin = read_lf(root.join("crates/vault-core/src/sync/binary.rs"));
     assert!(
         core_sync_bin.contains("pub dirty_shared_records:")
             && core_sync_bin.contains("pub full_shared_checkpoint_folders:")
@@ -1637,8 +1596,8 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && core_storage.contains("fn read_header_manifest_stamps("),
         "vault-core must persist shared-folder dirty queues in CloudSyncState, expose O(|compromised|) breach candidate lookups, and probe inline vault_header stamps without reading overflow BLOBs"
     );
-    let daemon_ipc = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
-    let cli_main = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    let daemon_ipc = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
+    let cli_main = read_lf(root.join("crates/vault-cli/src/main.rs"));
     assert!(
         daemon_biometrics.contains("pub fn create_new_external_user_file_sync(")
             && daemon_biometrics.contains("pub fn should_tolerate_windows_icacls_exit_code(")
@@ -1670,7 +1629,7 @@ fn test_raw_ciphertext_leakage_assertions_enforce_collision_safe_sentinel_floor(
     let windows_prefix = concat!(".", "windows(");
     let fixed_floor_decl = "const MIN_RAW_LEAK_SENTINEL_BYTES: usize = 14;";
     for (path, expected_dynamic_windows) in targets {
-        let source = fs::read_to_string(&path).unwrap();
+        let source = read_lf(&path);
         assert!(
             source.contains(fixed_floor_decl),
             "{path:?} must declare {fixed_floor_decl} to guard raw-ciphertext leakage tests against short-needle random AEAD collisions"
@@ -1838,7 +1797,7 @@ fn extract_rust_fn_declaration_name(line: &str) -> Option<&str> {
 }
 
 fn assert_rust_file_and_method_documentation(path: &Path, check_methods: bool) {
-    let source = fs::read_to_string(path).unwrap();
+    let source = read_lf(path);
     let lines: Vec<&str> = source.lines().collect();
     let module_doc_count = lines
         .iter()
@@ -1945,7 +1904,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     }
 
     let app_js_path = root.join("apps/coyote-desktop/ui/app.js");
-    let app_js = fs::read_to_string(&app_js_path).unwrap();
+    let app_js = read_lf(&app_js_path);
     let app_lines: Vec<&str> = app_js.lines().collect();
     assert!(
         app_lines
@@ -2025,7 +1984,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         ),
     ] {
         let full_path = root.join(rel_path);
-        let text = fs::read_to_string(&full_path).unwrap();
+        let text = read_lf(&full_path);
         let header: String = text.lines().take(30).collect::<Vec<_>>().join("\n");
         assert!(
             header.contains(marker),
@@ -2036,8 +1995,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     // ADR-031 structural invariants: DistressEnrollment stores strictly one-way verifier hashes
     // (never plaintext/reversible `distress_pin`), and `vault-cli` delegates `.kdbx` parsing to
     // `vault-daemon`'s isolated archive worker without a duplicate parser or direct `keepass` dep.
-    let distress_src =
-        fs::read_to_string(root.join("crates/vault-daemon/src/distress.rs")).unwrap();
+    let distress_src = read_lf(root.join("crates/vault-daemon/src/distress.rs"));
     let struct_start = distress_src
         .find("struct DistressEnrollment {")
         .expect("DistressEnrollment struct must exist");
@@ -2054,7 +2012,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         !root.join("crates/vault-cli/src/import_kdbx.rs").exists(),
         "crates/vault-cli/src/import_kdbx.rs must stay deleted; KDBX parsing runs out-of-process in vault-daemon"
     );
-    let cli_cargo = fs::read_to_string(root.join("crates/vault-cli/Cargo.toml")).unwrap();
+    let cli_cargo = read_lf(root.join("crates/vault-cli/Cargo.toml"));
     let cli_runtime_deps = cli_cargo
         .split("[dependencies]")
         .nth(1)
@@ -2071,32 +2029,31 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     // bounded `wait_for_inflight_sync_bounded` draining on lock/Distress, streaming multi-part
     // archive worker + standalone CLI `--internal-parse-archive`, and macOS Touch ID helper
     // `CFBundleIdentifier` + ad-hoc digest pinning.
-    let crypto_src = fs::read_to_string(root.join("crates/vault-core/src/crypto.rs")).unwrap();
+    let crypto_src = read_lf(root.join("crates/vault-core/src/crypto.rs"));
     assert!(
         crypto_src.contains("pub personal_folder_members_base64: String,"),
         "VaultRuntimeIndex.personal_folder_members_base64 must use a single packed binary-Base64 String"
     );
-    let ipc_src = fs::read_to_string(root.join("crates/vault-daemon/src/ipc.rs")).unwrap();
+    let ipc_src = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
     assert!(
         ipc_src.contains("fn wait_for_inflight_sync_bounded(")
             && ipc_src.contains("struct SyncLockGuard<"),
         "ipc.rs must track sync_in_flight via SyncLockGuard and drain boundedly via wait_for_inflight_sync_bounded"
     );
-    let worker_src =
-        fs::read_to_string(root.join("crates/vault-daemon/src/archive_worker.rs")).unwrap();
+    let worker_src = read_lf(root.join("crates/vault-daemon/src/archive_worker.rs"));
     assert!(
         worker_src.contains("fn read_worker_multipart_stream(")
             && worker_src.contains("fn locate_archive_worker_from_exe(")
             && !worker_src.contains("run_command_with_timeout_bounded("),
         "archive_worker.rs must stream child stdout directly and canonicalize current_exe()"
     );
-    let cli_main_src = fs::read_to_string(root.join("crates/vault-cli/src/main.rs")).unwrap();
+    let cli_main_src = read_lf(root.join("crates/vault-cli/src/main.rs"));
     assert!(
         cli_main_src.contains("maybe_run_internal_archive_worker_from_args()")
             && cli_main_src.contains("--internal-parse-archive"),
         "vault-cli must handle --internal-parse-archive early for standalone installs without coyoted"
     );
-    let bio_src = fs::read_to_string(root.join("crates/vault-daemon/src/biometrics.rs")).unwrap();
+    let bio_src = read_lf(root.join("crates/vault-daemon/src/biometrics.rs"));
     assert!(
         bio_src.contains("EXPECTED_TOUCHID_HELPER_BUNDLE_ID")
             && bio_src.contains("\"com.coyote.vault.touchid\"")
@@ -2108,14 +2065,14 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     // ADR-033 structural invariants: deterministic embedded Touch ID staging in `package-macos-dmg.sh`
     // (zero secondary `/usr/bin/clang` compilation), symmetric `personal_folder_ids` subset check in
     // `validate_structural_invariants`, per-profile `profile_sync_locks`, and in-place `SlotsManifest` AEAD.
-    let dmg_script = fs::read_to_string(root.join("scripts/package-macos-dmg.sh")).unwrap();
+    let dmg_script = read_lf(root.join("scripts/package-macos-dmg.sh"));
     assert!(
         dmg_script.contains("--internal-stage-touchid-helper")
             && dmg_script.contains("touchid_helper.macho")
             && !dmg_script.contains("/usr/bin/clang"),
         "package-macos-dmg.sh must stage the embedded build.rs Touch ID helper without invoking clang a second time"
     );
-    let storage_src = fs::read_to_string(root.join("crates/vault-core/src/storage.rs")).unwrap();
+    let storage_src = read_lf(root.join("crates/vault-core/src/storage.rs"));
     assert!(
         storage_src.contains("!self.personal_folder_ids.contains(folder_id)")
             && storage_src.contains("!self.shared_folder_ids.contains(folder_id)"),
@@ -2150,8 +2107,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         "storage.rs must reconcile out-of-order personal folders in O(1) without scan_items_matching_inner fallbacks and preserve warm items_mutation_epoch on 0-change merges and tombstone GC"
     );
     let self_audit_src =
-        fs::read_to_string(root.join(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"))
-            .unwrap();
+        read_lf(root.join(".agents/skills/pre-commit-self-audit/scripts/self-audit.py"));
     assert!(
         self_audit_src.contains("HOT_STORAGE_O1_FNS")
             && self_audit_src.contains("FORBIDDEN_FULL_VAULT_SCAN_CALLS")
@@ -2191,7 +2147,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         coyote_vault_core::emergency::EFF_SHORT_WORDLIST_2.len(),
         1_296
     );
-    let wordlist_js = fs::read_to_string(root.join("apps/coyote-desktop/ui/wordlist.js")).unwrap();
+    let wordlist_js = read_lf(root.join("apps/coyote-desktop/ui/wordlist.js"));
     let js_words: Vec<&str> = wordlist_js
         .split('"')
         .enumerate()
@@ -2206,8 +2162,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         storage_src.contains("LockedBuffer<160>"),
         "CachedManifestState must pin emergency_recovery.locator_key in LockedBuffer<160>"
     );
-    let emergency_src =
-        fs::read_to_string(root.join("crates/vault-core/src/emergency.rs")).unwrap();
+    let emergency_src = read_lf(root.join("crates/vault-core/src/emergency.rs"));
     let chal_start = emergency_src
         .find("pub struct EmergencyShareChallenge {")
         .expect("EmergencyShareChallenge struct must exist");
@@ -2251,7 +2206,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         "apps/coyote-extension/popup.js",
         "apps/coyote-extension/wasm_loader.js",
     ] {
-        let js_src = fs::read_to_string(root.join(ext_js)).unwrap();
+        let js_src = read_lf(root.join(ext_js));
         for forbidden in [
             "innerHTML",
             "outerHTML",
@@ -2282,7 +2237,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
                 continue;
             }
             assert_spdx(&path);
-            let src = fs::read_to_string(&path).unwrap();
+            let src = read_lf(&path);
             for forbidden in ["XChaCha20", "Argon2id", "ML-KEM-1024", "rusqlite"] {
                 assert!(
                     !src.contains(forbidden),

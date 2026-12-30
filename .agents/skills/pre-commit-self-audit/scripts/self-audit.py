@@ -1192,6 +1192,13 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyote.vault.nm.json`, and all 5 HKCU `NativeMessagingHosts\com.coyote.vault.nm` browser keys'
         )
+    guardrails_txt = (root / "crates/vault-core/tests/architecture_guardrails.rs").read_text(
+        encoding="utf-8"
+    )
+    if "fn read_lf(" not in guardrails_txt or guardrails_txt.count("fs::read_to_string(") != 1:
+        errors.append(
+            "crates/vault-core/tests/architecture_guardrails.rs: must route all text reads through `read_lf(...)` (`fs::read_to_string` count == 1) so Windows `core.autocrlf` CRLF checkouts never fail multi-line assertions"
+        )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:
