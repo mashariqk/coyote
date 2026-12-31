@@ -421,9 +421,9 @@ test("WebCrypto 16-field HMAC-SHA256 v2 signer frames save_login, copy_password,
   const pairingId = "12345678-1234-4234-8234-1234567890ab";
   const profileId = "87654321-4321-4321-8321-ba0987654321";
   const extensionOrigin = resolveCanonicalExtensionOrigin({
-    runtime: { id: "Coyote-Vault@Coyote.Security" },
+    runtime: { id: "Security@CoyoteVault.com" },
   });
-  assert.equal(extensionOrigin, "moz-addon://coyote-vault@coyote.security");
+  assert.equal(extensionOrigin, "moz-addon://security@coyotevault.com");
 
   const { generatorSpec: pwSpec } = normalizeAndFormatGeneratorSpec({
     mode: "password",
@@ -766,13 +766,18 @@ test("serialized storage.local nextSeq under concurrent Promise.all, anti-self-u
       tab: { id: 77, url: "https://github.com/login", title: "GitHub" },
     };
 
-    // 1. Complete pairing initializes `nextSeq: 1` in `storage.local`.
+    // 1. Complete pairing initializes `nextSeq: 1` in `storage.local` with ZERO `secretBase64`.
     const pairedResp = await handleExtensionMessage(
       { type: "complete_pairing", pairingCode: "acorn-brisk-cobalt-ember" },
       popupSender
     );
     assert.equal(pairedResp.status, "paired");
     assert.equal(storageMap.get("coyote_pairing_v2").nextSeq, 1);
+    assert.equal(
+      "secretBase64" in storageMap.get("coyote_pairing_v2"),
+      false,
+      "complete_pairing must never write secretBase64 to storage.local"
+    );
 
     // 2. Fire 5 concurrent authenticated RPCs via Promise.all — seq must arrive strictly 1, 2, 3, 4, 5!
     observedNativeCalls.length = 0;
@@ -1020,7 +1025,7 @@ test("Firefox globalThis.browser Promise-only runtime enforces strict 2-arg send
     globalThis.chrome = undefined;
     globalThis.browser = {
       runtime: {
-        id: "coyote-vault@coyote.security",
+        id: "security@coyotevault.com",
         getURL: (rel) => `moz-extension://12345678-1234-1234-1234-123456789abc/${rel}`,
         sendNativeMessage: async (...args) => {
           nativeArityObserved = args.length;
@@ -1045,7 +1050,7 @@ test("Firefox globalThis.browser Promise-only runtime enforces strict 2-arg send
       },
     };
     const popupSender = {
-      id: "coyote-vault@coyote.security",
+      id: "security@coyotevault.com",
       url: "moz-extension://12345678-1234-1234-1234-123456789abc/popup.html",
     };
     const state = await handleExtensionMessage({ type: "bridge_status" }, popupSender);
@@ -1082,6 +1087,15 @@ test("Chrome and Firefox MV3 manifests enforce 1:1 permissions, exact PNG icon d
   for (const manifest of [chromeManifest, firefoxManifest]) {
     assert.equal(manifest.manifest_version, 3);
     assert.equal(manifest.content_scripts[0].all_frames, false);
+    assert.deepEqual(manifest.content_scripts[0].matches, [
+      "https://*/*",
+      "http://localhost/*",
+      "http://127.0.0.1/*",
+    ]);
+    assert.ok(
+      !manifest.content_scripts[0].matches.some((m) => m.includes("[::1]")),
+      "content_scripts.matches must not include bracketed IPv6 patterns rejected by Chromium URLPattern"
+    );
     assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'self'"));
     assert.deepEqual(manifest.permissions, expectedPermissions);
     assert.deepEqual(manifest.icons, expectedIcons);
@@ -1101,7 +1115,7 @@ test("Chrome and Firefox MV3 manifests enforce 1:1 permissions, exact PNG icon d
 
   assert.equal(
     firefoxManifest.browser_specific_settings.gecko.id,
-    "coyote-vault@coyote.security"
+    "security@coyotevault.com"
   );
   assert.equal(firefoxManifest.browser_specific_settings.gecko.strict_min_version, "128.0");
   assert.deepEqual(firefoxManifest.browser_specific_settings.gecko.data_collection_permissions, {
@@ -1769,4 +1783,1079 @@ test("fill_credential scrubs password and returns tab_origin_changed when tab cl
     globalThis.chrome = prevChrome;
     globalThis.browser = prevBrowser;
   }
+});
+
+/**
+ * Creates a W3C-compatible in-memory IndexedDB harness supporting `open`, `onupgradeneeded`,
+ * `createObjectStore`, `transaction`, and structured `CryptoKey` persistence across VM reloads.
+ * @returns {{ indexedDB: object, inspectRecord: (dbName: string, storeName: string, key: string) => any, deleteRecord: (dbName: string, storeName: string, key: string) => boolean }} Mock IndexedDB factory and test inspectors.
+ */
+function createMockIndexedDbHarness() {
+  const databases = new Map();
+
+  const cloneIdbValue = (val) => {
+    if (!val || typeof val !== "object") return val;
+    if (Object.prototype.toString.call(val) === "[object CryptoKey]") {
+      return val;
+    }
+    const copy = {};
+    for (const [k, v] of Object.entries(val)) {
+      copy[k] = cloneIdbValue(v);
+    }
+    return copy;
+  };
+
+  const indexedDB = {
+    open(dbName, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        let dbMeta = databases.get(dbName);
+        let needsUpgrade = false;
+        if (!dbMeta) {
+          dbMeta = { version, stores: new Map() };
+          databases.set(dbName, dbMeta);
+          needsUpgrade = true;
+        } else if (version > dbMeta.version) {
+          dbMeta.version = version;
+          needsUpgrade = true;
+        }
+
+        let closed = false;
+        const dbHandle = {
+          name: dbName,
+          version: dbMeta.version,
+          objectStoreNames: {
+            contains(storeName) {
+              return dbMeta.stores.has(storeName);
+            },
+          },
+          createObjectStore(storeName) {
+            if (!dbMeta.stores.has(storeName)) {
+              dbMeta.stores.set(storeName, new Map());
+            }
+            return {};
+          },
+          close() {
+            closed = true;
+          },
+          transaction(storeName, mode = "readonly") {
+            if (closed) {
+              throw new Error("InvalidStateError: IndexedDB connection is closed.");
+            }
+            const backingStore = dbMeta.stores.get(storeName);
+            if (!backingStore) {
+              throw new Error(`NotFoundError: Object store ${storeName} not found.`);
+            }
+            const tx = {
+              mode,
+              error: null,
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore(requestedName) {
+                if (requestedName !== storeName) {
+                  throw new Error(`NotFoundError: Store ${requestedName} not in transaction.`);
+                }
+                return {
+                  get(key) {
+                    const opReq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      const raw = backingStore.get(String(key));
+                      opReq.result = raw === undefined ? undefined : cloneIdbValue(raw);
+                      if (typeof opReq.onsuccess === "function") opReq.onsuccess();
+                      queueMicrotask(() => {
+                        if (typeof tx.oncomplete === "function") tx.oncomplete();
+                      });
+                    });
+                    return opReq;
+                  },
+                  put(value, key) {
+                    if (mode !== "readwrite") {
+                      throw new Error("ReadOnlyError: Transaction is readonly.");
+                    }
+                    const opReq = { result: key, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      backingStore.set(String(key), cloneIdbValue(value));
+                      if (typeof opReq.onsuccess === "function") opReq.onsuccess();
+                      queueMicrotask(() => {
+                        if (typeof tx.oncomplete === "function") tx.oncomplete();
+                      });
+                    });
+                    return opReq;
+                  },
+                  delete(key) {
+                    if (mode !== "readwrite") {
+                      throw new Error("ReadOnlyError: Transaction is readonly.");
+                    }
+                    const opReq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      backingStore.delete(String(key));
+                      if (typeof opReq.onsuccess === "function") opReq.onsuccess();
+                      queueMicrotask(() => {
+                        if (typeof tx.oncomplete === "function") tx.oncomplete();
+                      });
+                    });
+                    return opReq;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+
+        req.result = dbHandle;
+        if (needsUpgrade && typeof req.onupgradeneeded === "function") {
+          req.onupgradeneeded();
+        }
+        if (typeof req.onsuccess === "function") {
+          req.onsuccess();
+        }
+      });
+      return req;
+    },
+  };
+
+  return {
+    indexedDB,
+    inspectRecord(dbName, storeName, key) {
+      return databases.get(dbName)?.stores.get(storeName)?.get(String(key)) ?? null;
+    },
+    deleteRecord(dbName, storeName, key) {
+      return Boolean(databases.get(dbName)?.stores.get(storeName)?.delete(String(key)));
+    },
+  };
+}
+
+/**
+ * Evaluates `apps/coyote-extension/background.js` inside a fresh isolated V8 `vm` service-worker
+ * context (`window` and `document` undefined!) to simulate cold Chrome MV3 service-worker reloads.
+ * @param {object} env - Shared browser runtime services (`chrome`, `browser`, `indexedDB`, `cryptoOverride`).
+ * @returns {object} Exported background handlers and command listeners for the booted worker instance.
+ */
+function bootBackgroundWorkerInFreshVm({
+  chrome = undefined,
+  browser = undefined,
+  indexedDB = undefined,
+  cryptoOverride = null,
+} = {}) {
+  const rawSrc = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const vmReadySrc =
+    rawSrc
+      .replace(
+        'import { classifyPageFieldsWithWasm } from "./wasm_loader.js";',
+        "const { classifyPageFieldsWithWasm } = __injectedWasmLoader;"
+      )
+      .replace(/^export\s+(async\s+function\s+|function\s+|const\s+)/gm, "$1") +
+    "\nglobalThis.__coyoteBgExports = { NATIVE_HOST_NAME, handleExtensionMessage, openPairingKeyDb, storageSessionGet, storageSessionSet, storageSessionRemove, signBrowserRequest, verifySenderTabOrigin };\n";
+
+  const vmContext = vm.createContext({
+    __injectedWasmLoader: { classifyPageFieldsWithWasm },
+    crypto: cryptoOverride || globalThis.crypto,
+    CryptoKey: globalThis.CryptoKey,
+    indexedDB,
+    chrome,
+    browser,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+  });
+  vmContext.globalThis = vmContext;
+  vm.runInContext(vmReadySrc, vmContext, { filename: "background.js" });
+  return vmContext.__coyoteBgExports;
+}
+
+test("ADR-039 Slice 4: non-extractable IndexedDB pairing CryptoKey, zero secretBase64 in storage.local, one-time legacy migration, and orphan metadata cleanup", async () => {
+  const idbHarness = createMockIndexedDbHarness();
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const secret = new Uint8Array(32).fill(0x7a);
+  const secretBase64 = bytesToBase64NoPad(secret);
+  const pairingId = "11112222-3333-4444-8555-666677778888";
+  const profileId = "99990000-aaaa-4bbb-8ccc-ddddeeeeffff";
+  const extId = "abcdefghijklmnopabcdefghijklmnop";
+  const extOrigin = `chrome-extension://${extId}`;
+
+  let importKeyCount = 0;
+  const spiedCrypto = {
+    getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    subtle: {
+      importKey: async (...args) => {
+        importKeyCount += 1;
+        return globalThis.crypto.subtle.importKey(...args);
+      },
+      generateKey: globalThis.crypto.subtle.generateKey.bind(globalThis.crypto.subtle),
+      sign: globalThis.crypto.subtle.sign.bind(globalThis.crypto.subtle),
+      digest: globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle),
+      encrypt: globalThis.crypto.subtle.encrypt.bind(globalThis.crypto.subtle),
+      decrypt: globalThis.crypto.subtle.decrypt.bind(globalThis.crypto.subtle),
+      exportKey: globalThis.crypto.subtle.exportKey.bind(globalThis.crypto.subtle),
+    },
+  };
+
+  let pairingRevokedOnDaemon = false;
+  const observedNativeCalls = [];
+
+  const mockChrome = {
+    runtime: {
+      id: extId,
+      getURL: (rel) => `${extOrigin}/${rel}`,
+      sendNativeMessage: async (_host, payload) => {
+        observedNativeCalls.push(structuredClone(payload));
+        if (payload.op === "complete_pairing") {
+          return {
+            status: "pairing_completed",
+            profile_id: profileId,
+            pairing: {
+              pairing_id: pairingId,
+              profile_id: profileId,
+              label: "Chrome IndexedDB Test",
+            },
+            pairing_secret_base64: secretBase64,
+          };
+        }
+        if (payload.op === "status") {
+          if (payload.auth) {
+            const expectedSig = computeReferenceHmacBase64(secret, [
+              "coyote-browser-hmac-v2",
+              pairingId,
+              profileId,
+              extOrigin,
+              String(payload.auth.seq),
+              String(payload.auth.timestamp_ms),
+              payload.auth.nonce_hex,
+              "status",
+              "",
+              "",
+              "",
+              "",
+              "",
+              "",
+              "",
+              "",
+            ]);
+            assert.equal(payload.auth.signature_base64, expectedSig);
+          }
+          return {
+            status: "bridge_state",
+            daemon_running: true,
+            paired: Boolean(payload.auth) && !pairingRevokedOnDaemon,
+            pairing_revoked: pairingRevokedOnDaemon,
+            state: "unlocked",
+          };
+        }
+        if (payload.op === "list_candidates") {
+          const expectedSig = computeReferenceHmacBase64(secret, [
+            "coyote-browser-hmac-v2",
+            pairingId,
+            profileId,
+            extOrigin,
+            String(payload.auth.seq),
+            String(payload.auth.timestamp_ms),
+            payload.auth.nonce_hex,
+            "list_candidates",
+            payload.tab_origin,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+          ]);
+          assert.equal(payload.auth.signature_base64, expectedSig);
+          return { status: "candidates", origin: payload.tab_origin, candidates: [] };
+        }
+        if (payload.op === "revoke_self") {
+          return { status: "unpaired" };
+        }
+        return { status: "ok" };
+      },
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+    },
+    storage: {
+      local: {
+        get: async (key) => ({ [key]: localMap.get(key) }),
+        set: async (obj) => {
+          for (const [k, v] of Object.entries(obj)) {
+            localMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+        },
+        remove: async (key) => localMap.delete(key),
+      },
+      session: {
+        get: async (key) => ({ [key]: sessionMap.get(key) }),
+        set: async (obj) => {
+          for (const [k, v] of Object.entries(obj)) {
+            sessionMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+        },
+        remove: async (key) => sessionMap.delete(key),
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 10, url: "https://github.com/login", title: "GitHub" }],
+      get: async (id) => ({ id, url: "https://github.com/login", title: "GitHub" }),
+    },
+  };
+
+  const popupSender = { id: extId, url: `${extOrigin}/popup.html` };
+
+  // 1. Fresh `complete_pairing` imports non-extractable CryptoKey into IndexedDB and writes ZERO `secretBase64` to `storage.local`.
+  const worker1 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+    cryptoOverride: spiedCrypto,
+  });
+  const pairRes = await worker1.handleExtensionMessage(
+    { type: "complete_pairing", pairingCode: "amber-cedar-frost-lunar" },
+    popupSender
+  );
+  assert.equal(pairRes.status, "paired");
+  assert.equal(importKeyCount, 1, "raw secret imported exactly once during complete_pairing");
+
+  const storedMeta = localMap.get("coyote_pairing_v2");
+  assert.deepEqual(storedMeta, {
+    pairingId,
+    profileId,
+    label: "Chrome IndexedDB Test",
+    nextSeq: 1,
+  });
+  assert.equal("secretBase64" in storedMeta, false);
+  assert.ok(!JSON.stringify(storedMeta).includes(secretBase64));
+
+  const idbRecord = idbHarness.inspectRecord(
+    "coyote_browser_bridge_v1",
+    "crypto_keys",
+    "active_pairing_hmac_key"
+  );
+  assert.ok(idbRecord, "IndexedDB holds active_pairing_hmac_key");
+  assert.equal(idbRecord.pairingId, pairingId);
+  assert.equal(idbRecord.cryptoKey.extractable, false);
+  assert.equal(idbRecord.cryptoKey.type, "secret");
+  assert.equal(idbRecord.cryptoKey.algorithm.name, "HMAC");
+  await assert.rejects(
+    () => globalThis.crypto.subtle.exportKey("raw", idbRecord.cryptoKey),
+    /InvalidAccessError|key is not extractable/i
+  );
+
+  // Cold-reload MV3 service worker (Worker #2) and run 2 signed RPCs — `importKeyCount` stays 1 (0 re-imports!).
+  const worker2 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+    cryptoOverride: spiedCrypto,
+  });
+  const st1 = await worker2.handleExtensionMessage({ type: "bridge_status", tabId: 10 }, popupSender);
+  assert.equal(st1.paired, true);
+  const cand1 = await worker2.handleExtensionMessage(
+    { type: "list_candidates", tabId: 10 },
+    popupSender
+  );
+  assert.equal(cand1.status, "candidates");
+  assert.equal(importKeyCount, 1, "subsequent RPCs sign directly with non-extractable CryptoKey");
+  assert.equal(localMap.get("coyote_pairing_v2").nextSeq, 3);
+  assert.equal("secretBase64" in localMap.get("coyote_pairing_v2"), false);
+
+  // 2. Simulate user clearing IndexedDB site data while `storage.local` still has metadata ->
+  //    orphaned `storage.local["coyote_pairing_v2"]` is cleaned automatically so popup shows Unpaired!
+  assert.equal(
+    idbHarness.deleteRecord("coyote_browser_bridge_v1", "crypto_keys", "active_pairing_hmac_key"),
+    true
+  );
+  const afterIdbClear = await worker2.handleExtensionMessage(
+    { type: "list_candidates", tabId: 10 },
+    popupSender
+  );
+  assert.equal(afterIdbClear.code, "not_paired");
+  assert.equal(
+    localMap.get("coyote_pairing_v2"),
+    undefined,
+    "orphaned storage.local metadata deleted when IndexedDB has no matching CryptoKey"
+  );
+
+  // 3. One-time legacy `secretBase64` migration from pre-Slice-4 `storage.local` entry:
+  localMap.set("coyote_pairing_v2", {
+    pairingId,
+    profileId,
+    secretBase64,
+    label: "Legacy Pre-Slice-4 Install",
+    nextSeq: 21,
+  });
+  const worker3 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+    cryptoOverride: spiedCrypto,
+  });
+  observedNativeCalls.length = 0;
+  const migratedCand = await worker3.handleExtensionMessage(
+    { type: "list_candidates", tabId: 10 },
+    popupSender
+  );
+  assert.equal(migratedCand.status, "candidates");
+  assert.equal(observedNativeCalls[0].auth.seq, 21);
+  assert.equal(importKeyCount, 2, "legacy secretBase64 imported once during migration");
+
+  const migratedMeta = localMap.get("coyote_pairing_v2");
+  assert.deepEqual(migratedMeta, {
+    pairingId,
+    profileId,
+    label: "Legacy Pre-Slice-4 Install",
+    nextSeq: 22,
+  });
+  assert.equal("secretBase64" in migratedMeta, false, "secretBase64 scrubbed from storage.local");
+  const migratedIdbKey = idbHarness.inspectRecord(
+    "coyote_browser_bridge_v1",
+    "crypto_keys",
+    "active_pairing_hmac_key"
+  );
+  assert.ok(migratedIdbKey);
+  assert.equal(migratedIdbKey.pairingId, pairingId);
+  assert.equal(migratedIdbKey.cryptoKey.extractable, false);
+
+  // Reload worker again (Worker #4) after migration -> signs seq 22 with 0 `importKey` calls,
+  // and `disconnect_pairing` wipes BOTH IndexedDB `"active_pairing_hmac_key"` and `storage.local`!
+  const worker4 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+    cryptoOverride: spiedCrypto,
+  });
+  const postMigStatus = await worker4.handleExtensionMessage(
+    { type: "bridge_status", tabId: 10 },
+    popupSender
+  );
+  assert.equal(postMigStatus.paired, true);
+  assert.equal(importKeyCount, 2);
+  assert.equal(localMap.get("coyote_pairing_v2").nextSeq, 23);
+
+  const disconnectResp = await worker4.handleExtensionMessage(
+    { type: "disconnect_pairing" },
+    popupSender
+  );
+  assert.equal(disconnectResp.status, "unpaired");
+  assert.equal(localMap.get("coyote_pairing_v2"), undefined);
+  assert.equal(
+    idbHarness.inspectRecord("coyote_browser_bridge_v1", "crypto_keys", "active_pairing_hmac_key"),
+    null,
+    "disconnect_pairing removes non-extractable CryptoKey from IndexedDB"
+  );
+
+  // Re-pair and verify daemon `pairing_revoked: true` ALSO wipes BOTH IndexedDB and `storage.local`:
+  await worker4.handleExtensionMessage(
+    { type: "complete_pairing", pairingCode: "amber-cedar-frost-lunar" },
+    popupSender
+  );
+  assert.ok(
+    idbHarness.inspectRecord("coyote_browser_bridge_v1", "crypto_keys", "active_pairing_hmac_key")
+  );
+  pairingRevokedOnDaemon = true;
+  await worker4.handleExtensionMessage({ type: "bridge_status", tabId: 10 }, popupSender);
+  assert.equal(localMap.get("coyote_pairing_v2"), undefined);
+  assert.equal(
+    idbHarness.inspectRecord("coyote_browser_bridge_v1", "crypto_keys", "active_pairing_hmac_key"),
+    null,
+    "pairing_revoked: true removes non-extractable CryptoKey from IndexedDB"
+  );
+});
+
+test("ADR-039 Slice 4: Tab 42 staged login survives simulated MV3 service-worker reloads via encrypted storage.session and becomes unrecoverable after lock_vault or browser restart", async () => {
+  const idbHarness = createMockIndexedDbHarness();
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const secret = new Uint8Array(32).fill(0x5c);
+  const pairingId = "42424242-1111-4222-8333-444455556666";
+  const profileId = "77778888-9999-4aaa-8bbb-ccccddddeeee";
+  const extId = "abcdefghijklmnopabcdefghijklmnop";
+  const extOrigin = `chrome-extension://${extId}`;
+
+  let daemonState = "unlocked";
+  const savedLogins = [];
+
+  // Use Chrome 2-argument callback style on `storage.session` to verify callback/Promise compatibility!
+  const mockChrome = {
+    runtime: {
+      id: extId,
+      lastError: null,
+      getURL: (rel) => `${extOrigin}/${rel}`,
+      sendNativeMessage: async (_host, payload) => {
+        if (payload.op === "complete_pairing") {
+          return {
+            status: "pairing_completed",
+            profile_id: profileId,
+            pairing: {
+              pairing_id: pairingId,
+              profile_id: profileId,
+              label: "Chrome MV3 Suspend Harness",
+            },
+            pairing_secret_base64: bytesToBase64NoPad(secret),
+          };
+        }
+        if (payload.op === "list_candidates") {
+          if (daemonState !== "unlocked") {
+            return { status: "error", code: "vault_locked", message: "Vault is locked." };
+          }
+          return {
+            status: "candidates",
+            origin: payload.tab_origin,
+            candidates: savedLogins
+              .filter((s) => s.origin === payload.tab_origin)
+              .map((s, idx) => ({ item_id: `saved-${idx}`, title: s.title, username: s.username })),
+          };
+        }
+        if (payload.op === "save_login") {
+          const expectedSig = computeReferenceHmacBase64(secret, [
+            "coyote-browser-hmac-v2",
+            pairingId,
+            profileId,
+            extOrigin,
+            String(payload.auth.seq),
+            String(payload.auth.timestamp_ms),
+            payload.auth.nonce_hex,
+            "save_login",
+            payload.tab_origin,
+            "",
+            "",
+            "",
+            "",
+            payload.title,
+            payload.username,
+            payload.password,
+          ]);
+          assert.equal(payload.auth.signature_base64, expectedSig);
+          savedLogins.push({
+            origin: payload.tab_origin,
+            title: payload.title,
+            username: payload.username,
+            password: payload.password,
+          });
+          return { status: "login_saved", item_id: "dddddddd-eeee-4fff-8000-111111111111" };
+        }
+        if (payload.op === "lock") {
+          daemonState = "soft_locked";
+          return { status: "locked" };
+        }
+        return {
+          status: "bridge_state",
+          daemon_running: true,
+          paired: true,
+          pairing_revoked: false,
+          state: daemonState,
+        };
+      },
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+    },
+    storage: {
+      local: {
+        get: async (key) => ({ [key]: localMap.get(key) }),
+        set: async (obj) => {
+          for (const [k, v] of Object.entries(obj)) {
+            localMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+        },
+        remove: async (key) => localMap.delete(key),
+      },
+      session: {
+        get(key, cb) {
+          cb({ [key]: sessionMap.get(key) });
+        },
+        set(obj, cb) {
+          for (const [k, v] of Object.entries(obj)) {
+            sessionMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+          cb();
+        },
+        remove(key, cb) {
+          sessionMap.delete(key);
+          cb();
+        },
+      },
+    },
+    tabs: {
+      query: async () => [
+        { id: 42, url: "https://sso.example.com/callback", title: "SSO Portal" },
+      ],
+      get: async (id) => ({
+        id,
+        url: "https://sso.example.com/callback",
+        title: "SSO Portal",
+      }),
+    },
+  };
+
+  const popupSender = { id: extId, url: `${extOrigin}/popup.html` };
+  const tab42SubmitSender = {
+    id: extId,
+    frameId: 0,
+    origin: "https://sso.example.com",
+    url: "https://sso.example.com/login",
+    tab: { id: 42, url: "https://sso.example.com/login", title: "SSO Sign In" },
+  };
+  const tab42PostRedirectSender = {
+    id: extId,
+    frameId: 0,
+    origin: "https://sso.example.com",
+    url: "https://sso.example.com/callback",
+    tab: { id: 42, url: "https://sso.example.com/callback", title: "SSO Callback" },
+  };
+
+  // 1. Worker #1 pairs and stages a submitted login on Tab 42:
+  const worker1 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+  });
+  await worker1.handleExtensionMessage(
+    { type: "complete_pairing", pairingCode: "delta-ivory-north-quartz" },
+    popupSender
+  );
+
+  const submittedPw = "SlowOAuthRedirectSecret!2026";
+  const stageRes = await worker1.handleExtensionMessage(
+    {
+      type: "stage_submitted_login",
+      title: "SSO Portal",
+      username: "alice@sso.example.com",
+      password: submittedPw,
+    },
+    tab42SubmitSender
+  );
+  assert.equal(stageRes.status, "staged");
+
+  // Verify `storage.session` contains encrypted AES-GCM ciphertext with ZERO plaintext password,
+  // and IndexedDB `"ephemeral_session_stage_key"` is a non-extractable 256-bit AES-GCM CryptoKey!
+  const sessionEpoch1 = sessionMap.get("coyote_session_epoch");
+  assert.equal(typeof sessionEpoch1, "string");
+  assert.equal(sessionEpoch1.length, 32);
+
+  const persistedStageMap = sessionMap.get("coyote_staged_logins_v1");
+  assert.ok(persistedStageMap?.["42"], "Tab 42 staged record persisted in storage.session");
+  assert.ok(
+    !JSON.stringify(Object.fromEntries(sessionMap)).includes(submittedPw),
+    "plaintext password must never appear in storage.session"
+  );
+  assert.ok(
+    !JSON.stringify(Object.fromEntries(sessionMap)).includes(
+      bytesToBase64NoPad(new TextEncoder().encode(submittedPw))
+    ),
+    "unencrypted Base64 password must never appear in storage.session"
+  );
+
+  const stageKeyRec1 = idbHarness.inspectRecord(
+    "coyote_browser_bridge_v1",
+    "crypto_keys",
+    "ephemeral_session_stage_key"
+  );
+  assert.ok(stageKeyRec1);
+  assert.equal(stageKeyRec1.sessionEpoch, sessionEpoch1);
+  assert.equal(stageKeyRec1.cryptoKey.extractable, false);
+  assert.equal(stageKeyRec1.cryptoKey.algorithm.name, "AES-GCM");
+  assert.equal(stageKeyRec1.cryptoKey.algorithm.length, 256);
+
+  // 2. Simulate Chrome MV3 30s service-worker suspension & cold reload (Worker #2 starts with empty RAM Maps!):
+  const worker2 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+  });
+  const pendingAfterReload = await worker2.handleExtensionMessage(
+    { type: "pending_save_login" },
+    tab42PostRedirectSender
+  );
+  assert.equal(pendingAfterReload.status, "pending_save");
+  assert.equal(pendingAfterReload.hasPending, true);
+  assert.equal(pendingAfterReload.origin, "https://sso.example.com");
+  assert.equal(pendingAfterReload.username, "alice@sso.example.com");
+  assert.equal(pendingAfterReload.isUpdate, false);
+  assert.equal("password" in pendingAfterReload, false);
+
+  // Simulate a SECOND MV3 service-worker reload (Worker #3) before user clicks "Save Login":
+  const worker3 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+  });
+  const confirmAfterReload = await worker3.handleExtensionMessage(
+    { type: "confirm_pending_save_login" },
+    tab42PostRedirectSender
+  );
+  assert.equal(confirmAfterReload.status, "login_saved");
+  assert.equal(savedLogins.length, 1);
+  assert.equal(savedLogins[0].username, "alice@sso.example.com");
+  assert.equal(savedLogins[0].password, submittedPw);
+  assert.equal(
+    sessionMap.get("coyote_staged_logins_v1"),
+    undefined,
+    "staged login deleted from storage.session after confirm_pending_save_login succeeds"
+  );
+
+  // 3. Stage a new login on Tab 42, capture ciphertext snapshot, invoke `lock_vault`, and prove
+  //    even replaying the captured `storage.session` snapshot after unlock + reload is unrecoverable!
+  const stageBeforeLock = await worker3.handleExtensionMessage(
+    {
+      type: "stage_submitted_login",
+      title: "SSO Portal",
+      username: "alice@sso.example.com",
+      password: "MustBeUnrecoverableAfterLock!2027",
+    },
+    tab42SubmitSender
+  );
+  assert.equal(stageBeforeLock.status, "staged");
+  const capturedEpochBeforeLock = sessionMap.get("coyote_session_epoch");
+  const capturedCiphertextBeforeLock = structuredClone(sessionMap.get("coyote_staged_logins_v1"));
+  assert.ok(capturedEpochBeforeLock && capturedCiphertextBeforeLock?.["42"]);
+
+  const lockRes = await worker3.handleExtensionMessage({ type: "lock_vault" }, popupSender);
+  assert.equal(lockRes.status, "locked");
+  assert.equal(sessionMap.get("coyote_staged_logins_v1"), undefined);
+  assert.equal(sessionMap.get("coyote_session_epoch"), undefined);
+  assert.equal(
+    idbHarness.inspectRecord(
+      "coyote_browser_bridge_v1",
+      "crypto_keys",
+      "ephemeral_session_stage_key"
+    ),
+    null,
+    "lock_vault destroys ephemeral_session_stage_key in IndexedDB"
+  );
+
+  // Even if raw ciphertext & epoch were somehow restored into `storage.session` and `coyoted` unlocked:
+  daemonState = "unlocked";
+  sessionMap.set("coyote_session_epoch", capturedEpochBeforeLock);
+  sessionMap.set("coyote_staged_logins_v1", capturedCiphertextBeforeLock);
+
+  const worker4 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+  });
+  const replayPending = await worker4.handleExtensionMessage(
+    { type: "pending_save_login" },
+    tab42PostRedirectSender
+  );
+  assert.equal(replayPending.hasPending, false);
+  const replayConfirm = await worker4.handleExtensionMessage(
+    { type: "confirm_pending_save_login" },
+    tab42PostRedirectSender
+  );
+  assert.equal(replayConfirm.status, "error");
+  assert.equal(replayConfirm.code, "expired");
+
+  // 4. Enforce `<= 16` (`MAX_STAGED_TABS`) cap in `storage.session` and forward-secrecy key purge on full browser restart:
+  for (let t = 100; t < 120; t += 1) {
+    const tSender = {
+      id: extId,
+      frameId: 0,
+      origin: "https://sso.example.com",
+      url: "https://sso.example.com/login",
+      tab: { id: t, url: "https://sso.example.com/login", title: `Tab ${t}` },
+    };
+    await worker4.handleExtensionMessage(
+      {
+        type: "stage_submitted_login",
+        title: `Tab ${t}`,
+        username: `user${t}@sso.example.com`,
+        password: `PassForTab${t}!2026`,
+      },
+      tSender
+    );
+  }
+  assert.equal(
+    Object.keys(sessionMap.get("coyote_staged_logins_v1") || {}).length,
+    16,
+    "storage.session staged tabs strictly capped at <= 16"
+  );
+  assert.ok(
+    idbHarness.inspectRecord(
+      "coyote_browser_bridge_v1",
+      "crypto_keys",
+      "ephemeral_session_stage_key"
+    )
+  );
+
+  // Simulate full browser quit & restart (`storage.session` wiped by browser, `indexedDB` retained on disk):
+  sessionMap.clear();
+  const worker5 = bootBackgroundWorkerInFreshVm({
+    chrome: mockChrome,
+    indexedDB: idbHarness.indexedDB,
+  });
+  // Flush microtasks for `reconcileSessionStageEpochOnBoot`:
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    idbHarness.inspectRecord(
+      "coyote_browser_bridge_v1",
+      "crypto_keys",
+      "ephemeral_session_stage_key"
+    ),
+    null,
+    "browser restart without coyote_session_epoch destroys previous session AES-GCM CryptoKey"
+  );
+  // Ensure worker5 handles messages cleanly after fresh-session boot:
+  const emptyCheck = await worker5.handleExtensionMessage(
+    { type: "pending_save_login" },
+    tab42PostRedirectSender
+  );
+  assert.equal(emptyCheck.hasPending, false);
+});
+
+test("ADR-039 Slice 4: http://[::1]:8080/login on-demand scripting.executeScript injection and Firefox strict 1-arg storage.session parity", async () => {
+  const idbHarness = createMockIndexedDbHarness();
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const secret = new Uint8Array(32).fill(0x91);
+  const pairingId = "66667777-8888-4999-8aaa-bbbbccccdddd";
+  const profileId = "00001111-2222-4333-8444-555566667777";
+  const addonId = "security@coyotevault.com";
+  const mozExtOrigin = "moz-extension://12345678-1234-1234-1234-123456789abc";
+  const canonicalAddonOrigin = `moz-addon://${addonId}`;
+
+  let ipv6TabHasReceiver = false;
+  const injectedTargets = [];
+  const deliveredTabMessages = [];
+  const commandListeners = [];
+  let sessionGetArity = 0;
+  let sessionSetArity = 0;
+
+  const ipv6Tab = {
+    id: 99,
+    url: "http://[::1]:8080/login",
+    title: "Local Dev IPv6 Login",
+  };
+
+  const mockFirefoxBrowser = {
+    runtime: {
+      id: addonId,
+      getURL: (rel) => `${mozExtOrigin}/${rel}`,
+      sendNativeMessage: async (...args) => {
+        if (args.length !== 2) {
+          throw new TypeError("Firefox sendNativeMessage requires strictly 2 arguments");
+        }
+        const [, payload] = args;
+        if (payload.op === "complete_pairing") {
+          return {
+            status: "pairing_completed",
+            profile_id: profileId,
+            pairing: {
+              pairing_id: pairingId,
+              profile_id: profileId,
+              label: "Firefox 128 IPv6 Test",
+            },
+            pairing_secret_base64: bytesToBase64NoPad(secret),
+          };
+        }
+        if (payload.op === "list_candidates") {
+          assert.equal(payload.tab_origin, "http://[::1]:8080");
+          return {
+            status: "candidates",
+            origin: "http://[::1]:8080",
+            candidates: [{ item_id: "ipv6-item-1", title: "Local Dev", username: "dev@local" }],
+          };
+        }
+        if (payload.op === "fill_credential") {
+          assert.equal(payload.tab_origin, "http://[::1]:8080");
+          const expectedSig = computeReferenceHmacBase64(secret, [
+            "coyote-browser-hmac-v2",
+            pairingId,
+            profileId,
+            canonicalAddonOrigin,
+            String(payload.auth.seq),
+            String(payload.auth.timestamp_ms),
+            payload.auth.nonce_hex,
+            "fill_credential",
+            "http://[::1]:8080",
+            payload.item_id,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+          ]);
+          assert.equal(payload.auth.signature_base64, expectedSig);
+          return {
+            status: "credential",
+            item_id: payload.item_id,
+            title: "Local Dev",
+            username: "dev@local",
+            password: "Ipv6LoopbackPass!2026",
+            totp_code: null,
+          };
+        }
+        return { status: "ok" };
+      },
+    },
+    commands: {
+      onCommand: {
+        addListener(fn) {
+          commandListeners.push(fn);
+        },
+      },
+    },
+    scripting: {
+      executeScript: async (details) => {
+        injectedTargets.push(details);
+        if (details.target?.tabId === 99 && details.files?.[0] === "content.js") {
+          ipv6TabHasReceiver = true;
+        }
+      },
+    },
+    storage: {
+      local: {
+        get: async (...args) => {
+          if (args.length !== 1) throw new TypeError("Firefox storage.local.get takes 1 arg");
+          return { [args[0]]: localMap.get(args[0]) };
+        },
+        set: async (...args) => {
+          if (args.length !== 1) throw new TypeError("Firefox storage.local.set takes 1 arg");
+          for (const [k, v] of Object.entries(args[0])) {
+            localMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+        },
+        remove: async (...args) => {
+          if (args.length !== 1) throw new TypeError("Firefox storage.local.remove takes 1 arg");
+          localMap.delete(args[0]);
+        },
+      },
+      session: {
+        get: async (...args) => {
+          sessionGetArity = args.length;
+          if (args.length !== 1) throw new TypeError("Firefox storage.session.get takes 1 arg");
+          return { [args[0]]: sessionMap.get(args[0]) };
+        },
+        set: async (...args) => {
+          sessionSetArity = args.length;
+          if (args.length !== 1) throw new TypeError("Firefox storage.session.set takes 1 arg");
+          for (const [k, v] of Object.entries(args[0])) {
+            sessionMap.set(k, JSON.parse(JSON.stringify(v)));
+          }
+        },
+        remove: async (...args) => {
+          if (args.length !== 1) throw new TypeError("Firefox storage.session.remove takes 1 arg");
+          sessionMap.delete(args[0]);
+        },
+      },
+    },
+    tabs: {
+      query: async (...args) => {
+        if (args.length !== 1) throw new TypeError("Firefox tabs.query takes 1 arg");
+        return [ipv6Tab];
+      },
+      get: async (...args) => {
+        if (args.length !== 1) throw new TypeError("Firefox tabs.get takes 1 arg");
+        return args[0] === 99 ? ipv6Tab : null;
+      },
+      sendMessage: async (...args) => {
+        if (args.length !== 3) throw new TypeError("Firefox tabs.sendMessage takes 3 args");
+        const [tabId, msg, opts] = args;
+        assert.equal(tabId, 99);
+        assert.equal(opts?.frameId, 0);
+        if (!ipv6TabHasReceiver) {
+          throw new Error("Could not establish connection. Receiving end does not exist.");
+        }
+        deliveredTabMessages.push(msg);
+        if (msg.type === "coyote_ping") {
+          return { ok: true, origin: "http://[::1]:8080" };
+        }
+        if (msg.type === "apply_credential_fill") {
+          return { ok: true, filledCount: 2 };
+        }
+        return { ok: true };
+      },
+    },
+  };
+
+  const worker = bootBackgroundWorkerInFreshVm({
+    browser: mockFirefoxBrowser,
+    indexedDB: idbHarness.indexedDB,
+  });
+  const popupSender = { id: addonId, url: `${mozExtOrigin}/popup.html` };
+
+  await worker.handleExtensionMessage(
+    { type: "complete_pairing", pairingCode: "falcon-harbor-linen-prism" },
+    popupSender
+  );
+
+  // 1. Popup `fill_credential` on `http://[::1]:8080/login` injects `content.js` on demand via
+  //    `scripting.executeScript` (without `"http://[::1]/*"` in `manifest.json`!) and fills!
+  const fillRes = await worker.handleExtensionMessage(
+    { type: "fill_credential", itemId: "ipv6-item-1", tabId: 99 },
+    popupSender
+  );
+  assert.equal(fillRes.status, "filled");
+  assert.equal(fillRes.filledCount, 2);
+  assert.equal(injectedTargets.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(injectedTargets[0])), {
+    target: { tabId: 99 },
+    files: ["content.js"],
+  });
+  assert.ok(
+    deliveredTabMessages.some(
+      (m) => m.type === "apply_credential_fill" && m.expectedOrigin === "http://[::1]:8080"
+    )
+  );
+
+  // 2. Keyboard shortcut `open-inline-autofill` on a fresh uninjected `http://[::1]:8080/login` tab
+  //    also injects `content.js` on demand and sends `toggle_inline_popover`:
+  ipv6TabHasReceiver = false;
+  injectedTargets.length = 0;
+  deliveredTabMessages.length = 0;
+  assert.equal(commandListeners.length, 1);
+  await commandListeners[0]("open-inline-autofill");
+  assert.equal(injectedTargets.length, 1);
+  assert.ok(
+    deliveredTabMessages.some(
+      (m) => m.type === "toggle_inline_popover" && m.expectedOrigin === "http://[::1]:8080"
+    )
+  );
+
+  // 3. Form submission on `http://[::1]:8080/login` stages into Firefox `browser.storage.session`
+  //    using strict 1-argument Promise arity, and `dismiss_pending_save_login` after a cold MV3
+  //    reload removes the entry from `storage.session`!
+  const ipv6TabSender = {
+    id: addonId,
+    frameId: 0,
+    origin: "http://[::1]:8080",
+    url: "http://[::1]:8080/login",
+    tab: ipv6Tab,
+  };
+  const ipv6Stage = await worker.handleExtensionMessage(
+    {
+      type: "stage_submitted_login",
+      title: "Local Dev IPv6",
+      username: "newdev@local",
+      password: "NewIpv6StagePass!2026",
+    },
+    ipv6TabSender
+  );
+  assert.equal(ipv6Stage.status, "staged");
+  assert.equal(sessionGetArity, 1);
+  assert.equal(sessionSetArity, 1);
+  assert.ok(sessionMap.get("coyote_staged_logins_v1")?.["99"]);
+
+  const reloadedFirefoxWorker = bootBackgroundWorkerInFreshVm({
+    browser: mockFirefoxBrowser,
+    indexedDB: idbHarness.indexedDB,
+  });
+  const dismissRes = await reloadedFirefoxWorker.handleExtensionMessage(
+    { type: "dismiss_pending_save_login" },
+    ipv6TabSender
+  );
+  assert.equal(dismissRes.status, "ok");
+  assert.equal(
+    sessionMap.get("coyote_staged_logins_v1"),
+    undefined,
+    "dismiss_pending_save_login after worker reload purges staged tab from storage.session"
+  );
 });

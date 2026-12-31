@@ -18388,3 +18388,668 @@ fn distress_pin_during_guardian_approval_or_recovery_cutover_shreds_and_wipes_ce
 
     owner_srv.stop();
 }
+
+#[test]
+fn emergency_policy_threshold_or_cooldown_change_rotates_locator_and_daemon_restart_reanchors_timer()
+ {
+    use coyote_vault_core::{
+        emergency::{
+            GuardianInvitePayload, SYNC_KIND_EMERGENCY_CAPSULE, gf256_inv, gf256_mul,
+            probe_emergency_locator,
+        },
+        keyfile::derive_keyfiles_factor,
+        storage::{UnlockFactors, Vault},
+        sync::parse_hex_array,
+    };
+    use coyote_vault_daemon::{
+        distress::wipe_external_shred_keyfile_candidates,
+        profiles::{default_profile_key_path, keys_directory, profiles_file_path},
+        protocol::GuardianEnrollmentInput,
+        sync_transport::{BlindSyncPool, install_read_telemetry, take_read_telemetry_events},
+    };
+    use hkdf::Hkdf;
+    use secrecy::SecretString;
+    use sha2::Sha384;
+
+    let root = TempDir::new().unwrap();
+    let cards_dir = root.path().join("cards");
+    fs::create_dir_all(&cards_dir).unwrap();
+
+    let start_test_node = |node_root: &Path| {
+        fs::create_dir_all(node_root).unwrap();
+        let mut cfg = sync_config(node_root);
+        cfg.auto_sync_interval = Duration::from_secs(3600);
+        let bio = Arc::new(SimulatedBiometricProvider::new());
+        let kc: Arc<dyn coyote_vault_daemon::keychain::KeychainProvider> =
+            Arc::new(SimulatedKeychainProvider::new());
+        let srv = DaemonServer::start_with_all_providers(
+            cfg,
+            bio,
+            Arc::clone(&kc),
+            Arc::new(SimulatedHardwareFactory),
+        )
+        .unwrap();
+        let cli = crate::client(node_root);
+        (srv, cli, kc)
+    };
+    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(pw),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+
+    let owner_root = root.path().join("owner");
+    let owner_data_dir = root.path().join("owner-data");
+    let (mut owner_srv, owner_cli, _owner_kc) = start_test_node(&owner_root);
+    let owner_key = owner_root.join("owner-primary.key");
+    let (owner_profile, primary_slot_id, _) = initialize_in_data_dir(
+        &owner_cli,
+        &owner_root,
+        &owner_data_dir,
+        Some(owner_key.clone()),
+        false,
+    );
+
+    // Create 3 Trusted Contact nodes and exchange Contact Cards.
+    let mut contact_bundles = Vec::with_capacity(3);
+    let c1_root = root.path().join("contact-1");
+    let c1_data = root.path().join("contact-1-data");
+    let (mut c1_srv, mut c1_cli, c1_kc) = start_test_node(&c1_root);
+    let c1_key = c1_root.join("c1.key");
+    let _ = initialize_in_data_dir(&c1_cli, &c1_root, &c1_data, Some(c1_key.clone()), false);
+    let c1_card = cards_dir.join("c1.coyote-contact");
+    c1_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: c1_card.clone(),
+        })
+        .unwrap();
+    match owner_cli
+        .request(&DaemonRequest::LoadContactCardFromPath {
+            input_path: c1_card,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ContactCardLoaded { ref public_key, .. } => {
+            contact_bundles.push(public_key.clone())
+        }
+        _ => unreachable!(),
+    }
+
+    for idx in 2..=3usize {
+        let c_root = root.path().join(format!("contact-{idx}"));
+        let c_data = root.path().join(format!("contact-{idx}-data"));
+        let (mut c_srv, c_cli, _) = start_test_node(&c_root);
+        let c_key = c_root.join(format!("c{idx}.key"));
+        let _ = initialize_in_data_dir(&c_cli, &c_root, &c_data, Some(c_key), false);
+        let c_card = cards_dir.join(format!("c{idx}.coyote-contact"));
+        c_cli
+            .request(&DaemonRequest::ExportContactCardToPath {
+                out_path: c_card.clone(),
+            })
+            .unwrap();
+        match owner_cli
+            .request(&DaemonRequest::LoadContactCardFromPath { input_path: c_card })
+            .unwrap()
+        {
+            DaemonResponse::ContactCardLoaded { ref public_key, .. } => {
+                contact_bundles.push(public_key.clone())
+            }
+            _ => unreachable!(),
+        }
+        c_srv.stop();
+    }
+
+    let make_guardians = || {
+        vec![
+            GuardianEnrollmentInput {
+                label: "Alice".into(),
+                public_key: contact_bundles[0].clone(),
+            },
+            GuardianEnrollmentInput {
+                label: "Bob".into(),
+                public_key: contact_bundles[1].clone(),
+            },
+            GuardianEnrollmentInput {
+                label: "Carol".into(),
+                public_key: contact_bundles[2].clone(),
+            },
+        ]
+    };
+
+    let owner_cache_path = VaultProfileRegistry::load(&owner_root.join("state"))
+        .unwrap()
+        .get(&owner_profile.profile_id)
+        .unwrap()
+        .cache_vault_path
+        .clone();
+    let read_owner_locator_key = |key_path: &Path| -> [u8; 32] {
+        let kf = derive_keyfiles_factor(&[key_path]).unwrap();
+        let pw = SecretString::from(HUMAN_PASSWORD.to_owned());
+        let v = Vault::open_with_factors(
+            &owner_cache_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &kf,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        *v.emergency_policy().unwrap().unwrap().locator_key
+    };
+
+    // 1. Configure `1-of-3` (`cooldown_hours = 0`), then raise `threshold` (`1 -> 2`) on the SAME
+    //    3 contacts, then raise `cooldown_hours` (`0 -> 48`) on the SAME 3 contacts: each tightening
+    //    MUST rotate `locator_key` in the `0x07` blind-pool capsule and retire the old `0x07` object!
+    owner_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Owner Policy Rotation".into()),
+            threshold: 1,
+            cooldown_hours: 0,
+            verification_question: None,
+            guardians: make_guardians(),
+            invite_out_dir: None,
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+        })
+        .unwrap();
+    let pool = BlindSyncPool::new(owner_data_dir.clone()).unwrap();
+    let loc_v1 = read_owner_locator_key(&owner_key);
+    let (_, _, _, body_v1) = pool.find_latest_emergency_capsule(&loc_v1).unwrap();
+    assert_eq!(body_v1.threshold, 1);
+    assert_eq!(body_v1.cooldown_hours, 0);
+
+    // Tighten threshold `1 -> 2` on the exact same 3 contacts:
+    owner_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Owner Policy Rotation".into()),
+            threshold: 2,
+            cooldown_hours: 0,
+            verification_question: None,
+            guardians: make_guardians(),
+            invite_out_dir: None,
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+        })
+        .unwrap();
+    let loc_v2 = read_owner_locator_key(&owner_key);
+    assert_ne!(
+        loc_v2, loc_v1,
+        "raising threshold 1 -> 2 on the same 3 contacts must rotate locator_key"
+    );
+    assert!(
+        matches!(
+            pool.find_latest_emergency_capsule(&loc_v1),
+            Err(VaultError::AuthenticationFailed)
+        ),
+        "superseded 0x07 capsule under old locator_key must be retired from <data_dir>"
+    );
+    let (_, _, _, body_v2) = pool.find_latest_emergency_capsule(&loc_v2).unwrap();
+    assert_eq!(body_v2.threshold, 2);
+    assert_eq!(body_v2.cooldown_hours, 0);
+
+    // Tighten cooldown `0 -> 48` on the exact same 3 contacts:
+    let invites_v3 = match owner_cli
+        .request(&DaemonRequest::ConfigureEmergencyRecovery {
+            owner_display_name: Some("Owner Policy Rotation".into()),
+            threshold: 2,
+            cooldown_hours: 48,
+            verification_question: None,
+            guardians: make_guardians(),
+            invite_out_dir: None,
+            current: make_creds(HUMAN_PASSWORD, &owner_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryConfigured { ref invites, .. } => invites.clone(),
+        _ => unreachable!(),
+    };
+    let _ = GuardianInvitePayload::decode_token(invites_v3[0].invite_token.as_str()).unwrap();
+    let loc_v3 = read_owner_locator_key(&owner_key);
+    assert_ne!(
+        loc_v3, loc_v2,
+        "raising cooldown_hours 0 -> 48 on the same 3 contacts must rotate locator_key"
+    );
+    assert_ne!(loc_v3, loc_v1);
+    assert!(
+        matches!(
+            pool.find_latest_emergency_capsule(&loc_v2),
+            Err(VaultError::AuthenticationFailed)
+        ),
+        "superseded 0h-cooldown 0x07 capsule must no longer resolve under previous locator_key"
+    );
+
+    // 2. Verify `find_latest_emergency_capsule` reads strictly `64`-byte prefixes across non-matching
+    //    blind-pool objects (`512 KiB` full read ONLY on the 1 matching `0x07` capsule), and surfaces
+    //    `VaultError::UpdateRequired { required_object_bytes: 1_048_576 }` on a `1 MiB` `0x07` object!
+    let (_channel_hex_v3, body_v3) = {
+        let _guard = install_read_telemetry(&owner_data_dir);
+        let (_, ch_hex, _, body) = pool.find_latest_emergency_capsule(&loc_v3).unwrap();
+        let events = take_read_telemetry_events();
+        let prefix_reads = events.iter().filter(|(_, bytes)| *bytes == 64).count();
+        let full_reads = events.iter().filter(|(_, bytes)| *bytes == 524_288).count();
+        assert!(
+            prefix_reads >= 8,
+            "expected 64-byte locator prefix reads across all Quantum-8 pool objects (got {prefix_reads})"
+        );
+        assert_eq!(
+            full_reads, 1,
+            "expected full 512 KiB body read strictly on the single matching 0x07 capsule (got {full_reads})"
+        );
+        (ch_hex, body)
+    };
+    assert_eq!(body_v3.threshold, 2);
+    assert_eq!(body_v3.cooldown_hours, 48);
+
+    let sbox = |b: u8| -> u8 {
+        let inv = if b == 0 { 0 } else { gf256_inv(b).unwrap() };
+        inv ^ inv.rotate_left(1)
+            ^ inv.rotate_left(2)
+            ^ inv.rotate_left(3)
+            ^ inv.rotate_left(4)
+            ^ 0x63
+    };
+    let aes256_block = |key: &[u8; 32], block: &[u8; 16]| -> [u8; 16] {
+        let mut w = [[0u8; 4]; 60];
+        for (i, slot) in w.iter_mut().take(8).enumerate() {
+            slot.copy_from_slice(&key[i * 4..i * 4 + 4]);
+        }
+        let mut rcon = 1u8;
+        for i in 8..60 {
+            let mut t = w[i - 1];
+            if i % 8 == 0 {
+                t = [sbox(t[1]) ^ rcon, sbox(t[2]), sbox(t[3]), sbox(t[0])];
+                rcon = gf256_mul(rcon, 2);
+            } else if i % 8 == 4 {
+                t = [sbox(t[0]), sbox(t[1]), sbox(t[2]), sbox(t[3])];
+            }
+            let prev = w[i - 8];
+            w[i] = [
+                prev[0] ^ t[0],
+                prev[1] ^ t[1],
+                prev[2] ^ t[2],
+                prev[3] ^ t[3],
+            ];
+        }
+        let mut s = *block;
+        for c in 0..4 {
+            for r in 0..4 {
+                s[c * 4 + r] ^= w[c][r];
+            }
+        }
+        for round in 1..=14 {
+            for b in &mut s {
+                *b = sbox(*b);
+            }
+            let prev = s;
+            for r in 0..4 {
+                for c in 0..4 {
+                    s[c * 4 + r] = prev[((c + r) % 4) * 4 + r];
+                }
+            }
+            if round < 14 {
+                for c in 0..4 {
+                    let (a0, a1, a2, a3) = (s[c * 4], s[c * 4 + 1], s[c * 4 + 2], s[c * 4 + 3]);
+                    s[c * 4] = gf256_mul(a0, 2) ^ gf256_mul(a1, 3) ^ a2 ^ a3;
+                    s[c * 4 + 1] = a0 ^ gf256_mul(a1, 2) ^ gf256_mul(a2, 3) ^ a3;
+                    s[c * 4 + 2] = a0 ^ a1 ^ gf256_mul(a2, 2) ^ gf256_mul(a3, 3);
+                    s[c * 4 + 3] = gf256_mul(a0, 3) ^ a1 ^ a2 ^ gf256_mul(a3, 2);
+                }
+            }
+            for c in 0..4 {
+                for r in 0..4 {
+                    s[c * 4 + r] ^= w[round * 4 + c][r];
+                }
+            }
+        }
+        s
+    };
+    let ghash_mul = |mut x: u128, mut v: u128| -> u128 {
+        let mut z = 0u128;
+        for _ in 0..128 {
+            if (x >> 127) != 0 {
+                z ^= v;
+            }
+            x <<= 1;
+            let lsb = v & 1;
+            v >>= 1;
+            if lsb != 0 {
+                v ^= 0xE100_0000_0000_0000_0000_0000_0000_0000u128;
+            }
+        }
+        z
+    };
+
+    let future_data_dir = root.path().join("future-1mib-data");
+    let future_channel_bytes = [0x6Bu8; 32];
+    let future_channel_hex = coyote_vault_core::sync::hex_lower(&future_channel_bytes);
+    fs::create_dir_all(future_data_dir.join(&future_channel_hex)).unwrap();
+    let future_bytes = 1_048_576u32;
+    let future_loc_key = [0x9Cu8; 32];
+    let future_obj_id = parse_hex_array::<16>("0123456789abcdef0123456789abcdef").unwrap();
+    let future_salt = [0x42u8; 32];
+    let mut descriptor = [0u8; 16];
+    descriptor[0..4].copy_from_slice(&[SYNC_KIND_EMERGENCY_CAPSULE, 2, 3, 0]);
+    descriptor[4..8].copy_from_slice(&future_bytes.to_le_bytes());
+    descriptor[8..16].copy_from_slice(&5u64.to_le_bytes());
+    let mut locator_info = b"coyote:v1:cnsa2:sync-emergency-locator:".to_vec();
+    locator_info.extend_from_slice(&future_channel_bytes);
+    locator_info.extend_from_slice(&future_obj_id);
+    locator_info.extend_from_slice(&future_bytes.to_le_bytes());
+    let mut locator_aad = b"coyote:v1:cnsa2:sync-emergency-locator-aad:".to_vec();
+    locator_aad.extend_from_slice(&future_channel_bytes);
+    locator_aad.extend_from_slice(&future_obj_id);
+    locator_aad.extend_from_slice(&future_salt);
+    locator_aad.extend_from_slice(&future_bytes.to_le_bytes());
+    let hk = Hkdf::<Sha384>::new(Some(&future_salt), &future_loc_key);
+    let mut subkey = [0u8; 32];
+    hk.expand(&locator_info, &mut subkey).unwrap();
+    let h = u128::from_be_bytes(aes256_block(&subkey, &[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[15] = 1;
+    let mut ctr1 = [0u8; 16];
+    ctr1[15] = 2;
+    let ks1 = aes256_block(&subkey, &ctr1);
+    let mut ct = [0u8; 16];
+    for i in 0..16 {
+        ct[i] = descriptor[i] ^ ks1[i];
+    }
+    let mut acc = 0u128;
+    for chunk in locator_aad.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        acc = ghash_mul(acc ^ u128::from_be_bytes(blk), h);
+    }
+    acc = ghash_mul(acc ^ u128::from_be_bytes(ct), h);
+    let len_blk = (((locator_aad.len() as u128) * 8) << 64) | (16u128 * 8);
+    acc = ghash_mul(acc ^ len_blk, h);
+    let tag = (acc ^ u128::from_be_bytes(aes256_block(&subkey, &j0))).to_be_bytes();
+    let mut future_file_bytes = vec![0xA5u8; future_bytes as usize];
+    future_file_bytes[0..32].copy_from_slice(&future_salt);
+    future_file_bytes[32..48].copy_from_slice(&ct);
+    future_file_bytes[48..64].copy_from_slice(&tag);
+    assert!(
+        probe_emergency_locator(
+            &future_loc_key,
+            &future_channel_bytes,
+            future_bytes,
+            &future_obj_id,
+            &future_file_bytes[..64],
+        )
+        .unwrap()
+        .is_some(),
+        "synthesized 1 MiB 0x07 locator prefix must authenticate under probe_emergency_locator"
+    );
+    fs::write(
+        future_data_dir
+            .join(&future_channel_hex)
+            .join("0123456789abcdef0123456789abcdef.bin"),
+        future_file_bytes.as_slice(),
+    )
+    .unwrap();
+    let future_pool = BlindSyncPool::new(future_data_dir.clone()).unwrap();
+    {
+        let _guard = install_read_telemetry(&future_data_dir);
+        match future_pool.find_latest_emergency_capsule(&future_loc_key) {
+            Err(VaultError::UpdateRequired {
+                required_object_bytes: 1_048_576,
+            }) => {}
+            Err(other) => panic!("expected UpdateRequired(1_048_576), got {other:?}"),
+            Ok(_) => panic!("1 MiB 0x07 object must surface UpdateRequired"),
+        }
+        let events = take_read_telemetry_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].1, 64,
+            "future 1 MiB 0x07 probe must authenticate via 64-byte prefix without allocating 1 MiB"
+        );
+    }
+    assert!(matches!(
+        future_pool.find_latest_emergency_capsule(&[0x11u8; 32]),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    // 3. Restarting `DaemonServer` mid-`48h`-cooldown MUST re-anchor monotonic `Instant` timer
+    //    enforcement (blocking a simulated post-restart OS wall-clock jump!).
+    let c1_pass_id = match c1_cli
+        .request(&DaemonRequest::AcceptGuardianInvite {
+            invite_token: invites_v3[0].invite_token.clone(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::GuardianPassAccepted { ref pass } => pass.pass_id,
+        _ => unreachable!(),
+    };
+
+    let clean_root = root.path().join("clean-recovering-node");
+    let (mut clean_srv, clean_cli, _) = start_test_node(&clean_root);
+    let cyer1_token = match clean_cli
+        .request(&DaemonRequest::BeginEmergencyRecoveryCeremony {
+            data_dir: owner_data_dir.clone(),
+            requester_note: Some("Restart timer re-anchor test".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            ceremony.request_token.clone().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    // Verify `ResumeEmergencyRecoveryCeremony` returns identical cached `request_token`.
+    match clean_cli
+        .request(&DaemonRequest::ResumeEmergencyRecoveryCeremony)
+        .unwrap()
+    {
+        DaemonResponse::EmergencyRecoveryCeremonyStatus { ref ceremony } => {
+            assert_eq!(
+                ceremony.request_token.as_ref().map(SensitiveString::as_str),
+                Some(cyer1_token.as_str())
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    c1_cli
+        .request(&DaemonRequest::StartGuardianRecoveryClaim {
+            pass_id: c1_pass_id,
+            request_token: cyer1_token.clone(),
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap();
+
+    // Restart Contact #1's `DaemonServer` at `+20h` (`28h` remaining; in-memory `guardian_claim_timers` is empty!).
+    drop(c1_cli);
+    c1_srv.stop();
+    drop(c1_srv);
+
+    let mut c1_cfg_restarted = sync_config(&c1_root);
+    c1_cfg_restarted.auto_sync_interval = Duration::from_secs(3600);
+    c1_srv = DaemonServer::start_with_all_providers(
+        c1_cfg_restarted,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::clone(&c1_kc),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    c1_srv.set_simulated_clock_offset_for_testing(20 * 3600);
+    c1_cli = crate::client(&c1_root);
+    c1_cli
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: None,
+            credentials: make_creds(HUMAN_PASSWORD, &c1_key),
+            target_slot_id: None,
+        })
+        .unwrap();
+
+    // First post-restart read (`ListGuardianPasses`) anchors the remaining `~28h` on monotonic `Instant::now()`.
+    match c1_cli.request(&DaemonRequest::ListGuardianPasses).unwrap() {
+        DaemonResponse::GuardianPasses { ref passes } => {
+            let claim = passes
+                .iter()
+                .find(|p| p.pass_id == c1_pass_id)
+                .unwrap()
+                .active_claim
+                .clone()
+                .unwrap();
+            assert!(!claim.ready);
+            assert!(claim.remaining_seconds <= 28 * 3600 + 5);
+            assert!(claim.remaining_seconds >= 27 * 3600);
+        }
+        _ => unreachable!(),
+    }
+
+    // Simulate an OS wall-clock jump forward `+60h` (so wall clock is `+80h > 48h`, while monotonic
+    // `Instant` has NOT advanced `28h`): BOTH `ListGuardianPasses` (`ready == false`) AND
+    // `ExportGuardianLocatorToken` MUST block the wall-clock bypass!
+    c1_srv.set_simulated_wall_clock_jump_for_testing(60 * 3600);
+    match c1_cli.request(&DaemonRequest::ListGuardianPasses).unwrap() {
+        DaemonResponse::GuardianPasses { ref passes } => {
+            let claim = passes
+                .iter()
+                .find(|p| p.pass_id == c1_pass_id)
+                .unwrap()
+                .active_claim
+                .clone()
+                .unwrap();
+            assert!(
+                !claim.ready,
+                "post-restart wall-clock jump must not mark PendingGuardianClaimView ready while monotonic timer has ~28h left"
+            );
+            assert!(claim.remaining_seconds >= 27 * 3600);
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        c1_cli
+            .request_detailed(&DaemonRequest::ExportGuardianLocatorToken {
+                pass_id: c1_pass_id,
+                request_token: cyer1_token.clone(),
+                current: make_creds(HUMAN_PASSWORD, &c1_key),
+            })
+            .is_err(),
+        "post-restart re-anchored monotonic timer must reject ExportGuardianLocatorToken despite +60h wall-clock jump"
+    );
+
+    // Clear the wall-clock jump and advance legitimate simulated monotonic + wall time past `48h`:
+    c1_srv.set_simulated_wall_clock_jump_for_testing(0);
+    c1_srv.set_simulated_clock_offset_for_testing(48 * 3600 + 15);
+    let cyel1_after_48h = match c1_cli
+        .request(&DaemonRequest::ExportGuardianLocatorToken {
+            pass_id: c1_pass_id,
+            request_token: cyer1_token,
+            current: make_creds(HUMAN_PASSWORD, &c1_key),
+        })
+        .unwrap()
+    {
+        DaemonResponse::EmergencyTokenIssued { ref token } => token.clone(),
+        _ => unreachable!(),
+    };
+    clean_cli
+        .request(&DaemonRequest::ApplyEmergencyLocatorToken {
+            locator_token: cyel1_after_48h,
+        })
+        .unwrap();
+    clean_srv.stop();
+    c1_srv.stop();
+
+    // 4. All-slot pre-auth DEK stamps & external `.key` wipe guards:
+    //    Enroll secondary human slots until we have a slot UUID strictly smaller OR larger than
+    //    `primary_slot_id`, then revoke the lowest-UUID slot (`Slot #0`) and prove
+    //    `any_snapshotted_cache_shredded` returns `false`!
+    let mut enrolled_slots = vec![(primary_slot_id, owner_key.clone())];
+    for idx in 0..2usize {
+        let extra_key = owner_root.join(format!("owner-extra-{idx}.key"));
+        let added_slot_id = match owner_cli
+            .request(&DaemonRequest::AddUnlockSlot {
+                label: format!("Backup-{idx}"),
+                current: make_creds(HUMAN_PASSWORD, &owner_key),
+                new_keyfile_path: Some(extra_key.clone()),
+                generate_keyfile: true,
+                reuse_current_keyfiles: false,
+                yubikey_slot: None,
+                yubikey_fido2: false,
+                new_yubikey_serial: None,
+                new_fido2_pin: None,
+            })
+            .unwrap()
+        {
+            DaemonResponse::SlotAdded { slot_id, .. } => slot_id,
+            _ => unreachable!(),
+        };
+        enrolled_slots.push((added_slot_id, extra_key));
+    }
+    enrolled_slots.sort_by_key(|(sid, _)| *sid);
+    let (lowest_slot_id, _lowest_key) = enrolled_slots[0].clone();
+    let (_surviving_slot_id, surviving_key) = enrolled_slots[1].clone();
+
+    let falsely_flagged_shred = owner_srv.check_snapshotted_cache_shred_across_for_testing(|| {
+        owner_cli
+            .request(&DaemonRequest::RevokeSlot {
+                slot_id: lowest_slot_id,
+                allow_active: true,
+                current: make_creds(HUMAN_PASSWORD, &surviving_key),
+            })
+            .unwrap();
+    });
+    assert!(
+        !falsely_flagged_shred,
+        "revoking lowest-UUID Slot #0 while sibling slots remain intact must NEVER trigger any_snapshotted_cache_shredded"
+    );
+
+    // Spurious `NeutralizeExternalDistress { active: true }` before Stage-1 cache shred MUST
+    // cold-lock `Session` without wiping the resident external `.key` prematurely!
+    owner_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    owner_cli
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(owner_profile.profile_id),
+            credentials: make_creds(HUMAN_PASSWORD, &surviving_key),
+            target_slot_id: None,
+        })
+        .unwrap();
+    owner_cli
+        .request(&DaemonRequest::NeutralizeExternalDistress { active: true })
+        .unwrap();
+    assert!(
+        surviving_key.is_file(),
+        "unverified NeutralizeExternalDistress(active=true) lease must stash resident .key without wiping it prematurely"
+    );
+    owner_srv.set_watcher_paused_for_testing(false);
+
+    // If `profiles.json` exists on disk and is corrupted/unreadable, `wipe_external_shred_keyfile_candidates`
+    // MUST refuse to wipe candidate `.key` paths outside `keys_directory(state_dir)` (failing closed)!
+    let state_dir = owner_root.join("state");
+    fs::create_dir_all(keys_directory(&state_dir)).unwrap();
+    let managed_key = default_profile_key_path(&state_dir, &Uuid::new_v4());
+    fs::write(&managed_key, [0x77u8; 64]).unwrap();
+    let saved_profiles_bytes = fs::read(profiles_file_path(&state_dir)).unwrap();
+    fs::write(profiles_file_path(&state_dir), b"{corrupted-profiles-json").unwrap();
+    wipe_external_shred_keyfile_candidates(
+        &state_dir,
+        Some(&owner_data_dir),
+        &[surviving_key.clone(), managed_key.clone()],
+    );
+    assert!(
+        surviving_key.is_file(),
+        "wipe_external_shred_keyfile_candidates must fail closed and preserve external .key paths when profiles.json is unreadable"
+    );
+    assert!(
+        !managed_key.exists(),
+        "managed keys strictly inside keys_directory(state_dir) may still be wiped when outside active_data_dir"
+    );
+    fs::write(profiles_file_path(&state_dir), saved_profiles_bytes).unwrap();
+
+    // Finally, genuine Stage-1 `shred_slot_keys_and_manifests_at_path` randomizes ALL slots' DEK
+    // stamps (0 matching slots) and MUST be detected by `any_snapshotted_cache_shredded`!
+    let genuine_shred_detected = owner_srv.check_snapshotted_cache_shred_across_for_testing(|| {
+        Vault::shred_slot_keys_and_manifests_at_path(&owner_cache_path).unwrap();
+    });
+    assert!(
+        genuine_shred_detected,
+        "Stage-1 shred randomizing all remaining slots must trigger any_snapshotted_cache_shredded"
+    );
+
+    owner_srv.stop();
+}

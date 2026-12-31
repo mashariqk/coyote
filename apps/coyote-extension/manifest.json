@@ -3,6 +3,7 @@
   "name": "Coyote Vault",
   "version": "0.2.8",
   "description": "Zero-knowledge companion autofill, password & passphrase generator, and SimpleLogin alias bridge for Coyote Vault.",
+  "homepage_url": "https://coyotevault.com",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",

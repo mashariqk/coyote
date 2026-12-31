@@ -14,6 +14,7 @@ exclude = ["apps/coyote-desktop/src-tauri", "crates/vault-uniffi"]
 version = "0.2.8"
 edition = "2024"
 license = "Apache-2.0"
+homepage = "https://coyotevault.com"
 repository = "https://github.com/mashariqk/coyote"
 rust-version = "1.89"
 
@@ -49,6 +50,8 @@ hex = "0.4"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 chacha20 = { version = "0.10", features = ["zeroize"] }
 cipher = { version = "0.5", features = ["zeroize"] }
+idna = "1.1"
+psl = "2"
 
 [profile.release]
 lto = true

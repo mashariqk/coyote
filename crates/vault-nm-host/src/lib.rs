@@ -350,7 +350,7 @@ pub struct NmHostConfig {
 /// duplicate CLI token.
 ///
 /// Supports Chromium (`chrome-extension://<32-a..p>/` + optional Windows `--parent-window=<hwnd>`)
-/// and Firefox (`</path/to/com.coyote.vault.nm.json> <gecko-addon-id>` or `moz-extension://<uuid>`).
+/// and Firefox (`</path/to/com.coyotevault.nm.json> <gecko-addon-id>` or `moz-extension://<uuid>`).
 ///
 /// # Arguments
 /// * `args` - Slice of command-line arguments following `argv[0]`.
@@ -481,7 +481,8 @@ pub fn write_nm_response(writer: &mut impl Write, response: &NmResponse) -> io::
     writer.flush()
 }
 
-/// Runs the blocking `stdio` Native Messaging loop until the browser closes `stdin`.
+/// Runs the blocking `stdio` Native Messaging loop until the browser closes `stdin`, reusing a
+/// cached [`DaemonClient`] across sequential frames.
 ///
 /// # Arguments
 /// * `config` - Validated [`NmHostConfig`] carrying `extension_origin` and optional test `runtime_dir_override`.
@@ -499,9 +500,15 @@ pub fn run_nm_stdio_loop(
         Some(path) => path.clone(),
         None => default_runtime_dir().map_err(|err| io::Error::other(err.to_string()))?,
     };
+    let mut cached_client: Option<DaemonClient> = None;
     while let Some(frame) = read_nm_frame(reader)? {
         let response = match serde_json::from_slice::<NmRequest>(&frame) {
-            Ok(req) => dispatch_nm_request(&runtime_dir, &config.extension_origin, req),
+            Ok(req) => dispatch_nm_request_with_client(
+                &runtime_dir,
+                &config.extension_origin,
+                req,
+                &mut cached_client,
+            ),
             Err(_) => NmResponse::Error {
                 code: "invalid_request".to_owned(),
                 message: "Malformed Native Messaging request payload.".to_owned(),
@@ -510,6 +517,34 @@ pub fn run_nm_stdio_loop(
         write_nm_response(writer, &response)?;
     }
     Ok(())
+}
+
+/// Builds the offline [`NmResponse`] returned when `coyoted` cannot be reached at `runtime_dir`.
+///
+/// # Arguments
+/// * `request` - Inbound [`NmRequest`] used to select `BridgeState` (`daemon_running: false`) vs `daemon_offline`.
+///
+/// # Returns
+/// * Offline [`NmResponse`] appropriate for `request`.
+fn offline_nm_response(request: &NmRequest) -> NmResponse {
+    if matches!(request, NmRequest::Status { .. }) {
+        NmResponse::BridgeState {
+            daemon_running: false,
+            state: SessionState::ColdLocked,
+            paired: false,
+            pairing_revoked: false,
+            pairing_label: None,
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        }
+    } else {
+        NmResponse::Error {
+            code: "daemon_offline".to_owned(),
+            message: "Coyote Vault is not running. Open Coyote Vault Desktop or start coyoted."
+                .to_owned(),
+        }
+    }
 }
 
 /// Dispatches a validated [`NmRequest`] to the running local `coyoted` over authenticated IPC.
@@ -526,28 +561,40 @@ pub fn dispatch_nm_request(
     caller_origin: &str,
     request: NmRequest,
 ) -> NmResponse {
-    let client = match DaemonClient::connect(runtime_dir) {
-        Ok(client) => client,
-        Err(_) => {
-            if matches!(request, NmRequest::Status { .. }) {
-                return NmResponse::BridgeState {
-                    daemon_running: false,
-                    state: SessionState::ColdLocked,
-                    paired: false,
-                    pairing_revoked: false,
-                    pairing_label: None,
-                    biometric_unlock_available: false,
-                    active_profile_name: None,
-                    simplelogin_configured: false,
-                };
-            }
-            return NmResponse::Error {
-                code: "daemon_offline".to_owned(),
-                message: "Coyote Vault is not running. Open Coyote Vault Desktop or start coyoted."
-                    .to_owned(),
-            };
+    let mut transient_client = None;
+    dispatch_nm_request_with_client(runtime_dir, caller_origin, request, &mut transient_client)
+}
+
+/// Dispatches a validated [`NmRequest`] to `coyoted` using a lazily connected `cached_client`,
+/// dropping `cached_client` immediately on transport/EOF errors (`err.kind().is_none()`) and
+/// retrying once strictly for unsigned `NmRequest::Status { auth: None }` probes so signed
+/// monotonic-`seq` requests never replay a potentially consumed sequence number.
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory containing `coyoted.auth` and the Unix/TCP endpoint.
+/// * `caller_origin` - Browser-enforced canonical caller extension origin.
+/// * `request` - Deserialized [`NmRequest`].
+/// * `cached_client` - Mutable slot caching the connected [`DaemonClient`] across `stdio` frames.
+///
+/// # Returns
+/// * [`NmResponse`] projecting the daemon reply or structured error code.
+pub fn dispatch_nm_request_with_client(
+    runtime_dir: &Path,
+    caller_origin: &str,
+    request: NmRequest,
+    cached_client: &mut Option<DaemonClient>,
+) -> NmResponse {
+    let is_unsigned_status_probe = matches!(request, NmRequest::Status { auth: None });
+    if cached_client
+        .as_ref()
+        .is_none_or(|client| !client.has_current_capability())
+    {
+        *cached_client = None;
+        match DaemonClient::connect(runtime_dir) {
+            Ok(client) => *cached_client = Some(client),
+            Err(_) => return offline_nm_response(&request),
         }
-    };
+    }
 
     let daemon_req = match &request {
         NmRequest::Status { auth } => DaemonRequest::BrowserBridgeStatus {
@@ -637,9 +684,44 @@ pub fn dispatch_nm_request(
         },
     };
 
-    match client.request_detailed(&daemon_req) {
+    let first_result = match cached_client.as_ref() {
+        Some(client) => client.request_detailed(&daemon_req),
+        None => return offline_nm_response(&request),
+    };
+    match first_result {
         Ok(resp) => map_daemon_response(resp),
-        Err(err) => map_client_error(&err),
+        Err(err) => {
+            if err.kind().is_none() {
+                *cached_client = None;
+                if is_unsigned_status_probe {
+                    let client = match DaemonClient::connect(runtime_dir) {
+                        Ok(client) => client,
+                        Err(_) => return offline_nm_response(&request),
+                    };
+                    let retry_result = client.request_detailed(&daemon_req);
+                    return match retry_result {
+                        Ok(resp) => {
+                            *cached_client = Some(client);
+                            map_daemon_response(resp)
+                        }
+                        Err(retry_err) => {
+                            if retry_err.kind().is_some() {
+                                *cached_client = Some(client);
+                            }
+                            map_client_error(&retry_err)
+                        }
+                    };
+                }
+                // Never auto-retry signed monotonic-`seq` requests across a broken socket, as the
+                // previous daemon instance may have processed the sequence number before closing.
+                // However, if `coyoted` is now cleanly offline (`coyoted.auth` absent or socket
+                // unreachable), return the structured offline posture instead of a raw OS pipe error.
+                if DaemonClient::connect(runtime_dir).is_err() {
+                    return offline_nm_response(&request);
+                }
+            }
+            map_client_error(&err)
+        }
     }
 }
 
@@ -780,14 +862,14 @@ mod tests {
         );
 
         let firefox = parse_nm_host_args(&[
-            "/Users/x/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyote.vault.nm.json"
+            "/Users/x/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyotevault.nm.json"
                 .to_owned(),
-            "Coyote-Vault@Coyote.Security".to_owned(),
+            "Security@CoyoteVault.com".to_owned(),
         ])
         .unwrap();
         assert_eq!(
             firefox.extension_origin,
-            "moz-addon://coyote-vault@coyote.security"
+            "moz-addon://security@coyotevault.com"
         );
 
         assert!(parse_nm_host_args(&[]).is_err());

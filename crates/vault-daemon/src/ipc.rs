@@ -271,6 +271,23 @@ struct SyncInFlightState {
 /// Monotonic waiting-timer anchors `(request_id, anchor_instant, anchor_offset, anchor_unix)` keyed by `pass_id`.
 type GuardianClaimTimerMap = BTreeMap<Uuid, ([u8; 48], Instant, i64, i64)>;
 
+/// Baseline pre-authentication `(cache_path, identity_commitment, all_slot_dek_stamps)` tuple for a local `.vault` cache.
+type SnapshottedCacheStamps = (
+    PathBuf,
+    [u8; 48],
+    Vec<(Uuid, coyote_vault_core::storage::PreAuthSlotDekStamp)>,
+);
+
+/// Resident profile IDs, `data_dir` roots, `.key` paths, and baseline cache stamps stashed across
+/// an active external Distress lease (`NeutralizeExternalDistress { active: true }`).
+#[derive(Default)]
+struct DisplacedDistressTargets {
+    profile_ids: Vec<Uuid>,
+    data_dirs: Vec<PathBuf>,
+    keyfile_paths: Vec<PathBuf>,
+    baseline_cache_stamps: Vec<SnapshottedCacheStamps>,
+}
+
 /// Shared internal daemon state synchronized across IPC client handlers and background workers.
 struct ServerInner {
     /// Isolates foreground and background sync/compaction locks per `profile_id`
@@ -339,7 +356,8 @@ struct ServerInner {
     active_distress_count: AtomicUsize,
     started_at: Instant,
     external_distress_until_ms: AtomicU64,
-    distress_displaced_targets: Mutex<(Vec<Uuid>, Vec<PathBuf>)>,
+    distress_displaced_targets: Mutex<DisplacedDistressTargets>,
+    known_profile_data_dirs: Mutex<BTreeMap<Uuid, PathBuf>>,
     distress_status_cache: Mutex<Option<(Uuid, u64, bool)>>,
     provider_registry: ProviderRegistry,
     breach_coordinator: Arc<BreachAuditCoordinator>,
@@ -360,6 +378,8 @@ struct ServerInner {
     clipboard: Arc<DaemonClipboardCoordinator>,
     /// Deterministic test-only wall-clock and waiting-timer offset in seconds (`0` in production).
     simulated_clock_offset_secs: AtomicI64,
+    /// Deterministic test-only OS wall-clock-only jump in seconds (`0` in production; leaves monotonic timers unchanged).
+    simulated_wall_clock_jump_secs: AtomicI64,
 }
 
 impl ServerInner {
@@ -467,9 +487,110 @@ impl ServerInner {
         self.watcher_paused.load(Ordering::SeqCst) || self.has_any_active_distress()
     }
 
-    /// Stashes a displaced resident `(profile_id, keyfile_paths)` pair into the bounded leaf
-    /// `distress_displaced_targets` queue strictly when an Emergency Distress execution is actively
-    /// in flight (`has_any_active_distress()`).
+    /// Records the canonical `data_dir` associated with a resident `profile_id` inside the bounded
+    /// `known_profile_data_dirs` map (`<= 256` entries) so Distress cleanup always protects
+    /// resident `data_dir` folders even if `profiles.json` on disk becomes unreadable.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state owning `known_profile_data_dirs`.
+    /// * `profile_id` - Resident vault profile UUID.
+    /// * `data_dir` - Canonical Vault Data Folder path for `profile_id`.
+    ///
+    /// # Returns
+    /// `()` after inserting or refreshing `(profile_id, data_dir)`.
+    fn record_known_profile_data_dir(&self, profile_id: Uuid, data_dir: &Path) {
+        if let Ok(mut map) = self.known_profile_data_dirs.lock() {
+            if map.len() >= 256
+                && !map.contains_key(&profile_id)
+                && let Some(first_key) = map.keys().next().copied()
+            {
+                map.remove(&first_key);
+            }
+            map.insert(profile_id, data_dir.to_path_buf());
+        }
+    }
+
+    /// Looks up a previously recorded resident `data_dir` for `profile_id`.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state owning `known_profile_data_dirs`.
+    /// * `profile_id` - Vault profile UUID to look up.
+    ///
+    /// # Returns
+    /// `Some(PathBuf)` when known in memory, or `None`.
+    fn lookup_known_profile_data_dir(&self, profile_id: Uuid) -> Option<PathBuf> {
+        self.known_profile_data_dirs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&profile_id).cloned())
+    }
+
+    /// Stashes displaced resident `(profile_id, data_dir, keyfile_paths)` and optional baseline
+    /// cache stamps into `distress_displaced_targets` under bounded caps.
+    ///
+    /// # Arguments
+    /// * `&self` - Shared daemon state owning `distress_displaced_targets`.
+    /// * `pids` - Displaced profile UUIDs to record.
+    /// * `data_dirs` - Displaced Vault Data Folder paths to protect during deferred `.key` wipes.
+    /// * `keyfile_paths` - Displaced active `.key` file paths to stash.
+    /// * `baseline_stamps` - Pre-shred cache stamps captured when arming an external Distress lease.
+    ///
+    /// # Returns
+    /// `()` after merging unique displaced targets into `distress_displaced_targets`.
+    fn stash_displaced_targets(
+        &self,
+        pids: &[Uuid],
+        data_dirs: &[PathBuf],
+        keyfile_paths: &[PathBuf],
+        baseline_stamps: &[SnapshottedCacheStamps],
+    ) {
+        if let Ok(mut guard) = self.distress_displaced_targets.lock() {
+            for pid in pids {
+                if guard.profile_ids.len() >= 64 {
+                    break;
+                }
+                if !guard.profile_ids.contains(pid) {
+                    guard.profile_ids.push(*pid);
+                }
+            }
+            for dir in data_dirs {
+                if guard.data_dirs.len() >= 64 {
+                    break;
+                }
+                if !guard
+                    .data_dirs
+                    .iter()
+                    .any(|existing| paths_equal(existing, dir))
+                {
+                    guard.data_dirs.push(dir.clone());
+                }
+            }
+            for path in keyfile_paths {
+                if guard.keyfile_paths.len() >= 256 {
+                    break;
+                }
+                if !guard.keyfile_paths.contains(path) {
+                    guard.keyfile_paths.push(path.clone());
+                }
+            }
+            for stamp in baseline_stamps {
+                if guard.baseline_cache_stamps.len() >= 256 {
+                    break;
+                }
+                if !guard
+                    .baseline_cache_stamps
+                    .iter()
+                    .any(|(existing_path, _, _)| paths_equal(existing_path, &stamp.0))
+                {
+                    guard.baseline_cache_stamps.push(stamp.clone());
+                }
+            }
+        }
+    }
+
+    /// Stashes a displaced resident `(profile_id, keyfile_paths)` pair (along with any known
+    /// `data_dir` for `profile_id`) into the bounded leaf `distress_displaced_targets` queue
+    /// strictly when an Emergency Distress execution is actively in flight (`has_any_active_distress()`).
     ///
     /// # Arguments
     /// * `&self` - Shared daemon state owning `distress_displaced_targets`.
@@ -486,46 +607,48 @@ impl ServerInner {
         if !self.has_any_active_distress() {
             return;
         }
-        if let Ok(mut guard) = self.distress_displaced_targets.lock() {
-            if !self.has_any_active_distress() {
-                return;
-            }
-            if guard.0.len() < 64 && !guard.0.contains(&profile_id) {
-                guard.0.push(profile_id);
-            }
-            for path in keyfile_paths {
-                if guard.1.len() >= 256 {
-                    break;
-                }
-                if !guard.1.contains(path) {
-                    guard.1.push(path.clone());
-                }
-            }
+        let known_dir = self.lookup_known_profile_data_dir(profile_id);
+        let dir_slice: Vec<PathBuf> = known_dir.into_iter().collect();
+        if !self.has_any_active_distress() {
+            return;
         }
+        self.stash_displaced_targets(&[profile_id], &dir_slice, keyfile_paths, &[]);
     }
 
-    /// Drains any displaced profile IDs and `.key` paths captured while `active_distress_count > 0`
-    /// into `pids` and `paths`.
+    /// Drains any displaced profile IDs, `data_dir` paths, and `.key` paths captured during an
+    /// active Distress execution into `pids`, `data_dirs`, and `paths`.
     ///
     /// # Arguments
     /// * `&self` - Shared daemon state owning `distress_displaced_targets`.
     /// * `pids` - Destination profile-UUID vector extended with unique displaced profile IDs.
+    /// * `data_dirs` - Destination `data_dir` vector extended with unique displaced Vault Data Folders.
     /// * `paths` - Destination keyfile-path vector extended with unique displaced `.key` paths.
     ///
     /// # Returns
     /// `()` after draining `distress_displaced_targets`.
-    fn drain_displaced_distress_targets(&self, pids: &mut Vec<Uuid>, paths: &mut Vec<PathBuf>) {
+    fn drain_displaced_distress_targets(
+        &self,
+        pids: &mut Vec<Uuid>,
+        data_dirs: &mut Vec<PathBuf>,
+        paths: &mut Vec<PathBuf>,
+    ) {
         if let Ok(mut guard) = self.distress_displaced_targets.lock() {
-            for pid in guard.0.drain(..) {
+            for pid in guard.profile_ids.drain(..) {
                 if !pids.contains(&pid) {
                     pids.push(pid);
                 }
             }
-            for path in guard.1.drain(..) {
+            for dir in guard.data_dirs.drain(..) {
+                if !data_dirs.iter().any(|existing| paths_equal(existing, &dir)) {
+                    data_dirs.push(dir);
+                }
+            }
+            for path in guard.keyfile_paths.drain(..) {
                 if !paths.contains(&path) {
                     paths.push(path);
                 }
             }
+            guard.baseline_cache_stamps.clear();
         }
     }
 
@@ -1033,6 +1156,39 @@ impl DaemonServer {
             .store(offset_secs, Ordering::SeqCst);
     }
 
+    /// Sets a deterministic wall-clock-only jump (in seconds) without advancing monotonic
+    /// waiting-timer progress so integration tests can verify monotonic timer resistance against
+    /// post-restart OS system-clock jumps.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle whose simulated wall-clock jump is updated.
+    /// * `wall_jump_secs` - Positive or negative wall-clock-only offset in seconds.
+    ///
+    /// # Returns
+    /// `()` after storing `wall_jump_secs` atomically.
+    #[doc(hidden)]
+    pub fn set_simulated_wall_clock_jump_for_testing(&self, wall_jump_secs: i64) {
+        self.inner
+            .simulated_wall_clock_jump_secs
+            .store(wall_jump_secs, Ordering::SeqCst);
+    }
+
+    /// Snapshots all registered profile cache stamps via [`snapshot_registry_cache_stamps`],
+    /// executes `mutate`, and evaluates [`any_snapshotted_cache_shredded`] for integration tests.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle owning `state_dir`.
+    /// * `mutate` - Closure executing a slot mutation or simulated cache shred between snapshot and check.
+    ///
+    /// # Returns
+    /// `true` if [`any_snapshotted_cache_shredded`] detected a Stage-1/Stage-2 shred; `false` otherwise.
+    #[doc(hidden)]
+    pub fn check_snapshotted_cache_shred_across_for_testing(&self, mutate: impl FnOnce()) -> bool {
+        let stamps = snapshot_registry_cache_stamps(&self.inner.state_dir);
+        mutate();
+        any_snapshotted_cache_shredded(&self.inner, &stamps, None)
+    }
+
     /// Toggles `watcher_paused` in integration tests to verify non-destructive status handling
     /// during transient pause windows without triggering Distress artifact destruction.
     ///
@@ -1282,7 +1438,8 @@ fn build_server_inner(
         active_distress_count: AtomicUsize::new(0),
         started_at: Instant::now(),
         external_distress_until_ms: AtomicU64::new(0),
-        distress_displaced_targets: Mutex::new((Vec::new(), Vec::new())),
+        distress_displaced_targets: Mutex::new(DisplacedDistressTargets::default()),
+        known_profile_data_dirs: Mutex::new(BTreeMap::new()),
         distress_status_cache: Mutex::new(None),
         provider_registry: config.provider_registry,
         breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
@@ -1293,6 +1450,7 @@ fn build_server_inner(
         browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator::new(),
         clipboard: DaemonClipboardCoordinator::new(),
         simulated_clock_offset_secs: AtomicI64::new(0),
+        simulated_wall_clock_jump_secs: AtomicI64::new(0),
     });
     {
         let displaced_inner = Arc::downgrade(&inner);
@@ -4897,6 +5055,83 @@ fn self_heal_profile_channel(
     }
 }
 
+/// Reconciles any residual `distress_displaced_targets` once no in-process or external Distress
+/// lease remains active: wipes stashed `.key` paths strictly if `baseline_cache_stamps` confirms
+/// Stage-1/Stage-2 cache shred evidence on disk, and drops unverified stashed targets otherwise.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+///
+/// # Returns
+/// `()` after reconciling and clearing residual `distress_displaced_targets`.
+fn finalize_expired_displaced_distress_targets(inner: &ServerInner) {
+    if inner.has_any_active_distress() {
+        return;
+    }
+    let drained = if let Ok(mut guard) = inner.distress_displaced_targets.lock() {
+        if inner.has_any_active_distress() {
+            return;
+        }
+        guard.profile_ids.clear();
+        let dirs = std::mem::take(&mut guard.data_dirs);
+        let paths = std::mem::take(&mut guard.keyfile_paths);
+        let stamps = std::mem::take(&mut guard.baseline_cache_stamps);
+        Some((dirs, paths, stamps))
+    } else {
+        None
+    };
+    if let Some((dirs, paths, stamps)) = drained
+        && !paths.is_empty()
+        && !stamps.is_empty()
+        && any_snapshotted_cache_shredded(inner, &stamps, None)
+    {
+        let _artifact_guard = inner
+            .distress_artifact_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wipe_candidates_with_protected_data_dirs(&inner.state_dir, None, &dirs, &paths);
+    }
+}
+
+/// Wipes candidate `.key` paths via [`distress::wipe_external_shred_keyfile_candidates`] while
+/// refusing to touch any path overlapping `primary_data_dir` or any directory in `extra_data_dirs`.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state directory containing `profiles.json` and `keys/`.
+/// * `primary_data_dir` - Optional primary resident `data_dir` passed directly to `wipe_external_shred_keyfile_candidates`.
+/// * `extra_data_dirs` - Additional stashed displaced `data_dir` paths protected from `.key` deletion.
+/// * `paths` - Candidate `.key` paths to wipe outside all protected Vault Data Folders.
+///
+/// # Returns
+/// `()` after isolated best-effort `.key` wiping.
+fn wipe_candidates_with_protected_data_dirs(
+    state_dir: &Path,
+    primary_data_dir: Option<&Path>,
+    extra_data_dirs: &[PathBuf],
+    paths: &[PathBuf],
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let effective_primary =
+        primary_data_dir.or_else(|| extra_data_dirs.first().map(PathBuf::as_path));
+    let empty_reg = VaultProfileRegistry::default();
+    let filtered: Vec<PathBuf> = paths
+        .iter()
+        .filter(|candidate| {
+            !extra_data_dirs.iter().any(|dir| {
+                crate::profiles::is_path_inside_any_data_dir(
+                    candidate,
+                    Some(dir.as_path()),
+                    &empty_reg,
+                )
+            })
+        })
+        .cloned()
+        .collect();
+    distress::wipe_external_shred_keyfile_candidates(state_dir, effective_primary, &filtered);
+}
+
 /// RAII counter tracking an active `execute_matched_distress` or `neutralize_external_distress`
 /// run so concurrent vault bootstrap or unlock operations fail closed instead of clearing
 /// `watcher_paused` or dropping displaced resident `.key` paths.
@@ -4904,7 +5139,7 @@ struct ActiveDistressGuard<'a>(&'a ServerInner);
 
 impl Drop for ActiveDistressGuard<'_> {
     /// Decrements `active_distress_count` when `execute_matched_distress` or
-    /// `neutralize_external_distress` exits and clears residual `distress_displaced_targets`
+    /// `neutralize_external_distress` exits and reconciles residual `distress_displaced_targets`
     /// strictly once neither in-process Distress nor an external CLI Distress lease remains active.
     ///
     /// # Arguments
@@ -4915,11 +5150,8 @@ impl Drop for ActiveDistressGuard<'_> {
     fn drop(&mut self) {
         if self.0.active_distress_count.fetch_sub(1, Ordering::SeqCst) == 1
             && !self.0.has_any_active_distress()
-            && let Ok(mut guard) = self.0.distress_displaced_targets.lock()
-            && !self.0.has_any_active_distress()
         {
-            guard.0.clear();
-            guard.1.clear();
+            finalize_expired_displaced_distress_targets(self.0);
         }
     }
 }
@@ -4941,6 +5173,10 @@ fn prepare_bootstrap_distress_guard(
     start_distress_epoch: u64,
 ) -> Result<(), VaultError> {
     if inner.shutdown.load(Ordering::SeqCst) || inner.has_any_active_distress() {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    finalize_expired_displaced_distress_targets(inner);
+    if inner.distress_wipe_epoch.load(Ordering::SeqCst) != start_distress_epoch {
         return Err(VaultError::AuthenticationFailed);
     }
     if inner.watcher_paused.load(Ordering::SeqCst) {
@@ -4987,18 +5223,51 @@ fn bootstrap_interrupted_by_distress(inner: &ServerInner, start_distress_epoch: 
         && !inner.is_watcher_paused())
 }
 
-/// Checks whether `vault_path`'s pre-authentication `(identity_commitment, PreAuthSlotDekStamp)`
-/// for `slot_id` exhibits an on-disk Stage-1 or Stage-2 Distress shred signature (such as from a
-/// standalone cross-process CLI `check_and_execute_distress` that sent `Lock { hard: true }`),
-/// distinguishing benign `RevokeSlot` and `RotateMasterPassword` via `rotated_slot_stamps` and
-/// advancing `distress_wipe_epoch` whenever a shred signature is observed.
+/// Merges a DEK-authenticated `(slot_id, slot_stamp)` with any entry-time pre-auth all-slot stamps
+/// snapshotted for `vault_path` under `commitment` (`0` extra SQLite opens).
+///
+/// # Arguments
+/// * `entry_stamps` - Baseline cache stamps captured at handler entry.
+/// * `vault_path` - Target `.vault` SQLite cache path.
+/// * `commitment` - Authenticated 48-byte `identity_commitment`.
+/// * `slot_id` - Authenticated unlock slot UUID.
+/// * `slot_stamp` - Authenticated `(kdf_salt, dek_salt, dek_nonce)` stamp for `slot_id`.
+///
+/// # Returns
+/// Combined `Vec<(Uuid, PreAuthSlotDekStamp)>` covering `slot_id` and any sibling slots present at handler entry.
+fn merge_authenticated_slot_stamps(
+    entry_stamps: &[SnapshottedCacheStamps],
+    vault_path: &Path,
+    commitment: &[u8; 48],
+    slot_id: Uuid,
+    slot_stamp: coyote_vault_core::storage::PreAuthSlotDekStamp,
+) -> Vec<(Uuid, coyote_vault_core::storage::PreAuthSlotDekStamp)> {
+    let mut out = entry_stamps
+        .iter()
+        .find(|(path, snap_commit, _)| {
+            paths_equal(path, vault_path) && bool::from(snap_commit.ct_eq(commitment))
+        })
+        .map(|(_, _, slots)| slots.clone())
+        .unwrap_or_default();
+    if let Some(existing) = out.iter_mut().find(|(sid, _)| *sid == slot_id) {
+        existing.1 = slot_stamp;
+    } else {
+        out.push((slot_id, slot_stamp));
+    }
+    out
+}
+
+/// Checks whether `vault_path`'s pre-authentication `(identity_commitment, all_slot_dek_stamps)`
+/// exhibits an on-disk Stage-1 or Stage-2 Distress shred signature (opening/reading stamps fails
+/// or returns empty, `identity_commitment` changed, or **zero** currently enrolled slots in
+/// `vault_key_slots` match their snapshotted `(slot_id, PreAuthSlotDekStamp)` or a DEK-verified
+/// `rotated_slot_stamps` entry), advancing `distress_wipe_epoch` whenever a shred signature is observed.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state holding `rotated_slot_stamps` and `distress_wipe_epoch`.
 /// * `vault_path` - Path to the `.vault` SQLite cache file to inspect on disk.
-/// * `initial_commitment` - Authenticated 48-byte `identity_commitment` captured before lock release.
-/// * `initial_slot_stamp` - Authenticated `(kdf_salt, dek_salt, dek_nonce)` stamp captured before lock release.
-/// * `slot_id` - Enrolled unlock slot UUID whose on-disk stamp is checked.
+/// * `initial_commitment` - Authenticated or baseline 48-byte `identity_commitment`.
+/// * `initial_slot_stamps` - Baseline `(slot_id, PreAuthSlotDekStamp)` slice captured prior to the check.
 ///
 /// # Returns
 /// `true` when `vault_path` exists on disk and shows a Stage-1 or Stage-2 Distress shred signature
@@ -5007,8 +5276,7 @@ fn detect_external_cache_slot_shred(
     inner: &ServerInner,
     vault_path: &Path,
     initial_commitment: &[u8; 48],
-    initial_slot_stamp: &coyote_vault_core::storage::PreAuthSlotDekStamp,
-    slot_id: Uuid,
+    initial_slot_stamps: &[(Uuid, coyote_vault_core::storage::PreAuthSlotDekStamp)],
 ) -> bool {
     let resolved =
         resolve_with_existing_ancestor(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
@@ -5017,71 +5285,112 @@ fn detect_external_cache_slot_shred(
     {
         return false;
     }
-    let commitment_survives = Vault::inspect_preauth_identity_commitment(&resolved)
-        .is_ok_and(|current| bool::from(current.ct_eq(initial_commitment)));
-    if !commitment_survives {
+    if initial_slot_stamps.is_empty() {
         inner.bump_distress_wipe_epoch();
         return true;
     }
-    match Vault::inspect_preauth_slot_dek_stamp(&resolved, &slot_id) {
-        Ok(Some((ref kdf_salt, ref dek_salt, ref dek_nonce))) => {
-            let unchanged = bool::from(kdf_salt.ct_eq(&initial_slot_stamp.0))
-                && bool::from(dek_salt.ct_eq(&initial_slot_stamp.1))
-                && bool::from(dek_nonce.ct_eq(&initial_slot_stamp.2));
-            if unchanged {
-                return false;
-            }
-            let rotated = !bool::from(kdf_salt.ct_eq(&initial_slot_stamp.0))
-                && inner.rotated_slot_stamps.lock().is_ok_and(|stamps| {
-                    stamps.iter().any(|(path, sid, recorded)| {
-                        *sid == slot_id
-                            && paths_equal(path, &resolved)
-                            && bool::from(kdf_salt.ct_eq(&recorded.0))
-                            && bool::from(dek_salt.ct_eq(&recorded.1))
-                            && bool::from(dek_nonce.ct_eq(&recorded.2))
-                    })
-                });
-            if rotated {
-                return false;
-            }
-            inner.bump_distress_wipe_epoch();
-            true
+    let Ok((current_commitment, current_slots)) =
+        Vault::inspect_preauth_all_slot_dek_stamps(&resolved)
+    else {
+        inner.bump_distress_wipe_epoch();
+        return true;
+    };
+    if current_slots.is_empty() || !bool::from(current_commitment.ct_eq(initial_commitment)) {
+        inner.bump_distress_wipe_epoch();
+        return true;
+    }
+    let any_slot_matches = current_slots.iter().any(|(cur_sid, cur_stamp)| {
+        let Some((_, snap_stamp)) = initial_slot_stamps
+            .iter()
+            .find(|(snap_sid, _)| snap_sid == cur_sid)
+        else {
+            return false;
+        };
+        let unchanged = bool::from(cur_stamp.0.ct_eq(&snap_stamp.0))
+            && bool::from(cur_stamp.1.ct_eq(&snap_stamp.1))
+            && bool::from(cur_stamp.2.ct_eq(&snap_stamp.2));
+        if unchanged {
+            return true;
         }
-        Ok(None) => false,
-        Err(_) => {
-            inner.bump_distress_wipe_epoch();
-            true
-        }
+        !bool::from(cur_stamp.0.ct_eq(&snap_stamp.0))
+            && inner.rotated_slot_stamps.lock().is_ok_and(|stamps| {
+                stamps.iter().any(|(path, sid, recorded)| {
+                    sid == cur_sid
+                        && paths_equal(path, &resolved)
+                        && bool::from(cur_stamp.0.ct_eq(&recorded.0))
+                        && bool::from(cur_stamp.1.ct_eq(&recorded.1))
+                        && bool::from(cur_stamp.2.ct_eq(&recorded.2))
+                })
+            })
+    });
+    if any_slot_matches {
+        false
+    } else {
+        inner.bump_distress_wipe_epoch();
+        true
     }
 }
 
-/// Snapshots inline Page-1 `(cache_vault_path, identity_commitment, PreAuthSlotDekStamp, slot_id)`
-/// baselines across all registered profiles in `state_dir/profiles.json` (`0` overflow-BLOB reads)
-/// at handler entry so any uncoordinated external Stage-1/Stage-2 cache shred is detected even if
-/// `external_runtime_dir` was omitted.
+/// Snapshots inline Page-1 `(cache_vault_path, identity_commitment, all_slot_dek_stamps)` baselines
+/// across all registered profiles in `state_dir/profiles.json` (`0` overflow-BLOB reads) at handler
+/// entry so any uncoordinated external Stage-1/Stage-2 cache shred is detected without misclassifying
+/// legitimate lowest-UUID slot revocations.
 ///
 /// # Arguments
 /// * `state_dir` - Daemon private state directory containing `profiles.json`.
 ///
 /// # Returns
-/// Vector of baseline `(cache_path, identity_commitment, slot_stamp, slot_id)` tuples for existing caches.
-fn snapshot_registry_cache_stamps(
-    state_dir: &Path,
-) -> Vec<(
-    PathBuf,
-    [u8; 48],
-    coyote_vault_core::storage::PreAuthSlotDekStamp,
-    Uuid,
-)> {
+/// Vector of baseline [`SnapshottedCacheStamps`] tuples for existing caches.
+fn snapshot_registry_cache_stamps(state_dir: &Path) -> Vec<SnapshottedCacheStamps> {
     let Ok(registry) = VaultProfileRegistry::load(state_dir) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(registry.profiles.len());
     for entry in registry.profiles {
-        if let Ok(Some((commitment, slot_id, stamp))) =
-            Vault::inspect_preauth_first_slot_dek_stamp(&entry.cache_vault_path)
+        if let Ok((commitment, slot_stamps)) =
+            Vault::inspect_preauth_all_slot_dek_stamps(&entry.cache_vault_path)
+            && !slot_stamps.is_empty()
         {
-            out.push((entry.cache_vault_path, commitment, stamp, slot_id));
+            out.push((entry.cache_vault_path, commitment, slot_stamps));
+        }
+    }
+    out
+}
+
+/// Snapshots pre-authentication all-slot DEK stamps across `profiles.json` and any `.vault` files
+/// inside `vaults_directory(state_dir)` (`<= 256` entries) when arming an external Distress lease.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state directory containing `profiles.json` and `vaults/`.
+///
+/// # Returns
+/// Deduplicated vector of [`SnapshottedCacheStamps`] across registered and staged `.vault` caches.
+fn snapshot_all_local_cache_stamps(state_dir: &Path) -> Vec<SnapshottedCacheStamps> {
+    let mut out = snapshot_registry_cache_stamps(state_dir);
+    if let Ok(entries) = fs::read_dir(vaults_directory(state_dir)) {
+        for entry in entries.flatten() {
+            if out.len() >= 256 {
+                break;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vault"))
+            {
+                continue;
+            }
+            if out
+                .iter()
+                .any(|(existing, _, _)| paths_equal(existing, &path))
+            {
+                continue;
+            }
+            if let Ok((commitment, slot_stamps)) = Vault::inspect_preauth_all_slot_dek_stamps(&path)
+                && !slot_stamps.is_empty()
+            {
+                out.push((path, commitment, slot_stamps));
+            }
         }
     }
     out
@@ -5099,25 +5408,22 @@ fn snapshot_registry_cache_stamps(
 /// `true` if any snapshotted cache shows an on-disk Distress shred signature; `false` otherwise.
 fn any_snapshotted_cache_shredded(
     inner: &ServerInner,
-    stamps: &[(
-        PathBuf,
-        [u8; 48],
-        coyote_vault_core::storage::PreAuthSlotDekStamp,
-        Uuid,
-    )],
+    stamps: &[SnapshottedCacheStamps],
     skip_path: Option<&Path>,
 ) -> bool {
-    stamps.iter().any(|(path, commitment, stamp, slot_id)| {
+    stamps.iter().any(|(path, commitment, slot_stamps)| {
         skip_path.is_none_or(|skip| !paths_equal(path, skip))
-            && detect_external_cache_slot_shred(inner, path, commitment, stamp, *slot_id)
+            && detect_external_cache_slot_shred(inner, path, commitment, slot_stamps)
     })
 }
 
 /// Handles `DaemonRequest::NeutralizeExternalDistress { active }` from a standalone CLI Distress
-/// execution: arms (when `active == true`) or releases (when `active == false`) the bounded `15s`
-/// external Distress lease, pauses watchers, advances `distress_wipe_epoch`, cold-locks `Session`,
-/// zero-wipes any resident or displaced `.key` paths outside Vault Data Folders, and drains in-flight
-/// background sync workers before returning `DaemonResponse::Locked { state: ColdLocked }`.
+/// execution: arms (when `active == true`) or finalizes and releases (when `active == false`) the
+/// bounded `15s` external Distress lease, pauses watchers, advances `distress_wipe_epoch`,
+/// cold-locks `Session`, stashes resident `(profile_id, data_dir, keyfile_paths)` across Step 1
+/// (`active == true`) so unverified leases never wipe external `.key` files prematurely, and
+/// zero-wipes stashed `.key` candidates strictly outside resident and registered Vault Data Folders
+/// upon Step 5 (`active == false`) or confirmed on-disk Stage-1/Stage-2 cache shred evidence.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -5129,6 +5435,11 @@ fn any_snapshotted_cache_shredded(
 fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant) -> DaemonResponse {
     inner.active_distress_count.fetch_add(1, Ordering::SeqCst);
     let _active_distress = ActiveDistressGuard(inner);
+    let entry_stamps = if active {
+        snapshot_all_local_cache_stamps(&inner.state_dir)
+    } else {
+        Vec::new()
+    };
     if active {
         inner.arm_external_distress_lease(now);
     }
@@ -5137,18 +5448,18 @@ fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant)
     inner.breach_coordinator.request_cancel();
     inner.clipboard.request_scrub_nonblocking();
     let mut drain_pids = Vec::new();
-    let (mut active_paths, pending_forced) = {
+    let (prior_pid, session_data_dir, mut active_paths, pending_forced) = {
         let mut session = inner
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.watcher_paused.store(true, Ordering::SeqCst);
-        let (prior_pid, mut paths) = session.peek_resident_profile_and_keyfiles();
+        let (prior_pid, paths) = session.peek_resident_profile_and_keyfiles();
+        let active_dir = session.active_profile(now).ok().map(|entry| entry.data_dir);
         if let Some(pid) = prior_pid {
             drain_pids.push(pid);
         }
         let _ = session.lock(true, now);
-        inner.drain_displaced_distress_targets(&mut drain_pids, &mut paths);
         if let Ok(mut stamps) = inner.rotated_slot_stamps.lock() {
             stamps.clear();
         }
@@ -5156,41 +5467,104 @@ fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant)
             timers.clear();
         }
         let pending = session.take_pending_forced_password_profiles();
-        (paths, pending)
+        (prior_pid, active_dir, paths, pending)
     };
+    let prior_data_dir = session_data_dir
+        .or_else(|| prior_pid.and_then(|pid| inner.lookup_known_profile_data_dir(pid)))
+        .or_else(|| {
+            prior_pid.and_then(|pid| {
+                VaultProfileRegistry::load(&inner.state_dir)
+                    .ok()
+                    .and_then(|reg| reg.get(&pid).map(|entry| entry.data_dir.clone()))
+            })
+        });
     inner.bump_distress_wipe_epoch();
     if !pending_forced.is_empty() {
         persist_forced_password_profiles(inner, &pending_forced);
     }
-    {
-        let _artifact_guard = inner
-            .distress_artifact_lock
+    let prior_dirs: Vec<PathBuf> = prior_data_dir.iter().cloned().collect();
+    if active {
+        inner.stash_displaced_targets(&drain_pids, &prior_dirs, &active_paths, &entry_stamps);
+        let prior_baselines = inner
+            .distress_displaced_targets
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.drain_displaced_distress_targets(&mut drain_pids, &mut active_paths);
-        distress::wipe_external_shred_keyfile_candidates(&inner.state_dir, None, &active_paths);
-        inner.bump_distress_wipe_epoch();
-    }
-    {
-        let _ceremony_guard = inner
-            .emergency_ceremony_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .ok()
+            .map(|guard| guard.baseline_cache_stamps.clone())
+            .unwrap_or_default();
+        let confirmed_on_disk_shred = !prior_baselines.is_empty()
+            && any_snapshotted_cache_shredded(inner, &prior_baselines, None);
+        if confirmed_on_disk_shred {
+            let mut stashed_dirs = prior_dirs;
+            let _artifact_guard = inner
+                .distress_artifact_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.drain_displaced_distress_targets(
+                &mut drain_pids,
+                &mut stashed_dirs,
+                &mut active_paths,
+            );
+            wipe_candidates_with_protected_data_dirs(
+                &inner.state_dir,
+                prior_data_dir.as_deref(),
+                &stashed_dirs,
+                &active_paths,
+            );
+            inner.bump_distress_wipe_epoch();
+        }
+    } else {
+        let mut stashed_dirs = prior_dirs;
+        {
+            let _artifact_guard = inner
+                .distress_artifact_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.drain_displaced_distress_targets(
+                &mut drain_pids,
+                &mut stashed_dirs,
+                &mut active_paths,
+            );
+            wipe_candidates_with_protected_data_dirs(
+                &inner.state_dir,
+                prior_data_dir.as_deref(),
+                &stashed_dirs,
+                &active_paths,
+            );
+            inner.bump_distress_wipe_epoch();
+        }
+        {
+            let _ceremony_guard = inner
+                .emergency_ceremony_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .emergency_ceremony_epoch
+                .fetch_add(1, Ordering::SeqCst);
+            distress::wipe_emergency_ceremony_artifacts(&inner.state_dir, inner.keychain.as_ref());
+            inner.bump_distress_wipe_epoch();
+        }
         inner
-            .emergency_ceremony_epoch
-            .fetch_add(1, Ordering::SeqCst);
-        distress::wipe_emergency_ceremony_artifacts(&inner.state_dir, inner.keychain.as_ref());
+            .browser_bridge
+            .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
+        inner.clipboard.request_scrub_nonblocking();
         inner.bump_distress_wipe_epoch();
-    }
-    inner
-        .browser_bridge
-        .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
-    inner.clipboard.request_scrub_nonblocking();
-    inner.bump_distress_wipe_epoch();
-    if !active {
         inner.clear_external_distress_lease();
+        let mut late_dirs = Vec::new();
+        let mut late_paths = Vec::new();
+        inner.drain_displaced_distress_targets(&mut drain_pids, &mut late_dirs, &mut late_paths);
+        if !late_paths.is_empty() {
+            let _artifact_guard = inner
+                .distress_artifact_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wipe_candidates_with_protected_data_dirs(
+                &inner.state_dir,
+                prior_data_dir.as_deref(),
+                &late_dirs,
+                &late_paths,
+            );
+        }
     }
-    inner.drain_displaced_distress_targets(&mut drain_pids, &mut Vec::new());
     if !drain_pids.is_empty() {
         inner.wait_for_inflight_sync_bounded(&drain_pids, Duration::from_millis(250));
     }
@@ -5292,6 +5666,7 @@ fn execute_matched_distress(
     inner.clipboard.request_scrub_nonblocking();
     let _ = resolved_shred;
     let mut drain_pids = vec![profile.profile_id];
+    let mut displaced_dirs = vec![profile.data_dir.clone()];
     let (mut active_paths, pending_forced) = {
         let mut session = inner
             .session
@@ -5299,13 +5674,27 @@ fn execute_matched_distress(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.watcher_paused.store(true, Ordering::SeqCst);
         let (prior_pid, mut paths) = session.peek_resident_profile_and_keyfiles();
-        if let Some(other) = prior_pid
-            && !drain_pids.contains(&other)
+        if let Some(active_dir) = session.active_profile(now).ok().map(|entry| entry.data_dir)
+            && !displaced_dirs
+                .iter()
+                .any(|existing| paths_equal(existing, &active_dir))
         {
-            drain_pids.push(other);
+            displaced_dirs.push(active_dir);
+        }
+        if let Some(other) = prior_pid {
+            if let Some(known_dir) = inner.lookup_known_profile_data_dir(other)
+                && !displaced_dirs
+                    .iter()
+                    .any(|existing| paths_equal(existing, &known_dir))
+            {
+                displaced_dirs.push(known_dir);
+            }
+            if !drain_pids.contains(&other) {
+                drain_pids.push(other);
+            }
         }
         let _ = session.lock(true, now);
-        inner.drain_displaced_distress_targets(&mut drain_pids, &mut paths);
+        inner.drain_displaced_distress_targets(&mut drain_pids, &mut displaced_dirs, &mut paths);
         if let Ok(mut stamps) = inner.rotated_slot_stamps.lock() {
             stamps.clear();
         }
@@ -5331,7 +5720,21 @@ fn execute_matched_distress(
             .distress_artifact_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.drain_displaced_distress_targets(&mut drain_pids, &mut active_paths);
+        inner.drain_displaced_distress_targets(
+            &mut drain_pids,
+            &mut displaced_dirs,
+            &mut active_paths,
+        );
+        let empty_reg = VaultProfileRegistry::default();
+        active_paths.retain(|candidate| {
+            !displaced_dirs.iter().any(|dir| {
+                crate::profiles::is_path_inside_any_data_dir(
+                    candidate,
+                    Some(dir.as_path()),
+                    &empty_reg,
+                )
+            })
+        });
         let _ = distress::execute_verified_distress(
             &runtime,
             matched,
@@ -5360,7 +5763,7 @@ fn execute_matched_distress(
         .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
     inner.clipboard.request_scrub_nonblocking();
     inner.bump_distress_wipe_epoch();
-    inner.drain_displaced_distress_targets(&mut drain_pids, &mut Vec::new());
+    inner.drain_displaced_distress_targets(&mut drain_pids, &mut Vec::new(), &mut Vec::new());
     inner.wait_for_inflight_sync_bounded(&drain_pids, Duration::from_millis(250));
     VaultError::AuthenticationFailed
 }
@@ -5867,6 +6270,7 @@ fn unlock_with_factors(
                 target_slot_id,
                 now,
             )?;
+            inner.record_known_profile_data_dir(profile.profile_id, &profile.data_dir);
             if bootstrap_interrupted_by_distress(inner, start_distress_epoch) {
                 let _ = session.lock(true, Instant::now().max(now));
                 let pending = session.take_pending_forced_password_profiles();
@@ -5936,6 +6340,13 @@ fn unlock_with_factors(
             )
         };
         let _ = has_pending_outbound;
+        let initial_slot_stamps = merge_authenticated_slot_stamps(
+            &entry_registry_stamps,
+            &refreshed_profile.cache_vault_path,
+            &initial_commitment,
+            slot_id,
+            initial_slot_stamp,
+        );
         let mut updated_profile = refreshed_profile;
         updated_profile.blind_channel_id = actual_channel.clone();
         {
@@ -5964,8 +6375,7 @@ fn unlock_with_factors(
                     inner,
                     &updated_profile.cache_vault_path,
                     &initial_commitment,
-                    &initial_slot_stamp,
-                    slot_id,
+                    &initial_slot_stamps,
                 ) || any_snapshotted_cache_shredded(inner, &entry_registry_stamps, None);
             let distress_now =
                 external_shred || bootstrap_interrupted_by_distress(inner, start_distress_epoch);
@@ -6008,8 +6418,7 @@ fn unlock_with_factors(
                 inner,
                 &updated_profile.cache_vault_path,
                 &initial_commitment,
-                &initial_slot_stamp,
-                slot_id,
+                &initial_slot_stamps,
             )
             || any_snapshotted_cache_shredded(inner, &entry_registry_stamps, None)
         {
@@ -6109,7 +6518,10 @@ fn unlock_with_biometric(
             post_now,
         );
         let (unlocked_slot, item_count) = match outcome {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                inner.record_known_profile_data_dir(profile.profile_id, &profile.data_dir);
+                pair
+            }
             Err(err) => {
                 let pending = session.take_pending_forced_password_profiles();
                 drop(session);
@@ -6227,7 +6639,10 @@ fn unlock_with_biometric(
             post_now,
         );
         let (unlocked_slot, item_count) = match outcome {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                inner.record_known_profile_data_dir(profile.profile_id, &profile.data_dir);
+                pair
+            }
             Err(err) => {
                 let pending = session.take_pending_forced_password_profiles();
                 drop(session);
@@ -6309,6 +6724,13 @@ fn unlock_with_biometric(
             actual_channel.clone(),
         );
     }
+    let initial_slot_stamps = merge_authenticated_slot_stamps(
+        &entry_registry_stamps,
+        &profile.cache_vault_path,
+        &initial_commitment,
+        unlocked_slot,
+        initial_slot_stamp,
+    );
     let mut updated_profile = profile;
     updated_profile.blind_channel_id = actual_channel.clone();
     {
@@ -6328,8 +6750,7 @@ fn unlock_with_biometric(
                 inner,
                 &updated_profile.cache_vault_path,
                 &initial_commitment,
-                &initial_slot_stamp,
-                unlocked_slot,
+                &initial_slot_stamps,
             ) || any_snapshotted_cache_shredded(inner, &entry_registry_stamps, None);
         let distress_now =
             external_shred || bootstrap_interrupted_by_distress(inner, start_distress_epoch);
@@ -6356,8 +6777,7 @@ fn unlock_with_biometric(
             inner,
             &updated_profile.cache_vault_path,
             &initial_commitment,
-            &initial_slot_stamp,
-            unlocked_slot,
+            &initial_slot_stamps,
         )
         || any_snapshotted_cache_shredded(inner, &entry_registry_stamps, None)
     {
@@ -7211,6 +7631,7 @@ fn create_vault(
                 None,
                 now,
             )?;
+            inner.record_known_profile_data_dir(entry.profile_id, &entry.data_dir);
             adopted_epoch = session.current_resident_epoch().map(|(_, ep)| ep);
             if bootstrap_interrupted_by_distress(inner, start_distress_epoch) {
                 let _ = session.lock(true, Instant::now().max(now));
@@ -7273,13 +7694,13 @@ fn create_vault(
         if missing_generated_key {
             inner.bump_distress_wipe_epoch();
         }
+        let created_slot_stamps = [(created_slot_id, created_slot_stamp)];
         if bootstrap_interrupted_by_distress(inner, start_distress_epoch)
             || detect_external_cache_slot_shred(
                 inner,
                 &vault_path,
                 &created_commitment,
-                &created_slot_stamp,
-                created_slot_id,
+                &created_slot_stamps,
             )
             || any_snapshotted_cache_shredded(inner, &entry_registry_stamps, None)
             || missing_generated_key
@@ -10470,12 +10891,10 @@ fn connect_vault_data_folder(
         .find_by_data_dir_and_channel(&canonical_data_dir, &channel_hex)
         .cloned();
     let snapshot_existing_cache_stamp = |cache_path: &Path| {
-        Vault::inspect_preauth_first_slot_dek_stamp(cache_path)
+        Vault::inspect_preauth_all_slot_dek_stamps(cache_path)
             .ok()
-            .flatten()
-            .map(|(commitment, slot_id, stamp)| {
-                (cache_path.to_path_buf(), commitment, stamp, slot_id)
-            })
+            .filter(|(_, slots)| !slots.is_empty())
+            .map(|(commitment, slots)| (cache_path.to_path_buf(), commitment, slots))
     };
     let mut prior_cache_stamp = existing_profile
         .as_ref()
@@ -10746,22 +11165,21 @@ fn connect_vault_data_folder(
                 .distress_artifact_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
             let detect_same_vault_pre_commit_shred = || {
                 detect_external_cache_slot_shred(
                     inner,
                     &target_cache_path,
                     &bootstrapped_commitment,
-                    &bootstrapped_slot_stamp,
-                    slot_id,
+                    &bootstrapped_slot_stamps,
                 ) || prior_cache_stamp.as_ref().is_some_and(
-                    |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                    |(prior_path, prior_commit, prior_stamps)| {
                         !paths_equal(prior_path, &target_cache_path)
                             && detect_external_cache_slot_shred(
                                 inner,
                                 prior_path,
                                 prior_commit,
-                                prior_stamp,
-                                *prior_slot_id,
+                                prior_stamps,
                             )
                     },
                 )
@@ -10846,6 +11264,7 @@ fn connect_vault_data_folder(
             None,
             now,
         )?;
+        inner.record_known_profile_data_dir(entry.profile_id, &entry.data_dir);
         adopted_epoch = session.current_resident_epoch().map(|(_, ep)| ep);
         if bootstrap_interrupted_by_distress(inner, start_distress_epoch) {
             let _ = session.lock(true, Instant::now().max(now));
@@ -10894,6 +11313,7 @@ fn connect_vault_data_folder(
                 .distress_artifact_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
             let target_exists = fs::symlink_metadata(&target_cache_path)
                 .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
             let target_stage2_shredded = target_exists
@@ -10904,11 +11324,10 @@ fn connect_vault_data_folder(
                 inner,
                 &target_cache_path,
                 &bootstrapped_commitment,
-                &bootstrapped_slot_stamp,
-                slot_id,
+                &bootstrapped_slot_stamps,
             ) || target_stage2_shredded;
             let same_profile_prior_stage2_shredded = prior_cache_stamp.as_ref().is_some_and(
-                |(prior_path, prior_commit, _prior_stamp, _prior_slot_id)| {
+                |(prior_path, prior_commit, _prior_stamps)| {
                     !paths_equal(prior_path, &target_cache_path)
                         && fs::symlink_metadata(prior_path)
                             .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
@@ -10918,14 +11337,13 @@ fn connect_vault_data_folder(
                 },
             );
             let same_profile_prior_stage1_shredded = prior_cache_stamp.as_ref().is_some_and(
-                |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                |(prior_path, prior_commit, prior_stamps)| {
                     !paths_equal(prior_path, &target_cache_path)
                         && detect_external_cache_slot_shred(
                             inner,
                             prior_path,
                             prior_commit,
-                            prior_stamp,
-                            *prior_slot_id,
+                            prior_stamps,
                         )
                 },
             ) || same_profile_prior_stage2_shredded;
@@ -11018,17 +11436,15 @@ fn connect_vault_data_folder(
                                 inner,
                                 &target_cache_path,
                                 &bootstrapped_commitment,
-                                &bootstrapped_slot_stamp,
-                                slot_id,
+                                &bootstrapped_slot_stamps,
                             ) || prior_cache_stamp.as_ref().is_some_and(
-                                |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                                |(prior_path, prior_commit, prior_stamps)| {
                                     !paths_equal(prior_path, &target_cache_path)
                                         && detect_external_cache_slot_shred(
                                             inner,
                                             prior_path,
                                             prior_commit,
-                                            prior_stamp,
-                                            *prior_slot_id,
+                                            prior_stamps,
                                         )
                                 },
                             )
@@ -11109,6 +11525,7 @@ fn connect_vault_data_folder(
                         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
                 }))
     };
+    let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
     let connect_interrupted_by_distress = |check_prior: bool| {
         let missing_key = connect_disk_key_missing();
         if missing_key {
@@ -11125,14 +11542,13 @@ fn connect_vault_data_folder(
             any_snapshotted_cache_shredded(inner, &entry_registry_stamps, skip_unlinked_prior)
                 || (check_prior
                     && prior_cache_stamp.as_ref().is_some_and(
-                        |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                        |(prior_path, prior_commit, prior_stamps)| {
                             !paths_equal(prior_path, &target_cache_path)
                                 && detect_external_cache_slot_shred(
                                     inner,
                                     prior_path,
                                     prior_commit,
-                                    prior_stamp,
-                                    *prior_slot_id,
+                                    prior_stamps,
                                 )
                         },
                     ));
@@ -11141,8 +11557,7 @@ fn connect_vault_data_folder(
                 inner,
                 &target_cache_path,
                 &bootstrapped_commitment,
-                &bootstrapped_slot_stamp,
-                slot_id,
+                &bootstrapped_slot_stamps,
             )
             || prior_shred
             || missing_key
@@ -14069,7 +14484,9 @@ fn current_unix_seconds() -> Result<i64, VaultError> {
 fn server_unix_seconds(inner: &ServerInner) -> Result<i64, VaultError> {
     let base = current_unix_seconds()?;
     let offset = inner.simulated_clock_offset_secs.load(Ordering::SeqCst);
+    let wall_jump = inner.simulated_wall_clock_jump_secs.load(Ordering::SeqCst);
     base.checked_add(offset)
+        .and_then(|ts| ts.checked_add(wall_jump))
         .ok_or(VaultError::Crypto("system timestamp exceeds range"))
 }
 
@@ -14131,7 +14548,9 @@ struct PersistedEmergencyCeremony {
     created_at_unix: i64,
     #[zeroize(skip)]
     expires_at_unix: i64,
-    recovery_seed_base64: String,
+    recovery_seed_base64: Zeroizing<String>,
+    #[serde(default)]
+    recovery_public_key: Option<RecipientKeyBundle>,
     discovered: Option<DiscoveredEmergencyCapsule>,
     collected_shares: Vec<(u8, [u8; 32])>,
 }
@@ -14185,6 +14604,61 @@ fn project_emergency_policy_view(
         cooldown_hours: policy.cooldown_hours,
         verification_question: policy.verification_question.clone(),
         guardians,
+    }
+}
+
+/// Re-anchors a monotonic `Instant` waiting-timer entry in `ServerInner.guardian_claim_timers`
+/// after a daemon restart whenever `required_hours > 0`, no valid entry exists for
+/// `(pass_id, claim.request_id)`, and the remaining cooldown duration computed from
+/// `now_unix.max(claim.last_observed_unix).saturating_sub(claim.started_at_unix)` is non-zero.
+///
+/// # Arguments
+/// * `inner` - `ServerInner` holding `guardian_claim_timers` and `simulated_clock_offset_secs`.
+/// * `pass_id` - `GuardianPass` UUID.
+/// * `claim` - Decrypted [`coyote_vault_core::emergency::PendingGuardianClaim`].
+/// * `required_hours` - Effective waiting period in hours (`0 | 24 | 48 | 72`).
+/// * `now_unix` - Effective daemon Unix timestamp in seconds.
+///
+/// # Returns
+/// `()` after ensuring `(pass_id, claim.request_id)` has a monotonic `Instant` anchor when `remaining_secs > 0`.
+fn ensure_monotonic_guardian_timer_anchored(
+    inner: &ServerInner,
+    pass_id: Uuid,
+    claim: &coyote_vault_core::emergency::PendingGuardianClaim,
+    required_hours: u16,
+    now_unix: i64,
+) {
+    if required_hours == 0 {
+        return;
+    }
+    let required_secs = u64::from(required_hours).saturating_mul(3600);
+    let observed_unix = now_unix.max(claim.last_observed_unix);
+    let elapsed_secs =
+        u64::try_from(observed_unix.saturating_sub(claim.started_at_unix)).unwrap_or(0);
+    let remaining_secs = required_secs.saturating_sub(elapsed_secs);
+    if remaining_secs == 0 {
+        return;
+    }
+    let current_offset = inner.simulated_clock_offset_secs.load(Ordering::SeqCst);
+    if let Ok(mut timers) = inner.guardian_claim_timers.lock() {
+        let has_valid_entry =
+            timers
+                .get(&pass_id)
+                .is_some_and(|(stored_req_id, _, _, anchor_unix)| {
+                    bool::from(stored_req_id.ct_eq(&claim.request_id))
+                        && *anchor_unix >= claim.started_at_unix
+                });
+        if !has_valid_entry {
+            timers.insert(
+                pass_id,
+                (
+                    claim.request_id,
+                    Instant::now(),
+                    current_offset,
+                    observed_unix,
+                ),
+            );
+        }
     }
 }
 
@@ -14265,6 +14739,7 @@ fn project_pending_claim_view(
         .map(|pk| pk.short_fingerprint())
         .unwrap_or_default();
     let wall_remaining = u64::try_from(claim.unlocks_at_unix.saturating_sub(now_unix)).unwrap_or(0);
+    ensure_monotonic_guardian_timer_anchored(inner, pass_id, claim, cooldown_hours, now_unix);
     let (mono_ready, mono_remaining) = check_monotonic_guardian_timer(
         inner,
         pass_id,
@@ -15128,6 +15603,13 @@ fn export_guardian_locator_token(
                     "system clock moved backward during waiting period",
                 ));
             }
+            ensure_monotonic_guardian_timer_anchored(
+                inner,
+                pass_id,
+                &claim,
+                pass.cooldown_hours,
+                now_unix,
+            );
             let (mono_ready, _) = check_monotonic_guardian_timer(
                 inner,
                 pass_id,
@@ -15219,6 +15701,13 @@ fn approve_guardian_recovery_share(
                         .started_at_unix
                         .checked_add(i64::from(effective_cooldown_hours).saturating_mul(3600))
                         .ok_or(VaultError::Crypto("waiting timer timestamp overflow"))?;
+                    ensure_monotonic_guardian_timer_anchored(
+                        inner,
+                        pass_id,
+                        &claim,
+                        effective_cooldown_hours,
+                        now_unix,
+                    );
                     let (mono_ready, _) = check_monotonic_guardian_timer(
                         inner,
                         pass_id,
@@ -15440,7 +15929,54 @@ fn load_active_emergency_ceremony(
 }
 
 /// Decodes the 96-byte ephemeral `SK_rec` seed from `PersistedEmergencyCeremony` into a page-locked
-/// [`coyote_vault_core::memory::LockedHybridSeed`].
+/// [`coyote_vault_core::memory::LockedHybridSeed`] without expanding `ML-KEM-1024` matrices.
+///
+/// # Arguments
+/// * `ceremony` - Active [`PersistedEmergencyCeremony`].
+///
+/// # Returns
+/// `Ok(LockedHybridSeed)` or `Err(VaultError::AuthenticationFailed)`.
+fn ceremony_locked_seed(
+    ceremony: &PersistedEmergencyCeremony,
+) -> Result<coyote_vault_core::memory::LockedHybridSeed, VaultError> {
+    let decoded = Zeroizing::new(
+        STANDARD_NO_PAD
+            .decode(ceremony.recovery_seed_base64.as_bytes())
+            .map_err(|_| VaultError::AuthenticationFailed)?,
+    );
+    let mut seed_arr = Zeroizing::new(
+        <[u8; 96]>::try_from(decoded.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?,
+    );
+    coyote_vault_core::memory::LockedHybridSeed::from_mut_array(&mut seed_arr)
+}
+
+/// Returns `(RecipientKeyBundle, HybridPublicKey)` for `ceremony`, reusing cached
+/// `ceremony.recovery_public_key` when populated and deriving lazily from `recovery_seed_base64`
+/// only when `None`.
+///
+/// # Arguments
+/// * `ceremony` - Active [`PersistedEmergencyCeremony`].
+///
+/// # Returns
+/// `Ok((RecipientKeyBundle, HybridPublicKey))` or `Err(VaultError::AuthenticationFailed)`.
+fn ceremony_public_key_bundle_and_key(
+    ceremony: &PersistedEmergencyCeremony,
+) -> Result<(RecipientKeyBundle, coyote_vault_core::pqc::HybridPublicKey), VaultError> {
+    if let Some(ref cached_bundle) = ceremony.recovery_public_key {
+        let pk = cached_bundle
+            .to_public_key()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        return Ok((cached_bundle.clone(), pk));
+    }
+    let locked_seed = ceremony_locked_seed(ceremony)?;
+    let pk = coyote_vault_core::pqc::derive_public_key_from_seed(&locked_seed);
+    let bundle = RecipientKeyBundle::from_public_key(&pk);
+    Ok((bundle, pk))
+}
+
+/// Decodes the 96-byte ephemeral `SK_rec` seed from `PersistedEmergencyCeremony` into a page-locked
+/// [`coyote_vault_core::memory::LockedHybridSeed`] alongside its [`coyote_vault_core::pqc::HybridPublicKey`]
+/// (reusing `ceremony.recovery_public_key` when cached to avoid redundant `ML-KEM-1024` keygen).
 ///
 /// # Arguments
 /// * `ceremony` - Active [`PersistedEmergencyCeremony`].
@@ -15456,16 +15992,13 @@ fn ceremony_hybrid_keypair(
     ),
     VaultError,
 > {
-    let decoded = Zeroizing::new(
-        STANDARD_NO_PAD
-            .decode(ceremony.recovery_seed_base64.as_bytes())
+    let locked_seed = ceremony_locked_seed(ceremony)?;
+    let pk = match ceremony.recovery_public_key {
+        Some(ref cached_bundle) => cached_bundle
+            .to_public_key()
             .map_err(|_| VaultError::AuthenticationFailed)?,
-    );
-    let mut seed_arr = Zeroizing::new(
-        <[u8; 96]>::try_from(decoded.as_slice()).map_err(|_| VaultError::AuthenticationFailed)?,
-    );
-    let locked_seed = coyote_vault_core::memory::LockedHybridSeed::from_mut_array(&mut seed_arr)?;
-    let pk = coyote_vault_core::pqc::derive_public_key_from_seed(&locked_seed);
+        None => coyote_vault_core::pqc::derive_public_key_from_seed(&locked_seed),
+    };
     Ok((locked_seed, pk))
 }
 
@@ -15482,8 +16015,7 @@ fn project_emergency_ceremony_view(
     let Some(ceremony) = ceremony else {
         return Ok(crate::protocol::EmergencyCeremonyView::default());
     };
-    let (_sk, pk) = ceremony_hybrid_keypair(ceremony)?;
-    let pk_bundle = RecipientKeyBundle::from_public_key(&pk);
+    let (pk_bundle, pk) = ceremony_public_key_bundle_and_key(ceremony)?;
     let relationship_id = ceremony
         .discovered
         .as_ref()
@@ -15605,6 +16137,8 @@ fn begin_emergency_recovery_ceremony(
         ));
     }
     let sk_rec = coyote_vault_core::memory::LockedHybridSeed::generate()?;
+    let pk_rec = coyote_vault_core::pqc::derive_public_key_from_seed(&sk_rec);
+    let pk_bundle = RecipientKeyBundle::from_public_key(&pk_rec);
     let now_unix = server_unix_seconds(inner)?;
     let expires_at_unix = now_unix
         .checked_add(EMERGENCY_CEREMONY_TTL_SECS)
@@ -15615,7 +16149,8 @@ fn begin_emergency_recovery_ceremony(
         requester_note: cleaned_note,
         created_at_unix: now_unix,
         expires_at_unix,
-        recovery_seed_base64: STANDARD_NO_PAD.encode(sk_rec.expose()),
+        recovery_seed_base64: Zeroizing::new(STANDARD_NO_PAD.encode(sk_rec.expose())),
+        recovery_public_key: Some(pk_bundle),
         discovered: None,
         collected_shares: Vec::new(),
     };
@@ -15651,7 +16186,14 @@ fn resume_emergency_recovery_ceremony(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     ensure_bootstrap_distress_intact(inner, start_distress_epoch)?;
-    let loaded = load_active_emergency_ceremony(inner)?;
+    let mut loaded = load_active_emergency_ceremony(inner)?;
+    if let Some(ref mut ceremony) = loaded
+        && ceremony.recovery_public_key.is_none()
+    {
+        let (bundle, _) = ceremony_public_key_bundle_and_key(ceremony)?;
+        ceremony.recovery_public_key = Some(bundle);
+        let _ = save_active_emergency_ceremony(inner, ceremony, false);
+    }
     let view = project_emergency_ceremony_view(loaded.as_ref())?;
     Ok(DaemonResponse::EmergencyRecoveryCeremonyStatus {
         ceremony: Box::new(view),
@@ -15683,12 +16225,16 @@ fn apply_emergency_locator_token(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         ensure_bootstrap_distress_intact(inner, start_distress_epoch)?;
-        let Some(ceremony) = load_active_emergency_ceremony(inner)? else {
+        let Some(mut ceremony) = load_active_emergency_ceremony(inner)? else {
             return Err(VaultError::Crypto(
                 "no active emergency recovery ceremony on this device",
             ));
         };
         let (sk_rec, pk_rec) = ceremony_hybrid_keypair(&ceremony)?;
+        if ceremony.recovery_public_key.is_none() {
+            ceremony.recovery_public_key = Some(RecipientKeyBundle::from_public_key(&pk_rec));
+            let _ = save_active_emergency_ceremony(inner, &ceremony, false);
+        }
         let req_id = coyote_vault_core::emergency::compute_emergency_request_id(&pk_rec);
         let (rel_id, loc_key) = reply.open(&sk_rec, &pk_rec)?;
         (ceremony.data_dir.clone(), req_id, rel_id, loc_key)
@@ -15723,7 +16269,10 @@ fn apply_emergency_locator_token(
             "no active emergency recovery ceremony on this device",
         ));
     };
-    let (_sk_after, pk_after) = ceremony_hybrid_keypair(&ceremony)?;
+    let (bundle_after, pk_after) = ceremony_public_key_bundle_and_key(&ceremony)?;
+    if ceremony.recovery_public_key.is_none() {
+        ceremony.recovery_public_key = Some(bundle_after);
+    }
     let after_req_id = coyote_vault_core::emergency::compute_emergency_request_id(&pk_after);
     if !bool::from(after_req_id.ct_eq(&expected_req_id)) {
         return Err(VaultError::AuthenticationFailed);
@@ -15778,6 +16327,9 @@ fn submit_emergency_share_reply(
         ));
     };
     let (sk_rec, pk_rec) = ceremony_hybrid_keypair(&ceremony)?;
+    if ceremony.recovery_public_key.is_none() {
+        ceremony.recovery_public_key = Some(RecipientKeyBundle::from_public_key(&pk_rec));
+    }
     let expected_req_id = coyote_vault_core::emergency::compute_emergency_request_id(&pk_rec);
     if !bool::from(reply.request_id.ct_eq(&expected_req_id)) {
         return Err(VaultError::AuthenticationFailed);
@@ -15986,12 +16538,10 @@ fn complete_emergency_recovery(
         .find_by_data_dir_and_channel(&canonical_data_dir, &old_channel_hex)
         .cloned();
     let snapshot_existing_cache_stamp = |cache_path: &Path| {
-        Vault::inspect_preauth_first_slot_dek_stamp(cache_path)
+        Vault::inspect_preauth_all_slot_dek_stamps(cache_path)
             .ok()
-            .flatten()
-            .map(|(commitment, slot_id, stamp)| {
-                (cache_path.to_path_buf(), commitment, stamp, slot_id)
-            })
+            .filter(|(_, slots)| !slots.is_empty())
+            .map(|(commitment, slots)| (cache_path.to_path_buf(), commitment, slots))
     };
     let mut prior_cache_stamp = existing_profile
         .as_ref()
@@ -16371,22 +16921,21 @@ fn complete_emergency_recovery(
                     .distress_artifact_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
                 let detect_same_vault_pre_commit_shred = || {
                     detect_external_cache_slot_shred(
                         inner,
                         &target_cache_path,
                         &bootstrapped_commitment,
-                        &bootstrapped_slot_stamp,
-                        slot_id,
+                        &bootstrapped_slot_stamps,
                     ) || prior_cache_stamp.as_ref().is_some_and(
-                        |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                        |(prior_path, prior_commit, prior_stamps)| {
                             !paths_equal(prior_path, &target_cache_path)
                                 && detect_external_cache_slot_shred(
                                     inner,
                                     prior_path,
                                     prior_commit,
-                                    prior_stamp,
-                                    *prior_slot_id,
+                                    prior_stamps,
                                 )
                         },
                     )
@@ -16485,6 +17034,7 @@ fn complete_emergency_recovery(
             None,
             now,
         )?;
+        inner.record_known_profile_data_dir(entry.profile_id, &entry.data_dir);
         adopted_epoch = session.current_resident_epoch().map(|(_, ep)| ep);
         if bootstrap_interrupted_by_distress(inner, start_distress_epoch) {
             let _ = session.lock(true, Instant::now().max(now));
@@ -16535,6 +17085,7 @@ fn complete_emergency_recovery(
                     .distress_artifact_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
                 let target_exists = fs::symlink_metadata(&target_cache_path)
                     .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
                 let target_stage2_shredded = target_exists
@@ -16545,11 +17096,10 @@ fn complete_emergency_recovery(
                     inner,
                     &target_cache_path,
                     &bootstrapped_commitment,
-                    &bootstrapped_slot_stamp,
-                    slot_id,
+                    &bootstrapped_slot_stamps,
                 ) || target_stage2_shredded;
                 let same_profile_prior_stage2_shredded = prior_cache_stamp.as_ref().is_some_and(
-                    |(prior_path, prior_commit, _prior_stamp, _prior_slot_id)| {
+                    |(prior_path, prior_commit, _prior_stamps)| {
                         !paths_equal(prior_path, &target_cache_path)
                             && fs::symlink_metadata(prior_path)
                                 .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
@@ -16559,14 +17109,13 @@ fn complete_emergency_recovery(
                     },
                 );
                 let same_profile_prior_stage1_shredded = prior_cache_stamp.as_ref().is_some_and(
-                    |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                    |(prior_path, prior_commit, prior_stamps)| {
                         !paths_equal(prior_path, &target_cache_path)
                             && detect_external_cache_slot_shred(
                                 inner,
                                 prior_path,
                                 prior_commit,
-                                prior_stamp,
-                                *prior_slot_id,
+                                prior_stamps,
                             )
                     },
                 ) || same_profile_prior_stage2_shredded;
@@ -16664,17 +17213,15 @@ fn complete_emergency_recovery(
                                     inner,
                                     &target_cache_path,
                                     &bootstrapped_commitment,
-                                    &bootstrapped_slot_stamp,
-                                    slot_id,
+                                    &bootstrapped_slot_stamps,
                                 ) || prior_cache_stamp.as_ref().is_some_and(
-                                    |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                                    |(prior_path, prior_commit, prior_stamps)| {
                                         !paths_equal(prior_path, &target_cache_path)
                                             && detect_external_cache_slot_shred(
                                                 inner,
                                                 prior_path,
                                                 prior_commit,
-                                                prior_stamp,
-                                                *prior_slot_id,
+                                                prior_stamps,
                                             )
                                     },
                                 )
@@ -16773,6 +17320,7 @@ fn complete_emergency_recovery(
                         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
                 }))
     };
+    let bootstrapped_slot_stamps = [(slot_id, bootstrapped_slot_stamp)];
     let recovery_interrupted_by_distress = |check_prior: bool| {
         let missing_key = recovery_disk_key_missing();
         if missing_key {
@@ -16789,14 +17337,13 @@ fn complete_emergency_recovery(
             any_snapshotted_cache_shredded(inner, &entry_registry_stamps, skip_unlinked_prior)
                 || (check_prior
                     && prior_cache_stamp.as_ref().is_some_and(
-                        |(prior_path, prior_commit, prior_stamp, prior_slot_id)| {
+                        |(prior_path, prior_commit, prior_stamps)| {
                             !paths_equal(prior_path, &target_cache_path)
                                 && detect_external_cache_slot_shred(
                                     inner,
                                     prior_path,
                                     prior_commit,
-                                    prior_stamp,
-                                    *prior_slot_id,
+                                    prior_stamps,
                                 )
                         },
                     ));
@@ -16805,8 +17352,7 @@ fn complete_emergency_recovery(
                 inner,
                 &target_cache_path,
                 &bootstrapped_commitment,
-                &bootstrapped_slot_stamp,
-                slot_id,
+                &bootstrapped_slot_stamps,
             )
             || prior_shred
             || missing_key
@@ -16890,9 +17436,12 @@ fn server_unix_millis(inner: &ServerInner) -> Result<i64, VaultError> {
         .as_millis();
     let base_i64 =
         i64::try_from(base_ms).map_err(|_| VaultError::Crypto("system timestamp exceeds range"))?;
-    let offset_ms = inner
+    let total_offset_secs = inner
         .simulated_clock_offset_secs
         .load(Ordering::SeqCst)
+        .checked_add(inner.simulated_wall_clock_jump_secs.load(Ordering::SeqCst))
+        .ok_or(VaultError::Crypto("system timestamp exceeds range"))?;
+    let offset_ms = total_offset_secs
         .checked_mul(1_000)
         .ok_or(VaultError::Crypto("system timestamp exceeds range"))?;
     base_i64

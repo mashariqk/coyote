@@ -6,7 +6,7 @@
 // `BiometricPrompt.CryptoObject`-gated (`setInvalidatedByBiometricEnrollment(true)`) split-secret
 // halves in hardware.
 
-package security.coyote.vault.security
+package com.coyotevault.android.security
 
 import android.content.Context
 import android.content.pm.PackageManager

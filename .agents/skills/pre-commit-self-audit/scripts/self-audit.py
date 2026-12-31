@@ -524,6 +524,15 @@ def gate_2_and_3_rust_headers_safety_and_docs(
     approved_unsafe_files = {
         "crates/vault-daemon/src/main.rs",
         "crates/vault-cli/src/main.rs",
+        "crates/vault-nm-host/src/main.rs",
+        "apps/coyote-desktop/src-tauri/src/main.rs",
+    }
+    forbid_unsafe_libs = {
+        "crates/vault-core/src/lib.rs",
+        "crates/vault-integrations/src/lib.rs",
+        "crates/vault-daemon/src/lib.rs",
+        "crates/vault-nm-host/src/lib.rs",
+        "apps/coyote-desktop/src-tauri/src/lib.rs",
     }
 
     for path, check_fns in all_targets:
@@ -540,9 +549,15 @@ def gate_2_and_3_rust_headers_safety_and_docs(
             )
 
         check_unescaped_doc_angle_tokens(rel, lines, errors)
+        if rel in forbid_unsafe_libs and "#![forbid(unsafe_code)]" not in text:
+            errors.append(f"{rel}: library root must declare `#![forbid(unsafe_code)]`")
+        if rel in approved_unsafe_files and text.count("unsafe") != 1:
+            errors.append(
+                f"{rel}: binary entrypoint must contain at most 1 occurrence of substring `unsafe` (found {text.count('unsafe')})"
+            )
         if rel.startswith("crates/vault-daemon/src/"):
             expected_unsafe_substr = (
-                1 if rel in ("crates/vault-daemon/src/main.rs", "crates/vault-daemon/src/lib.rs") else 0
+                1 if (rel in approved_unsafe_files or rel in forbid_unsafe_libs) else 0
             )
             if text.count("unsafe") != expected_unsafe_substr:
                 errors.append(
@@ -554,12 +569,15 @@ def gate_2_and_3_rust_headers_safety_and_docs(
 
         code_lines = strip_rust_non_code_lines(text)
         cfg_test = find_cfg_test_lines(lines, code_lines)
+        non_test_unsafe_blocks = 0
         for idx, line in enumerate(lines):
             if idx in cfg_test:
                 continue
             code = code_lines[idx] if idx < len(code_lines) else ""
-            if re.search(r"\bunsafe\s*\{", code) and rel not in approved_unsafe_files:
-                errors.append(f"{rel}:{idx + 1}: unauthorized `unsafe` block")
+            if re.search(r"\bunsafe\s*\{", code):
+                non_test_unsafe_blocks += 1
+                if rel not in approved_unsafe_files:
+                    errors.append(f"{rel}:{idx + 1}: unauthorized `unsafe` block")
             if rel in SANCTIONED_CREATE_NEW_FILES:
                 pass
             elif ".create_new(" in code:
@@ -602,6 +620,10 @@ def gate_2_and_3_rust_headers_safety_and_docs(
                 errors.append(
                     f"{rel}:{idx + 1}: fn `{fn_name}` doc comment needs summary and exactly one `# Arguments` and `# Returns` heading (got args={args_count}, ret={ret_count})"
                 )
+        if rel in approved_unsafe_files and non_test_unsafe_blocks > 1:
+            errors.append(
+                f"{rel}: contains {non_test_unsafe_blocks} `unsafe` blocks (at most 1 approved startup hardening block permitted)"
+            )
     return checked_fns
 
 
@@ -678,7 +700,7 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
         ((root / "apps/coyote-ios/CoyoteVault").rglob("*.swift"), "iOS Swift"),
         ((root / "apps/coyote-ios/AutoFillExtension").rglob("*.swift"), "iOS AutoFill Swift"),
         (
-            (root / "apps/coyote-android/app/src/main/java/security/coyote/vault").rglob("*.kt"),
+            (root / "apps/coyote-android/app/src/main/java/com/coyotevault/android").rglob("*.kt"),
             "Android Kotlin",
         ),
     ):
@@ -811,6 +833,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                         "inspect_preauth_slots",
                         "inspect_preauth_slot_dek_stamp",
                         "inspect_preauth_first_slot_dek_stamp",
+                        "inspect_preauth_all_slot_dek_stamps",
                         "slot_requires_yubikey",
                     }
                     and "read_header(" in cbody
@@ -861,13 +884,13 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
 
     bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text(encoding="utf-8")
     if (
-        'EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyote.vault.touchid"' not in bio_txt
+        'EXPECTED_TOUCHID_HELPER_BUNDLE_ID: &str = "com.coyotevault.touchid"' not in bio_txt
         or "fn parse_codesign_identity_info(" not in bio_txt
         or "anchor apple generic" not in bio_txt
         or "pub fn stage_embedded_macos_touchid_helper_bundle(" not in bio_txt
     ):
         errors.append(
-            "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyote.vault.touchid and expose deterministic embedded staging"
+            "crates/vault-daemon/src/biometrics.rs: bundled macOS Touch ID helper must pin Identifier=com.coyotevault.touchid and expose deterministic embedded staging"
         )
 
     session_txt = (root / "crates/vault-daemon/src/session.rs").read_text(encoding="utf-8")
@@ -1178,21 +1201,21 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
     )
     required_uninst_tokens = (
         "coyote-nm-host.exe",
-        r"Coyote\NativeMessaging\chromium.com.coyote.vault.nm.json",
-        r"Coyote\NativeMessaging\firefox.com.coyote.vault.nm.json",
+        r"Coyote\NativeMessaging\chromium.com.coyotevault.nm.json",
+        r"Coyote\NativeMessaging\firefox.com.coyotevault.nm.json",
         r'RMDir "`$LOCALAPPDATA\Coyote\NativeMessaging"',
         r'RMDir "`$LOCALAPPDATA\Coyote"',
-        r'DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm"',
-        r'DeleteRegKey HKCU "Software\LibreWolf\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.coyotevault.nm"',
+        r'DeleteRegKey HKCU "Software\LibreWolf\NativeMessagingHosts\com.coyotevault.nm"',
     )
     if any(tok not in uninst_section for tok in required_uninst_tokens):
         errors.append(
-            r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyote.vault.nm.json`, and all 7 HKCU `NativeMessagingHosts\com.coyote.vault.nm` browser keys'
+            r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyotevault.nm.json`, and all 7 HKCU `NativeMessagingHosts\com.coyotevault.nm` browser keys'
         )
     guardrails_txt = (root / "crates/vault-core/tests/architecture_guardrails.rs").read_text(
         encoding="utf-8"
@@ -1213,6 +1236,7 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
     )
     for key in (
         "version",
+        "homepage_url",
         "permissions",
         "icons",
         "commands",
@@ -1270,20 +1294,59 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         )
     android_ks = (
         root
-        / "apps/coyote-android/app/src/main/java/security/coyote/vault/security/AndroidKeystoreStore.kt"
+        / "apps/coyote-android/app/src/main/java/com/coyotevault/android/security/AndroidKeystoreStore.kt"
     ).read_text(encoding="utf-8")
     if "setUnlockedDeviceRequired(true)" not in android_ks:
         errors.append(
             "apps/coyote-android/.../AndroidKeystoreStore.kt: must enforce `setUnlockedDeviceRequired(true)`"
         )
     for kt_path in sorted(
-        (root / "apps/coyote-android/app/src/main/java/security/coyote/vault").rglob("*.kt")
+        (root / "apps/coyote-android/app/src/main/java/com/coyotevault/android").rglob("*.kt")
     ):
         kt_txt = kt_path.read_text(encoding="utf-8")
         if "PasswordVisualTransformation(" in kt_txt and "KeyboardType.Password" not in kt_txt:
             errors.append(
                 f"{kt_path.relative_to(root).as_posix()}: uses `PasswordVisualTransformation` without `KeyboardType.Password` IME learning protection"
             )
+
+    # ADR-039 static invariants: authoritative PSL/IDNA2008 domain parsing (zero hardcoded
+    # public-suffix lists), non-extractable IndexedDB WebCrypto `CryptoKey` pairing storage, and
+    # Android browser APK SHA-256 certificate verification (`VERIFIED_BROWSER_SIGNERS`).
+    for crate_rs in rust_files_under(root / "crates"):
+        crate_txt = crate_rs.read_text(encoding="utf-8")
+        for legacy_psl_tok in (
+            "TWO_LABEL_PUBLIC_SUFFIXES",
+            "THREE_LABEL_PUBLIC_SUFFIXES",
+            "MULTI_LABEL_PUBLIC_SUFFIXES",
+        ):
+            if legacy_psl_tok in crate_txt:
+                errors.append(
+                    f"{crate_rs.relative_to(root).as_posix()}: hardcoded `{legacy_psl_tok}` is forbidden; use authoritative `psl` + `idna`"
+                )
+    if (
+        "function openPairingKeyDb(" not in bg_js
+        or "candidate.extractable === false" not in bg_js
+        or re.search(r"subtle\.(?:importKey|generateKey)\([^)]*,\s*true\s*,", bg_js)
+    ):
+        errors.append(
+            "apps/coyote-extension/background.js: must persist non-extractable (`extractable === false`) WebCrypto `CryptoKey` handles in IndexedDB (`openPairingKeyDb`)"
+        )
+    autofill_kt = (
+        root
+        / "apps/coyote-android/app/src/main/java/com/coyotevault/android/autofill/CoyoteAutofillService.kt"
+    ).read_text(encoding="utf-8")
+    if "VERIFIED_BROWSER_PACKAGES" in autofill_kt or "VERIFIED_BROWSER_SIGNERS" not in autofill_kt:
+        errors.append(
+            "apps/coyote-android/.../CoyoteAutofillService.kt: must verify browser APK SHA-256 signing certificates via `VERIFIED_BROWSER_SIGNERS` (never package-name-only `VERIFIED_BROWSER_PACKAGES`)"
+        )
+    gradle_props_path = root / "apps/coyote-android/gradle.properties"
+    if (
+        not gradle_props_path.is_file()
+        or "android.useAndroidX=true" not in gradle_props_path.read_text(encoding="utf-8")
+    ):
+        errors.append(
+            "apps/coyote-android/gradle.properties: must exist and enable `android.useAndroidX=true` for AGP 8.7+"
+        )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:

@@ -3,9 +3,10 @@
   "name": "Coyote Vault",
   "version": "0.2.8",
   "description": "Zero-knowledge companion autofill, password & passphrase generator, and SimpleLogin alias bridge for Coyote Vault.",
+  "homepage_url": "https://coyotevault.com",
   "browser_specific_settings": {
     "gecko": {
-      "id": "coyote-vault@coyote.security",
+      "id": "security@coyotevault.com",
       "strict_min_version": "128.0",
       "data_collection_permissions": {
         "required": [

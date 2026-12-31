@@ -599,6 +599,7 @@ impl IndexedEntry {
             let url_start = usize::try_from(url_span.0).unwrap_or(0);
             let url_end = usize::try_from(url_span.1).unwrap_or(url_start);
             let mut host_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut extra_punycode_hosts: Vec<String> = Vec::new();
             if let Some(urls_slice) = blob.get(url_start..url_end) {
                 for single_url in urls_slice.split('\n') {
                     let host_slice = extract_host_from_lowercased_url(single_url);
@@ -613,19 +614,36 @@ impl IndexedEntry {
                     {
                         host_ranges.push((url_start.saturating_add(offset), host_slice.len()));
                     }
+                    if !host_slice.is_ascii()
+                        && let Some(ascii_host) =
+                            coyote_vault_core::autofill::canonicalize_web_host(host_slice)
+                        && ascii_host != host_slice
+                        && !extra_punycode_hosts.contains(&ascii_host)
+                    {
+                        extra_punycode_hosts.push(ascii_host);
+                    }
                 }
             }
             if !blob.is_empty() {
                 blob.push(' ');
             }
             let h_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
-            for (idx, (src_start, src_len)) in host_ranges.into_iter().enumerate() {
+            let mut wrote_host = false;
+            for (src_start, src_len) in host_ranges {
                 if src_len > 0 {
-                    if idx > 0 {
+                    if wrote_host {
                         blob.push('\n');
                     }
                     blob.extend_from_within(src_start..src_start.saturating_add(src_len));
+                    wrote_host = true;
                 }
+            }
+            for punycode_host in extra_punycode_hosts {
+                if wrote_host {
+                    blob.push('\n');
+                }
+                blob.push_str(&punycode_host);
+                wrote_host = true;
             }
             let h_end = u32::try_from(blob.len()).unwrap_or(h_start);
             (h_start, h_end)
@@ -3137,5 +3155,47 @@ mod tests {
             10,
         );
         assert!(conj_miss.is_empty());
+    }
+
+    #[test]
+    fn autofill_candidates_matches_unicode_idn_and_ideographic_dot_stored_urls() {
+        use coyote_vault_core::autofill::ParsedAutofillOrigin;
+
+        let muenchen = sample_summary(
+            1,
+            "Stadt München Portal",
+            Some("https://login.münchen.de/portal"),
+            false,
+        );
+        let jp_ideographic = sample_summary(2, "JP Example", Some("https://例え。jp/auth"), false);
+        let intranet_idn = sample_summary(3, "Intranet Büro", Some("https://büro.corp/sso"), false);
+
+        let index = VaultSummaryIndex::from_parts(
+            vec![muenchen, jp_ideographic, intranet_idn],
+            &[],
+            &[],
+            1,
+            1,
+        );
+
+        for req_url in [
+            "https://xn--mnchen-3ya.de/login",
+            "https://münchen.de/login",
+        ] {
+            let origin = ParsedAutofillOrigin::parse(req_url).unwrap();
+            let hits = index.autofill_candidates(&origin, None, 1_700_100_000, 10);
+            assert_eq!(hits.len(), 1, "expected match for {req_url}");
+            assert_eq!(hits[0].title, "Stadt München Portal");
+        }
+
+        let jp_origin = ParsedAutofillOrigin::parse("https://xn--r8jz45g.jp/login").unwrap();
+        let jp_hits = index.autofill_candidates(&jp_origin, None, 1_700_100_000, 10);
+        assert_eq!(jp_hits.len(), 1);
+        assert_eq!(jp_hits[0].title, "JP Example");
+
+        let corp_origin = ParsedAutofillOrigin::parse("https://xn--bro-hoa.corp/login").unwrap();
+        let corp_hits = index.autofill_candidates(&corp_origin, None, 1_700_100_000, 10);
+        assert_eq!(corp_hits.len(), 1);
+        assert_eq!(corp_hits[0].title, "Intranet Büro");
     }
 }

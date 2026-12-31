@@ -6,7 +6,7 @@
 
 name: CoyoteVault
 options:
-  bundleIdPrefix: security.coyote
+  bundleIdPrefix: com.coyotevault
   deploymentTarget:
     iOS: "17.0"
   xcodeVersion: "16.0"
@@ -31,7 +31,7 @@ targets:
       path: CoyoteVault/CoyoteVault.entitlements
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios
+        PRODUCT_BUNDLE_IDENTIFIER: com.coyotevault.ios
         INFOPLIST_KEY_CFBundleDisplayName: "Coyote Vault"
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Coyote uses Face ID to unlock your hardware-sealed biometric split-secret slot."
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -69,7 +69,7 @@ targets:
               ShowsConfigurationUI: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: com.coyotevault.ios.autofill
         APPLICATION_EXTENSION_API_ONLY: YES
     dependencies:
       - framework: Frameworks/CoyoteMobileCore.xcframework

@@ -61,9 +61,9 @@ use crate::{
 };
 
 /// Canonical Native Messaging host identifier shared across Chrome, Chromium, Brave, Edge, and Firefox.
-pub const NATIVE_MESSAGING_HOST_NAME: &str = "com.coyote.vault.nm";
+pub const NATIVE_MESSAGING_HOST_NAME: &str = "com.coyotevault.nm";
 /// Default Mozilla WebExtension Gecko add-on identifier for Coyote Vault.
-pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "coyote-vault@coyote.security";
+pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "security@coyotevault.com";
 /// Maximum browser extension pairings permitted per daemon `state_dir`.
 pub const MAX_BROWSER_PAIRINGS: usize = 16;
 /// Lifetime (`120` seconds) of a one-time 4-word browser pairing ticket minted while unlocked.
@@ -584,12 +584,19 @@ impl BrowserBridgeCoordinator {
             return Err(VaultError::AuthenticationFailed);
         }
         let label = sanitize_pairing_label(raw_label)?;
-        let code = generate_eff_passphrase(&PassphraseGeneratorSpec {
+        let spec = PassphraseGeneratorSpec {
             words: 4,
             separator: '-',
             capitalize: false,
             include_number: false,
-        })?;
+        };
+        let mut code = generate_eff_passphrase(&spec)?;
+        for _ in 0..8 {
+            if !code.as_str().contains("yo-yo") {
+                break;
+            }
+            code = generate_eff_passphrase(&spec)?;
+        }
         let normalized = normalize_pairing_code(code.as_str())?;
         let code_digest = hash_pairing_code(normalized.as_str());
         let ttl_secs = i64::try_from(PAIRING_TICKET_TTL.as_secs()).unwrap_or(120);
@@ -1954,11 +1961,11 @@ fn write_platform_nm_manifests(
             write_manifest_file_atomic(&local_root, &target, &payload)?;
             if override_user_home.is_none() {
                 for reg_key in [
-                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.coyote.vault.nm",
-                    r"HKCU\Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm",
-                    r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm",
-                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm",
-                    r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.coyote.vault.nm",
+                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.coyotevault.nm",
+                    r"HKCU\Software\Chromium\NativeMessagingHosts\com.coyotevault.nm",
+                    r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyotevault.nm",
+                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.coyotevault.nm",
+                    r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.coyotevault.nm",
                 ] {
                     register_windows_nm_registry_key(reg_key, &target)?;
                 }
@@ -1970,8 +1977,8 @@ fn write_platform_nm_manifests(
             write_manifest_file_atomic(&local_root, &target, payload)?;
             if override_user_home.is_none() {
                 for reg_key in [
-                    r"HKCU\Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm",
-                    r"HKCU\Software\LibreWolf\NativeMessagingHosts\com.coyote.vault.nm",
+                    r"HKCU\Software\Mozilla\NativeMessagingHosts\com.coyotevault.nm",
+                    r"HKCU\Software\LibreWolf\NativeMessagingHosts\com.coyotevault.nm",
                 ] {
                     register_windows_nm_registry_key(reg_key, &target)?;
                 }
@@ -1993,7 +2000,7 @@ fn write_platform_nm_manifests(
 /// running headless under `CREATE_NO_WINDOW` (`0x0800_0000`) with `\\?\` verbatim prefixes stripped.
 ///
 /// # Arguments
-/// * `registry_key` - Target `HKCU\Software\...\com.coyote.vault.nm` key path.
+/// * `registry_key` - Target `HKCU\Software\...\com.coyotevault.nm` key path.
 /// * `manifest_path` - Path to the written JSON manifest file.
 ///
 /// # Returns
@@ -2149,9 +2156,11 @@ fn sanitize_pairing_label(raw: &str) -> Result<String, VaultError> {
     Ok(trimmed.to_owned())
 }
 
-/// Normalizes a 4-word pairing code directly into a single [`Zeroizing<String>`] by lowercasing
-/// ASCII letters and collapsing whitespace/hyphens into single `'-'` separators (`4` alphabetic
-/// words, each `3..=12` chars) with zero unzeroized per-word heap allocations.
+/// Normalizes a 4-word EFF Short Wordlist #2 pairing code directly into a single
+/// [`Zeroizing<String>`] by lowercasing ASCII letters, coalescing the wordlist's compound entry
+/// `"yo-yo"` (whether entered as `"yo-yo"`, `"yo yo"`, or `"yoyo"`), and collapsing separators
+/// into single `'-'` delimiters (`4` words, pure-alphabetic entries `3..=12` chars) with zero
+/// unzeroized per-word heap allocations.
 ///
 /// # Arguments
 /// * `raw` - Candidate 4-word pairing code.
@@ -2164,23 +2173,37 @@ fn normalize_pairing_code(raw: &str) -> Result<Zeroizing<String>, VaultError> {
         return Err(VaultError::Serialization);
     }
     let mut word_count = 0usize;
-    let mut out = Zeroizing::new(String::with_capacity(48));
-    for token in trimmed.split(|ch: char| ch == '-' || ch.is_ascii_whitespace()) {
-        if token.is_empty() {
-            continue;
-        }
-        if token.len() < 3
-            || token.len() > 12
-            || !token.bytes().all(|b| b.is_ascii_alphabetic())
-            || word_count >= 4
-        {
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    let mut tokens = trimmed
+        .split(|ch: char| ch == '-' || ch.is_ascii_whitespace())
+        .filter(|token| !token.is_empty());
+    while let Some(token) = tokens.next() {
+        if word_count >= 4 {
             return Err(VaultError::Serialization);
         }
         if word_count > 0 {
             out.push('-');
         }
-        for ch in token.chars() {
-            out.push(ch.to_ascii_lowercase());
+        if token.eq_ignore_ascii_case("yo") {
+            let Some(next_token) = tokens.next() else {
+                return Err(VaultError::Serialization);
+            };
+            if !next_token.eq_ignore_ascii_case("yo") {
+                return Err(VaultError::Serialization);
+            }
+            out.push_str("yo-yo");
+        } else if token.eq_ignore_ascii_case("yoyo") {
+            out.push_str("yo-yo");
+        } else {
+            if token.len() < 3
+                || token.len() > 12
+                || !token.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                return Err(VaultError::Serialization);
+            }
+            for ch in token.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
         }
         word_count = word_count.saturating_add(1);
     }
@@ -2428,10 +2451,10 @@ mod tests {
         );
         assert!(validate_firefox_extension_id("{not-a-uuid}").is_err());
         assert_eq!(
-            validate_firefox_extension_id("Coyote-Vault@Coyote.Security").unwrap(),
-            "coyote-vault@coyote.security"
+            validate_firefox_extension_id("Security@CoyoteVault.com").unwrap(),
+            "security@coyotevault.com"
         );
-        let long_addon = format!("{}@coyote.security", "a".repeat(95));
+        let long_addon = format!("{}@coyotevault.com", "a".repeat(95));
         let (long_origin, _) =
             validate_extension_origin(&format!("moz-addon://{long_addon}")).unwrap();
         assert!(long_origin.len() > 96 && long_origin.len() <= 140);
@@ -2767,7 +2790,7 @@ mod tests {
             .complete_pairing(
                 &state_dir,
                 &headless_keychain,
-                "moz-addon://coyote-vault@coyote.security",
+                "moz-addon://security@coyotevault.com",
                 code.as_str(),
                 None,
                 Some((profile_id, 1)),
@@ -3011,5 +3034,56 @@ mod tests {
         assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_brave}/")));
         assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_chrome}/")));
         assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_vivaldi}/")));
+    }
+
+    #[test]
+    fn normalize_pairing_code_accepts_every_eff_short_wordlist_entry_including_compound_yo_yo() {
+        use coyote_vault_core::emergency::EFF_SHORT_WORDLIST_2;
+
+        for chunk in EFF_SHORT_WORDLIST_2.chunks(4) {
+            let joined = chunk.join("-");
+            let normalized = normalize_pairing_code(&joined).unwrap();
+            assert_eq!(normalized.as_str(), joined);
+        }
+        assert_eq!(
+            normalize_pairing_code("  Acorn  Yo-Yo  Cobalt  Ember ")
+                .unwrap()
+                .as_str(),
+            "acorn-yo-yo-cobalt-ember"
+        );
+        assert_eq!(
+            normalize_pairing_code("acorn yo yo cobalt ember")
+                .unwrap()
+                .as_str(),
+            "acorn-yo-yo-cobalt-ember"
+        );
+        assert_eq!(
+            normalize_pairing_code("acorn-yoyo-cobalt-ember")
+                .unwrap()
+                .as_str(),
+            "acorn-yo-yo-cobalt-ember"
+        );
+        assert_eq!(
+            normalize_pairing_code("yo-yo-yo-yo-yo-yo-yo-yo")
+                .unwrap()
+                .as_str(),
+            "yo-yo-yo-yo-yo-yo-yo-yo"
+        );
+        let max_len_code =
+            normalize_pairing_code("abcdefghijkl-abcdefghijkl-abcdefghijkl-abcdefghijkl").unwrap();
+        assert_eq!(max_len_code.len(), 51);
+        assert_eq!(max_len_code.capacity(), 64);
+        assert!(normalize_pairing_code("acorn-yo-cobalt-ember").is_err());
+        assert!(normalize_pairing_code("acorn-brisk-cobalt-yo").is_err());
+
+        let coord = BrowserBridgeCoordinator::new();
+        let pid = Uuid::new_v4();
+        let now = Instant::now();
+        for _ in 0..1_024 {
+            let (code, _, _) = coord
+                .begin_pairing("Firefox Test", pid, 1, now, 1_700_000_000)
+                .unwrap();
+            assert_eq!(code.as_str().matches('-').count(), 3);
+        }
     }
 }

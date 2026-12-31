@@ -1567,16 +1567,50 @@ fn wipe_distress_keyfile_candidate(
     secret_file_survives(path)
 }
 
-/// Zero-wipes and unlinks candidate local `.key` paths outside every active or registered Vault
-/// Data Folder when an in-flight daemon unlock detects a cross-process external CLI Distress shred.
+/// Verifies that `candidate` is an existing regular non-symlink file whose canonical path lies
+/// strictly inside `keys_directory(state_dir)` (`<state_dir>/keys/`).
 ///
 /// # Arguments
-/// * `state_dir` - Daemon private state directory containing `profiles.json`.
-/// * `active_data_dir` - Optional active Vault Data Folder protected from `.key` deletion sweeps.
-/// * `paths` - Candidate local `.key` paths supplied to the interrupted unlock request.
+/// * `state_dir` - Daemon private state root directory hosting `keys/`.
+/// * `candidate` - Candidate `.key` file path to validate.
 ///
 /// # Returns
-/// `()` after best-effort isolated wiping of every candidate path outside Vault Data Folders.
+/// `true` strictly when `<state_dir>/keys` is a real directory and `candidate` is a non-symlink
+/// regular file resolving inside `<state_dir>/keys`; `false` otherwise.
+fn is_strict_managed_keys_file(state_dir: &Path, candidate: &Path) -> bool {
+    let managed_keys_dir = keys_directory(state_dir);
+    if !fs::symlink_metadata(&managed_keys_dir)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        return false;
+    }
+    if !fs::symlink_metadata(candidate)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    {
+        return false;
+    }
+    let Ok(canonical_keys_dir) = fs::canonicalize(&managed_keys_dir) else {
+        return false;
+    };
+    let Ok(canonical_candidate) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    crate::profiles::path_starts_with(&canonical_candidate, &canonical_keys_dir)
+        && !crate::profiles::paths_equal(&canonical_candidate, &canonical_keys_dir)
+}
+
+/// Zero-wipes and unlinks candidate local `.key` paths outside every active or registered Vault
+/// Data Folder when an in-flight daemon unlock or verified external Distress neutralization
+/// destroys resident/candidate `.key` files, failing closed to strictly `keys_directory(state_dir)`
+/// if `profiles.json` exists on disk and [`VaultProfileRegistry::load`] fails.
+///
+/// # Arguments
+/// * `state_dir` - Daemon private state directory containing `profiles.json` and `keys/`.
+/// * `active_data_dir` - Optional active or resident Vault Data Folder protected from `.key` deletion sweeps.
+/// * `paths` - Candidate local `.key` paths to zero-wipe outside Vault Data Folders.
+///
+/// # Returns
+/// `()` after best-effort isolated wiping of eligible candidate paths outside Vault Data Folders.
 pub fn wipe_external_shred_keyfile_candidates(
     state_dir: &Path,
     active_data_dir: Option<&Path>,
@@ -1585,9 +1619,33 @@ pub fn wipe_external_shred_keyfile_candidates(
     if paths.is_empty() {
         return;
     }
-    let registry = VaultProfileRegistry::load(state_dir).unwrap_or_default();
-    for path in paths {
-        let _ = wipe_distress_keyfile_candidate(path, active_data_dir, &registry);
+    let profiles_path = crate::profiles::profiles_file_path(state_dir);
+    let profiles_exists = !matches!(
+        fs::symlink_metadata(&profiles_path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    match VaultProfileRegistry::load(state_dir) {
+        Ok(registry) => {
+            for path in paths {
+                let _ = wipe_distress_keyfile_candidate(path, active_data_dir, &registry);
+            }
+        }
+        Err(_) if profiles_exists => {
+            let empty_registry = VaultProfileRegistry::default();
+            for path in paths {
+                if !is_path_inside_any_data_dir(path, active_data_dir, &empty_registry)
+                    && is_strict_managed_keys_file(state_dir, path)
+                {
+                    let _ = remove_secret_file(path);
+                }
+            }
+        }
+        Err(_) => {
+            let empty_registry = VaultProfileRegistry::default();
+            for path in paths {
+                let _ = wipe_distress_keyfile_candidate(path, active_data_dir, &empty_registry);
+            }
+        }
     }
 }
 

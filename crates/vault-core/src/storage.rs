@@ -1832,6 +1832,10 @@ impl Drop for CachedBlocksState {
 /// Pre-authentication `(kdf_salt, dek_salt, dek_nonce)` stamp of an unlock slot in `vault_key_slots`.
 pub type PreAuthSlotDekStamp = ([u8; 16], [u8; 32], [u8; 12]);
 
+/// Pre-authentication `(identity_commitment, Vec<(slot_id, PreAuthSlotDekStamp)>)` snapshot across
+/// all enrolled unlock slots in `vault_key_slots`.
+pub type PreAuthAllSlotDekStamps = ([u8; 48], Vec<(Uuid, PreAuthSlotDekStamp)>);
+
 /// Authenticated handle to an unlocked local `.vault` SQLite cache holding page-locked `DEK`,
 /// `BLAKE3` `SessionSubkeys`, hybrid `X25519` + `ML-KEM-1024` identity keys, `O(1)` runtime index,
 /// and scoped HLC clocks.
@@ -2314,6 +2318,40 @@ impl Vault {
             .collect())
     }
 
+    /// Reads the inline Page-1 `identity_commitment` alongside every enrolled unlock slot's
+    /// `(slot_id, PreAuthSlotDekStamp)` (`1..=MAX_UNLOCK_SLOTS`, ordered by `slot_id ASC`) over a
+    /// single read-only SQLite connection (`0` overflow-BLOB reads) so daemon and mobile bootstrap
+    /// guards can verify cache integrity across all enrolled slots before KDF work.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path to the `.vault` SQLite cache.
+    ///
+    /// # Returns
+    /// `Ok((identity_commitment, slot_stamps))` containing `1..=16` `(Uuid, PreAuthSlotDekStamp)`
+    /// entries, or [`VaultError::AuthenticationFailed`] / [`VaultError::Io`] if `0` slots,
+    /// `> MAX_UNLOCK_SLOTS` slots, or malformed header/slot rows are encountered.
+    pub fn inspect_preauth_all_slot_dek_stamps(
+        path: &Path,
+    ) -> Result<PreAuthAllSlotDekStamps, VaultError> {
+        let conn = open_readonly_query_connection(path)?;
+        let stamps = read_header_manifest_stamps(&conn)?;
+        let slots = read_slots(&conn)?;
+        let slot_stamps = slots
+            .into_iter()
+            .map(|slot| {
+                (
+                    slot.slot_id,
+                    (
+                        slot.params.salt,
+                        slot.wrapped_dek.salt,
+                        slot.wrapped_dek.nonce,
+                    ),
+                )
+            })
+            .collect();
+        Ok((stamps.identity_commitment(), slot_stamps))
+    }
+
     /// Reads the inline Page-1 `identity_commitment` alongside the first enrolled unlock slot's
     /// `(slot_id, PreAuthSlotDekStamp)` over a single read-only SQLite connection (`0` overflow-BLOB
     /// reads) so daemon bootstrap guards can snapshot baseline cache integrity before KDF work.
@@ -2327,20 +2365,11 @@ impl Vault {
     pub fn inspect_preauth_first_slot_dek_stamp(
         path: &Path,
     ) -> Result<Option<([u8; 48], Uuid, PreAuthSlotDekStamp)>, VaultError> {
-        let conn = open_readonly_query_connection(path)?;
-        let stamps = read_header_manifest_stamps(&conn)?;
-        let slots = read_slots(&conn)?;
-        Ok(slots.into_iter().next().map(|slot| {
-            (
-                stamps.identity_commitment(),
-                slot.slot_id,
-                (
-                    slot.params.salt,
-                    slot.wrapped_dek.salt,
-                    slot.wrapped_dek.nonce,
-                ),
-            )
-        }))
+        let (identity_commitment, slot_stamps) = Self::inspect_preauth_all_slot_dek_stamps(path)?;
+        Ok(slot_stamps
+            .into_iter()
+            .next()
+            .map(|(slot_id, stamp)| (identity_commitment, slot_id, stamp)))
     }
 
     /// Reads the pre-authentication `(kdf_salt, dek_salt, dek_nonce)` stamp for `slot_id` from
@@ -5477,6 +5506,8 @@ impl Vault {
         };
         let same_roster = existing_policy.as_ref().is_some_and(|pol| {
             pol.active
+                && pol.threshold == spec.threshold
+                && pol.cooldown_hours == spec.cooldown_hours
                 && pol.guardians.len() == enrolled_guardians.len()
                 && pol
                     .guardians
@@ -6647,7 +6678,7 @@ impl Vault {
         if !has_any_candidates {
             return Ok(0);
         }
-        let mutation_probe = self.take_mutation_cache_probe();
+        let mutation_probe = self.take_mutation_cache_probe_without_epoch();
         let keys = VaultKeyRing::new(&self.dek, &self.subkeys);
         let transaction = self
             .conn
@@ -6802,7 +6833,7 @@ impl Vault {
         let tx_dv = commit_tx_with_dv(transaction, &self.db_path)?;
         *self.clock.borrow_mut() = personal_clock;
         *self.folder_clocks.borrow_mut() = folder_clocks;
-        self.finish_local_mutation_with_manifest(next_index, stamp, manifest, tx_dv)?;
+        self.finish_local_mutation_with_manifest_scoped(next_index, stamp, manifest, tx_dv, true)?;
         self.flush_deferred_wal_checkpoint();
         Ok(dropped_count)
     }
@@ -18801,6 +18832,288 @@ mod tests {
         ));
         assert!(matches!(
             reopened_overlap.list_files_filtered(None, Some(item_b)),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn configure_emergency_recovery_rotates_locator_on_threshold_or_cooldown_change()
+    -> Result<(), VaultError> {
+        let directory = tempfile::tempdir()?;
+        let owner_path = directory.path().join("emg_rotate.vault");
+        let owner_key = LockedKey::generate()?;
+        let owner_pw = SecretString::from("emg-rotate-owner-password");
+        let mut owner = Vault::init_with_enrollment(
+            &owner_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &owner_pw,
+                keyfile_factor: &owner_key,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+
+        let make_contact_bundle = |idx: usize| -> Result<RecipientKeyBundle, VaultError> {
+            let c_path = directory.path().join(format!("guardian_{idx}.vault"));
+            let c_key = LockedKey::generate()?;
+            let c_pw = SecretString::from("guardian-test-password");
+            let c_vault = Vault::init_with_enrollment(
+                &c_path,
+                NewSlotEnrollment {
+                    label: "guardian".into(),
+                    master_password: &c_pw,
+                    keyfile_factor: &c_key,
+                    yubikey: None,
+                    kdf_params: KdfParams::new_for_testing()?,
+                },
+            )?;
+            Ok(RecipientKeyBundle::from_public_key(c_vault.public_key()))
+        };
+
+        let g1 = make_contact_bundle(1)?;
+        let g2 = make_contact_bundle(2)?;
+        let g3 = make_contact_bundle(3)?;
+        let guardians = || {
+            vec![
+                GuardianEnrollmentInput {
+                    label: "G1".into(),
+                    public_key_bundle: g1.clone(),
+                },
+                GuardianEnrollmentInput {
+                    label: "G2".into(),
+                    public_key_bundle: g2.clone(),
+                },
+                GuardianEnrollmentInput {
+                    label: "G3".into(),
+                    public_key_bundle: g3.clone(),
+                },
+            ]
+        };
+
+        let cfg_1 = owner.configure_emergency_recovery(
+            UnlockFactors {
+                master_password: &owner_pw,
+                keyfile_factor: &owner_key,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+            EmergencyPolicySpec {
+                owner_display_name: "Owner v1".into(),
+                threshold: 1,
+                cooldown_hours: 0,
+                verification_question: Some("First lake?".into()),
+                guardians: guardians(),
+            },
+            1_700_000_100,
+        )?;
+
+        // Metadata-only edit (same roster, same threshold, same cooldown) preserves relationship & locator.
+        let cfg_2 = owner.configure_emergency_recovery(
+            UnlockFactors {
+                master_password: &owner_pw,
+                keyfile_factor: &owner_key,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+            EmergencyPolicySpec {
+                owner_display_name: "Owner v2".into(),
+                threshold: 1,
+                cooldown_hours: 0,
+                verification_question: Some("Second lake?".into()),
+                guardians: guardians(),
+            },
+            1_700_000_200,
+        )?;
+        assert_eq!(cfg_2.policy.policy_epoch, 2);
+        assert_eq!(cfg_2.policy.relationship_id, cfg_1.policy.relationship_id);
+        assert_eq!(
+            cfg_2.policy.locator_key.as_slice(),
+            cfg_1.policy.locator_key.as_slice()
+        );
+
+        // Quorum edit (`1-of-3` -> `2-of-3`) MUST rotate `(relationship_id, locator_key)`.
+        let cfg_3 = owner.configure_emergency_recovery(
+            UnlockFactors {
+                master_password: &owner_pw,
+                keyfile_factor: &owner_key,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+            EmergencyPolicySpec {
+                owner_display_name: "Owner v2".into(),
+                threshold: 2,
+                cooldown_hours: 0,
+                verification_question: Some("Second lake?".into()),
+                guardians: guardians(),
+            },
+            1_700_000_300,
+        )?;
+        assert_eq!(cfg_3.policy.policy_epoch, 3);
+        assert_ne!(cfg_3.policy.relationship_id, cfg_2.policy.relationship_id);
+        assert_ne!(
+            cfg_3.policy.locator_key.as_slice(),
+            cfg_2.policy.locator_key.as_slice()
+        );
+
+        // Waiting-period edit (`0h` -> `48h`) MUST rotate `(relationship_id, locator_key)`.
+        let cfg_4 = owner.configure_emergency_recovery(
+            UnlockFactors {
+                master_password: &owner_pw,
+                keyfile_factor: &owner_key,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+            EmergencyPolicySpec {
+                owner_display_name: "Owner v2".into(),
+                threshold: 2,
+                cooldown_hours: 48,
+                verification_question: Some("Second lake?".into()),
+                guardians: guardians(),
+            },
+            1_700_000_400,
+        )?;
+        assert_eq!(cfg_4.policy.policy_epoch, 4);
+        assert_ne!(cfg_4.policy.relationship_id, cfg_3.policy.relationship_id);
+        assert_ne!(
+            cfg_4.policy.locator_key.as_slice(),
+            cfg_3.policy.locator_key.as_slice()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preauth_all_slot_dek_stamps_and_cutover_tombstone_epoch_hygiene() -> Result<(), VaultError> {
+        let directory = tempfile::tempdir()?;
+        let vault_path = directory.path().join("all_stamps.vault");
+        let key_1 = LockedKey::generate()?;
+        let key_2 = LockedKey::generate()?;
+        let pw = SecretString::from("all-stamps-test-password");
+        let mut vault = Vault::init_with_enrollment(
+            &vault_path,
+            NewSlotEnrollment {
+                label: "slot-1".into(),
+                master_password: &pw,
+                keyfile_factor: &key_1,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+        let slot_1 = vault.unlocked_via_slot_id;
+        let slot_2 = vault.add_slot(
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &key_1,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+            NewSlotEnrollment {
+                label: "slot-2".into(),
+                master_password: &pw,
+                keyfile_factor: &key_2,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+
+        // Cutover fast check on empty vault and vault with materialized local attachment must NOT bump `items_mutation_epoch`.
+        let epoch_empty = vault.items_mutation_epoch();
+        assert_eq!(
+            vault.tombstone_unmaterialized_pending_files_for_cutover()?,
+            0
+        );
+        assert_eq!(vault.items_mutation_epoch(), epoch_empty);
+
+        let _file_id = vault.add_file(NewFileInput {
+            filename: "materialized.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: b"local-bytes",
+            notes: None,
+            folder_id: None,
+            parent_id: None,
+            updated_at_unix: 1_700_000_500,
+        })?;
+        let epoch_materialized = vault.items_mutation_epoch();
+        assert_eq!(
+            vault.tombstone_unmaterialized_pending_files_for_cutover()?,
+            0
+        );
+        assert_eq!(vault.items_mutation_epoch(), epoch_materialized);
+        drop(vault);
+
+        let (commitment, all_stamps) = Vault::inspect_preauth_all_slot_dek_stamps(&vault_path)?;
+        assert_eq!(
+            commitment,
+            Vault::inspect_preauth_identity_commitment(&vault_path)?
+        );
+        assert_eq!(all_stamps.len(), 2);
+        let mut expected_ids = vec![slot_1, slot_2];
+        expected_ids.sort();
+        assert_eq!(
+            all_stamps.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        // Stage-1 Distress shred rotates `dek_salt` and `dek_nonce` on ALL slots while preserving `identity_commitment` and `kdf_salt`.
+        Vault::shred_slot_keys_and_manifests_at_path(&vault_path)?;
+        let (post_shred_commitment, post_shred_stamps) =
+            Vault::inspect_preauth_all_slot_dek_stamps(&vault_path)?;
+        assert_eq!(post_shred_commitment, commitment);
+        assert_eq!(post_shred_stamps.len(), 2);
+        for ((id_before, stamp_before), (id_after, stamp_after)) in
+            all_stamps.iter().zip(post_shred_stamps.iter())
+        {
+            assert_eq!(id_before, id_after);
+            assert_eq!(stamp_before.0, stamp_after.0);
+            assert_ne!(stamp_before.1, stamp_after.1);
+            assert_ne!(stamp_before.2, stamp_after.2);
+        }
+
+        // `> MAX_UNLOCK_SLOTS` (`17`) rows and `0` rows MUST fail closed with `VaultError::AuthenticationFailed`.
+        {
+            let raw = Connection::open(&vault_path)?;
+            let sample_row: (i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = raw.query_row(
+                "SELECT factor_mask, kdf_params, dek_salt, dek_nonce, wrapped_dek
+                 FROM vault_key_slots LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+            for idx in 0..16u128 {
+                let extra_id = Uuid::from_u128(0x9000_0000_0000_0000_0000_0000_0000_0000 + idx);
+                raw.execute(
+                    "INSERT INTO vault_key_slots
+                     (slot_id, factor_mask, kdf_params, yubikey_challenge, yubikey_config, dek_salt, dek_nonce, wrapped_dek)
+                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6)",
+                    params![
+                        extra_id.to_string(),
+                        sample_row.0,
+                        sample_row.1,
+                        sample_row.2,
+                        sample_row.3,
+                        sample_row.4,
+                    ],
+                )?;
+            }
+        }
+        assert!(matches!(
+            Vault::inspect_preauth_all_slot_dek_stamps(&vault_path),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        {
+            let raw = Connection::open(&vault_path)?;
+            raw.execute("DELETE FROM vault_key_slots", [])?;
+        }
+        assert!(matches!(
+            Vault::inspect_preauth_all_slot_dek_stamps(&vault_path),
             Err(VaultError::AuthenticationFailed)
         ));
         Ok(())

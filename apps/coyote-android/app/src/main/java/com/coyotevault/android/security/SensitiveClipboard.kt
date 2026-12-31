@@ -5,7 +5,7 @@
 // clipboard previews), tracking clip ownership/generation so public copies are never clobbered by
 // stale timers, and scrubbing immediately on Velocity Guard lock.
 
-package security.coyote.vault.security
+package com.coyotevault.android.security
 
 import android.content.ClipData
 import android.content.ClipDescription

@@ -159,7 +159,9 @@ struct PersistedMobileEmergencyCeremony {
     created_at_unix: i64,
     #[zeroize(skip)]
     expires_at_unix: i64,
-    recovery_seed_base64: String,
+    recovery_seed_base64: Zeroizing<String>,
+    #[serde(default)]
+    recovery_public_key: Option<RecipientKeyBundle>,
     discovered: Option<DiscoveredMobileEmergencyCapsule>,
     collected_shares: Vec<(u8, [u8; 32])>,
 }
@@ -507,7 +509,7 @@ pub struct CoyoteMobileVault {
 #[uniffi::export]
 impl CoyoteMobileVault {
     /// Constructs a [`CoyoteMobileVault`] rooted at `state_dir` (e.g., iOS App Group
-    /// `group.com.coyote.vault` container or Android `context.noBackupFilesDir`) backed by `store`.
+    /// `group.com.coyotevault.shared` container or Android `context.noBackupFilesDir`) backed by `store`.
     ///
     /// # Arguments
     /// * `state_dir` - Private app/group directory where `vaults/primary.vault` resides.
@@ -1135,6 +1137,7 @@ impl CoyoteMobileVault {
             &label,
         )?;
         active.vault.flush_deferred_wal_checkpoint();
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
         Ok(())
     }
 
@@ -1182,6 +1185,7 @@ impl CoyoteMobileVault {
             );
         }
         active.vault.flush_deferred_wal_checkpoint();
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
         if !wipe_biometric_directory_verified(&state_dir, store.as_ref()) {
             return Err(MobileVaultError::Storage {
                 reason: "Failed to verify removal of local biometric split-secret artifacts."
@@ -3649,7 +3653,8 @@ impl CoyoteMobileVault {
             requester_note: req.requester_note.clone(),
             created_at_unix: now_unix,
             expires_at_unix,
-            recovery_seed_base64: STANDARD_NO_PAD.encode(sk_rec.expose()),
+            recovery_seed_base64: Zeroizing::new(STANDARD_NO_PAD.encode(sk_rec.expose())),
+            recovery_public_key: Some(RecipientKeyBundle::from_public_key(&pk_rec)),
             discovered: None,
             collected_shares: Vec::new(),
         };
@@ -3738,7 +3743,7 @@ impl CoyoteMobileVault {
                 reason: "Emergency recovery ceremony is no longer active.".to_owned(),
             });
         };
-        let (_sk_after, pk_after) = mobile_ceremony_keypair(&ceremony)?;
+        let pk_after = mobile_ceremony_public_key(&ceremony)?;
         let after_req_id = compute_emergency_request_id(&pk_after);
         if !bool::from(after_req_id.ct_eq(&expected_req_id)) {
             return Err(MobileVaultError::AuthenticationFailed);
@@ -3805,7 +3810,7 @@ impl CoyoteMobileVault {
                     .to_owned(),
             });
         };
-        let (_sk_rec, pk_rec) = mobile_ceremony_keypair(&ceremony)?;
+        let pk_rec = mobile_ceremony_public_key(&ceremony)?;
         let challenges =
             EmergencyShareChallenge::extract_all_from_capsule(&disc.capsule_body, &pk_rec)?;
         let mut out = Vec::with_capacity(challenges.len());
@@ -5524,7 +5529,7 @@ fn load_mobile_emergency_ceremony(
         &envelope,
         MOBILE_CEREMONY_STATE_AAD,
     )?;
-    let ceremony: PersistedMobileEmergencyCeremony =
+    let mut ceremony: PersistedMobileEmergencyCeremony =
         serde_json::from_slice(&plaintext).map_err(|_| MobileVaultError::AuthenticationFailed)?;
     if ceremony.format_version != 1 {
         return Err(MobileVaultError::AuthenticationFailed);
@@ -5536,6 +5541,12 @@ fn load_mobile_emergency_ceremony(
     {
         let _ = wipe_mobile_emergency_ceremony_artifacts(state_dir, store);
         return Ok(None);
+    }
+    if ceremony.recovery_public_key.is_none() {
+        let sk = mobile_ceremony_seed(&ceremony)?;
+        let pk = derive_public_key_from_seed(&sk);
+        ceremony.recovery_public_key = Some(RecipientKeyBundle::from_public_key(&pk));
+        let _ = save_mobile_emergency_ceremony(state_dir, store, &ceremony, false);
     }
     Ok(Some(ceremony))
 }
@@ -5570,16 +5581,16 @@ fn load_mobile_ceremony_sealing_key(
     Ok(LockedKey::from_mut_array(&mut key_arr)?)
 }
 
-/// Derives `(LockedHybridSeed, HybridPublicKey)` from [`PersistedMobileEmergencyCeremony`].
+/// Decodes the 96-byte page-locked [`LockedHybridSeed`] from [`PersistedMobileEmergencyCeremony`].
 ///
 /// # Arguments
 /// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
 ///
 /// # Returns
-/// * `Ok((LockedHybridSeed, HybridPublicKey))` or `Err(MobileVaultError::AuthenticationFailed)`.
-fn mobile_ceremony_keypair(
+/// * `Ok(LockedHybridSeed)` or `Err(MobileVaultError::AuthenticationFailed)`.
+fn mobile_ceremony_seed(
     ceremony: &PersistedMobileEmergencyCeremony,
-) -> Result<(LockedHybridSeed, HybridPublicKey), MobileVaultError> {
+) -> Result<LockedHybridSeed, MobileVaultError> {
     let decoded = Zeroizing::new(
         STANDARD_NO_PAD
             .decode(ceremony.recovery_seed_base64.as_bytes())
@@ -5589,8 +5600,47 @@ fn mobile_ceremony_keypair(
         <[u8; 96]>::try_from(decoded.as_slice())
             .map_err(|_| MobileVaultError::AuthenticationFailed)?,
     );
-    let sk = LockedHybridSeed::from_mut_array(&mut seed_arr)?;
-    let pk = derive_public_key_from_seed(&sk);
+    Ok(LockedHybridSeed::from_mut_array(&mut seed_arr)?)
+}
+
+/// Resolves the [`HybridPublicKey`] for [`PersistedMobileEmergencyCeremony`], reusing the cached
+/// [`RecipientKeyBundle`] when present to avoid repeated `ML-KEM-1024` keypair expansion.
+///
+/// # Arguments
+/// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
+///
+/// # Returns
+/// * `Ok(HybridPublicKey)` or `Err(MobileVaultError::AuthenticationFailed)`.
+fn mobile_ceremony_public_key(
+    ceremony: &PersistedMobileEmergencyCeremony,
+) -> Result<HybridPublicKey, MobileVaultError> {
+    if let Some(ref cached) = ceremony.recovery_public_key {
+        return cached
+            .to_public_key()
+            .map_err(|_| MobileVaultError::AuthenticationFailed);
+    }
+    let sk = mobile_ceremony_seed(ceremony)?;
+    Ok(derive_public_key_from_seed(&sk))
+}
+
+/// Resolves `(LockedHybridSeed, HybridPublicKey)` from [`PersistedMobileEmergencyCeremony`],
+/// reusing any cached `recovery_public_key` bundle instead of re-expanding `ML-KEM-1024`.
+///
+/// # Arguments
+/// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
+///
+/// # Returns
+/// * `Ok((LockedHybridSeed, HybridPublicKey))` or `Err(MobileVaultError::AuthenticationFailed)`.
+fn mobile_ceremony_keypair(
+    ceremony: &PersistedMobileEmergencyCeremony,
+) -> Result<(LockedHybridSeed, HybridPublicKey), MobileVaultError> {
+    let sk = mobile_ceremony_seed(ceremony)?;
+    let pk = match ceremony.recovery_public_key {
+        Some(ref cached) => cached
+            .to_public_key()
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
+        None => derive_public_key_from_seed(&sk),
+    };
     Ok((sk, pk))
 }
 
@@ -5620,7 +5670,7 @@ fn project_mobile_ceremony_status(
             ready_to_complete: false,
         });
     };
-    let (_sk, pk) = mobile_ceremony_keypair(ceremony)?;
+    let pk = mobile_ceremony_public_key(ceremony)?;
     let req = EmergencyRecoveryRequest::new(&pk, None, ceremony.requester_note.clone())?;
     let req_token = req.encode_token()?;
     let sas_phrase = req.sas_words(&pk).join(" - ");

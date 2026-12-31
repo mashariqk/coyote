@@ -86,7 +86,7 @@ jobs:
             lower="${file,,}"
             case "$lower" in
               *.example) continue ;;
-              *.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|*.bio|*.dpapi|coyoted.sock|*/coyoted.sock|coyoted.auth|*/coyoted.auth|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
+              *.pyc|*__pycache__*|*.vault*|*.kdbx*|*.key|*.pem|*.p12|*.pfx|*.bio|*.dpapi|coyoted.sock|*/coyoted.sock|coyoted.auth|*/coyoted.auth|vendor/*|*/vendor/*|.env|.env.*|*/.env|*/.env.*|.cargo/config|.cargo/config.toml)
                 printf 'Forbidden tracked file: %s\n' "$file" >&2
                 exit 1
                 ;;
@@ -223,6 +223,49 @@ jobs:
           cargo clippy --manifest-path crates/vault-uniffi/Cargo.toml --all-targets --all-features --locked -- -D warnings
           cargo doc --manifest-path crates/vault-uniffi/Cargo.toml --no-deps --all-features --document-private-items --locked
           cargo test --manifest-path crates/vault-uniffi/Cargo.toml --locked --release
+          cargo build --manifest-path crates/vault-uniffi/Cargo.toml --locked
+          case "$(uname -s)" in
+            Darwin*) uniffi_lib="crates/vault-uniffi/target/debug/libcoyote_vault_uniffi.dylib" ;;
+            Linux*)  uniffi_lib="crates/vault-uniffi/target/debug/libcoyote_vault_uniffi.so" ;;
+            *)       uniffi_lib="crates/vault-uniffi/target/debug/coyote_vault_uniffi.dll" ;;
+          esac
+          test -f "$uniffi_lib"
+          tmp_uniffi="$(mktemp -d)"
+          trap 'rm -rf "$tmp_uniffi"' EXIT
+          mkdir -p "$tmp_uniffi/ios" "$tmp_uniffi/android" "$tmp_uniffi/expected"
+          cargo run --manifest-path crates/vault-uniffi/Cargo.toml --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
+            generate --library "$uniffi_lib" --language swift --out-dir "$tmp_uniffi/ios"
+          cargo run --manifest-path crates/vault-uniffi/Cargo.toml --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
+            generate --library "$uniffi_lib" --language kotlin --no-format --out-dir "$tmp_uniffi/android"
+          for pair in \
+            "apps/coyote-ios/Generated/coyote_mobile.swift:$tmp_uniffi/ios/coyote_mobile.swift" \
+            "apps/coyote-ios/Generated/coyote_mobileFFI.h:$tmp_uniffi/ios/coyote_mobileFFI.h" \
+            "apps/coyote-ios/Generated/coyote_mobileFFI.modulemap:$tmp_uniffi/ios/coyote_mobileFFI.modulemap" \
+            "apps/coyote-android/app/src/main/java/uniffi/coyote_mobile/coyote_mobile.kt:$tmp_uniffi/android/uniffi/coyote_mobile/coyote_mobile.kt"; do
+            committed="${pair%%:*}"
+            generated="${pair#*:}"
+            tr -d '\r' < "$committed" > "$tmp_uniffi/expected/committed"
+            tr -d '\r' < "$generated" > "$tmp_uniffi/expected/generated"
+            diff -u "$tmp_uniffi/expected/committed" "$tmp_uniffi/expected/generated"
+          done
+      - name: iOS Swift & entitlements check
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/plutil -lint \
+            apps/coyote-ios/CoyoteVault/CoyoteVault.entitlements \
+            apps/coyote-ios/AutoFillExtension/CoyoteAutoFill.entitlements
+          /usr/bin/swiftc -parse \
+            apps/coyote-ios/Generated/coyote_mobile.swift \
+            apps/coyote-ios/CoyoteVault/Security/*.swift \
+            apps/coyote-ios/CoyoteVault/Sync/*.swift \
+            apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
+            apps/coyote-ios/CoyoteVault/Views/*.swift
+          /usr/bin/swiftc -parse \
+            apps/coyote-ios/Generated/coyote_mobile.swift \
+            apps/coyote-ios/CoyoteVault/Security/*.swift \
+            apps/coyote-ios/AutoFillExtension/*.swift
 
   desktop-ui:
     strategy:
@@ -279,9 +322,23 @@ jobs:
           node --check ../../coyote-extension/popup.js
           node --check ../../coyote-extension/wasm_loader.js
           wasm_path="$(node -p 'require("node:path").resolve("../../../target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm")')"
+          packaged_wasm_path="$(node -p 'require("node:path").resolve("../../coyote-extension/wasm/coyote_browser_wasm.wasm")')"
           test -s "$wasm_path"
+          test -s "$packaged_wasm_path"
+          node --input-type=module --eval '
+            import fs from "node:fs";
+            for (const p of process.argv.slice(1)) {
+              const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});
+              for (const sym of ["coyote_wasm_scratch_ptr", "coyote_wasm_scratch_cap", "coyote_wasm_classify_forms"]) {
+                if (typeof instance.exports[sym] !== "function") {
+                  throw new Error(`${p} missing WASM export ${sym}`);
+                }
+              }
+            }
+          ' "$wasm_path" "$packaged_wasm_path"
           node --test ../tests/ui_smoke.test.mjs
           COYOTE_TEST_WASM_PATH="$wasm_path" node --test ../../coyote-extension/tests/extension_smoke.test.mjs
+          COYOTE_TEST_WASM_PATH="$packaged_wasm_path" node --test ../../coyote-extension/tests/extension_smoke.test.mjs
           node --input-type=module --eval 'import { PASSPHRASE_WORDS } from "./wordlist.js"; if (PASSPHRASE_WORDS.length < 1024 || new Set(PASSPHRASE_WORDS).size !== PASSPHRASE_WORDS.length) throw new Error("wordlist must contain at least 1,024 unique words");'
       - run: cargo fmt --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
@@ -294,3 +351,38 @@ jobs:
         shell: bash
         run: echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - run: cargo test --manifest-path apps/coyote-desktop/src-tauri/Cargo.toml --locked --release
+
+  android-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
+          git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+          validate-wrappers: false
+      - name: Compile Android Kotlin sources and run unit tests
+        working-directory: apps/coyote-android
+        shell: bash
+        run: gradle --no-daemon :app:compileDebugKotlin :app:testDebugUnitTest

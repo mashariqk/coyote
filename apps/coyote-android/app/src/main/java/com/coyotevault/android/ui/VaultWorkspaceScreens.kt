@@ -5,7 +5,7 @@
 // plus unified Detail and Editor dialogs covering all 6 `MobileItemType` categories, custom
 // fields, encrypted attachments, folders, live 1s rolling TOTP, and coercion/recovery controls.
 
-package security.coyote.vault.ui
+package com.coyotevault.android.ui
 
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable

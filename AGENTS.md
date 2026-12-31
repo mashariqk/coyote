@@ -36,7 +36,7 @@ Load @.agents/rules/vault-core-crypto.md, @.agents/rules/daemon-cli-ipc.md, and 
 
 ## 4. Memory, Storage, and Cryptography
 
-- Keep `#![forbid(unsafe_code)]` and panic/indexing/I/O lints in `vault-core`; only the two Unix binary entry points carry their approved `setrlimit(RLIMIT_CORE, 0)` blocks.
+- Keep `#![forbid(unsafe_code)]` and panic/indexing/I/O lints in `vault-core`; only the four native binary entry points carry their approved startup process-hardening block.
 - Pin long-lived keys and identity seeds in page-isolated `LockedBuffer` regions (`region::lock`), zeroizing before unlock/drop; wrap transient plaintexts, KDF outputs, and sync buffers in `Zeroizing`.
 - Use Argon2id, BLAKE3 (`blake3::derive_key` session subkeys and 32-byte commitments), XChaCha20-Poly1305 (`cipher_suite = 0x01`, fresh 24-byte `XNonce`), HKDF-SHA384 + single-use AES-256-GCM subkeys, and hybrid X25519 + ML-KEM-1024. Prefix HKDF `info` / AES-GCM AAD with `coyote:v1:cnsa2:` and v2 XChaCha/BLAKE3 contexts with `coyote.record.v2\0`, `coyote.file.v2\0`, and `coyote.v2.*`; validate untrusted bounds pre-KDF and collapse auth failures to `AuthenticationFailed`.
 - Keep the four SQLite tables (`vault_header`, `vault_key_slots`, `vault_items`, `vault_blocks`) unchanged with zero plaintext metadata, public keys, password-only slots, or `CYQ1` slots, preserving chaff, WAL truncation, and `secure_delete = ON`.

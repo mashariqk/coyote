@@ -265,7 +265,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
         _ => panic!("expected pairing ticket"),
     };
 
-    let caller_origin = "moz-addon://coyote-vault@coyote.security".to_owned();
+    let caller_origin = "moz-addon://security@coyotevault.com".to_owned();
     let nm_config = NmHostConfig {
         extension_origin: caller_origin.clone(),
         runtime_dir_override: Some(runtime_dir.clone()),
@@ -1146,4 +1146,383 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
     }
 
     server.stop();
+}
+
+#[test]
+fn native_messaging_stdio_loop_reuses_client_and_recovers_across_daemon_restarts_without_replaying_seq()
+ {
+    use coyote_vault_daemon::base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    struct PipeReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for PipeReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            while self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let available = self.buf.len() - self.pos;
+            let count = available.min(out.len());
+            out[..count].copy_from_slice(&self.buf[self.pos..self.pos + count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    struct PipeWriter {
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Write for PipeWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.tx
+                .send(data.to_vec())
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"))?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let state_dir = tmp.path().join("state");
+    let data_dir = tmp.path().join("vault-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let biometric: Arc<dyn coyote_vault_daemon::biometrics::BiometricProvider> =
+        Arc::new(SimulatedBiometricProvider::new());
+    let keychain: Arc<dyn coyote_vault_daemon::keychain::KeychainProvider> =
+        Arc::new(SimulatedKeychainProvider::new());
+    let make_config = || {
+        let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+        cfg.kdf_params = KdfParams::new_for_testing().unwrap();
+        cfg
+    };
+
+    let mut server1 = DaemonServer::start_with_all_providers(
+        make_config(),
+        Arc::clone(&biometric),
+        Arc::clone(&keychain),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client1 = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let master_pw = "PersistentNmStreamPass!2026";
+    let profile_id = match client1
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Persistent Stream Profile".into(),
+            data_dir,
+            master_password: SensitiveString::new(master_pw),
+            label: "Primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => panic!("expected VaultCreated"),
+    };
+
+    let item_id = match client1
+        .request(&DaemonRequest::AddItem {
+            title: "GitHub Persistent".into(),
+            username: "stream@example.com".into(),
+            password: SensitiveString::new("PersistentSecret#42"),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://github.com/login".into()),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => panic!("expected ItemAdded"),
+    };
+
+    let pairing_code = match client1
+        .request(&DaemonRequest::BeginBrowserPairing {
+            label: "Persistent Stream Firefox".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingTicketIssued {
+            ref pairing_code, ..
+        } => pairing_code.as_str().to_owned(),
+        _ => panic!("expected pairing ticket"),
+    };
+
+    let caller_origin = "moz-addon://security@coyotevault.com".to_owned();
+    let nm_config = NmHostConfig {
+        extension_origin: caller_origin.clone(),
+        runtime_dir_override: Some(runtime_dir.clone()),
+    };
+
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let host_thread = std::thread::spawn(move || {
+        let mut reader = PipeReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = PipeWriter { tx: out_tx };
+        run_nm_stdio_loop(&nm_config, &mut reader, &mut writer)
+    });
+
+    let mut resp_reader = PipeReader {
+        rx: out_rx,
+        buf: Vec::new(),
+        pos: 0,
+    };
+    let mut send_and_recv = |req: &NmRequest| -> NmResponse {
+        in_tx.send(encode_nm_frame(req)).unwrap();
+        let frame = read_nm_frame(&mut resp_reader).unwrap().unwrap();
+        serde_json::from_slice(&frame).unwrap()
+    };
+
+    // Frame 1 & 2 & 3 & 4 over ONE persistent `run_nm_stdio_loop` stream:
+    match send_and_recv(&NmRequest::Status { auth: None }) {
+        NmResponse::BridgeState {
+            daemon_running,
+            paired,
+            ..
+        } => {
+            assert!(daemon_running);
+            assert!(!paired);
+        }
+        _ => panic!("expected initial BridgeState"),
+    }
+
+    let (pairing_id, secret) = match send_and_recv(&NmRequest::CompletePairing {
+        pairing_code,
+        browser_label: Some("Firefox Persistent".into()),
+    }) {
+        NmResponse::PairingCompleted {
+            profile_id: bound,
+            ref pairing,
+            ref pairing_secret_base64,
+        } => {
+            assert_eq!(bound, profile_id);
+            let raw = STANDARD_NO_PAD
+                .decode(pairing_secret_base64.as_bytes())
+                .unwrap();
+            let arr: [u8; 32] = raw.try_into().unwrap();
+            (pairing.pairing_id, arr)
+        }
+        _ => panic!("expected PairingCompleted"),
+    };
+
+    let mut seq = 1u64;
+    match send_and_recv(&NmRequest::Status {
+        auth: Some(sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "status",
+                ..BrowserHmacFields::default()
+            },
+        )),
+    }) {
+        NmResponse::BridgeState {
+            daemon_running,
+            paired,
+            state,
+            ..
+        } => {
+            assert!(daemon_running);
+            assert!(paired);
+            assert_eq!(state, SessionState::Unlocked);
+        }
+        _ => panic!("expected unlocked paired BridgeState"),
+    }
+
+    seq += 1;
+    match send_and_recv(&NmRequest::ListCandidates {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "list_candidates",
+                tab_origin: "https://github.com",
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://github.com".into(),
+        search_query: None,
+    }) {
+        NmResponse::Candidates { ref candidates, .. } => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].item_id, item_id);
+        }
+        _ => panic!("expected Candidates on persistent stream"),
+    }
+
+    // Restart #1: stop `server1` and start `server2` while `run_nm_stdio_loop` holds `server1`'s cached client.
+    // Unsigned `Status { auth: None }` MUST drop the stale client, reconnect, and succeed within the same call!
+    drop(client1);
+    server1.stop();
+    drop(server1);
+
+    let mut server2 = DaemonServer::start_with_all_providers(
+        make_config(),
+        Arc::clone(&biometric),
+        Arc::clone(&keychain),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+
+    match send_and_recv(&NmRequest::Status { auth: None }) {
+        NmResponse::BridgeState {
+            daemon_running,
+            state,
+            ..
+        } => {
+            assert!(
+                daemon_running,
+                "unsigned Status probe must transparently reconnect across DaemonServer restart"
+            );
+            assert_eq!(state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected reconnected BridgeState after first DaemonServer restart"),
+    }
+
+    seq += 1;
+    match send_and_recv(&NmRequest::UnlockBiometric {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "unlock_biometric",
+                ..BrowserHmacFields::default()
+            },
+        ),
+    }) {
+        NmResponse::BridgeState { state, paired, .. } => {
+            assert!(paired);
+            assert_eq!(state, SessionState::Unlocked);
+        }
+        _ => panic!("expected UnlockBiometric to succeed on restarted DaemonServer #2"),
+    }
+
+    // Restart #2: stop `server2` and start `server3` while `run_nm_stdio_loop` holds `server2`'s cached client.
+    // Pre-send `has_current_capability()` detects the rotated `coyoted.auth` BEFORE sending `seq`,
+    // refreshing `cached_client` once so even signed `Status`/`ListCandidates` frames succeed on the
+    // first attempt after a daemon restart without ever replaying a sent `seq`!
+    server2.stop();
+    drop(server2);
+
+    let mut server3 = DaemonServer::start_with_all_providers(
+        make_config(),
+        Arc::clone(&biometric),
+        Arc::clone(&keychain),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    {
+        let client3 = DaemonClient::connect(&runtime_dir).unwrap();
+        client3
+            .request(&DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_id),
+                target_slot_id: None,
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(master_pw),
+                    keyfile_paths: Vec::new(),
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .unwrap();
+    }
+
+    seq += 1;
+    match send_and_recv(&NmRequest::ListCandidates {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "list_candidates",
+                tab_origin: "https://github.com",
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://github.com".into(),
+        search_query: None,
+    }) {
+        NmResponse::Candidates { ref candidates, .. } => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].item_id, item_id);
+        }
+        _ => panic!(
+            "expected signed ListCandidates to refresh capability pre-send and succeed across restart"
+        ),
+    }
+
+    seq += 1;
+    match send_and_recv(&NmRequest::FillCredential {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "fill_credential",
+                tab_origin: "https://github.com",
+                target_id: &item_id.to_string(),
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://github.com".into(),
+        item_id,
+    }) {
+        NmResponse::Credential {
+            ref username,
+            ref password,
+            ..
+        } => {
+            assert_eq!(username, "stream@example.com");
+            assert_eq!(password, "PersistentSecret#42");
+        }
+        _ => panic!("expected FillCredential to succeed with seq + 1 after lazy reconnect"),
+    }
+
+    drop(in_tx);
+    host_thread.join().unwrap().unwrap();
+    server3.stop();
 }

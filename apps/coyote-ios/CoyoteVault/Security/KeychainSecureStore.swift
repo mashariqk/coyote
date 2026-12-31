@@ -12,8 +12,8 @@ import Security
 
 /// iOS Keychain bridge implementing the Rust `UniFFI` `MobileSecureStore` callback protocol.
 public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
-    public static let sharedAppGroupId = "group.com.coyote.vault"
-    public static let sharedKeychainGroupSuffix = "security.coyote.vault.shared"
+    public static let sharedAppGroupId = "group.com.coyotevault.shared"
+    public static let sharedKeychainGroupSuffix = "com.coyotevault.shared"
 
     private let accessGroup: String?
 
@@ -21,7 +21,7 @@ public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
         self.accessGroup = accessGroup
     }
 
-    /// Constructs a `KeychainSecureStore` bound to `<TeamIdentifierPrefix>security.coyote.vault.shared`
+    /// Constructs a `KeychainSecureStore` bound to `<TeamIdentifierPrefix>com.coyotevault.shared`
     /// whenever the running signed binary carries the shared keychain-access-group entitlement,
     /// falling back cleanly to `accessGroup = nil` in unsigned simulator test runs.
     public static func makeSharedStore() -> KeychainSecureStore {
@@ -49,7 +49,7 @@ public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
     }
 
     /// Probes the app's default Keychain attributes to discover `<AppIdentifierPrefix>` and
-    /// verifies whether `<AppIdentifierPrefix>security.coyote.vault.shared` is entitled.
+    /// verifies whether `<AppIdentifierPrefix>com.coyotevault.shared` is entitled.
     private static func resolveAvailableSharedAccessGroup() -> String? {
         let probeService = "coyote.mobile.group-probe.v1"
         let probeAccount = "prefix-probe"

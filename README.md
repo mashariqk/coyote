@@ -9,6 +9,8 @@
 [![PQC](https://img.shields.io/badge/PQC-X25519%20%2B%20ML--KEM--1024%20(FIPS%20203)-blue.svg)](#how-coyote-protects-your-vault)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license--attribution)
 
+**Website:** [coyotevault.com](https://coyotevault.com) · **Releases:** [GitHub Releases](https://github.com/mashariqk/coyote/releases) · **Security:** `security@coyotevault.com`
+
 Coyote is an open-source, local-first password and secret manager built in memory-safe Rust for **macOS, Windows, Linux, browsers, mobile, and the terminal**. It pairs a fast native desktop app (Tauri v2, zero `npm`/Node.js dependencies) with a process-isolated background daemon (`coyoted`), `XChaCha20-Poly1305` on-demand decryption, blind BYO-cloud sync, `10-in-10s` anti-harvesting circuit breakers, **post-quantum `M-of-N` Trusted Contact Emergency Recovery**, an **Emergency Distress (duress) PIN** that wipes local unlock keys while preserving clean-device recovery, built-in **SimpleLogin email aliasing** and breach checks, and hybrid post-quantum (`X25519` + `ML-KEM-1024`) folder sharing.
 
 ---
@@ -144,7 +146,7 @@ bash scripts/package-browser-extensions.sh
      # If running from a local source build, also pass: --host-binary "$PWD/target/release/coyote-nm-host"
      ```
 2. **Load & Register in Firefox / LibreWolf:**
-   - Register the Native Messaging host once (automatically allowing Firefox's fixed add-on ID `coyote-vault@coyote.security`):
+   - Register the Native Messaging host once (automatically allowing Firefox's fixed add-on ID `security@coyotevault.com`):
      ```bash
      coyote browser install-host
      # If running from a local source build, also pass: --host-binary "$PWD/target/release/coyote-nm-host"
@@ -172,7 +174,7 @@ Both mobile apps keep **100% of vault cryptography, SQLite caching, `512 KiB` bl
   xcodegen generate
   open CoyoteVault.xcodeproj
   ```
-  In Xcode's **Signing & Capabilities**, select your Apple **Team** on both the `CoyoteVault` and `CoyoteAutoFill` targets (`CoyoteAutoFill` is an iOS App Extension embedded inside the single **Coyote Vault** app bundle and shares the `group.com.coyote.vault` App Group + Keychain group). Select an iOS 17+ Simulator or connected iPhone, press **`⌘R`**, and enable system-wide AutoFill under **Settings -> General -> AutoFill & Passwords -> Coyote AutoFill**.
+  In Xcode's **Signing & Capabilities**, select your Apple **Team** on both the `CoyoteVault` and `CoyoteAutoFill` targets (`CoyoteAutoFill` is an iOS App Extension embedded inside the single **Coyote Vault** app bundle and shares the `group.com.coyotevault.shared` App Group + `com.coyotevault.shared` Keychain group). Select an iOS 17+ Simulator or connected iPhone, press **`⌘R`**, and enable system-wide AutoFill under **Settings -> General -> AutoFill & Passwords -> Coyote AutoFill**.
 
 #### Android (`Coyote Vault` `.apk` + `CoyoteAutofillService`)
 
@@ -370,7 +372,7 @@ coyote import-1pux Export.1pux [--dry-run] [--skip-archived] [--skip-trashed]
 coyote daemon start | status | profiles | unlock [--biometric] | lock [--hard | --require-password] | stop
 coyote daemon list | get <ITEM_UUID> [--reveal] | totp <ITEM_UUID>
 coyote biometric status | enroll --label "MacBook" | unlock | revoke <SLOT_UUID>
-coyote browser install-host [--chrome-extension-id <32_CHAR_ID>] [--firefox-extension-id coyote-vault@coyote.security]
+coyote browser install-host [--chrome-extension-id <32_CHAR_ID>] [--firefox-extension-id security@coyotevault.com]
 coyote browser pair [--label "Firefox"]
 coyote browser list | revoke <PAIRING_UUID>
 

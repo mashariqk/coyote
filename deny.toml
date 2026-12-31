@@ -42,6 +42,7 @@ skip = [
     { name = "constant_time_eq", version = "0.4", reason = "Required by keepass -> rust-argon2 while blake3 uses constant_time_eq 0.6." },
     { name = "getrandom", version = "0.2", reason = "Required by optional ctap-hid-fido2 -> ring; Coyote directly uses getrandom 0.4." },
     { name = "syn", version = "2.0", reason = "Required by existing proc-macro transitive dependencies alongside syn 3.0." },
+    { name = "synstructure", version = "0.13", reason = "Required by optional ctap-hid-fido2 -> asn1-rs-derive alongside ICU4X proc-macros using synstructure 0.14." },
     { name = "windows-link", version = "0.2", reason = "Required by windows-sys 0.61 alongside Clap's windows-sys 0.101 chain." },
     { name = "windows-sys", version = "0.61", reason = "Required by region, rpassword, hidapi, and tempfile alongside Clap's newer Windows chain." },
 ]

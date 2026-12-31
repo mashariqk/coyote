@@ -5,7 +5,7 @@
 // cryptographic, SQLite, blind-pool sync, autofill, generator, Lookout audit, Velocity Guard,
 // Distress PIN, and Trusted Contact recovery operations to Rust (`crates/vault-uniffi`).
 
-package security.coyote.vault.ui
+package com.coyotevault.android.ui
 
 import android.app.Application
 import android.content.Context
@@ -23,9 +23,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import security.coyote.vault.security.AndroidKeystoreStore
-import security.coyote.vault.security.SensitiveClipboard
-import security.coyote.vault.sync.SafBlindPoolTransport
+import com.coyotevault.android.security.AndroidKeystoreStore
+import com.coyotevault.android.security.SensitiveClipboard
+import com.coyotevault.android.sync.SafBlindPoolTransport
 import uniffi.coyote_mobile.CoyoteMobileVault
 import uniffi.coyote_mobile.MobileAliasKind
 import uniffi.coyote_mobile.MobileCustomField

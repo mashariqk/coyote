@@ -23,7 +23,7 @@
 //!   evaluates pre-authentication Emergency Distress PIN verifiers before normal slot unlock,
 //!   cold-locks any soft-locked `coyoted` capsule before standalone credential/slot/recovery/Distress
 //!   mutations, requires explicit `StepUpAuth` for `Lookout`, exports, and shared-folder transitions,
-//!   and disables Unix core dumps before parsing arguments.
+//!   and hardens OS crash-dump and debugger attachment posture before parsing arguments.
 
 #![cfg_attr(
     not(test),
@@ -986,7 +986,7 @@ enum BrowserCommand {
         /// Allowlisted 32-character Chrome/Chromium extension ID (`a`–`p`). Repeatable.
         #[arg(long = "chrome-extension-id")]
         chrome_extension_ids: Vec<String>,
-        /// Allowlisted Firefox Gecko add-on ID (defaults to `coyote-vault@coyote.security`). Repeatable.
+        /// Allowlisted Firefox Gecko add-on ID (defaults to `security@coyotevault.com`). Repeatable.
         #[arg(long = "firefox-extension-id")]
         firefox_extension_ids: Vec<String>,
         /// Optional explicit path to the `coyote-nm-host` executable.
@@ -1067,7 +1067,7 @@ fn maybe_run_internal_archive_worker_from_args() -> Option<anyhow::Result<()>> {
 /// `Ok(())` when the subcommand completes cleanly, or an `anyhow::Error` (after emitting any
 /// required security or upgrade banner to `stderr`) when execution fails.
 fn main() -> anyhow::Result<()> {
-    disable_core_dumps()?;
+    harden_process_at_startup()?;
     if let Some(worker_result) = maybe_run_internal_archive_worker_from_args() {
         return worker_result;
     }
@@ -9991,37 +9991,82 @@ fn export_vault_cli(
     Ok(())
 }
 
-/// Sets the Unix `RLIMIT_CORE` soft and hard resource limits to `0` at startup so unexpected
-/// crashes cannot spill decrypted vault secrets into core-dump files on disk.
+/// Detects whether the current Linux binary is executing inside a confined Snap package where
+/// clearing `PR_SET_DUMPABLE` would prevent AppArmor/Polkit/D-Bus peer credential inspection.
 ///
 /// # Arguments
 /// * None.
 ///
 /// # Returns
-/// `Ok(())` when core dumps are disabled, or an `anyhow::Error` wrapping the OS error if
-/// `setrlimit` fails.
-#[cfg(unix)]
-fn disable_core_dumps() -> anyhow::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let result = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("failed to disable core dumps");
-    }
-    Ok(())
+/// `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/`; `false`
+/// otherwise.
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+fn is_confined_linux_snap() -> bool {
+    std::fs::canonicalize("/proc/self/exe")
+        .is_ok_and(|exe| exe.starts_with("/snap/") || exe.starts_with("/var/lib/snapd/snap/"))
 }
 
-/// No-op core-dump suppression stub on non-Unix targets where `RLIMIT_CORE` does not apply.
+/// Hardens the `coyote` CLI process against crash dumps and unprivileged debugger attachment at
+/// startup before parsing arguments or reading interactive secrets.
+///
+/// Sets soft and hard `RLIMIT_CORE = 0` on Unix (failing closed if rejected), applies release
+/// `PT_DENY_ATTACH` on macOS and non-Snap `PR_SET_DUMPABLE = 0` on Linux, and disables Windows Error
+/// Reporting UI and crash snapshots via `SetErrorMode` and `WerSetFlags`.
 ///
 /// # Arguments
 /// * None.
 ///
 /// # Returns
-/// Always returns `Ok(())`.
-#[cfg(not(unix))]
-fn disable_core_dumps() -> anyhow::Result<()> {
+/// `Ok(())` when startup process hardening succeeds, or an `anyhow::Error` wrapping the OS error
+/// if `setrlimit` fails.
+fn harden_process_at_startup() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    let skip_dumpable = is_confined_linux_snap();
+    #[cfg(windows)]
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+        },
+        ErrorReporting::{
+            WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH, WER_FAULT_REPORTING_NO_UI, WerSetFlags,
+        },
+    };
+
+    unsafe {
+        #[cfg(unix)]
+        {
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to disable core dumps");
+            }
+        }
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        {
+            let _ = libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+        }
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        if !skip_dumpable {
+            let _ = libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
+        }
+        #[cfg(windows)]
+        {
+            let _ = SetErrorMode(
+                SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+            );
+            let _ =
+                WerSetFlags(WER_FAULT_REPORTING_NO_UI | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH);
+        }
+    }
     Ok(())
 }
 

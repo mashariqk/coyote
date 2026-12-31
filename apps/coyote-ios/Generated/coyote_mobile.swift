@@ -1723,7 +1723,7 @@ open class CoyoteMobileVault: CoyoteMobileVaultProtocol, @unchecked Sendable {
     }
     /**
      * Constructs a [`CoyoteMobileVault`] rooted at `state_dir` (e.g., iOS App Group
-     * `group.com.coyote.vault` container or Android `context.noBackupFilesDir`) backed by `store`.
+     * `group.com.coyotevault.shared` container or Android `context.noBackupFilesDir`) backed by `store`.
      *
      * # Arguments
      * * `state_dir` - Private app/group directory where `vaults/primary.vault` resides.
@@ -7683,6 +7683,36 @@ public protocol MobileBlindPoolTransport: AnyObject, Sendable {
     func readChannelObject(channelHex: String, objectIdHex: String) throws  -> Data
     
     /**
+     * Validates that `<channel_hex>/<object_id_hex>.bin` is a regular non-symlink file of exact
+     * byte length `expected_bytes` and reads strictly its first `prefix_bytes` bytes (`64` bytes
+     * for `SYNC_LOCATOR_PREFIX_BYTES`).
+     *
+     * # Arguments
+     * * `channel_hex` - 64-character lowercase hex blind channel directory name.
+     * * `object_id_hex` - 32-character lowercase hex object identifier.
+     * * `expected_bytes` - Required exact total file size in bytes (`524,288` or a probed future power-of-two size).
+     * * `prefix_bytes` - Exact prefix length to read in bytes (`64` for outer locator probes).
+     *
+     * # Returns
+     * * `Ok(Vec<u8>)` of length `prefix_bytes`, or `Err(MobileVaultError)`.
+     */
+    func readChannelObjectPrefix(channelHex: String, objectIdHex: String, expectedBytes: UInt32, prefixBytes: UInt32) throws  -> Data
+    
+    /**
+     * Lists all 32-character lowercase hex `.bin` object stems in `<data_dir>/<channel_hex>/`
+     * whose exact regular non-symlink byte length equals `expected_bytes` (used to probe
+     * `1..8 MiB` `FUTURE_PROBE_OBJECT_BYTES` channels for `MobileVaultError::UpdateRequired`).
+     *
+     * # Arguments
+     * * `channel_hex` - 64-character lowercase hex blind channel directory name.
+     * * `expected_bytes` - Exact power-of-two object byte size to match.
+     *
+     * # Returns
+     * * `Ok(Vec<String>)` of matching 32-hex object stems, or `Err(MobileVaultError)`.
+     */
+    func probeFutureObjectIds(channelHex: String, expectedBytes: UInt32) throws  -> [String]
+    
+    /**
      * Atomically writes a `524,288`-byte `.bin` ciphertext object to `<channel_hex>/<object_id_hex>.bin`
      * (creating `<channel_hex>/` if needed).
      *
@@ -7788,6 +7818,64 @@ fileprivate struct UniffiCallbackInterfaceMobileBlindPoolTransport {
 
             
             let writeReturn = { uniffiOutReturn.pointee = FfiConverterData.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileVaultError_lower
+            )
+        },
+        readChannelObjectPrefix: { (
+            uniffiHandle: UInt64,
+            channelHex: RustBuffer,
+            objectIdHex: RustBuffer,
+            expectedBytes: UInt32,
+            prefixBytes: UInt32,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Data in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMobileBlindPoolTransport.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.readChannelObjectPrefix(
+                     channelHex: try FfiConverterString.lift(channelHex),
+                     objectIdHex: try FfiConverterString.lift(objectIdHex),
+                     expectedBytes: try FfiConverterUInt32.lift(expectedBytes),
+                     prefixBytes: try FfiConverterUInt32.lift(prefixBytes)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterData.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileVaultError_lower
+            )
+        },
+        probeFutureObjectIds: { (
+            uniffiHandle: UInt64,
+            channelHex: RustBuffer,
+            expectedBytes: UInt32,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> [String] in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMobileBlindPoolTransport.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.probeFutureObjectIds(
+                     channelHex: try FfiConverterString.lift(channelHex),
+                     expectedBytes: try FfiConverterUInt32.lift(expectedBytes)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterSequenceString.lower($0) }
             uniffiTraitInterfaceCallWithError(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
@@ -9039,7 +9127,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_verify_distress_pin() != 15670) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 24933) {
+    if (uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 15031) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_list_channels() != 35348) {
@@ -9051,10 +9139,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object() != 63351) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_write_channel_object() != 9582) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object_prefix() != 3013) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_delete_channel_object() != 63428) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_probe_future_object_ids() != 41751) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_write_channel_object() != 52500) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_delete_channel_object() != 2553) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_mobilesecurestore_store_secret() != 127) {

@@ -139,20 +139,30 @@ struct PersistedVelocityWindow {
     entries: Vec<PersistedVelocityEntry>,
 }
 
-/// Authenticated pre-auth `(identity_commitment, slot_id, kdf_salt, dek_salt, dek_nonce)` stamp
-/// stored in [`MobileSecureStore`] so `reset_shredded_local_vault` can prove Stage-1/Stage-2
-/// SQLite slot/header shredding without weakening `reset_local_vault` on intact vaults.
+/// Maximum number of active unlock slots (`MAX_UNLOCK_SLOTS = 16`) stamped in [`MobileSecureStore`].
+const MAX_MOBILE_STAMPED_SLOTS: usize = 16;
+
+/// Single unlock slot's `(slot_id, kdf_salt, dek_salt, dek_nonce)` pre-auth integrity stamp.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct MobileSlotDekStampEntry {
+    #[zeroize(skip)]
+    slot_id: Uuid,
+    kdf_salt_base64: String,
+    dek_salt_base64: String,
+    dek_nonce_base64: String,
+}
+
+/// Authenticated pre-auth `identity_commitment` and all-slot (`1..=16`) DEK stamps stored in
+/// [`MobileSecureStore`] so `reset_shredded_local_vault` can prove Stage-1/Stage-2 SQLite
+/// slot/header shredding without falsely classifying single-slot revocations as shredded.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct MobileAuthenticatedSlotStamp {
     #[zeroize(skip)]
     version: u8,
-    #[zeroize(skip)]
-    slot_id: Uuid,
     identity_commitment_base64: String,
-    kdf_salt_base64: String,
-    dek_salt_base64: String,
-    dek_nonce_base64: String,
+    slots: Vec<MobileSlotDekStampEntry>,
 }
 
 /// Seals caller-generated 512-bit printable ASCII Device Key `material` inside `store`, verifies
@@ -586,8 +596,8 @@ pub fn wipe_velocity_window(state_dir: &Path, store: &dyn MobileSecureStore, del
     }
 }
 
-/// Records the `DEK`-authenticated `(identity_commitment, slot_id, kdf_salt, dek_salt, dek_nonce)`
-/// stamp of `vault`'s primary human unlock slot inside [`MobileSecureStore`].
+/// Records `DEK`-authenticated `(slot_id, kdf_salt, dek_salt, dek_nonce)` stamps for all active
+/// unlock slots (`1..=16`) of `vault` alongside `identity_commitment` inside [`MobileSecureStore`].
 ///
 /// # Arguments
 /// * `store` - Platform [`MobileSecureStore`].
@@ -599,21 +609,34 @@ pub fn seal_authenticated_slot_stamp(
     store: &dyn MobileSecureStore,
     vault: &Vault,
 ) -> Result<(), MobileVaultError> {
-    let slots = vault.list_slots()?;
-    let primary_slot_id = slots
-        .iter()
-        .find(|s| !s.label.starts_with("biometric:"))
-        .map(|s| s.slot_id)
-        .unwrap_or_else(|| vault.unlocked_via_slot_id());
-    let (commitment, (kdf_salt, dek_salt, dek_nonce)) =
-        vault.authenticated_slot_dek_stamp(&primary_slot_id)?;
+    let summaries = vault.list_slots()?;
+    if summaries.is_empty() || summaries.len() > MAX_MOBILE_STAMPED_SLOTS {
+        return Err(MobileVaultError::AuthenticationFailed);
+    }
+    let mut commitment_opt: Option<[u8; 48]> = None;
+    let mut entries = Vec::with_capacity(summaries.len());
+    for summary in &summaries {
+        let (commitment, (kdf_salt, dek_salt, dek_nonce)) =
+            vault.fast_authenticated_slot_dek_stamp(&summary.slot_id)?;
+        if let Some(prev) = commitment_opt {
+            if !bool::from(prev.ct_eq(&commitment)) {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+        } else {
+            commitment_opt = Some(commitment);
+        }
+        entries.push(MobileSlotDekStampEntry {
+            slot_id: summary.slot_id,
+            kdf_salt_base64: STANDARD_NO_PAD.encode(kdf_salt),
+            dek_salt_base64: STANDARD_NO_PAD.encode(dek_salt),
+            dek_nonce_base64: STANDARD_NO_PAD.encode(dek_nonce),
+        });
+    }
+    let commitment = commitment_opt.ok_or(MobileVaultError::AuthenticationFailed)?;
     let record = MobileAuthenticatedSlotStamp {
         version: 1,
-        slot_id: primary_slot_id,
         identity_commitment_base64: STANDARD_NO_PAD.encode(commitment),
-        kdf_salt_base64: STANDARD_NO_PAD.encode(kdf_salt),
-        dek_salt_base64: STANDARD_NO_PAD.encode(dek_salt),
-        dek_nonce_base64: STANDARD_NO_PAD.encode(dek_nonce),
+        slots: entries,
     };
     let json =
         Zeroizing::new(serde_json::to_string(&record).map_err(|_| VaultError::Serialization)?);
@@ -677,18 +700,25 @@ pub fn is_local_vault_shredded_or_unopenable(
     let Ok(slots) = Vault::inspect_preauth_slots(vault_path) else {
         return Ok(true);
     };
-    if slots.is_empty() || slots.iter().any(|s| !s.requires_keyfile) {
+    if slots.is_empty()
+        || slots.len() > MAX_MOBILE_STAMPED_SLOTS
+        || slots.iter().any(|s| !s.requires_keyfile)
+    {
         return Ok(true);
     }
-    let Ok(Some((on_disk_commitment, _, _))) =
-        Vault::inspect_preauth_first_slot_dek_stamp(vault_path)
+    let Ok((on_disk_commitment, on_disk_slot_stamps)) =
+        Vault::inspect_preauth_all_slot_dek_stamps(vault_path)
     else {
         return Ok(true);
     };
+    if on_disk_slot_stamps.is_empty() || on_disk_slot_stamps.len() > MAX_MOBILE_STAMPED_SLOTS {
+        return Ok(true);
+    }
 
-    // 2. Compare on-disk pre-auth header & slot stamps against the authenticated creation/rotation
-    //    stamp in `MobileSecureStore` (detects both Stage-1 slot DEK shredding and Stage-2 header
-    //    shredding even if `PRIMARY_DEVICE_KEY_ACCOUNT` was not yet deleted!).
+    // 2. Compare on-disk pre-auth header & all-slot (`<= 16`) DEK stamps against the authenticated
+    //    creation/rotation stamps in `MobileSecureStore` (detects both Stage-1 all-slot DEK
+    //    shredding and Stage-2 header shredding while remaining resilient if a secondary/biometric
+    //    slot is revoked before re-sealing).
     if let Some(raw_stamp) = store
         .load_secret(
             MOBILE_SLOT_STAMP_SERVICE.to_owned(),
@@ -700,7 +730,10 @@ pub fn is_local_vault_shredded_or_unopenable(
         let Ok(parsed) = serde_json::from_str::<MobileAuthenticatedSlotStamp>(&raw_stamp) else {
             return Ok(true);
         };
-        if parsed.version != 1 {
+        if parsed.version != 1
+            || parsed.slots.is_empty()
+            || parsed.slots.len() > MAX_MOBILE_STAMPED_SLOTS
+        {
             return Ok(true);
         }
         let Ok(exp_comm) = STANDARD_NO_PAD.decode(parsed.identity_commitment_base64.as_bytes())
@@ -710,24 +743,36 @@ pub fn is_local_vault_shredded_or_unopenable(
         if !bool::from(on_disk_commitment.as_slice().ct_eq(exp_comm.as_slice())) {
             return Ok(true);
         }
-        let Ok(Some((disk_kdf_salt, disk_dek_salt, disk_dek_nonce))) =
-            Vault::inspect_preauth_slot_dek_stamp(vault_path, &parsed.slot_id)
-        else {
-            return Ok(true);
-        };
-        let Ok(exp_kdf) = STANDARD_NO_PAD.decode(parsed.kdf_salt_base64.as_bytes()) else {
-            return Ok(true);
-        };
-        let Ok(exp_dek_salt) = STANDARD_NO_PAD.decode(parsed.dek_salt_base64.as_bytes()) else {
-            return Ok(true);
-        };
-        let Ok(exp_dek_nonce) = STANDARD_NO_PAD.decode(parsed.dek_nonce_base64.as_bytes()) else {
-            return Ok(true);
-        };
-        let slot_matches = bool::from(disk_kdf_salt.as_slice().ct_eq(exp_kdf.as_slice()))
-            && bool::from(disk_dek_salt.as_slice().ct_eq(exp_dek_salt.as_slice()))
-            && bool::from(disk_dek_nonce.as_slice().ct_eq(exp_dek_nonce.as_slice()));
-        if !slot_matches {
+        let mut any_slot_matches = false;
+        for stamped in &parsed.slots {
+            let Ok(exp_kdf) = STANDARD_NO_PAD.decode(stamped.kdf_salt_base64.as_bytes()) else {
+                return Ok(true);
+            };
+            let Ok(exp_dek_salt) = STANDARD_NO_PAD.decode(stamped.dek_salt_base64.as_bytes())
+            else {
+                return Ok(true);
+            };
+            let Ok(exp_dek_nonce) = STANDARD_NO_PAD.decode(stamped.dek_nonce_base64.as_bytes())
+            else {
+                return Ok(true);
+            };
+            for (disk_slot_id, (disk_kdf_salt, disk_dek_salt, disk_dek_nonce)) in
+                &on_disk_slot_stamps
+            {
+                if disk_slot_id == &stamped.slot_id
+                    && bool::from(disk_kdf_salt.as_slice().ct_eq(exp_kdf.as_slice()))
+                    && bool::from(disk_dek_salt.as_slice().ct_eq(exp_dek_salt.as_slice()))
+                    && bool::from(disk_dek_nonce.as_slice().ct_eq(exp_dek_nonce.as_slice()))
+                {
+                    any_slot_matches = true;
+                    break;
+                }
+            }
+            if any_slot_matches {
+                break;
+            }
+        }
+        if !any_slot_matches {
             return Ok(true);
         }
     }

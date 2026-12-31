@@ -5,89 +5,24 @@
 //!
 //! All parsing in this module executes offline in pure, `#![forbid(unsafe_code)]` Rust with zero
 //! DNS lookups or external public-suffix downloads. Login item URLs and titles are reduced locally
-//! to clean hostnames, registrable eTLD+1 domains (via a sorted table of common two-label public
-//! suffixes), or sanitized SimpleLogin alias prefixes so full vault URLs, paths, query tokens,
-//! IP literals, and intranet hostnames never leak over outbound integration requests.
+//! to clean hostnames, registrable `eTLD+1` domains (delegating UTS #46 IDNA normalization and
+//! compiled Mozilla Public Suffix List `ICANN` + `PRIVATE` evaluation to
+//! [`coyote_vault_core::autofill`]), or sanitized SimpleLogin alias prefixes so full vault URLs,
+//! paths, query tokens, IP literals, and intranet hostnames never leak over outbound integration
+//! requests.
 
-use std::net::IpAddr;
-
-/// Common two-label public suffix endings handled locally without external network calls.
-const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "ac.jp",
-    "ac.kr",
-    "ac.nz",
-    "ac.uk",
-    "ac.za",
-    "co.id",
-    "co.il",
-    "co.in",
-    "co.jp",
-    "co.ke",
-    "co.kr",
-    "co.nz",
-    "co.th",
-    "co.tr",
-    "co.uk",
-    "co.za",
-    "com.ar",
-    "com.au",
-    "com.br",
-    "com.cn",
-    "com.co",
-    "com.hk",
-    "com.mx",
-    "com.my",
-    "com.ng",
-    "com.pe",
-    "com.ph",
-    "com.pl",
-    "com.sa",
-    "com.sg",
-    "com.tr",
-    "com.tw",
-    "com.ua",
-    "com.vn",
-    "edu.au",
-    "edu.br",
-    "edu.cn",
-    "edu.hk",
-    "edu.mx",
-    "edu.sg",
-    "edu.tw",
-    "eu.org",
-    "github.io",
-    "gov.au",
-    "gov.br",
-    "gov.in",
-    "gov.uk",
-    "ne.jp",
-    "net.au",
-    "net.br",
-    "net.cn",
-    "net.nz",
-    "net.uk",
-    "or.jp",
-    "or.kr",
-    "org.au",
-    "org.br",
-    "org.il",
-    "org.in",
-    "org.nz",
-    "org.uk",
-    "org.za",
-];
-
-/// Extracts the normalized lowercase DNS hostname from a URL or bare authority string, rejecting
-/// IPv4/IPv6 literals, `localhost`, userinfo-smuggled authorities (`user:pass@`), non-HTTP(S)
-/// schemes, single-label hosts, and malformed DNS labels.
+/// Extracts the normalized lowercase ASCII DNS hostname from a URL or bare authority string,
+/// rejecting IPv4/IPv6 literals, `localhost`, userinfo-smuggled authorities (`user:pass@`),
+/// non-HTTP(S) schemes, single-label hosts, invalid punycode, and malformed DNS labels.
 ///
 /// # Arguments
 /// * `url_or_host` - Raw login item URL (`https://sub.example.com:8443/path`) or bare host/authority string.
 ///
 /// # Returns
-/// `Some(hostname)` normalized to lowercase ASCII without trailing dots when valid and multi-label,
-/// or `None` if the input is empty, contains control/whitespace characters, embeds credentials,
-/// targets `localhost`/an IP literal, or violates RFC 1035/1123 label rules.
+/// `Some(hostname)` normalized to lowercase ASCII (with IDNs converted to UTS #46 `xn--` A-labels)
+/// without trailing dots when valid and multi-label, or `None` if the input is empty, contains
+/// control/whitespace characters, embeds credentials, targets `localhost`/an IP literal, or
+/// violates RFC 1035/1123 or UTS #46 rules.
 pub fn extract_clean_hostname(url_or_host: &str) -> Option<String> {
     let trimmed = url_or_host.trim();
     if trimmed.is_empty()
@@ -113,74 +48,37 @@ pub fn extract_clean_hostname(url_or_host: &str) -> Option<String> {
         return None;
     }
     let host = match authority.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, port))
+            if !port.is_empty()
+                && port.len() <= 5
+                && !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0) =>
+        {
+            h
+        }
         Some(_) => return None,
         None => authority,
     };
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty()
-        || normalized.len() > 253
-        || normalized == "localhost"
-        || normalized.parse::<IpAddr>().is_ok()
-    {
-        return None;
-    }
-    let labels: Vec<&str> = normalized.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    let valid_labels = labels.iter().all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    });
-    let tld_valid = labels
-        .last()
-        .is_some_and(|tld| tld.len() >= 2 && !tld.bytes().all(|b| b.is_ascii_digit()));
-    if !valid_labels || !tld_valid {
-        return None;
-    }
-    Some(normalized)
+    let without_fqdn_dot = host.strip_suffix('.').unwrap_or(host);
+    coyote_vault_core::autofill::normalize_dns_host(without_fqdn_dot)
 }
 
-/// Extracts the registrable eTLD+1 domain (for example, `login.accounts.example.co.uk` ->
-/// `example.co.uk`) strictly locally in Rust so site breach catalog checks and opt-in alias
-/// recommendations never transmit full URLs or subdomain hierarchies.
+/// Extracts the registrable `eTLD+1` domain (for example, `login.accounts.example.co.uk` ->
+/// `example.co.uk`) strictly locally via [`coyote_vault_core::autofill::registrable_domain`] so site
+/// breach catalog checks and opt-in alias recommendations never transmit full URLs, subdomain
+/// hierarchies, or unlisted intranet hostnames.
 ///
 /// # Arguments
 /// * `url_or_host` - Raw URL or hostname to normalize and reduce to its registrable domain.
 ///
 /// # Returns
-/// `Some(registrable_domain)` in lowercase ASCII (2 labels, or 3 labels when matching the local
-/// multi-label public suffix table), or `None` if [`extract_clean_hostname`] rejects the input.
+/// `Some(registrable_domain)` in lowercase ASCII when `url_or_host` resolves under a known Mozilla
+/// Public Suffix List suffix, or `None` if [`extract_clean_hostname`] or
+/// [`coyote_vault_core::autofill::registrable_domain`] rejects the input.
 pub fn extract_registrable_domain(url_or_host: &str) -> Option<String> {
     let host = extract_clean_hostname(url_or_host)?;
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return Some(host);
-    }
-    let last_two = format!(
-        "{}.{}",
-        labels.get(labels.len().checked_sub(2)?).copied()?,
-        labels.last().copied()?
-    );
-    let needed = if MULTI_LABEL_PUBLIC_SUFFIXES
-        .binary_search(&last_two.as_str())
-        .is_ok()
-    {
-        3usize
-    } else {
-        2usize
-    };
-    if labels.len() <= needed {
-        return Some(host);
-    }
-    let start = labels.len().checked_sub(needed)?;
-    Some(labels.get(start..)?.join("."))
+    coyote_vault_core::autofill::registrable_domain(&host).map(str::to_owned)
 }
 
 /// Derives a sanitized SimpleLogin `alias_prefix` suggestion (`[a-z0-9_-]`, `1..=32` chars)
@@ -275,10 +173,26 @@ mod tests {
             extract_registrable_domain("https://app.sub.github.com:8443/login?x=1"),
             Some("github.com".into())
         );
+        // Mozilla PSL treats `service.gov.uk` (UK GDS) as a public suffix while `gov.uk`
+        // resolves department second-level domains like `cabinet-office.gov.uk`.
         assert_eq!(
-            extract_registrable_domain("portal.service.gov.uk/path"),
-            Some("service.gov.uk".into())
+            extract_registrable_domain("login.portal.service.gov.uk/path"),
+            Some("portal.service.gov.uk".into())
         );
+        assert_eq!(
+            extract_registrable_domain("portal.cabinet-office.gov.uk/path"),
+            Some("cabinet-office.gov.uk".into())
+        );
+        assert_eq!(extract_registrable_domain("service.gov.uk"), None);
+        assert_eq!(
+            extract_registrable_domain("https://img.alice.s3.us-east-1.amazonaws.com/k"),
+            Some("alice.s3.us-east-1.amazonaws.com".into())
+        );
+        assert_eq!(
+            extract_registrable_domain("https://login.münchen.de/sso"),
+            Some("xn--mnchen-3ya.de".into())
+        );
+        assert_eq!(extract_registrable_domain("https://intranet.corp"), None);
         assert_eq!(extract_registrable_domain("http://127.0.0.1:8080"), None);
         assert_eq!(
             extract_registrable_domain("https://user:pass@example.com"),

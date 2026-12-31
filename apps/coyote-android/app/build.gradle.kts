@@ -8,11 +8,11 @@ plugins {
 }
 
 android {
-    namespace = "security.coyote.vault"
+    namespace = "com.coyotevault.android"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "security.coyote.vault"
+        applicationId = "com.coyotevault.android"
         minSdk = 28
         targetSdk = 35
         versionCode = 208
@@ -62,4 +62,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+
+    testImplementation("junit:junit:4.13.2")
 }

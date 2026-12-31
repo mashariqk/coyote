@@ -6,7 +6,7 @@ Coyote is pre-1.0 software. Security fixes are provided for the `0.2.x` series a
 
 ## Private Vulnerability Disclosure
 
-Use [GitHub Private Vulnerability Reporting](https://github.com/mashariqk/coyote/security/advisories/new) for all suspected vulnerabilities. Do not open public GitHub issues for suspected cryptographic flaws, memory-safety defects, keyfile or YubiKey bypasses, authentication failures, or parser vulnerabilities.
+Use [GitHub Private Vulnerability Reporting](https://github.com/mashariqk/coyote/security/advisories/new) or email `security@coyotevault.com` for all suspected vulnerabilities. Do not open public GitHub issues for suspected cryptographic flaws, memory-safety defects, keyfile or YubiKey bypasses, authentication failures, or parser vulnerabilities.
 
 Include reproduction steps, affected version and build edition, operating system, and whether hardware authentication is involved. Do not include real vaults, passwords, keyfiles, PINs, or other secrets in a report.
 

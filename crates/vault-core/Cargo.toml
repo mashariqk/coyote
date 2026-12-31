@@ -3,6 +3,7 @@ name = "coyote-vault-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/coyote-vault-core"
 rust-version.workspace = true
@@ -39,6 +40,8 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 base64.workspace = true
+idna.workspace = true
+psl.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

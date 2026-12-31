@@ -125,7 +125,7 @@ fn add_login_item(client: &DaemonClient, title: &str, username: &str, secret: &s
             totp: None,
             details: None,
             custom_fields: Vec::new(),
-            url: Some("https://acme.example".into()),
+            url: Some("https://acme.example.com".into()),
             notes: Some("resilience test".into()),
             folder_id: None,
             favorite: false,
@@ -1758,7 +1758,7 @@ fn offline_dump_network_isolation_and_public_catalog_single_request_contract() {
                 let catalog_json = br#"[{
                     "Name": "AcmeBreach",
                     "Title": "Acme Breach 2026",
-                    "Domain": "acme.example",
+                    "Domain": "example.com",
                     "BreachDate": "2099-01-01",
                     "PwnCount": 42000,
                     "DataClasses": ["Email addresses", "Passwords"]
@@ -1798,7 +1798,7 @@ fn offline_dump_network_isolation_and_public_catalog_single_request_contract() {
     add_login_item(
         &client,
         "Acme Offline Check",
-        "alice@acme.example",
+        "alice@example.com",
         "password",
     );
 

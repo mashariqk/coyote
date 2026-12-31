@@ -7,7 +7,7 @@
 // authentication, single-item decryption, and locked credential saves to `AutofillAuthActivity`
 // and Rust (`crates/vault-uniffi`).
 
-package security.coyote.vault.autofill
+package com.coyotevault.android.autofill
 
 import android.app.PendingIntent
 import android.app.assist.AssistStructure
@@ -28,7 +28,7 @@ import android.service.autofill.SaveRequest
 import android.view.View
 import android.view.autofill.AutofillId
 import android.widget.RemoteViews
-import security.coyote.vault.ui.CoyoteVaultRuntime
+import com.coyotevault.android.ui.CoyoteVaultRuntime
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -211,7 +211,7 @@ class CoyoteAutofillService : AutofillService() {
 
     private fun buildAuthPendingIntent(ticketId: String): PendingIntent {
         val intent = Intent(this, AutofillAuthActivity::class.java).apply {
-            action = "security.coyote.vault.AUTOFILL_AUTH_$ticketId"
+            action = "com.coyotevault.android.AUTOFILL_AUTH_$ticketId"
             putExtra(AutofillPendingTicketStore.EXTRA_TICKET_ID, ticketId)
         }
         val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -229,7 +229,7 @@ class CoyoteAutofillService : AutofillService() {
 
     private fun buildSavePendingIntent(saveTicketId: String): PendingIntent {
         val intent = Intent(this, AutofillAuthActivity::class.java).apply {
-            action = "security.coyote.vault.AUTOFILL_SAVE_$saveTicketId"
+            action = "com.coyotevault.android.AUTOFILL_SAVE_$saveTicketId"
             putExtra(AutofillPendingTicketStore.EXTRA_SAVE_TICKET_ID, saveTicketId)
         }
         val immutableFlag = PendingIntent.FLAG_IMMUTABLE
@@ -313,8 +313,8 @@ internal class AutofillPendingSaveTicket(
 }
 
 internal object AutofillPendingTicketStore {
-    const val EXTRA_TICKET_ID = "security.coyote.vault.extra.AUTOFILL_TICKET_ID"
-    const val EXTRA_SAVE_TICKET_ID = "security.coyote.vault.extra.AUTOFILL_SAVE_TICKET_ID"
+    const val EXTRA_TICKET_ID = "com.coyotevault.android.extra.AUTOFILL_TICKET_ID"
+    const val EXTRA_SAVE_TICKET_ID = "com.coyotevault.android.extra.AUTOFILL_SAVE_TICKET_ID"
     private const val TICKET_TTL_MS = 120_000L
     private const val MAX_ACTIVE_TICKETS = 64
     private val csprng = SecureRandom()
@@ -332,6 +332,19 @@ internal object AutofillPendingTicketStore {
         val id = generateRandomHexId()
         fillTickets[id] = ticket
         return id
+    }
+
+    fun peekFill(ticketId: String?): AutofillPendingTicket? {
+        if (ticketId.isNullOrBlank()) return null
+        pruneExpired()
+        val current = fillTickets[ticketId] ?: return null
+        val age = SystemClock.elapsedRealtime() - current.createdElapsedMs
+        return if (age in 0..TICKET_TTL_MS) {
+            current
+        } else {
+            fillTickets.remove(ticketId)
+            null
+        }
     }
 
     fun consumeFill(ticketId: String?): AutofillPendingTicket? {
@@ -353,6 +366,19 @@ internal object AutofillPendingTicketStore {
         val id = generateRandomHexId()
         saveTickets[id] = ticket
         return id
+    }
+
+    fun peekSave(ticketId: String?): AutofillPendingSaveTicket? {
+        if (ticketId.isNullOrBlank()) return null
+        pruneExpired()
+        val current = saveTickets[ticketId] ?: return null
+        val age = SystemClock.elapsedRealtime() - current.createdElapsedMs
+        return if (age in 0..TICKET_TTL_MS) {
+            current
+        } else {
+            saveTickets.remove(ticketId)?.scrub()
+            null
+        }
     }
 
     fun consumeSave(ticketId: String?): AutofillPendingSaveTicket? {
@@ -390,28 +416,122 @@ internal object AutofillPendingTicketStore {
     }
 }
 
+internal sealed interface CallerPackageTrust {
+    data object Rejected : CallerPackageTrust
+    data object VerifiedBrowser : CallerPackageTrust
+    data class NativeApp(val origin: String) : CallerPackageTrust
+}
+
 internal object CoyoteAutofillStructureParser {
-    private val VERIFIED_BROWSER_PACKAGES: Set<String> = setOf(
-        "com.android.chrome",
-        "com.chrome.beta",
-        "com.chrome.dev",
-        "com.chrome.canary",
-        "org.mozilla.firefox",
-        "org.mozilla.fenix",
-        "org.mozilla.fenix.nightly",
-        "org.mozilla.focus",
-        "org.mozilla.iceraven",
-        "org.mozilla.fennec_fdroid",
-        "us.spotco.fennec_dos",
-        "com.brave.browser",
-        "com.microsoft.emmx",
-        "com.sec.android.app.sbrowser",
-        "com.duckduckgo.mobile.android",
-        "com.vivaldi.browser",
-        "com.opera.browser",
-        "org.chromium.chrome",
-        "org.cromite.cromite",
+    internal val VERIFIED_BROWSER_SIGNERS: Map<String, Set<String>> = mapOf(
+        "com.android.chrome" to setOf(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+        ),
+        "com.chrome.beta" to setOf(
+            "da633d34b69e63ae2103b49d53ce052fc5f7f3c53aab94fdc2a208bdfd14249c",
+            "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a",
+        ),
+        "com.chrome.dev" to setOf(
+            "9044ee5fee4bbc5e21dd44665431c4eb1f1f71a32716a0bc927bcbb39233cabf",
+            "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a",
+        ),
+        "com.chrome.canary" to setOf(
+            "2019dfa1fb23efbf70c5bcd1443c5beab04f3f2ff4366e9ac1e3457639a24cfc",
+        ),
+        "org.mozilla.firefox" to setOf(
+            "a78b62a5165b4494b2fead9e76a280d22d937fee6251aece599446b2ea319b04",
+        ),
+        "org.mozilla.firefox_beta" to setOf(
+            "a78b62a5165b4494b2fead9e76a280d22d937fee6251aece599446b2ea319b04",
+        ),
+        "org.mozilla.fenix" to setOf(
+            "5004779088e7f988d5bc5cc5f8798febf4f8cd084a1b2a46efd4c8ee4aeaf211",
+        ),
+        "org.mozilla.fennec_aurora" to setOf(
+            "bc0488838d06f4ca6bf32386daab0dd8ebcf3e7730787459f62fb3cd14a1baaa",
+        ),
+        "org.mozilla.focus" to setOf(
+            "6203a473be36d64ee37f87fa500edbc79eab930610ab9b9fa4ca7d5c1f1b4ffc",
+        ),
+        "org.mozilla.klar" to setOf(
+            "6203a473be36d64ee37f87fa500edbc79eab930610ab9b9fa4ca7d5c1f1b4ffc",
+        ),
+        "com.brave.browser" to setOf(
+            "9c2db70513515fdbfbbc585b3edf3d7123d4dc67c94ffd306361c1d79bbf18ac",
+        ),
+        "com.brave.browser_beta" to setOf(
+            "9c2db70513515fdbfbbc585b3edf3d7123d4dc67c94ffd306361c1d79bbf18ac",
+        ),
+        "com.brave.browser_nightly" to setOf(
+            "9c2db70513515fdbfbbc585b3edf3d7123d4dc67c94ffd306361c1d79bbf18ac",
+        ),
+        "com.microsoft.emmx" to setOf(
+            "01e1999710a82c2749b4d50c445dc85d670b6136089d0a766a73827c82a1eac9",
+        ),
+        "com.microsoft.emmx.beta" to setOf(
+            "01e1999710a82c2749b4d50c445dc85d670b6136089d0a766a73827c82a1eac9",
+        ),
+        "com.microsoft.emmx.dev" to setOf(
+            "01e1999710a82c2749b4d50c445dc85d670b6136089d0a766a73827c82a1eac9",
+        ),
+        "com.microsoft.emmx.canary" to setOf(
+            "01e1999710a82c2749b4d50c445dc85d670b6136089d0a766a73827c82a1eac9",
+        ),
+        "com.sec.android.app.sbrowser" to setOf(
+            "34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42",
+        ),
+        "com.sec.android.app.sbrowser.beta" to setOf(
+            "34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42",
+        ),
+        "com.duckduckgo.mobile.android" to setOf(
+            "bb7bb31c573c46a1da7fc5c528a6acf432108456feec50810c7f33694eb3d2d4",
+        ),
+        "com.vivaldi.browser" to setOf(
+            "e8a78544655ba8c09817f732768f5689b1662ec4b2bc5a0bc0ec138d33ca3d1e",
+        ),
+        "com.vivaldi.browser.snapshot" to setOf(
+            "e8a78544655ba8c09817f732768f5689b1662ec4b2bc5a0bc0ec138d33ca3d1e",
+        ),
+        "com.opera.browser" to setOf(
+            "5d6afbf87f652af04647ada0df634cf22370900b164b09d50bd23aa2cb5285b8",
+        ),
+        "com.opera.browser.beta" to setOf(
+            "5d6afbf87f652af04647ada0df634cf22370900b164b09d50bd23aa2cb5285b8",
+        ),
+        "com.opera.mini.native" to setOf(
+            "57acbc525f1b2ebd19196cd6f014397cc910fd18841e0ae850febc3e1e593ff2",
+        ),
+        "app.vanadium.browser" to setOf(
+            "c6adb8b83c6d4c17d292afde56fd488a51d316ff8f2c11c5410223bff8a7dbb3",
+        ),
     )
+
+    internal fun classifyCallerPackageTrust(
+        callerPackage: String,
+        selfPackage: String,
+        certSha256Hex: String?,
+    ): CallerPackageTrust {
+        val normalizedDigest = certSha256Hex?.trim()?.lowercase()
+        if (callerPackage.isBlank() ||
+            callerPackage == selfPackage ||
+            normalizedDigest == null ||
+            !isLowerHex64(normalizedDigest)
+        ) {
+            return CallerPackageTrust.Rejected
+        }
+        val pinnedSigners = VERIFIED_BROWSER_SIGNERS[callerPackage]
+        if (pinnedSigners != null) {
+            return if (normalizedDigest in pinnedSigners) {
+                CallerPackageTrust.VerifiedBrowser
+            } else {
+                CallerPackageTrust.Rejected
+            }
+        }
+        return CallerPackageTrust.NativeApp(origin = "android://$normalizedDigest@$callerPackage")
+    }
+
+    private fun isLowerHex64(value: String): Boolean =
+        value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
     fun parseAndResolve(
         context: Context,
@@ -421,7 +541,17 @@ internal object CoyoteAutofillStructureParser {
         if (callerPackage == context.packageName) {
             return null
         }
-        val isVerifiedBrowser = callerPackage in VERIFIED_BROWSER_PACKAGES
+        val certSha256Hex = computeSingleSignerSha256Hex(context, callerPackage)
+        val callerTrust = classifyCallerPackageTrust(
+            callerPackage = callerPackage,
+            selfPackage = context.packageName,
+            certSha256Hex = certSha256Hex,
+        )
+        val isVerifiedBrowser = when (callerTrust) {
+            is CallerPackageTrust.Rejected -> return null
+            is CallerPackageTrust.VerifiedBrowser -> true
+            is CallerPackageTrust.NativeApp -> false
+        }
         val acc = TraversalAccumulator()
 
         for (i in 0 until structure.windowNodeCount) {
@@ -442,38 +572,41 @@ internal object CoyoteAutofillStructureParser {
             return null
         }
 
-        if (isVerifiedBrowser) {
-            // Browser packages MUST NEVER fall back to APK autofill; every captured field must
-            // share one verified `https://` (or loopback `http://`) origin.
-            val uOrigin = acc.usernameOrigin
-            val pOrigin = acc.passwordOrigin
-            if (acc.usernameId != null && uOrigin == null) return null
-            if (acc.passwordId != null && pOrigin == null) return null
-            if (uOrigin != null && pOrigin != null && uOrigin != pOrigin) return null
-            val verifiedOrigin = pOrigin ?: uOrigin ?: return null
-            val verifiedDomain = acc.passwordDomain ?: acc.usernameDomain ?: return null
-            if (!isSanitizedWebDomain(verifiedDomain)) return null
-            return ResolvedAutofillStructure(
-                origin = verifiedOrigin,
-                displayTitle = verifiedDomain,
-                usernameId = acc.usernameId,
-                passwordId = acc.passwordId,
-                usernameValue = acc.usernameValue,
-                passwordValue = acc.passwordValue,
-            )
+        return when (callerTrust) {
+            is CallerPackageTrust.Rejected -> null
+            is CallerPackageTrust.VerifiedBrowser -> {
+                // Browser packages MUST NEVER fall back to APK autofill; every captured field must
+                // share one verified `https://` (or loopback `http://`) origin.
+                val uOrigin = acc.usernameOrigin
+                val pOrigin = acc.passwordOrigin
+                if (acc.usernameId != null && uOrigin == null) return null
+                if (acc.passwordId != null && pOrigin == null) return null
+                if (uOrigin != null && pOrigin != null && uOrigin != pOrigin) return null
+                val verifiedOrigin = pOrigin ?: uOrigin ?: return null
+                val verifiedDomain = acc.passwordDomain ?: acc.usernameDomain ?: return null
+                if (!isSanitizedWebDomain(verifiedDomain)) return null
+                ResolvedAutofillStructure(
+                    origin = verifiedOrigin,
+                    displayTitle = verifiedDomain,
+                    usernameId = acc.usernameId,
+                    passwordId = acc.passwordId,
+                    usernameValue = acc.usernameValue,
+                    passwordValue = acc.passwordValue,
+                )
+            }
+            is CallerPackageTrust.NativeApp -> {
+                // Non-browser native Android app with zero `webDomain` nodes anywhere in the
+                // hierarchy: bind cryptographically to single-signer APK SHA-256 certificate digest!
+                ResolvedAutofillStructure(
+                    origin = callerTrust.origin,
+                    displayTitle = callerPackage,
+                    usernameId = acc.usernameId,
+                    passwordId = acc.passwordId,
+                    usernameValue = acc.usernameValue,
+                    passwordValue = acc.passwordValue,
+                )
+            }
         }
-
-        // Non-browser native Android app with zero `webDomain` nodes anywhere in the hierarchy:
-        // bind cryptographically to single-signer APK SHA-256 certificate digest!
-        val certSha256Hex = computeSingleSignerSha256Hex(context, callerPackage) ?: return null
-        return ResolvedAutofillStructure(
-            origin = "android://$certSha256Hex@$callerPackage",
-            displayTitle = callerPackage,
-            usernameId = acc.usernameId,
-            passwordId = acc.passwordId,
-            usernameValue = acc.usernameValue,
-            passwordValue = acc.passwordValue,
-        )
     }
 
     private fun traverseNode(

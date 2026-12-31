@@ -5,7 +5,7 @@
 // document-picker lifecycle guard, 3-flow pre-vault onboarding (`New Vault`, `Pair Folder`,
 // `Emergency Recovery`), post-vault `Unlock` screen, and `CYQ1` Recovery Kit QR renderers.
 
-package security.coyote.vault.ui
+package com.coyotevault.android.ui
 
 import android.net.Uri
 import android.os.Bundle
@@ -65,9 +65,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
-import security.coyote.vault.security.AndroidKeystoreStore
-import security.coyote.vault.security.SensitiveClipboard
-import security.coyote.vault.sync.SafBlindPoolTransport
+import com.coyotevault.android.security.AndroidKeystoreStore
+import com.coyotevault.android.security.SensitiveClipboard
+import com.coyotevault.android.sync.SafBlindPoolTransport
 import uniffi.coyote_mobile.MobileRecoveryKitView
 import uniffi.coyote_mobile.MobileVaultCreated
 

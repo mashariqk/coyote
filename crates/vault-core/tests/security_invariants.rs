@@ -11088,7 +11088,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
                         public_key_bundle: c1_bundle.clone(),
                     },
                     GuardianEnrollmentInput {
-                        label: "Contact 2".into(),
+                        label: "Contact 2 Updated".into(),
                         public_key_bundle: c2_bundle.clone(),
                     },
                     GuardianEnrollmentInput {
@@ -11214,8 +11214,47 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
         "commit_recovery_kit_rotation must fail closed if emergency policy mutated after prepare"
     );
     drop(owner_b);
-    // Upgrade same-roster cooldown on `reopened_a` (`2-of-3` -> `2-of-3` at `72h`, `epoch = 2`, same `relationship_id`).
+    // 1) Same-roster, same-threshold (`2-of-3`), same-cooldown (`48h`) metadata update (`epoch = 2`)
+    // preserves `(relationship_id, locator_key)`.
     let upgraded = reopened_a
+        .configure_emergency_recovery(
+            make_owner_factors(),
+            EmergencyPolicySpec {
+                owner_display_name: "Owner Primary v2".into(),
+                threshold: 2,
+                cooldown_hours: 48,
+                verification_question: Some("Upgraded 48h trail question?".into()),
+                guardians: vec![
+                    GuardianEnrollmentInput {
+                        label: "Contact 1".into(),
+                        public_key_bundle: c1_bundle.clone(),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 2 Updated".into(),
+                        public_key_bundle: c2_bundle.clone(),
+                    },
+                    GuardianEnrollmentInput {
+                        label: "Contact 3".into(),
+                        public_key_bundle: c3_bundle.clone(),
+                    },
+                ],
+            },
+            1_700_010_260,
+        )
+        .unwrap();
+    assert_eq!(upgraded.policy.policy_epoch, 2);
+    assert_eq!(
+        upgraded.policy.relationship_id,
+        configured.policy.relationship_id
+    );
+    assert_eq!(
+        upgraded.policy.locator_key.as_slice(),
+        configured.policy.locator_key.as_slice()
+    );
+
+    // 2) Changing `cooldown_hours` (`48h -> 72h`) or `threshold` on the same ordered contacts
+    // rotates `(relationship_id, locator_key)` (`epoch = 3`).
+    let rotated_cooldown = reopened_a
         .configure_emergency_recovery(
             make_owner_factors(),
             EmergencyPolicySpec {
@@ -11238,13 +11277,17 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
                     },
                 ],
             },
-            1_700_010_260,
+            1_700_010_270,
         )
         .unwrap();
-    assert_eq!(upgraded.policy.policy_epoch, 2);
-    assert_eq!(
-        upgraded.policy.relationship_id,
-        configured.policy.relationship_id
+    assert_eq!(rotated_cooldown.policy.policy_epoch, 3);
+    assert_ne!(
+        rotated_cooldown.policy.relationship_id,
+        upgraded.policy.relationship_id
+    );
+    assert_ne!(
+        rotated_cooldown.policy.locator_key.as_slice(),
+        upgraded.policy.locator_key.as_slice()
     );
 
     // Contact 1 accepts GuardianPass: excluded from `item_count()`, `list_summaries()`, and
@@ -11263,17 +11306,27 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
         .unwrap();
     assert_eq!(accepted_pass.policy_epoch, 1);
     assert_eq!(accepted_pass.cooldown_hours, 48);
-    // Upgrading to `policy_epoch == 2` (`72h`) keeps deterministic `pass_id`, and replaying the
-    // older `policy_epoch == 1` (`48h`) invite MUST fail closed with `AuthenticationFailed`!
+    // Upgrading metadata at `policy_epoch == 2` (`48h`, same `relationship_id`) keeps deterministic
+    // `pass_id`, and replaying the older `policy_epoch == 1` invite MUST fail closed with `AuthenticationFailed`!
     let (upgraded_pass_id, upgraded_pass) = contact1
         .accept_guardian_invite(&upgraded.invites[0].1, 1_700_010_310)
         .unwrap();
     assert_eq!(upgraded_pass_id, pass_id);
     assert_eq!(upgraded_pass.policy_epoch, 2);
-    assert_eq!(upgraded_pass.cooldown_hours, 72);
+    assert_eq!(upgraded_pass.cooldown_hours, 48);
     assert_authentication_failed(
         contact1.accept_guardian_invite(&configured.invites[0].1, 1_700_010_320),
     );
+    // Accepting the rotated-cooldown `policy_epoch == 3` (`72h`) invite mints a distinct `new_pass_id != pass_id`!
+    let (new_pass_id, rotated_pass) = contact1
+        .accept_guardian_invite(&rotated_cooldown.invites[0].1, 1_700_010_330)
+        .unwrap();
+    assert_ne!(new_pass_id, pass_id);
+    assert_eq!(rotated_pass.policy_epoch, 3);
+    assert_eq!(rotated_pass.cooldown_hours, 72);
+    contact1
+        .delete_guardian_pass(&new_pass_id, 1_700_010_340)
+        .unwrap();
     assert_eq!(contact1.items_mutation_epoch(), c1_epoch_before);
     assert_eq!(contact1.item_count().unwrap(), 1);
     let summaries = contact1.list_summaries().unwrap();
@@ -11287,7 +11340,7 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     let passes = contact1.list_guardian_passes().unwrap();
     assert_eq!(passes.len(), 1);
     assert_eq!(passes[0].0, pass_id);
-    assert_eq!(passes[0].1.owner_display_name, "Owner Primary");
+    assert_eq!(passes[0].1.owner_display_name, "Owner Primary v2");
 
     let rec_pk = {
         let rec_seed = LockedHybridSeed::generate().unwrap();
@@ -11530,5 +11583,6 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     }
     let merged_g2 = g_dev_a.get_guardian_pass(&g2_pid_a).unwrap();
     assert_eq!(merged_g2.policy_epoch, 2);
-    assert_eq!(merged_g2.cooldown_hours, 72);
+    assert_eq!(merged_g2.owner_display_name, "Owner Primary v2");
+    assert_eq!(merged_g2.cooldown_hours, 48);
 }

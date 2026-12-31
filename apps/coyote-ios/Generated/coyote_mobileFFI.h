@@ -274,14 +274,28 @@ typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod2)(uint64_t,
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD3
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD3
-typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod3)(uint64_t, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod3)(uint64_t, RustBuffer, RustBuffer, uint32_t, uint32_t, RustBuffer* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD4
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD4
-typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod4)(uint64_t, RustBuffer, RustBuffer, void* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod4)(uint64_t, RustBuffer, uint32_t, RustBuffer* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD5
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD5
+typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod5)(uint64_t, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD6
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MOBILE_BLIND_POOL_TRANSPORT_METHOD6
+typedef void (*UniffiCallbackInterfaceMobileBlindPoolTransportMethod6)(uint64_t, RustBuffer, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -313,8 +327,10 @@ typedef struct UniffiVTableCallbackInterfaceMobileBlindPoolTransport {
     UniffiCallbackInterfaceMobileBlindPoolTransportMethod0 _Nonnull listChannels;
     UniffiCallbackInterfaceMobileBlindPoolTransportMethod1 _Nonnull listChannelObjects;
     UniffiCallbackInterfaceMobileBlindPoolTransportMethod2 _Nonnull readChannelObject;
-    UniffiCallbackInterfaceMobileBlindPoolTransportMethod3 _Nonnull writeChannelObject;
-    UniffiCallbackInterfaceMobileBlindPoolTransportMethod4 _Nonnull deleteChannelObject;
+    UniffiCallbackInterfaceMobileBlindPoolTransportMethod3 _Nonnull readChannelObjectPrefix;
+    UniffiCallbackInterfaceMobileBlindPoolTransportMethod4 _Nonnull probeFutureObjectIds;
+    UniffiCallbackInterfaceMobileBlindPoolTransportMethod5 _Nonnull writeChannelObject;
+    UniffiCallbackInterfaceMobileBlindPoolTransportMethod6 _Nonnull deleteChannelObject;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceMobileBlindPoolTransport;
 
@@ -1513,6 +1529,18 @@ uint16_t uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_lis
 #ifndef UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_READ_CHANNEL_OBJECT
 #define UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_READ_CHANNEL_OBJECT
 uint16_t uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_READ_CHANNEL_OBJECT_PREFIX
+#define UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_READ_CHANNEL_OBJECT_PREFIX
+uint16_t uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object_prefix(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_PROBE_FUTURE_OBJECT_IDS
+#define UNIFFI_FFIDEF_UNIFFI_COYOTE_VAULT_UNIFFI_CHECKSUM_METHOD_MOBILEBLINDPOOLTRANSPORT_PROBE_FUTURE_OBJECT_IDS
+uint16_t uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_probe_future_object_ids(void
     
 );
 #endif

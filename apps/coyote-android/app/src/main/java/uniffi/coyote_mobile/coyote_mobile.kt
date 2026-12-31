@@ -664,9 +664,15 @@ internal interface UniffiCallbackInterfaceMobileBlindPoolTransportMethod2 : com.
     fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceMobileBlindPoolTransportMethod3 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`expectedBytes`: Int,`prefixBytes`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceMobileBlindPoolTransportMethod4 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`expectedBytes`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMobileBlindPoolTransportMethod5 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMobileBlindPoolTransportMethod6 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceMobileSecureStoreMethod0 : com.sun.jna.Callback {
@@ -678,28 +684,34 @@ internal interface UniffiCallbackInterfaceMobileSecureStoreMethod1 : com.sun.jna
 internal interface UniffiCallbackInterfaceMobileSecureStoreMethod2 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`service`: RustBuffer.ByValue,`account`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("listChannels", "listChannelObjects", "readChannelObject", "writeChannelObject", "deleteChannelObject", "uniffiFree")
+@Structure.FieldOrder("listChannels", "listChannelObjects", "readChannelObject", "readChannelObjectPrefix", "probeFutureObjectIds", "writeChannelObject", "deleteChannelObject", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceMobileBlindPoolTransport(
     @JvmField internal var `listChannels`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod0? = null,
     @JvmField internal var `listChannelObjects`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod1? = null,
     @JvmField internal var `readChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod2? = null,
-    @JvmField internal var `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3? = null,
-    @JvmField internal var `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4? = null,
+    @JvmField internal var `readChannelObjectPrefix`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3? = null,
+    @JvmField internal var `probeFutureObjectIds`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4? = null,
+    @JvmField internal var `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod5? = null,
+    @JvmField internal var `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod6? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
         `listChannels`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod0? = null,
         `listChannelObjects`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod1? = null,
         `readChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod2? = null,
-        `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3? = null,
-        `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4? = null,
+        `readChannelObjectPrefix`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3? = null,
+        `probeFutureObjectIds`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4? = null,
+        `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod5? = null,
+        `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod6? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceMobileBlindPoolTransport(`listChannels`,`listChannelObjects`,`readChannelObject`,`writeChannelObject`,`deleteChannelObject`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceMobileBlindPoolTransport(`listChannels`,`listChannelObjects`,`readChannelObject`,`readChannelObjectPrefix`,`probeFutureObjectIds`,`writeChannelObject`,`deleteChannelObject`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceMobileBlindPoolTransport) {
         `listChannels` = other.`listChannels`
         `listChannelObjects` = other.`listChannelObjects`
         `readChannelObject` = other.`readChannelObject`
+        `readChannelObjectPrefix` = other.`readChannelObjectPrefix`
+        `probeFutureObjectIds` = other.`probeFutureObjectIds`
         `writeChannelObject` = other.`writeChannelObject`
         `deleteChannelObject` = other.`deleteChannelObject`
         `uniffiFree` = other.`uniffiFree`
@@ -728,6 +740,8 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
     }
 
 }
+
+
 
 
 
@@ -1134,6 +1148,10 @@ fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_list_cha
 fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_list_channel_objects(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object_prefix(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_probe_future_object_ids(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_write_channel_object(
 ): Short
@@ -1722,7 +1740,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_verify_distress_pin() != 15670.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 24933.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 15031.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_list_channels() != 35348.toShort()) {
@@ -1734,10 +1752,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object() != 63351.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_write_channel_object() != 9582.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_read_channel_object_prefix() != 3013.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_delete_channel_object() != 63428.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_probe_future_object_ids() != 41751.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_write_channel_object() != 52500.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_delete_channel_object() != 2553.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobilesecurestore_store_secret() != 127.toShort()) {
@@ -3371,7 +3395,7 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     }
     /**
      * Constructs a [`CoyoteMobileVault`] rooted at `state_dir` (e.g., iOS App Group
-     * `group.com.coyote.vault` container or Android `context.noBackupFilesDir`) backed by `store`.
+     * `group.com.coyotevault.shared` container or Android `context.noBackupFilesDir`) backed by `store`.
      *
      * # Arguments
      * * `state_dir` - Private app/group directory where `vaults/primary.vault` resides.
@@ -7697,6 +7721,36 @@ public interface MobileBlindPoolTransport {
     fun `readChannelObject`(`channelHex`: kotlin.String, `objectIdHex`: kotlin.String): kotlin.ByteArray
     
     /**
+     * Validates that `<channel_hex>/<object_id_hex>.bin` is a regular non-symlink file of exact
+     * byte length `expected_bytes` and reads strictly its first `prefix_bytes` bytes (`64` bytes
+     * for `SYNC_LOCATOR_PREFIX_BYTES`).
+     *
+     * # Arguments
+     * * `channel_hex` - 64-character lowercase hex blind channel directory name.
+     * * `object_id_hex` - 32-character lowercase hex object identifier.
+     * * `expected_bytes` - Required exact total file size in bytes (`524,288` or a probed future power-of-two size).
+     * * `prefix_bytes` - Exact prefix length to read in bytes (`64` for outer locator probes).
+     *
+     * # Returns
+     * * `Ok(Vec<u8>)` of length `prefix_bytes`, or `Err(MobileVaultError)`.
+     */
+    fun `readChannelObjectPrefix`(`channelHex`: kotlin.String, `objectIdHex`: kotlin.String, `expectedBytes`: kotlin.UInt, `prefixBytes`: kotlin.UInt): kotlin.ByteArray
+    
+    /**
+     * Lists all 32-character lowercase hex `.bin` object stems in `<data_dir>/<channel_hex>/`
+     * whose exact regular non-symlink byte length equals `expected_bytes` (used to probe
+     * `1..8 MiB` `FUTURE_PROBE_OBJECT_BYTES` channels for `MobileVaultError::UpdateRequired`).
+     *
+     * # Arguments
+     * * `channel_hex` - 64-character lowercase hex blind channel directory name.
+     * * `expected_bytes` - Exact power-of-two object byte size to match.
+     *
+     * # Returns
+     * * `Ok(Vec<String>)` of matching 32-hex object stems, or `Err(MobileVaultError)`.
+     */
+    fun `probeFutureObjectIds`(`channelHex`: kotlin.String, `expectedBytes`: kotlin.UInt): List<kotlin.String>
+    
+    /**
      * Atomically writes a `524,288`-byte `.bin` ciphertext object to `<channel_hex>/<object_id_hex>.bin`
      * (creating `<channel_hex>/` if needed).
      *
@@ -7780,7 +7834,45 @@ internal object uniffiCallbackInterfaceMobileBlindPoolTransport {
             )
         }
     }
-    internal object `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3 {
+    internal object `readChannelObjectPrefix`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod3 {
+        override fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`expectedBytes`: Int,`prefixBytes`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileBlindPoolTransport.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`readChannelObjectPrefix`(
+                    FfiConverterString.lift(`channelHex`),
+                    FfiConverterString.lift(`objectIdHex`),
+                    FfiConverterUInt.lift(`expectedBytes`),
+                    FfiConverterUInt.lift(`prefixBytes`),
+                )
+            }
+            val writeReturn = { value: kotlin.ByteArray -> uniffiOutReturn.setValue(FfiConverterByteArray.lower(value)) }
+            uniffiTraitInterfaceCallWithError(
+                uniffiCallStatus,
+                makeCall,
+                writeReturn,
+                { e: MobileVaultException -> FfiConverterTypeMobileVaultError.lower(e) }
+            )
+        }
+    }
+    internal object `probeFutureObjectIds`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4 {
+        override fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`expectedBytes`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileBlindPoolTransport.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`probeFutureObjectIds`(
+                    FfiConverterString.lift(`channelHex`),
+                    FfiConverterUInt.lift(`expectedBytes`),
+                )
+            }
+            val writeReturn = { value: List<kotlin.String> -> uniffiOutReturn.setValue(FfiConverterSequenceString.lower(value)) }
+            uniffiTraitInterfaceCallWithError(
+                uniffiCallStatus,
+                makeCall,
+                writeReturn,
+                { e: MobileVaultException -> FfiConverterTypeMobileVaultError.lower(e) }
+            )
+        }
+    }
+    internal object `writeChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod5 {
         override fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeMobileBlindPoolTransport.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -7799,7 +7891,7 @@ internal object uniffiCallbackInterfaceMobileBlindPoolTransport {
             )
         }
     }
-    internal object `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod4 {
+    internal object `deleteChannelObject`: UniffiCallbackInterfaceMobileBlindPoolTransportMethod6 {
         override fun callback(`uniffiHandle`: Long,`channelHex`: RustBuffer.ByValue,`objectIdHex`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeMobileBlindPoolTransport.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -7828,6 +7920,8 @@ internal object uniffiCallbackInterfaceMobileBlindPoolTransport {
         `listChannels`,
         `listChannelObjects`,
         `readChannelObject`,
+        `readChannelObjectPrefix`,
+        `probeFutureObjectIds`,
         `writeChannelObject`,
         `deleteChannelObject`,
         uniffiFree,

@@ -3,6 +3,7 @@ name = "coyote-vault-integrations"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/coyote-vault-integrations"
 rust-version.workspace = true

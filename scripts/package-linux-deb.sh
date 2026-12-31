@@ -161,8 +161,8 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libgcc-s1, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libudev1
 Recommends: libayatana-appindicator3-1 | libappindicator3-1, libsecret-1-0, wl-clipboard | xclip | xsel, xdg-utils, zenity | kdialog
-Maintainer: Mashariq Khan and Coyote Contributors <noreply@github.com>
-Homepage: https://github.com/mashariqk/coyote
+Maintainer: Mashariq Khan and Coyote Contributors <security@coyotevault.com>
+Homepage: https://coyotevault.com
 Description: Zero-knowledge, post-quantum password manager
  Coyote Vault bundles the native desktop app (coyote-desktop),
  local background daemon (coyoted), Native Messaging browser host

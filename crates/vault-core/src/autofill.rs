@@ -8,7 +8,9 @@
 //! `coyote-uniffi` (for iOS and Android AutoFill providers) so all clients enforce one canonical,
 //! `#![forbid(unsafe_code)]`, zero-I/O URL/origin security policy and secret generator.
 
+use psl::{List, Psl};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -32,87 +34,6 @@ const LOWER_CHARS: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
 const UPPER_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGIT_CHARS: &[u8] = b"23456789";
 const SYMBOL_CHARS: &[u8] = b"!@#$%^&*-_=+?";
-
-/// Multi-label public suffixes and shared multi-tenant cloud domains requiring an extra leftmost
-/// tenant label before two subdomains are treated as sharing a registrable base domain.
-const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "ac.in",
-    "ac.jp",
-    "ac.uk",
-    "amazonaws.com",
-    "azurewebsites.net",
-    "cloudfront.net",
-    "co.id",
-    "co.il",
-    "co.in",
-    "co.jp",
-    "co.kr",
-    "co.nz",
-    "co.th",
-    "co.uk",
-    "co.za",
-    "com.ar",
-    "com.au",
-    "com.br",
-    "com.cn",
-    "com.hk",
-    "com.mx",
-    "com.my",
-    "com.ph",
-    "com.pl",
-    "com.sg",
-    "com.tr",
-    "com.tw",
-    "com.vn",
-    "duckdns.org",
-    "edu.au",
-    "edu.hk",
-    "edu.sg",
-    "firebaseapp.com",
-    "fly.dev",
-    "github.io",
-    "gitlab.io",
-    "go.jp",
-    "gob.mx",
-    "gov.au",
-    "gov.br",
-    "gov.in",
-    "gov.sg",
-    "gov.uk",
-    "govt.nz",
-    "herokuapp.com",
-    "me.uk",
-    "ne.jp",
-    "net.au",
-    "net.cn",
-    "net.in",
-    "net.uk",
-    "netlify.app",
-    "ngrok-free.app",
-    "ngrok.io",
-    "ondigitalocean.app",
-    "onrender.com",
-    "or.jp",
-    "or.kr",
-    "org.au",
-    "org.br",
-    "org.cn",
-    "org.in",
-    "org.nz",
-    "org.uk",
-    "org.za",
-    "pages.dev",
-    "railway.app",
-    "supabase.co",
-    "tailscale.net",
-    "trycloudflare.com",
-    "ts.net",
-    "vercel.app",
-    "web.app",
-    "workers.dev",
-];
-
-const THREE_LABEL_PUBLIC_SUFFIXES: &[&str] = &["s3.amazonaws.com"];
 
 /// Ranked strength of a match between a requesting autofill origin and a stored item URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -264,27 +185,17 @@ pub fn match_stored_url_against_origin(
             cert_sha256_hex,
             package_name,
         } => {
-            if let Some(rest) = strip_ascii_case_prefix(trimmed, "android://") {
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-                if let Some((saved_cert, saved_pkg)) = authority.split_once('@') {
-                    let norm_pkg = normalize_android_package(saved_pkg).ok()?;
-                    let norm_cert = normalize_hex_64(saved_cert).ok()?;
-                    if &norm_pkg == package_name && &norm_cert == cert_sha256_hex {
-                        return Some(AutofillMatchRank::ExactOrigin);
-                    }
-                    return None;
-                }
-                let norm_pkg = normalize_android_package(authority).ok()?;
-                if &norm_pkg == package_name {
-                    return Some(AutofillMatchRank::RegistrableDomain);
-                }
-                return None;
+            let rest = strip_ascii_case_prefix(trimmed, "android://")?;
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let (saved_cert, saved_pkg) = authority.split_once('@')?;
+            let norm_pkg = normalize_android_package(saved_pkg).ok()?;
+            let norm_cert = normalize_hex_64(saved_cert).ok()?;
+            let cert_matches = bool::from(norm_cert.as_bytes().ct_eq(cert_sha256_hex.as_bytes()));
+            if cert_matches && norm_pkg == *package_name {
+                Some(AutofillMatchRank::ExactOrigin)
+            } else {
+                None
             }
-            // Also match associated web domain when the stored HTTPS domain's reversed labels equal
-            // a 2-or-3-segment Android package prefix only if explicitly stored as `android://`; we
-            // deliberately do NOT guess web domains from arbitrary Android package names without
-            // explicit `android://` or OS Digital Asset Links verification.
-            None
         }
         ParsedAutofillOrigin::Web {
             scheme: req_scheme,
@@ -867,51 +778,139 @@ fn parse_ipv6_hextet_sequence(part: &str) -> Result<Vec<u16>, VaultError> {
     Ok(out)
 }
 
-/// Validates RFC 1123 DNS hostname syntax (or dotted-quad IPv4) and normalizes to lowercase ASCII.
+/// Normalizes a candidate unbracketed web hostname into its canonical lowercase ASCII / UTS #46
+/// Punycode A-label form without allocating for rejected inputs.
+///
+/// # Arguments
+/// * `raw_host` - Raw candidate authority hostname (e.g., `"münchen.de"` or `"例え。jp"`).
+///
+/// # Returns
+/// * `Some(String)` containing the validated lowercase ASCII / Punycode hostname, or `None` if
+///   `raw_host` is empty, contains trailing dots or forbidden characters, or fails UTS #46 / DNS validation.
+pub fn canonicalize_web_host(raw_host: &str) -> Option<String> {
+    validate_and_lowercase_host(raw_host).ok()
+}
+
+/// Validates and normalizes an unbracketed DNS hostname or canonical dotted-quad IPv4 literal to
+/// lowercase ASCII, using a zero-extra-allocation fast path for pure-ASCII non-punycode inputs and
+/// strict UTS #46 (`STD3`, DNS-length, hyphen-checked) IDNA normalization whenever non-ASCII bytes
+/// or `xn--` punycode labels appear.
 ///
 /// # Arguments
 /// * `raw_host` - Unbracketed authority hostname.
 ///
 /// # Returns
-/// * `Ok(String)` lowercase validated hostname, or `Err(VaultError::Serialization)` on empty,
-///   overlong, trailing-dot, or malformed labels.
+/// * `Ok(String)` lowercase ASCII hostname, or `Err(VaultError::Serialization)` on trailing dots,
+///   empty/overlong labels, invalid punycode, control/BiDi characters, or numeric/hex/octal IPv4 forms.
 fn validate_and_lowercase_host(raw_host: &str) -> Result<String, VaultError> {
-    if raw_host.is_empty() || raw_host.len() > 253 {
+    if raw_host.is_empty()
+        || raw_host.len() > MAX_AUTOFILL_URL_BYTES
+        || raw_host.ends_with('.')
+        || raw_host.contains('@')
+        || contains_forbidden_url_chars(raw_host)
+    {
+        return Err(VaultError::Serialization);
+    }
+    let lower = if raw_host.is_ascii() && !contains_ascii_punycode_prefix(raw_host) {
+        if raw_host.len() > 253 {
+            return Err(VaultError::Serialization);
+        }
+        raw_host.to_ascii_lowercase()
+    } else {
+        let ascii = idna::uts46::Uts46::new()
+            .to_ascii(
+                raw_host.as_bytes(),
+                idna::uts46::AsciiDenyList::STD3,
+                idna::uts46::Hyphens::CheckFirstLast,
+                idna::uts46::DnsLength::Verify,
+            )
+            .map_err(|_| VaultError::Serialization)?
+            .into_owned();
+        if ascii.bytes().any(|b| b.is_ascii_uppercase()) {
+            ascii.to_ascii_lowercase()
+        } else {
+            ascii
+        }
+    };
+    validate_lower_ascii_host(&lower)?;
+    Ok(lower)
+}
+
+/// Checks whether an ASCII hostname contains an `xn--` punycode prefix (case-insensitively).
+///
+/// # Arguments
+/// * `ascii_host` - Pure-ASCII candidate hostname slice.
+///
+/// # Returns
+/// * `true` if `ascii_host` contains `"xn--"` in any ASCII letter casing; `false` otherwise.
+fn contains_ascii_punycode_prefix(ascii_host: &str) -> bool {
+    ascii_host
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"xn--"))
+}
+
+/// Enforces RFC 1123 lowercase ASCII DNS label rules and rejects trailing dots, all-numeric TLDs,
+/// and WHATWG hexadecimal, octal, or shorthand IPv4 aliases (`0x7f000001`, `127.1`, `2130706433`).
+///
+/// # Arguments
+/// * `host` - Lowercase ASCII candidate hostname or dotted-quad IPv4 literal.
+///
+/// # Returns
+/// * `Ok(())` when `host` is a valid RFC 1123 lowercase ASCII hostname or strict 4-octet decimal
+///   IPv4 literal, or `Err(VaultError::Serialization)` otherwise.
+fn validate_lower_ascii_host(host: &str) -> Result<(), VaultError> {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') {
         return Err(VaultError::Serialization);
     }
     let mut label_count = 0usize;
     let mut last_label = "";
-    for label in raw_host.split('.') {
+    for label in host.split('.') {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
             || !label
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err(VaultError::Serialization);
         }
         label_count = label_count.saturating_add(1);
         last_label = label;
     }
-    let lower = raw_host.to_ascii_lowercase();
-    let last_lower = last_label.to_ascii_lowercase();
     // Reject WHATWG hexadecimal IPv4 final-label forms (`0x7f000001`, `127.0.0.0x1`, `0x`).
-    if let Some(hex_tail) = last_lower.strip_prefix("0x")
+    if let Some(hex_tail) = last_label.strip_prefix("0x")
         && (hex_tail.is_empty() || hex_tail.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(VaultError::Serialization);
     }
     // If the final label contains no ASCII letters (`a..=z`), the host MUST be a strict 4-octet
     // decimal IPv4 literal (rejecting single-integer/octal/shorthand IPv4 aliases like `2130706433`,
-    // `127.1`, or `0177.0.0.1`).
-    if !last_lower.bytes().any(|b| b.is_ascii_alphabetic())
-        && (label_count != 4 || !is_strict_decimal_ipv4(&lower))
+    // `127.1`, `0177.0.0.1`, or all-numeric TLDs).
+    if !last_label.bytes().any(|b| b.is_ascii_lowercase())
+        && (label_count != 4 || !is_strict_decimal_ipv4(host))
     {
         return Err(VaultError::Serialization);
     }
-    Ok(lower)
+    Ok(())
+}
+
+/// Validates and normalizes an unbracketed multi-label DNS hostname to lowercase ASCII (applying
+/// UTS #46 IDNA punycode normalization when needed) while rejecting IPv4/IPv6 literals,
+/// `localhost`, trailing dots, and single-label intranet names.
+///
+/// # Arguments
+/// * `raw_host` - Raw DNS hostname without scheme, port, path, or trailing dot.
+///
+/// # Returns
+/// * `Some(String)` normalized lowercase ASCII multi-label DNS hostname, or `None` if invalid or local/IP.
+pub fn normalize_dns_host(raw_host: &str) -> Option<String> {
+    let normalized = validate_and_lowercase_host(raw_host).ok()?;
+    if is_ip_or_local_host(&normalized) {
+        return None;
+    }
+    Some(normalized)
 }
 
 /// Checks whether `host` is a canonical 4-octet decimal IPv4 literal (`0..=255` without leading zeroes).
@@ -979,56 +978,36 @@ fn is_strict_subdomain_of(child: &str, parent: &str) -> bool {
     prefix.ends_with('.') && prefix.len() > 1
 }
 
-/// Computes the registrable `eTLD+1` domain slice of a multi-label DNS `host`, accounting for
-/// multi-part country-code and shared cloud-hosting public suffixes.
+/// Computes the registrable `eTLD+1` domain slice of a normalized lowercase ASCII DNS `host` using
+/// the compiled Mozilla Public Suffix List (`ICANN` and `PRIVATE` rules), rejecting IP literals,
+/// `localhost`, single-label hosts, bare public suffixes, and unknown/unlisted intranet TLDs.
 ///
 /// # Arguments
-/// * `host` - Normalized lowercase DNS hostname.
+/// * `host` - Normalized lowercase ASCII DNS hostname (including `xn--` punycode A-labels).
 ///
 /// # Returns
-/// * `Some(&str)` registrable base domain (e.g. `"example.co.uk"`, `"alice.github.io"`), or `None`
-///   if `host` is an IP literal, single label, or bare public suffix itself.
+/// * `Some(&str)` registrable base domain (e.g. `"example.co.uk"`, `"alice.github.io"`,
+///   `"alice.s3.us-east-1.amazonaws.com"`), or `None` if `host` is an IP literal, `localhost`,
+///   single-label host, unlisted TLD (`!suffix.is_known()`), or bare public suffix itself.
 pub fn registrable_domain(host: &str) -> Option<&str> {
-    if is_ip_or_local_host(host) {
+    if is_ip_or_local_host(host) || validate_lower_ascii_host(host).is_err() {
         return None;
     }
-    let required_labels = if THREE_LABEL_PUBLIC_SUFFIXES
-        .iter()
-        .any(|psl| host == *psl || is_strict_subdomain_of(host, psl))
-    {
-        if THREE_LABEL_PUBLIC_SUFFIXES.contains(&host) {
-            return None;
-        }
-        4usize
-    } else if TWO_LABEL_PUBLIC_SUFFIXES.binary_search(&host).is_ok() {
-        return None;
-    } else if TWO_LABEL_PUBLIC_SUFFIXES
-        .iter()
-        .any(|psl| is_strict_subdomain_of(host, psl))
-    {
-        3usize
-    } else {
-        2usize
-    };
-
-    let total_labels = host.split('.').count();
-    if total_labels < required_labels {
+    let domain = List.domain(host.as_bytes())?;
+    let suffix = domain.suffix();
+    if !suffix.is_known() || domain.as_bytes() == suffix.as_bytes() {
         return None;
     }
-    if total_labels == required_labels {
-        return Some(host);
+    let dom_len = domain.as_bytes().len();
+    let start = host.len().checked_sub(dom_len)?;
+    let candidate = host.get(start..)?;
+    if candidate.as_bytes() != domain.as_bytes() {
+        return None;
     }
-    // Walk from right to left across `required_labels` dot boundaries using byte offsets.
-    let mut dots_seen = 0usize;
-    for (byte_idx, ch) in host.char_indices().rev() {
-        if ch == '.' {
-            dots_seen = dots_seen.saturating_add(1);
-            if dots_seen == required_labels {
-                return host.get(byte_idx.saturating_add(1)..);
-            }
-        }
+    if start > 0 && host.as_bytes().get(start.checked_sub(1)?) != Some(&b'.') {
+        return None;
     }
-    None
+    Some(candidate)
 }
 
 #[cfg(test)]
@@ -1037,16 +1016,7 @@ mod tests {
     use crate::{envelope::CustomField, sync::HlcTimestamp};
 
     #[test]
-    fn public_suffix_sorted_and_blocks_cross_tenant_autofill() {
-        for pair in TWO_LABEL_PUBLIC_SUFFIXES.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "TWO_LABEL_PUBLIC_SUFFIXES must stay strictly sorted: {} >= {}",
-                pair[0],
-                pair[1]
-            );
-        }
-
+    fn public_suffix_blocks_cross_tenant_autofill() {
         let github_io_a = ParsedAutofillOrigin::parse("https://alice.github.io/login").unwrap();
         assert_eq!(
             match_stored_url_against_origin("https://bob.github.io", &github_io_a),
@@ -1116,15 +1086,27 @@ mod tests {
         let cert_a = "a".repeat(64);
         let cert_b = "b".repeat(64);
         let req =
-            ParsedAutofillOrigin::parse(&format!("android://{cert_a}@com.coyote.mobile/")).unwrap();
+            ParsedAutofillOrigin::parse(&format!("android://{cert_a}@com.coyotevault.mobile/"))
+                .unwrap();
         assert_eq!(
-            match_stored_url_against_origin(&format!("android://{cert_a}@com.coyote.mobile"), &req),
+            match_stored_url_against_origin(
+                &format!("android://{cert_a}@com.coyotevault.mobile"),
+                &req
+            ),
             Some(AutofillMatchRank::ExactOrigin)
         );
         assert_eq!(
-            match_stored_url_against_origin(&format!("android://{cert_b}@com.coyote.mobile"), &req),
+            match_stored_url_against_origin(
+                &format!("android://{cert_b}@com.coyotevault.mobile"),
+                &req
+            ),
             None,
             "mismatched APK signing digest must reject autofill"
+        );
+        assert_eq!(
+            match_stored_url_against_origin("android://com.coyotevault.mobile", &req),
+            None,
+            "cert-less android://<package> URI must reject autofill"
         );
 
         let pw = generate_random_password(&PasswordGeneratorSpec::default()).unwrap();
@@ -1144,7 +1126,7 @@ mod tests {
             custom_fields: vec![CustomField {
                 label: "Alt".into(),
                 kind: CustomFieldKind::Url,
-                value: format!("android://{cert_a}@com.coyote.mobile"),
+                value: format!("android://{cert_a}@com.coyotevault.mobile"),
             }],
             password_history: Vec::new(),
             history_cleared_hlc: HlcTimestamp::default(),
@@ -1167,6 +1149,107 @@ mod tests {
         assert_eq!(
             record_matches_autofill_origin(&rec, &req),
             Some(AutofillMatchRank::ExactOrigin)
+        );
+    }
+
+    #[test]
+    fn autofill_psl_and_idna_blocks_regional_cloud_and_ccsld_cross_tenant_phishing() {
+        // Regional AWS S3 (`s3.us-east-1.amazonaws.com` PRIVATE suffix) isolates buckets.
+        let s3_alice =
+            ParsedAutofillOrigin::parse("https://alice.s3.us-east-1.amazonaws.com/key").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://bob.s3.us-east-1.amazonaws.com", &s3_alice),
+            None
+        );
+        assert_eq!(
+            match_stored_url_against_origin("https://alice.s3.us-east-1.amazonaws.com", &s3_alice),
+            Some(AutofillMatchRank::ExactOrigin)
+        );
+        let s3_alice_sub =
+            ParsedAutofillOrigin::parse("https://img.alice.s3.us-east-1.amazonaws.com").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin(
+                "https://alice.s3.us-east-1.amazonaws.com",
+                &s3_alice_sub
+            ),
+            Some(AutofillMatchRank::Subdomain)
+        );
+
+        // Azure Blob Storage (`blob.core.windows.net` PRIVATE suffix) isolates storage accounts.
+        let azure_a = ParsedAutofillOrigin::parse("https://a.blob.core.windows.net").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://b.blob.core.windows.net", &azure_a),
+            None
+        );
+
+        // Cloud Run (`run.app` / `*.run.app` PRIVATE suffix) isolates services and shards.
+        let run_a = ParsedAutofillOrigin::parse("https://a.run.app").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://b.run.app", &run_a),
+            None
+        );
+        let run_svc_a = ParsedAutofillOrigin::parse("https://svc-1.a.run.app").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://svc-2.a.run.app", &run_svc_a),
+            None
+        );
+
+        // Country-code second-level domain (`co.at`) isolates sibling registrants while allowing subdomains.
+        let at_a = ParsedAutofillOrigin::parse("https://a.co.at").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://b.co.at", &at_a),
+            None
+        );
+        let at_a_login = ParsedAutofillOrigin::parse("https://login.a.co.at").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://a.co.at", &at_a_login),
+            Some(AutofillMatchRank::Subdomain)
+        );
+        assert_eq!(
+            match_stored_url_against_origin("https://portal.a.co.at", &at_a_login),
+            Some(AutofillMatchRank::RegistrableDomain)
+        );
+
+        // Unlisted / intranet TLDs (`!suffix.is_known()`) never match sibling domains via RegistrableDomain,
+        // while exact origin matches still succeed.
+        assert_eq!(registrable_domain("a.corp"), None);
+        assert_eq!(registrable_domain("a.internal"), None);
+        let corp_a = ParsedAutofillOrigin::parse("https://a.corp/sso").unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("https://b.corp", &corp_a),
+            None
+        );
+        assert_eq!(
+            match_stored_url_against_origin("https://a.corp", &corp_a),
+            Some(AutofillMatchRank::ExactOrigin)
+        );
+
+        // UTS #46 IDNA equivalence (`münchen.de` <-> `xn--mnchen-3ya.de`) and invalid punycode/host rejection.
+        let idn_unicode = ParsedAutofillOrigin::parse("https://münchen.de/portal").unwrap();
+        let idn_puny = ParsedAutofillOrigin::parse("https://XN--MNCHEN-3YA.DE/portal").unwrap();
+        assert_eq!(idn_unicode.canonical_origin(), "https://xn--mnchen-3ya.de");
+        assert_eq!(idn_unicode, idn_puny);
+        assert_eq!(
+            match_stored_url_against_origin("https://xn--mnchen-3ya.de", &idn_unicode),
+            Some(AutofillMatchRank::ExactOrigin)
+        );
+        assert_eq!(
+            match_stored_url_against_origin("https://münchen.de", &idn_puny),
+            Some(AutofillMatchRank::ExactOrigin)
+        );
+        assert!(ParsedAutofillOrigin::parse("https://xn---.de").is_err());
+        assert!(ParsedAutofillOrigin::parse("https://github.com.").is_err());
+        assert!(ParsedAutofillOrigin::parse("https://127.1").is_err());
+        assert!(ParsedAutofillOrigin::parse("https://evil.123").is_err());
+
+        // Cert-less `android://<package>` stored URI fails closed (`None`).
+        let cert = "c".repeat(64);
+        let android_req =
+            ParsedAutofillOrigin::parse(&format!("android://{cert}@com.coyotevault.mobile"))
+                .unwrap();
+        assert_eq!(
+            match_stored_url_against_origin("android://com.coyotevault.mobile", &android_req),
+            None
         );
     }
 }

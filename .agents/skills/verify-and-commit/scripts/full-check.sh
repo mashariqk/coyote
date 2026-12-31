@@ -87,6 +87,10 @@ for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple
     CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
     LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
       cargo clippy -p "${CLI_PACKAGE}" --bins --tests --no-default-features --target "${cross_target}" --locked -- -D warnings
+    CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+    CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
+    LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+      cargo clippy --workspace --bins --release --target "${cross_target}" --locked -- -D warnings
   fi
 done
 
@@ -124,6 +128,10 @@ if [ "x86_64-pc-windows-msvc" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLE
   CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
   LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
     cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-pc-windows-msvc --locked -- -D warnings
+  PATH="${CROSS_STUB_DIR}:${PATH}" \
+  CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
+  LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+    cargo clippy --manifest-path "${TAURI_MANIFEST}" --bins --release --target x86_64-pc-windows-msvc --locked -- -D warnings
 fi
 
 echo "==> [5/10] Workspace release tests (minimal CLI, default, all features)"
@@ -131,9 +139,55 @@ cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 cargo test --workspace --locked --release
 cargo test --workspace --all-features --locked --release
 
-echo "==> [6/10] Isolated Tauri desktop & UniFFI mobile release tests"
+echo "==> [6/10] Isolated Tauri desktop, UniFFI mobile release tests & binding/iOS checks"
 cargo test --manifest-path "${TAURI_MANIFEST}" --locked --release
 cargo test --manifest-path "${UNIFFI_MANIFEST}" --locked --release
+UNIFFI_TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/crates/vault-uniffi/target}"
+cargo build --manifest-path "${UNIFFI_MANIFEST}" --locked
+case "$(uname -s)" in
+  Darwin*) UNIFFI_CDYLIB="${UNIFFI_TARGET_ROOT}/debug/libcoyote_vault_uniffi.dylib" ;;
+  Linux*)  UNIFFI_CDYLIB="${UNIFFI_TARGET_ROOT}/debug/libcoyote_vault_uniffi.so" ;;
+  *)       UNIFFI_CDYLIB="${UNIFFI_TARGET_ROOT}/debug/coyote_vault_uniffi.dll" ;;
+esac
+if [ ! -f "${UNIFFI_CDYLIB}" ]; then
+  echo "Error: expected UniFFI cdylib missing at ${UNIFFI_CDYLIB}" >&2
+  exit 1
+fi
+(
+  TMP_UNIFFI="$(mktemp -d)"
+  trap 'rm -rf "${TMP_UNIFFI}"' EXIT
+  mkdir -p "${TMP_UNIFFI}/ios" "${TMP_UNIFFI}/android" "${TMP_UNIFFI}/expected"
+  cargo run --manifest-path "${UNIFFI_MANIFEST}" --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
+    generate --library "${UNIFFI_CDYLIB}" --language swift --out-dir "${TMP_UNIFFI}/ios"
+  cargo run --manifest-path "${UNIFFI_MANIFEST}" --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
+    generate --library "${UNIFFI_CDYLIB}" --language kotlin --no-format --out-dir "${TMP_UNIFFI}/android"
+  for pair in \
+    "apps/coyote-ios/Generated/coyote_mobile.swift:${TMP_UNIFFI}/ios/coyote_mobile.swift" \
+    "apps/coyote-ios/Generated/coyote_mobileFFI.h:${TMP_UNIFFI}/ios/coyote_mobileFFI.h" \
+    "apps/coyote-ios/Generated/coyote_mobileFFI.modulemap:${TMP_UNIFFI}/ios/coyote_mobileFFI.modulemap" \
+    "apps/coyote-android/app/src/main/java/uniffi/coyote_mobile/coyote_mobile.kt:${TMP_UNIFFI}/android/uniffi/coyote_mobile/coyote_mobile.kt"; do
+    committed="${pair%%:*}"
+    generated="${pair#*:}"
+    tr -d '\r' < "${committed}" > "${TMP_UNIFFI}/expected/committed"
+    tr -d '\r' < "${generated}" > "${TMP_UNIFFI}/expected/generated"
+    diff -u "${TMP_UNIFFI}/expected/committed" "${TMP_UNIFFI}/expected/generated"
+  done
+)
+if [ "$(uname -s)" = "Darwin" ]; then
+  /usr/bin/plutil -lint \
+    apps/coyote-ios/CoyoteVault/CoyoteVault.entitlements \
+    apps/coyote-ios/AutoFillExtension/CoyoteAutoFill.entitlements
+  /usr/bin/swiftc -parse \
+    apps/coyote-ios/Generated/coyote_mobile.swift \
+    apps/coyote-ios/CoyoteVault/Security/*.swift \
+    apps/coyote-ios/CoyoteVault/Sync/*.swift \
+    apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
+    apps/coyote-ios/CoyoteVault/Views/*.swift
+  /usr/bin/swiftc -parse \
+    apps/coyote-ios/Generated/coyote_mobile.swift \
+    apps/coyote-ios/CoyoteVault/Security/*.swift \
+    apps/coyote-ios/AutoFillExtension/*.swift
+fi
 
 echo "==> [7/10] Rustdoc zero-warning gates (host + cross-target Windows/Linux/x86_64 macOS public + private items + doctests)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
@@ -142,12 +196,14 @@ for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple
   if [ "${cross_target}" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "${cross_target}"; then
     echo "    -> Documenting workspace target ${cross_target}"
     if [ "${cross_target}" = "x86_64-unknown-linux-gnu" ]; then
+      PATH="${CROSS_STUB_DIR}:${PATH}" \
       CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
       CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
       LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
       RUSTDOCFLAGS="-D warnings" \
         cargo doc --workspace --no-deps --document-private-items --target "${cross_target}" --locked
     else
+      PATH="${CROSS_STUB_DIR}:${PATH}" \
       CC_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_pc_windows_msvc="${CROSS_STUB_DIR}/ar-stub" \
       CC_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/cc-stub" AR_x86_64_unknown_linux_gnu="${CROSS_STUB_DIR}/ar-stub" \
       LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
@@ -195,12 +251,29 @@ echo "==> [10/10] Frontend & browser extension syntax, curated wordlist, and UI 
     ../../coyote-extension/wasm_loader.js; do
     node --check "${ext_js}"
   done
+  PACKAGED_WASM_PATH="$(node -p 'require("node:path").resolve("../../coyote-extension/wasm/coyote_browser_wasm.wasm")')"
   if [ ! -s "${BUILT_WASM_PATH}" ]; then
     echo "Error: expected compiled browser WASM binary missing at ${BUILT_WASM_PATH}" >&2
     exit 1
   fi
+  if [ ! -s "${PACKAGED_WASM_PATH}" ]; then
+    echo "Error: expected packaged browser WASM binary missing at ${PACKAGED_WASM_PATH}" >&2
+    exit 1
+  fi
+  node --input-type=module --eval '
+    import fs from "node:fs";
+    for (const p of process.argv.slice(1)) {
+      const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});
+      for (const sym of ["coyote_wasm_scratch_ptr", "coyote_wasm_scratch_cap", "coyote_wasm_classify_forms"]) {
+        if (typeof instance.exports[sym] !== "function") {
+          throw new Error(`${p} missing WASM export ${sym}`);
+        }
+      }
+    }
+  ' "${BUILT_WASM_PATH}" "${PACKAGED_WASM_PATH}"
   node --test ../tests/ui_smoke.test.mjs
   COYOTE_TEST_WASM_PATH="${BUILT_WASM_PATH}" node --test ../../coyote-extension/tests/extension_smoke.test.mjs
+  COYOTE_TEST_WASM_PATH="${PACKAGED_WASM_PATH}" node --test ../../coyote-extension/tests/extension_smoke.test.mjs
   node --input-type=module --eval 'import { PASSPHRASE_WORDS } from "./wordlist.js"; if (PASSPHRASE_WORDS.length < 1024 || new Set(PASSPHRASE_WORDS).size !== PASSPHRASE_WORDS.length) throw new Error("wordlist must contain at least 1,024 unique words");'
 )
 

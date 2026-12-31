@@ -15,9 +15,9 @@
 //!   deleting unowned peer objects or structured records.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
 };
 
@@ -27,9 +27,11 @@ use coyote_vault_core::{
     sharing::SharedFolderSyncBundle,
     storage::{PreparedRecoveryKitRotation, Vault},
     sync::{
-        CloudSyncFrame, SYNC_LOCATOR_PREFIX_BYTES, SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1,
-        SYNC_POOL_QUANTUM, SharedFolderPushReceipt, bootstrap_capsule_locator_with_bytes,
-        hex_lower, new_chaff_object, open_bootstrap_capsule_at_channel_with_bytes, open_cas_blob,
+        CloudSyncFrame, FUTURE_PROBE_OBJECT_BYTES, SYNC_LOCATOR_PREFIX_BYTES,
+        SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES_V1, SYNC_POOL_QUANTUM, SharedFolderPushReceipt,
+        blind_channel_id_hex, bootstrap_capsule_locator_with_bytes, hex_lower,
+        is_valid_object_bytes_shape, new_chaff_object,
+        open_bootstrap_capsule_at_channel_with_bytes, open_cas_blob,
         open_shared_folder_objects_isolated_with_budget, parse_hex_array, personal_shard_locator,
         random_object_id, seal_shared_folder_objects, shared_shard_locator,
     },
@@ -41,12 +43,17 @@ use crate::models::{MobileBlindPoolTransport, MobileSyncReport, MobileVaultError
 
 /// Hard ceiling (`8,192` objects = `4 GiB` ciphertext) accepted per blind-pool channel directory.
 pub const MAX_SYNC_POOL_OBJECTS: usize = 8192;
+/// Hard ceiling (`4,352` = `4,096` shared folders + personal channels + headroom) on `<64-hex>`
+/// subchannel directories inspected during `0x07` emergency capsule discovery.
+const MAX_EMERGENCY_SCAN_SUBCHANNELS: usize = 4352;
 /// Bounded number of unseen shard frames (`64` * `512 KiB` = `32 MiB`) held per streaming batch.
 const MOBILE_STREAM_BATCH_FRAMES: usize = 64;
 /// Bounded decrypted JSON batch budget (`16 MiB`) used during mobile sync merges.
 const MOBILE_MERGE_BATCH_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound (`768` shards = `384 MiB`) on deferred incomplete multi-shard group frames retained across batches.
 const MAX_RETAINED_DEFERRED_FRAMES: usize = 768;
+/// Outer locator header byte width (`64` bytes) as `u32` for FFI prefix reads.
+const LOCATOR_PREFIX_BYTES_U32: u32 = SYNC_LOCATOR_PREFIX_BYTES as u32;
 
 /// Local filesystem implementation of [`MobileBlindPoolTransport`] for POSIX directories and tests.
 pub struct DirectoryBlindPoolTransport {
@@ -106,57 +113,27 @@ impl DirectoryBlindPoolTransport {
             .channel_dir(channel_hex)?
             .join(format!("{object_id_hex}.bin")))
     }
-}
 
-impl MobileBlindPoolTransport for DirectoryBlindPoolTransport {
-    /// Lists 64-lowercase-hex blind channel subdirectories inside `<root_dir>/`.
+    /// Lists 32-hex `.bin` objects of exact byte length `expected_bytes` inside `<root_dir>/<channel_hex>/`.
     ///
     /// # Arguments
     /// * `&self` - Transport instance.
-    ///
-    /// # Returns
-    /// * `Ok(Vec<String>)` sorted 64-hex channel names, or `Err(MobileVaultError)`.
-    fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
-        let entries = match fs::read_dir(&self.root_dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(MobileVaultError::Storage {
-                    reason: err.to_string(),
-                });
-            }
-        };
-        let mut channels = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            if validate_hex_len::<32>(&lower).is_ok() {
-                channels.push(lower);
-            }
-        }
-        channels.sort();
-        channels.dedup();
-        Ok(channels)
-    }
-
-    /// Lists 32-hex `.bin` objects of exact size `524,288` bytes inside `<root_dir>/<channel_hex>/`.
-    ///
-    /// # Arguments
     /// * `channel_hex` - 64-hex channel directory name.
+    /// * `expected_bytes` - Required regular file byte size (`524,288` or a probed power-of-two size).
     ///
     /// # Returns
-    /// * `Ok(Vec<String>)` sorted 32-hex object stems, or `Err(MobileVaultError)`.
-    fn list_channel_objects(&self, channel_hex: String) -> Result<Vec<String>, MobileVaultError> {
-        let dir = self.channel_dir(&channel_hex)?;
+    /// * `Ok(Vec<String>)` sorted deduplicated 32-hex stems, or `Err(MobileVaultError)`.
+    fn list_channel_objects_for_bytes(
+        &self,
+        channel_hex: &str,
+        expected_bytes: u32,
+    ) -> Result<Vec<String>, MobileVaultError> {
+        if !is_valid_object_bytes_shape(expected_bytes) {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Invalid blind-pool object byte size.".to_owned(),
+            });
+        }
+        let dir = self.channel_dir(channel_hex)?;
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -180,7 +157,7 @@ impl MobileBlindPoolTransport for DirectoryBlindPoolTransport {
             };
             if meta.file_type().is_symlink()
                 || !meta.is_file()
-                || meta.len() != u64::from(SYNC_OBJECT_BYTES_V1)
+                || meta.len() != u64::from(expected_bytes)
             {
                 continue;
             }
@@ -205,6 +182,61 @@ impl MobileBlindPoolTransport for DirectoryBlindPoolTransport {
         ids.dedup();
         Ok(ids)
     }
+}
+
+impl MobileBlindPoolTransport for DirectoryBlindPoolTransport {
+    /// Lists 64-lowercase-hex blind channel subdirectories inside `<root_dir>/`.
+    ///
+    /// # Arguments
+    /// * `&self` - Transport instance.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<String>)` sorted 64-hex channel names, or `Err(MobileVaultError)`.
+    fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
+        let entries = match fs::read_dir(&self.root_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(MobileVaultError::Storage {
+                    reason: err.to_string(),
+                });
+            }
+        };
+        let mut smallest = BinaryHeap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if validate_hex_len::<32>(&lower).is_ok() {
+                smallest.push(lower);
+                if smallest.len() > MAX_EMERGENCY_SCAN_SUBCHANNELS {
+                    let _ = smallest.pop();
+                }
+            }
+        }
+        let mut channels = smallest.into_sorted_vec();
+        channels.dedup();
+        Ok(channels)
+    }
+
+    /// Lists 32-hex `.bin` objects of exact size `524,288` bytes inside `<root_dir>/<channel_hex>/`.
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-hex channel directory name.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<String>)` sorted 32-hex object stems, or `Err(MobileVaultError)`.
+    fn list_channel_objects(&self, channel_hex: String) -> Result<Vec<String>, MobileVaultError> {
+        self.list_channel_objects_for_bytes(&channel_hex, SYNC_OBJECT_BYTES_V1)
+    }
 
     /// Reads an exact `524,288`-byte ciphertext object from `<root_dir>/<channel_hex>/<object_id_hex>.bin`.
     ///
@@ -220,18 +252,106 @@ impl MobileBlindPoolTransport for DirectoryBlindPoolTransport {
         object_id_hex: String,
     ) -> Result<Vec<u8>, MobileVaultError> {
         let path = self.object_path(&channel_hex, &object_id_hex)?;
-        let meta = fs::symlink_metadata(&path).map_err(|e| MobileVaultError::Storage {
-            reason: e.to_string(),
-        })?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            Err(e) => {
+                return Err(MobileVaultError::Storage {
+                    reason: e.to_string(),
+                });
+            }
+        };
         if meta.file_type().is_symlink()
             || !meta.is_file()
             || meta.len() != u64::from(SYNC_OBJECT_BYTES_V1)
         {
             return Err(MobileVaultError::AuthenticationFailed);
         }
-        fs::read(&path).map_err(|e| MobileVaultError::Storage {
-            reason: e.to_string(),
-        })
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(MobileVaultError::AuthenticationFailed)
+            }
+            Err(e) => Err(MobileVaultError::Storage {
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    /// Validates that `<root_dir>/<channel_hex>/<object_id_hex>.bin` is a regular non-symlink file
+    /// of exact size `expected_bytes` and reads strictly its first `prefix_bytes` bytes.
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-hex channel directory name.
+    /// * `object_id_hex` - 32-hex object stem.
+    /// * `expected_bytes` - Required total file size in bytes.
+    /// * `prefix_bytes` - Exact prefix length to read in bytes (`64` for locator probes).
+    ///
+    /// # Returns
+    /// * `Ok(Vec<u8>)` of length `prefix_bytes`, or `Err(MobileVaultError)`.
+    fn read_channel_object_prefix(
+        &self,
+        channel_hex: String,
+        object_id_hex: String,
+        expected_bytes: u32,
+        prefix_bytes: u32,
+    ) -> Result<Vec<u8>, MobileVaultError> {
+        if !is_valid_object_bytes_shape(expected_bytes)
+            || prefix_bytes == 0
+            || prefix_bytes > expected_bytes
+            || prefix_bytes > SYNC_OBJECT_BYTES_V1
+        {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Invalid blind-pool prefix read bounds.".to_owned(),
+            });
+        }
+        let path = self.object_path(&channel_hex, &object_id_hex)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MobileVaultError::AuthenticationFailed
+            } else {
+                MobileVaultError::Storage {
+                    reason: e.to_string(),
+                }
+            }
+        })?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() != u64::from(expected_bytes)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let mut file = fs::File::open(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MobileVaultError::AuthenticationFailed
+            } else {
+                MobileVaultError::Storage {
+                    reason: e.to_string(),
+                }
+            }
+        })?;
+        let mut buf = vec![0u8; prefix_bytes as usize];
+        file.read_exact(&mut buf)
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        Ok(buf)
+    }
+
+    /// Lists 32-hex `.bin` objects of exact size `expected_bytes` inside `<root_dir>/<channel_hex>/`.
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-hex channel directory name.
+    /// * `expected_bytes` - Exact power-of-two object byte size to match.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<String>)` sorted 32-hex object stems, or `Err(MobileVaultError)`.
+    fn probe_future_object_ids(
+        &self,
+        channel_hex: String,
+        expected_bytes: u32,
+    ) -> Result<Vec<String>, MobileVaultError> {
+        self.list_channel_objects_for_bytes(&channel_hex, expected_bytes)
     }
 
     /// Atomically writes a `524,288`-byte ciphertext object into `<root_dir>/<channel_hex>/<object_id_hex>.bin`.
@@ -343,8 +463,63 @@ pub fn list_bounded_channel_ids(
     Ok(ids)
 }
 
-/// Streams `<channel_hex>` one `512 KiB` object at a time (`<= MAX_SYNC_POOL_OBJECTS`) to locate
-/// the highest-sequence authenticated `0x01` Setup Capsule without loading the full directory into RAM.
+/// Lists and validates up to [`MAX_SYNC_POOL_OBJECTS`] 16-byte future-sized object IDs in `<channel_hex>`.
+///
+/// # Arguments
+/// * `transport` - Active [`MobileBlindPoolTransport`].
+/// * `channel_hex` - 64-character lowercase hex channel identifier.
+/// * `expected_bytes` - Probed power-of-two object byte size (`1..8 MiB`).
+///
+/// # Returns
+/// * `Ok(Vec<[u8; 16]>)` sorted deduplicated object IDs, or `Err(MobileVaultError)`.
+fn list_bounded_future_channel_ids(
+    transport: &dyn MobileBlindPoolTransport,
+    channel_hex: &str,
+    expected_bytes: u32,
+) -> Result<Vec<[u8; 16]>, MobileVaultError> {
+    validate_hex_len::<32>(channel_hex)?;
+    let raw_ids = transport.probe_future_object_ids(channel_hex.to_owned(), expected_bytes)?;
+    if raw_ids.len() > MAX_SYNC_POOL_OBJECTS {
+        return Err(MobileVaultError::Storage {
+            reason: "Blind sync pool exceeds maximum capacity (8,192 objects).".to_owned(),
+        });
+    }
+    let mut ids = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if let Ok(id) = validate_hex_len::<16>(&trimmed) {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Probes a `64`-byte outer header prefix for a `0x01` Setup Capsule locator at `object_bytes`.
+///
+/// # Arguments
+/// * `sync_root` - 32-byte `sync_root_key` derived from `CYQ1`.
+/// * `object_bytes` - Uniform blind-pool object byte size (`524,288` or `1..8 MiB` future size).
+/// * `object_id` - 16-byte `.bin` object identifier.
+/// * `prefix` - 64-byte `outer_salt || locator` header prefix.
+///
+/// # Returns
+/// * `Ok(Some(capsule_seq))` on authenticated `0x01` Setup Capsule match, `Ok(None)` for chaff or
+///   other object kinds, or `Err(VaultError)`.
+fn probe_sync_locator(
+    sync_root: &[u8; 32],
+    object_bytes: u32,
+    object_id: &[u8; 16],
+    prefix: &[u8],
+) -> Result<Option<u64>, VaultError> {
+    bootstrap_capsule_locator_with_bytes(sync_root, object_bytes, object_id, prefix)
+}
+
+/// Probes `<channel_hex>` via `64`-byte outer locator prefix reads (`<= MAX_SYNC_POOL_OBJECTS`) to
+/// locate and open the highest-sequence authenticated `0x01` Setup Capsule without reading `512 KiB`
+/// chaff/delta/CAS bodies, falling back to `FUTURE_PROBE_OBJECT_BYTES` (`1..8 MiB`) to surface
+/// [`MobileVaultError::UpdateRequired`] when the remote pool uses a newer object size.
 ///
 /// # Arguments
 /// * `transport` - Active [`MobileBlindPoolTransport`].
@@ -362,21 +537,27 @@ pub fn find_bootstrap_capsule_frame(
 ) -> Result<CloudSyncFrame, MobileVaultError> {
     let expected_channel = validate_hex_len::<32>(channel_hex)?;
     let ids = list_bounded_channel_ids(transport, channel_hex)?;
-    if ids.is_empty() {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
     let mut best: Option<(CloudSyncFrame, u64)> = None;
+    let mut saw_v1_capsule_locator = false;
     for id in ids {
-        let bytes =
-            Zeroizing::new(transport.read_channel_object(channel_hex.to_owned(), hex_lower(&id))?);
-        if bytes.len() != SYNC_OBJECT_BYTES_V1 as usize {
+        let id_hex = hex_lower(&id);
+        let prefix = match transport.read_channel_object_prefix(
+            channel_hex.to_owned(),
+            id_hex.clone(),
+            SYNC_OBJECT_BYTES_V1,
+            LOCATOR_PREFIX_BYTES_U32,
+        ) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(MobileVaultError::AuthenticationFailed) => continue,
+            Err(err) => return Err(err),
+        };
+        if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
             continue;
         }
-        let Some(prefix) = bytes.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-            continue;
-        };
-        match bootstrap_capsule_locator_with_bytes(sync_root, SYNC_OBJECT_BYTES_V1, &id, prefix) {
-            Ok(Some(_)) => {}
+        match probe_sync_locator(sync_root, SYNC_OBJECT_BYTES_V1, &id, &prefix) {
+            Ok(Some(_)) => {
+                saw_v1_capsule_locator = true;
+            }
             Ok(None) | Err(VaultError::AuthenticationFailed | VaultError::Serialization) => {
                 continue;
             }
@@ -388,6 +569,14 @@ pub fn find_bootstrap_capsule_frame(
                 });
             }
             Err(other) => return Err(other.into()),
+        }
+        let bytes = match transport.read_channel_object(channel_hex.to_owned(), id_hex) {
+            Ok(raw) => Zeroizing::new(raw),
+            Err(MobileVaultError::AuthenticationFailed) => continue,
+            Err(err) => return Err(err),
+        };
+        if bytes.len() != SYNC_OBJECT_BYTES_V1 as usize {
+            continue;
         }
         let candidate = CloudSyncFrame { id, bytes };
         match open_bootstrap_capsule_at_channel_with_bytes(
@@ -416,12 +605,51 @@ pub fn find_bootstrap_capsule_frame(
             Err(_) => {}
         }
     }
-    best.map(|(frame, _)| frame)
-        .ok_or(MobileVaultError::AuthenticationFailed)
+    if let Some((frame, _)) = best {
+        return Ok(frame);
+    }
+
+    if !saw_v1_capsule_locator {
+        for &future_bytes in FUTURE_PROBE_OBJECT_BYTES {
+            let future_channel = blind_channel_id_hex(sync_root, future_bytes)?;
+            let mut candidate_channels = vec![future_channel];
+            if !candidate_channels.iter().any(|c| c == channel_hex) {
+                candidate_channels.push(channel_hex.to_owned());
+            }
+            for probe_channel in candidate_channels {
+                let future_ids =
+                    list_bounded_future_channel_ids(transport, &probe_channel, future_bytes)?;
+                for id in future_ids {
+                    let prefix = match transport.read_channel_object_prefix(
+                        probe_channel.clone(),
+                        hex_lower(&id),
+                        future_bytes,
+                        LOCATOR_PREFIX_BYTES_U32,
+                    ) {
+                        Ok(bytes) => Zeroizing::new(bytes),
+                        Err(MobileVaultError::AuthenticationFailed) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
+                        continue;
+                    }
+                    if let Ok(Some(_)) = probe_sync_locator(sync_root, future_bytes, &id, &prefix) {
+                        return Err(MobileVaultError::UpdateRequired {
+                            object_bytes: future_bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Err(MobileVaultError::AuthenticationFailed)
 }
 
-/// Scans all 64-hex channels on `transport` in `512 KiB` streaming reads to find the highest
-/// `(policy_epoch, object_id)` authenticated `0x07` Trusted Contact Emergency Capsule under `locator_key`.
+/// Scans all 64-hex channels on `transport` via `64`-byte outer locator prefix reads to find the
+/// highest `(policy_epoch, object_id)` authenticated `0x07` Trusted Contact Emergency Capsule under
+/// `locator_key`, probing `FUTURE_PROBE_OBJECT_BYTES` (`1..8 MiB`) to surface
+/// [`MobileVaultError::UpdateRequired`] when the remote pool uses a newer object size.
 ///
 /// # Arguments
 /// * `transport` - Active [`MobileBlindPoolTransport`].
@@ -433,35 +661,58 @@ pub fn find_latest_emergency_capsule_on_transport(
     transport: &dyn MobileBlindPoolTransport,
     locator_key: &[u8; 32],
 ) -> Result<(String, [u8; 16], EmergencyCapsuleBody), MobileVaultError> {
-    let mut channels = transport.list_channels()?;
-    channels.sort();
+    let mut smallest_channels = BinaryHeap::new();
+    for raw_channel in transport.list_channels()? {
+        let trimmed = raw_channel.trim().to_ascii_lowercase();
+        if validate_hex_len::<32>(&trimmed).is_ok() {
+            smallest_channels.push(trimmed);
+            if smallest_channels.len() > MAX_EMERGENCY_SCAN_SUBCHANNELS {
+                let _ = smallest_channels.pop();
+            }
+        }
+    }
+    let mut channels = smallest_channels.into_sorted_vec();
     channels.dedup();
     let mut latest: Option<(String, [u8; 16], EmergencyCapsuleBody)> = None;
 
-    for raw_channel in channels {
+    for raw_channel in &channels {
         let trimmed = raw_channel.trim().to_ascii_lowercase();
         let Ok(channel_bytes) = validate_hex_len::<32>(&trimmed) else {
             continue;
         };
         let ids = list_bounded_channel_ids(transport, &trimmed)?;
         for id in ids {
-            let bytes =
-                Zeroizing::new(transport.read_channel_object(trimmed.clone(), hex_lower(&id))?);
-            if bytes.len() != SYNC_OBJECT_BYTES_V1 as usize {
+            let id_hex = hex_lower(&id);
+            let prefix = match transport.read_channel_object_prefix(
+                trimmed.clone(),
+                id_hex.clone(),
+                SYNC_OBJECT_BYTES_V1,
+                LOCATOR_PREFIX_BYTES_U32,
+            ) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(MobileVaultError::AuthenticationFailed) => continue,
+                Err(err) => return Err(err),
+            };
+            if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
                 continue;
             }
-            let Some(prefix) = bytes.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-                continue;
-            };
             let Ok(Some(_)) = probe_emergency_locator(
                 locator_key,
                 &channel_bytes,
                 SYNC_OBJECT_BYTES_V1,
                 &id,
-                prefix,
+                &prefix,
             ) else {
                 continue;
             };
+            let bytes = match transport.read_channel_object(trimmed.clone(), id_hex) {
+                Ok(raw) => Zeroizing::new(raw),
+                Err(MobileVaultError::AuthenticationFailed) => continue,
+                Err(err) => return Err(err),
+            };
+            if bytes.len() != SYNC_OBJECT_BYTES_V1 as usize {
+                continue;
+            }
             let frame = CloudSyncFrame { id, bytes };
             match open_emergency_capsule_object(
                 locator_key,
@@ -492,7 +743,43 @@ pub fn find_latest_emergency_capsule_on_transport(
             }
         }
     }
-    latest.ok_or(MobileVaultError::AuthenticationFailed)
+    if let Some(found) = latest {
+        return Ok(found);
+    }
+
+    for &future_bytes in FUTURE_PROBE_OBJECT_BYTES {
+        for raw_channel in &channels {
+            let trimmed = raw_channel.trim().to_ascii_lowercase();
+            let Ok(channel_bytes) = validate_hex_len::<32>(&trimmed) else {
+                continue;
+            };
+            let future_ids = list_bounded_future_channel_ids(transport, &trimmed, future_bytes)?;
+            for id in future_ids {
+                let prefix = match transport.read_channel_object_prefix(
+                    trimmed.clone(),
+                    hex_lower(&id),
+                    future_bytes,
+                    LOCATOR_PREFIX_BYTES_U32,
+                ) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(MobileVaultError::AuthenticationFailed) => continue,
+                    Err(err) => return Err(err),
+                };
+                if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
+                    continue;
+                }
+                if let Ok(Some(_)) =
+                    probe_emergency_locator(locator_key, &channel_bytes, future_bytes, &id, &prefix)
+                {
+                    return Err(MobileVaultError::UpdateRequired {
+                        object_bytes: future_bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    Err(MobileVaultError::AuthenticationFailed)
 }
 
 /// Flushes any staged `0x01` Setup Capsule and `0x07` Trusted Contact Emergency Capsule to
@@ -1119,17 +1406,31 @@ fn pull_personal_frames_streaming_preemptible(
             continue;
         }
         check_preempted()?;
-        let raw = Zeroizing::new(
-            transport.read_channel_object(channel_hex.to_owned(), hex_lower(&obj_id))?,
-        );
-        if raw.len() != SYNC_OBJECT_BYTES_V1 as usize {
+        let obj_hex = hex_lower(&obj_id);
+        let prefix = match transport.read_channel_object_prefix(
+            channel_hex.to_owned(),
+            obj_hex.clone(),
+            SYNC_OBJECT_BYTES_V1,
+            LOCATOR_PREFIX_BYTES_U32,
+        ) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(MobileVaultError::AuthenticationFailed) => continue,
+            Err(err) => return Err(err),
+        };
+        if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
             continue;
         }
-        let Some(prefix) = raw.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-            continue;
-        };
-        match personal_shard_locator(&channel_secrets, &obj_id, prefix) {
+        match personal_shard_locator(&channel_secrets, &obj_id, &prefix) {
             Ok(Some(_)) => {
+                check_preempted()?;
+                let raw = match transport.read_channel_object(channel_hex.to_owned(), obj_hex) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(MobileVaultError::AuthenticationFailed) => continue,
+                    Err(err) => return Err(err),
+                };
+                if raw.len() != SYNC_OBJECT_BYTES_V1 as usize {
+                    continue;
+                }
                 report.pulled_objects = report.pulled_objects.saturating_add(1);
                 batch_frames.push(CloudSyncFrame {
                     id: obj_id,
@@ -1204,9 +1505,12 @@ fn retry_pending_files_preemptible(
     for blob_id in pending_blobs {
         if disk_id_set.contains(&blob_id) {
             check_preempted()?;
-            let raw = Zeroizing::new(
-                transport.read_channel_object(channel_hex.to_owned(), hex_lower(&blob_id))?,
-            );
+            let raw =
+                match transport.read_channel_object(channel_hex.to_owned(), hex_lower(&blob_id)) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(MobileVaultError::AuthenticationFailed) => continue,
+                    Err(err) => return Err(err),
+                };
             if raw.len() == SYNC_OBJECT_BYTES_V1 as usize {
                 fetched_blobs.insert(
                     blob_id,
@@ -1287,17 +1591,31 @@ fn sync_inbound_shared_folders_preemptible(
                 continue;
             }
             check_preempted()?;
-            let raw = Zeroizing::new(
-                transport.read_channel_object(shared_channel.clone(), hex_lower(&obj_id))?,
-            );
-            if raw.len() != object_bytes as usize {
+            let obj_hex = hex_lower(&obj_id);
+            let prefix = match transport.read_channel_object_prefix(
+                shared_channel.clone(),
+                obj_hex.clone(),
+                object_bytes,
+                LOCATOR_PREFIX_BYTES_U32,
+            ) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(MobileVaultError::AuthenticationFailed) => continue,
+                Err(err) => return Err(err),
+            };
+            if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
                 continue;
             }
-            let Some(prefix) = raw.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-                continue;
-            };
-            match shared_shard_locator(&discovery, &folder_id, object_bytes, &obj_id, prefix) {
+            match shared_shard_locator(&discovery, &folder_id, object_bytes, &obj_id, &prefix) {
                 Ok(Some(_)) => {
+                    check_preempted()?;
+                    let raw = match transport.read_channel_object(shared_channel.clone(), obj_hex) {
+                        Ok(bytes) => Zeroizing::new(bytes),
+                        Err(MobileVaultError::AuthenticationFailed) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if raw.len() != object_bytes as usize {
+                        continue;
+                    }
                     report.pulled_objects = report.pulled_objects.saturating_add(1);
                     remaining_frames.push(CloudSyncFrame {
                         id: obj_id,
@@ -1713,17 +2031,30 @@ fn pull_personal_frames_streaming(
         {
             continue;
         }
-        let raw = Zeroizing::new(
-            transport.read_channel_object(channel_hex.to_owned(), hex_lower(&obj_id))?,
-        );
-        if raw.len() != SYNC_OBJECT_BYTES_V1 as usize {
+        let obj_hex = hex_lower(&obj_id);
+        let prefix = match transport.read_channel_object_prefix(
+            channel_hex.to_owned(),
+            obj_hex.clone(),
+            SYNC_OBJECT_BYTES_V1,
+            LOCATOR_PREFIX_BYTES_U32,
+        ) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(MobileVaultError::AuthenticationFailed) => continue,
+            Err(err) => return Err(err),
+        };
+        if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
             continue;
         }
-        let Some(prefix) = raw.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-            continue;
-        };
-        match personal_shard_locator(&channel_secrets, &obj_id, prefix) {
+        match personal_shard_locator(&channel_secrets, &obj_id, &prefix) {
             Ok(Some(_)) => {
+                let raw = match transport.read_channel_object(channel_hex.to_owned(), obj_hex) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(MobileVaultError::AuthenticationFailed) => continue,
+                    Err(err) => return Err(err),
+                };
+                if raw.len() != SYNC_OBJECT_BYTES_V1 as usize {
+                    continue;
+                }
                 report.pulled_objects = report.pulled_objects.saturating_add(1);
                 batch_frames.push(CloudSyncFrame {
                     id: obj_id,
@@ -1819,9 +2150,12 @@ fn retry_pending_files_if_needed(
     let mut fetched_blobs = BTreeMap::new();
     for blob_id in pending_blobs {
         if disk_id_set.contains(&blob_id) {
-            let raw = Zeroizing::new(
-                transport.read_channel_object(channel_hex.to_owned(), hex_lower(&blob_id))?,
-            );
+            let raw =
+                match transport.read_channel_object(channel_hex.to_owned(), hex_lower(&blob_id)) {
+                    Ok(bytes) => Zeroizing::new(bytes),
+                    Err(MobileVaultError::AuthenticationFailed) => continue,
+                    Err(err) => return Err(err),
+                };
             if raw.len() == SYNC_OBJECT_BYTES_V1 as usize {
                 fetched_blobs.insert(
                     blob_id,
@@ -1882,18 +2216,36 @@ fn sync_inbound_shared_folders(
             if ignored.contains(&obj_id) || local_chaff.contains(&obj_id) {
                 continue;
             }
-            let raw = Zeroizing::new(
-                transport.read_channel_object(shared_channel.clone(), hex_lower(&obj_id))?,
-            );
-            if raw.len() != object_bytes as usize {
+            let obj_hex = hex_lower(&obj_id);
+            let prefix = match transport.read_channel_object_prefix(
+                shared_channel.clone(),
+                obj_hex.clone(),
+                object_bytes,
+                LOCATOR_PREFIX_BYTES_U32,
+            ) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(MobileVaultError::AuthenticationFailed) => continue,
+                Err(err) => return Err(err),
+            };
+            if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
                 continue;
             }
-            let Some(prefix) = raw.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-                continue;
-            };
-            match shared_shard_locator(&discovery, &folder.folder_id, object_bytes, &obj_id, prefix)
-            {
+            match shared_shard_locator(
+                &discovery,
+                &folder.folder_id,
+                object_bytes,
+                &obj_id,
+                &prefix,
+            ) {
                 Ok(Some(_)) => {
+                    let raw = match transport.read_channel_object(shared_channel.clone(), obj_hex) {
+                        Ok(bytes) => Zeroizing::new(bytes),
+                        Err(MobileVaultError::AuthenticationFailed) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if raw.len() != object_bytes as usize {
+                        continue;
+                    }
                     report.pulled_objects = report.pulled_objects.saturating_add(1);
                     remaining_frames.push(CloudSyncFrame {
                         id: obj_id,
@@ -2047,8 +2399,8 @@ fn inspect_shared_channel_shards(
     Ok((scan.has_checkpoint, scan.newly_ignored))
 }
 
-/// Scans `<shared_channel>` in `512 KiB` streaming reads to classify valid `0x05`/`0x06` shard IDs
-/// and non-shard `newly_ignored` IDs without holding full frames in memory.
+/// Scans `<shared_channel>` via `64`-byte outer locator prefix reads to classify valid `0x05`/`0x06`
+/// shard IDs and non-shard `newly_ignored` IDs without reading `512 KiB` object bodies.
 ///
 /// # Arguments
 /// * `transport` - Active [`MobileBlindPoolTransport`].
@@ -2076,16 +2428,20 @@ fn collect_shared_structured_ids(
         if ignored.contains(&obj_id) {
             continue;
         }
-        let raw = Zeroizing::new(
-            transport.read_channel_object(shared_channel.to_owned(), hex_lower(&obj_id))?,
-        );
-        if raw.len() != object_bytes as usize {
+        let prefix = match transport.read_channel_object_prefix(
+            shared_channel.to_owned(),
+            hex_lower(&obj_id),
+            object_bytes,
+            LOCATOR_PREFIX_BYTES_U32,
+        ) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(MobileVaultError::AuthenticationFailed) => continue,
+            Err(err) => return Err(err),
+        };
+        if prefix.len() != SYNC_LOCATOR_PREFIX_BYTES {
             continue;
         }
-        let Some(prefix) = raw.get(..SYNC_LOCATOR_PREFIX_BYTES) else {
-            continue;
-        };
-        match shared_shard_locator(discovery, folder_id, object_bytes, &obj_id, prefix) {
+        match shared_shard_locator(discovery, folder_id, object_bytes, &obj_id, &prefix) {
             Ok(Some(desc)) => {
                 if desc.kind == 0x06 {
                     has_checkpoint = true;

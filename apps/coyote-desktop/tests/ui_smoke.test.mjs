@@ -2457,7 +2457,7 @@ function createTauriHarness(doc) {
         return {
           result: "browser_native_host_installed",
           host_binary_path: "/usr/local/bin/coyote-nm-host",
-          written_manifests: ["/Users/test/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyote.vault.nm.json"],
+          written_manifests: ["/Users/test/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyotevault.nm.json"],
         };
       default:
         throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
@@ -5837,7 +5837,7 @@ test("browser extension pairing ticket copy_secret, roster rendering, background
       profile_id: harness.state.profiles[0].profile_id,
       label: "Firefox MacBook",
       browser_family: "firefox",
-      extension_origin: "moz-addon://coyote-vault@coyote.security",
+      extension_origin: "moz-addon://security@coyotevault.com",
       created_at_unix: 1798700000,
       last_used_at_unix: 1798700050,
     },

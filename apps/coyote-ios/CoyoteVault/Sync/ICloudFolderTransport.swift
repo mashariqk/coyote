@@ -123,10 +123,11 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
 }
 
 /// `NSFileCoordinator`-synchronized `MobileBlindPoolTransport` hydrating evicted `.icloud`
-/// placeholders lazily inside `readChannelObject` and writing `524,288`-byte `.bin` objects
-/// atomically inside a security-scoped folder.
+/// placeholders lazily inside `readChannelObject` / `readChannelObjectPrefix` and writing
+/// `524,288`-byte `.bin` objects atomically inside a security-scoped folder.
 public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecked Sendable {
     private static let syncObjectBytes = 524_288
+    private static let maxReasonableObjectBytes: UInt32 = 64 * 1024 * 1024
     private static let maxHydrationPolls = 40
     private static let hydrationSleepSeconds: TimeInterval = 0.15
 
@@ -137,28 +138,32 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
     }
 
     public func listChannels() throws -> [String] {
-        try coordinateRead(at: rootURL) { coordinatedRoot in
-            let fm = FileManager.default
-            guard fm.fileExists(atPath: coordinatedRoot.path) else {
-                return []
-            }
-            let items = try fm.contentsOfDirectory(
-                at: coordinatedRoot,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            )
-            var channels = Set<String>()
-            for url in items {
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if values?.isSymbolicLink == true || values?.isDirectory != true {
-                    continue
+        do {
+            return try coordinateRead(at: rootURL) { coordinatedRoot in
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: coordinatedRoot.path) else {
+                    return []
                 }
-                let name = url.lastPathComponent.lowercased()
-                if Self.isLowerHex(name, length: 64) {
-                    channels.insert(name)
+                let items = try fm.contentsOfDirectory(
+                    at: coordinatedRoot,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                )
+                var channels = Set<String>()
+                for url in items {
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    if values?.isSymbolicLink == true || values?.isDirectory != true {
+                        continue
+                    }
+                    let name = url.lastPathComponent.lowercased()
+                    if Self.isLowerHex(name, length: 64) {
+                        channels.insert(name)
+                    }
                 }
+                return channels.sorted()
             }
-            return channels.sorted()
+        } catch MobileVaultError.AuthenticationFailed {
+            return []
         }
     }
 
@@ -168,60 +173,64 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
     public func listChannelObjects(channelHex: String) throws -> [String] {
         try Self.validateHex(channelHex, length: 64)
         let channelURL = rootURL.appendingPathComponent(channelHex, isDirectory: true)
-        return try coordinateRead(at: channelURL) { coordinatedDir in
-            let fm = FileManager.default
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: coordinatedDir.path, isDirectory: &isDir), isDir.boolValue else {
-                return []
+        do {
+            return try coordinateRead(at: channelURL) { coordinatedDir in
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: coordinatedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                    return []
+                }
+                let entries = try fm.contentsOfDirectory(
+                    at: coordinatedDir,
+                    includingPropertiesForKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey,
+                        .fileSizeKey,
+                        .isUbiquitousItemKey,
+                        .ubiquitousItemDownloadingStatusKey,
+                    ],
+                    options: []
+                )
+                var objectIds = Set<String>()
+                for entry in entries {
+                    let name = entry.lastPathComponent
+                    let lower = name.lowercased()
+                    if lower.hasPrefix(".tmp-") || lower.hasSuffix(".part") {
+                        continue
+                    }
+                    let values = try? entry.resourceValues(forKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey,
+                        .fileSizeKey,
+                        .isUbiquitousItemKey,
+                        .ubiquitousItemDownloadingStatusKey,
+                    ])
+                    if values?.isSymbolicLink == true {
+                        continue
+                    }
+                    if let evictedStem = Self.parseEvictedICloudStem(lower) {
+                        objectIds.insert(evictedStem)
+                        continue
+                    }
+                    guard lower.hasSuffix(".bin") else {
+                        continue
+                    }
+                    let stem = String(lower.dropLast(4))
+                    guard Self.isLowerHex(stem, length: 32) else {
+                        continue
+                    }
+                    let isUnfetchedUbiquitous = values?.isUbiquitousItem == true
+                        && values?.ubiquitousItemDownloadingStatus != .current
+                    if isUnfetchedUbiquitous {
+                        objectIds.insert(stem)
+                    } else if values?.isRegularFile == true && values?.fileSize == Self.syncObjectBytes {
+                        objectIds.insert(stem)
+                    }
+                }
+                return objectIds.sorted()
             }
-            let entries = try fm.contentsOfDirectory(
-                at: coordinatedDir,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey,
-                    .isSymbolicLinkKey,
-                    .fileSizeKey,
-                    .isUbiquitousItemKey,
-                    .ubiquitousItemDownloadingStatusKey,
-                ],
-                options: []
-            )
-            var objectIds = Set<String>()
-            for entry in entries {
-                let name = entry.lastPathComponent
-                let lower = name.lowercased()
-                if lower.hasPrefix(".tmp-") || lower.hasSuffix(".part") {
-                    continue
-                }
-                let values = try? entry.resourceValues(forKeys: [
-                    .isRegularFileKey,
-                    .isSymbolicLinkKey,
-                    .fileSizeKey,
-                    .isUbiquitousItemKey,
-                    .ubiquitousItemDownloadingStatusKey,
-                ])
-                if values?.isSymbolicLink == true {
-                    continue
-                }
-                if let evictedStem = Self.parseEvictedICloudStem(lower) {
-                    objectIds.insert(evictedStem)
-                    continue
-                }
-                guard lower.hasSuffix(".bin") else {
-                    continue
-                }
-                let stem = String(lower.dropLast(4))
-                guard Self.isLowerHex(stem, length: 32) else {
-                    continue
-                }
-                let isUnfetchedUbiquitous = values?.isUbiquitousItem == true
-                    && values?.ubiquitousItemDownloadingStatus != .current
-                if isUnfetchedUbiquitous {
-                    objectIds.insert(stem)
-                } else if values?.isRegularFile == true && values?.fileSize == Self.syncObjectBytes {
-                    objectIds.insert(stem)
-                }
-            }
-            return objectIds.sorted()
+        } catch MobileVaultError.AuthenticationFailed {
+            return []
         }
     }
 
@@ -233,7 +242,11 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         let evictedURL = channelURL.appendingPathComponent(".\(objectIdHex).bin.icloud", isDirectory: false)
 
         if FileManager.default.fileExists(atPath: evictedURL.path) {
-            try hydrateUbiquitousFile(placeholderOrTarget: evictedURL, targetURL: targetURL)
+            try hydrateUbiquitousFile(
+                placeholderOrTarget: evictedURL,
+                targetURL: targetURL,
+                expectedBytes: Self.syncObjectBytes
+            )
         } else if FileManager.default.fileExists(atPath: targetURL.path) {
             let values = try? targetURL.resourceValues(forKeys: [
                 .isUbiquitousItemKey,
@@ -241,12 +254,18 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
             ])
             if values?.isUbiquitousItem == true,
                values?.ubiquitousItemDownloadingStatus != .current {
-                try hydrateUbiquitousFile(placeholderOrTarget: targetURL, targetURL: targetURL)
+                try hydrateUbiquitousFile(
+                    placeholderOrTarget: targetURL,
+                    targetURL: targetURL,
+                    expectedBytes: Self.syncObjectBytes
+                )
             }
         }
 
         return try coordinateRead(at: targetURL) { coordinatedTarget in
-            let values = try coordinatedTarget.resourceValues(forKeys: [
+            var freshTarget = coordinatedTarget
+            freshTarget.removeAllCachedResourceValues()
+            let values = try freshTarget.resourceValues(forKeys: [
                 .isRegularFileKey,
                 .isSymbolicLinkKey,
                 .fileSizeKey,
@@ -261,6 +280,144 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
                 throw MobileVaultError.AuthenticationFailed
             }
             return data
+        }
+    }
+
+    public func readChannelObjectPrefix(
+        channelHex: String,
+        objectIdHex: String,
+        expectedBytes: UInt32,
+        prefixBytes: UInt32
+    ) throws -> Data {
+        try Self.validateHex(channelHex, length: 64)
+        try Self.validateHex(objectIdHex, length: 32)
+        guard Self.isValidObjectBytesShape(expectedBytes) else {
+            throw MobileVaultError.InvalidInput(reason: "Invalid blind-pool object byte size.")
+        }
+        let expectedSize = Int(expectedBytes)
+        let prefixCount = Int(prefixBytes)
+        guard prefixCount > 0,
+              prefixCount <= Self.syncObjectBytes,
+              prefixCount <= expectedSize else {
+            throw MobileVaultError.InvalidInput(reason: "Invalid blind-pool prefix read bounds.")
+        }
+
+        let channelURL = rootURL.appendingPathComponent(channelHex, isDirectory: true)
+        let targetURL = channelURL.appendingPathComponent("\(objectIdHex).bin", isDirectory: false)
+        let evictedURL = channelURL.appendingPathComponent(".\(objectIdHex).bin.icloud", isDirectory: false)
+
+        if FileManager.default.fileExists(atPath: evictedURL.path) {
+            try hydrateUbiquitousFile(
+                placeholderOrTarget: evictedURL,
+                targetURL: targetURL,
+                expectedBytes: expectedSize
+            )
+        } else if FileManager.default.fileExists(atPath: targetURL.path) {
+            let values = try? targetURL.resourceValues(forKeys: [
+                .isUbiquitousItemKey,
+                .ubiquitousItemDownloadingStatusKey,
+            ])
+            if values?.isUbiquitousItem == true,
+               values?.ubiquitousItemDownloadingStatus != .current {
+                try hydrateUbiquitousFile(
+                    placeholderOrTarget: targetURL,
+                    targetURL: targetURL,
+                    expectedBytes: expectedSize
+                )
+            }
+        }
+
+        return try coordinateRead(at: targetURL) { coordinatedTarget in
+            var freshTarget = coordinatedTarget
+            freshTarget.removeAllCachedResourceValues()
+            let values = try freshTarget.resourceValues(forKeys: [
+                .isRegularFileKey,
+                .isSymbolicLinkKey,
+                .fileSizeKey,
+            ])
+            guard values.isSymbolicLink != true,
+                  values.isRegularFile == true,
+                  values.fileSize == expectedSize else {
+                throw MobileVaultError.AuthenticationFailed
+            }
+            let handle = try FileHandle(forReadingFrom: coordinatedTarget)
+            defer {
+                try? handle.close()
+            }
+            let data = try handle.read(upToCount: prefixCount) ?? Data()
+            guard data.count == prefixCount else {
+                throw MobileVaultError.AuthenticationFailed
+            }
+            return data
+        }
+    }
+
+    public func probeFutureObjectIds(
+        channelHex: String,
+        expectedBytes: UInt32
+    ) throws -> [String] {
+        try Self.validateHex(channelHex, length: 64)
+        guard Self.isValidObjectBytesShape(expectedBytes) else {
+            throw MobileVaultError.InvalidInput(reason: "Invalid blind-pool object byte size.")
+        }
+        let expectedSize = Int(expectedBytes)
+        let channelURL = rootURL.appendingPathComponent(channelHex, isDirectory: true)
+        do {
+            return try coordinateRead(at: channelURL) { coordinatedDir in
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: coordinatedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                    return []
+                }
+                let entries = try fm.contentsOfDirectory(
+                    at: coordinatedDir,
+                    includingPropertiesForKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey,
+                        .fileSizeKey,
+                        .isUbiquitousItemKey,
+                        .ubiquitousItemDownloadingStatusKey,
+                    ],
+                    options: []
+                )
+                var objectIds = Set<String>()
+                for entry in entries {
+                    let lower = entry.lastPathComponent.lowercased()
+                    if lower.hasPrefix(".tmp-") || lower.hasSuffix(".part") {
+                        continue
+                    }
+                    let values = try? entry.resourceValues(forKeys: [
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey,
+                        .fileSizeKey,
+                        .isUbiquitousItemKey,
+                        .ubiquitousItemDownloadingStatusKey,
+                    ])
+                    if values?.isSymbolicLink == true {
+                        continue
+                    }
+                    if let evictedStem = Self.parseEvictedICloudStem(lower) {
+                        if values?.fileSize == expectedSize
+                            || Self.evictedICloudLogicalSize(at: entry, stubFileSize: values?.fileSize) == expectedSize {
+                            objectIds.insert(evictedStem)
+                        }
+                        continue
+                    }
+                    guard lower.hasSuffix(".bin") else {
+                        continue
+                    }
+                    let stem = String(lower.dropLast(4))
+                    guard Self.isLowerHex(stem, length: 32) else {
+                        continue
+                    }
+                    if values?.isRegularFile == true && values?.fileSize == expectedSize {
+                        objectIds.insert(stem)
+                    }
+                }
+                return objectIds.sorted()
+            }
+        } catch MobileVaultError.AuthenticationFailed {
+            return []
         }
     }
 
@@ -325,33 +482,45 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         let targetURL = channelURL.appendingPathComponent("\(objectIdHex).bin", isDirectory: false)
         let evictedURL = channelURL.appendingPathComponent(".\(objectIdHex).bin.icloud", isDirectory: false)
         let fm = FileManager.default
-        if fm.fileExists(atPath: targetURL.path) {
-            try coordinateWrite(at: targetURL, options: .forDeleting) { coordinatedTarget in
-                if fm.fileExists(atPath: coordinatedTarget.path) {
-                    try fm.removeItem(at: coordinatedTarget)
+        for candidate in [targetURL, evictedURL, targetURL] where fm.fileExists(atPath: candidate.path) {
+            do {
+                try coordinateWrite(at: candidate, options: .forDeleting) { coordinated in
+                    do {
+                        try fm.removeItem(at: coordinated)
+                    } catch where Self.isMissingFileError(error) {
+                        // Already unlinked or swapped between hydrated and `.icloud` state concurrently.
+                    }
                 }
-            }
-        } else if fm.fileExists(atPath: evictedURL.path) {
-            try coordinateWrite(at: evictedURL, options: .forDeleting) { coordinatedEvicted in
-                if fm.fileExists(atPath: coordinatedEvicted.path) {
-                    try fm.removeItem(at: coordinatedEvicted)
-                }
+            } catch MobileVaultError.Storage where !fm.fileExists(atPath: candidate.path) {
+                // Coordinated target vanished before `.forDeleting` acquired lock.
             }
         }
     }
 
-    private func hydrateUbiquitousFile(placeholderOrTarget: URL, targetURL: URL) throws {
+    private func hydrateUbiquitousFile(
+        placeholderOrTarget: URL,
+        targetURL: URL,
+        expectedBytes: Int
+    ) throws {
         do {
             try FileManager.default.startDownloadingUbiquitousItem(at: placeholderOrTarget)
         } catch {
-            throw MobileVaultError.Network(
-                reason: "Failed to trigger iCloud Drive download for \(targetURL.lastPathComponent): \(error.localizedDescription)"
-            )
+            if Self.isMissingFileError(error) {
+                if !FileManager.default.fileExists(atPath: targetURL.path) {
+                    throw MobileVaultError.AuthenticationFailed
+                }
+            } else {
+                throw MobileVaultError.Network(
+                    reason: "Failed to trigger iCloud Drive download for \(targetURL.lastPathComponent): \(error.localizedDescription)"
+                )
+            }
         }
         let fm = FileManager.default
         for _ in 0..<Self.maxHydrationPolls {
             if fm.fileExists(atPath: targetURL.path) {
-                let values = try? targetURL.resourceValues(forKeys: [
+                var probeURL = targetURL
+                probeURL.removeAllCachedResourceValues()
+                let values = try? probeURL.resourceValues(forKeys: [
                     .isRegularFileKey,
                     .fileSizeKey,
                     .isUbiquitousItemKey,
@@ -361,7 +530,7 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
                     || values?.ubiquitousItemDownloadingStatus == .current
                 if downloaded,
                    values?.isRegularFile == true,
-                   values?.fileSize == Self.syncObjectBytes {
+                   (values?.fileSize == expectedBytes || values?.isUbiquitousItem == true) {
                     return
                 }
             }
@@ -372,6 +541,23 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         )
     }
 
+    private static func isMissingFileError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain {
+            if nsErr.code == NSFileReadNoSuchFileError || nsErr.code == NSFileNoSuchFileError {
+                return true
+            }
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error,
+           isMissingFileError(underlying) {
+            return true
+        }
+        return false
+    }
+
     private func coordinateRead<T>(at url: URL, _ body: (URL) throws -> T) throws -> T {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordError: NSError?
@@ -380,6 +566,9 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
             blockResult = Result { try body(newURL) }
         }
         if let err = coordError {
+            if Self.isMissingFileError(err) {
+                throw MobileVaultError.AuthenticationFailed
+            }
             throw MobileVaultError.Storage(reason: err.localizedDescription)
         }
         guard let result = blockResult else {
@@ -390,6 +579,9 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         } catch let mobileErr as MobileVaultError {
             throw mobileErr
         } catch {
+            if Self.isMissingFileError(error) {
+                throw MobileVaultError.AuthenticationFailed
+            }
             throw MobileVaultError.Storage(reason: error.localizedDescription)
         }
     }
@@ -429,6 +621,26 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         guard start < end else { return nil }
         let stem = String(lowerName[start..<end])
         return isLowerHex(stem, length: 32) ? stem : nil
+    }
+
+    private static func evictedICloudLogicalSize(at stubURL: URL, stubFileSize: Int?) -> Int? {
+        guard let size = stubFileSize, size > 0, size <= 4096,
+              let raw = try? Data(contentsOf: stubURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: raw,
+                  options: [],
+                  format: nil
+              ) as? [String: Any],
+              let number = plist["NSURLFileSizeKey"] as? NSNumber else {
+            return nil
+        }
+        return number.intValue
+    }
+
+    private static func isValidObjectBytesShape(_ bytes: UInt32) -> Bool {
+        bytes >= UInt32(syncObjectBytes)
+            && bytes <= maxReasonableObjectBytes
+            && (bytes & (bytes - 1)) == 0
     }
 
     private static func validateHex(_ value: String, length: Int) throws {

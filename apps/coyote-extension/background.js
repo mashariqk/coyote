@@ -7,10 +7,16 @@
  * Security invariants:
  * - Holds zero vault databases, zero vault encryption keys, and zero core cipher or KDF logic,
  *   and makes zero external network requests (`connect-src 'self'` strictly for packaged `.wasm`).
- * - Signs every paired Native Messaging request to `com.coyote.vault.nm` with WebCrypto
+ * - Imports pairing secrets into non-extractable WebCrypto `HMAC-SHA256` `CryptoKey` handles
+ *   (`extractable: false`) persisted in IndexedDB (`coyote_browser_bridge_v1` / `crypto_keys`) while
+ *   storing strictly non-secret metadata (`{ pairingId, profileId, label, nextSeq }`) in `storage.local`.
+ * - Signs every paired Native Messaging request to `com.coyotevault.nm` with WebCrypto
  *   `HMAC-SHA256` (`coyote-browser-hmac-v2`) using 16 little-endian `u32`-length-prefixed fields
  *   bound to `(pairing_id, profile_id, canonical_extension_origin, seq, timestamp_ms, nonce_hex, ...)`
  *   with a strictly serialized `+1` sequence counter persisted in `storage.local`.
+ * - Survives MV3 service-worker idle suspension across 60-second login/OAuth redirects by sealing
+ *   staged `passwordBytes` into RAM-only `storage.session` under an ephemeral non-extractable
+ *   `AES-GCM` 256-bit `CryptoKey` bound to `"coyote_session_epoch"` and destroyed on lock/unpair.
  * - Derives autofill `tab_origin` exclusively from browser-verified top-level `frameId === 0`
  *   senders and probes content-script liveness before decrypting credentials so unreachable tabs
  *   never consume a `10-in-10s` Velocity Guard slot.
@@ -18,13 +24,29 @@
 
 import { classifyPageFieldsWithWasm } from "./wasm_loader.js";
 
-export const NATIVE_HOST_NAME = "com.coyote.vault.nm";
+export const NATIVE_HOST_NAME = "com.coyotevault.nm";
 const PAIRING_STORAGE_KEY = "coyote_pairing_v2";
+const PAIRING_KEY_DB_NAME = "coyote_browser_bridge_v1";
+const PAIRING_KEY_DB_VERSION = 1;
+const CRYPTO_KEYS_STORE = "crypto_keys";
+const ACTIVE_PAIRING_HMAC_KEY_ID = "active_pairing_hmac_key";
+const EPHEMERAL_SESSION_STAGE_KEY_ID = "ephemeral_session_stage_key";
+const SESSION_EPOCH_STORAGE_KEY = "coyote_session_epoch";
+const STAGED_LOGINS_SESSION_KEY = "coyote_staged_logins_v1";
 const MAX_STAGED_TABS = 16;
 const STAGED_LOGIN_TTL_MS = 60_000;
 
 let rpcMutexTail = Promise.resolve();
+let sessionStageMutexTail = Promise.resolve();
+let volatileStateWipeEpoch = 0;
 let standaloneFallbackSeq = 0;
+
+/**
+ * Ephemeral in-memory `CryptoKey` fallback map used strictly in headless Node.js unit tests where
+ * `globalThis.indexedDB` is absent (`secretBase64` is never written to `storage.local`).
+ * @type {Map<string, any>}
+ */
+const ephemeralKeyFallbackMap = new Map();
 
 /**
  * Volatile per-boot 32-byte salt used to hash recently autofilled `(origin, username, password)`
@@ -32,7 +54,7 @@ let standaloneFallbackSeq = 0;
  */
 const ephemeralAutofillSalt = (() => {
   const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
+  globalThis.crypto.getRandomValues(bytes);
   return bytes;
 })();
 
@@ -86,6 +108,23 @@ function enqueueAuthenticatedRpc(taskFn) {
 }
 
 /**
+ * Serializes all `storage.session` and ephemeral session-stage `AES-GCM` `CryptoKey` operations
+ * through a single FIFO Promise queue so concurrent tab submissions, MV3 worker hydrations, and
+ * lock/unpair wipes never race.
+ * @template T
+ * @param {() => Promise<T>} taskFn - Async operation to execute inside the session-stage mutex.
+ * @returns {Promise<T>} Result of `taskFn`.
+ */
+function enqueueSessionStageOp(taskFn) {
+  const run = sessionStageMutexTail.then(taskFn, taskFn);
+  sessionStageMutexTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+/**
  * Computes the canonical lowercase caller extension origin matching `coyote-nm-host` `argv`:
  * - Chromium: `chrome-extension://<32-char-id>`
  * - Firefox: `moz-addon://<gecko-addon-id>` (or `moz-extension://<uuid>` if `runtime.id` is a UUID)
@@ -114,7 +153,7 @@ export function base64ToBytes(base64Text) {
   const normalized = base64Text.trim().replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - (normalized.length % 4)) % 4;
   const padded = normalized + "=".repeat(padLen);
-  const binary = atob(padded);
+  const binary = globalThis.atob(padded);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     out[i] = binary.charCodeAt(i);
@@ -146,7 +185,7 @@ export function bytesToBase64NoPad(bytes) {
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]);
   }
-  return btoa(binary).replace(/=+$/g, "");
+  return globalThis.btoa(binary).replace(/=+$/g, "");
 }
 
 /**
@@ -168,8 +207,448 @@ function bytesToHex(bytes) {
  */
 export function generateNonceHex32() {
   const buf = new Uint8Array(16);
-  crypto.getRandomValues(buf);
+  globalThis.crypto.getRandomValues(buf);
   return bytesToHex(buf);
+}
+
+/**
+ * Checks whether `candidate` is a valid non-extractable WebCrypto `HMAC` signing `CryptoKey`.
+ * @param {any} candidate - Candidate key object.
+ * @returns {boolean} `true` strictly for non-extractable `HMAC` `CryptoKey` objects with `"sign"` usage.
+ */
+function isValidHmacCryptoKey(candidate) {
+  if (!candidate || typeof candidate !== "object") {
+    return false;
+  }
+  if (typeof globalThis.CryptoKey === "function" && !(candidate instanceof globalThis.CryptoKey)) {
+    if (Object.prototype.toString.call(candidate) !== "[object CryptoKey]") {
+      return false;
+    }
+  }
+  return (
+    candidate.type === "secret" &&
+    candidate.extractable === false &&
+    candidate.algorithm?.name === "HMAC" &&
+    Array.isArray(candidate.usages) &&
+    candidate.usages.includes("sign")
+  );
+}
+
+/**
+ * Checks whether `candidate` is a valid non-extractable WebCrypto `AES-GCM` `CryptoKey`.
+ * @param {any} candidate - Candidate key object.
+ * @returns {boolean} `true` strictly for non-extractable `AES-GCM` `CryptoKey` objects with `"encrypt"` and `"decrypt"` usages.
+ */
+function isValidAesGcmCryptoKey(candidate) {
+  if (!candidate || typeof candidate !== "object") {
+    return false;
+  }
+  if (typeof globalThis.CryptoKey === "function" && !(candidate instanceof globalThis.CryptoKey)) {
+    if (Object.prototype.toString.call(candidate) !== "[object CryptoKey]") {
+      return false;
+    }
+  }
+  return (
+    candidate.type === "secret" &&
+    candidate.extractable === false &&
+    candidate.algorithm?.name === "AES-GCM" &&
+    Array.isArray(candidate.usages) &&
+    candidate.usages.includes("encrypt") &&
+    candidate.usages.includes("decrypt")
+  );
+}
+
+/**
+ * Checks whether `globalThis.indexedDB` is available in the current runtime.
+ * @returns {boolean} `true` when IndexedDB is present.
+ */
+function hasIndexedDb() {
+  return typeof globalThis.indexedDB !== "undefined" && globalThis.indexedDB !== null;
+}
+
+/**
+ * Opens the extension-isolated IndexedDB key database (`"coyote_browser_bridge_v1"`, object store
+ * `"crypto_keys"`) holding non-extractable WebCrypto `CryptoKey` handles.
+ * @returns {Promise<IDBDatabase>} Open IndexedDB handle.
+ */
+export function openPairingKeyDb() {
+  return new Promise((resolve, reject) => {
+    if (!hasIndexedDb()) {
+      reject(new Error("IndexedDB is unavailable in this runtime."));
+      return;
+    }
+    let req;
+    try {
+      req = globalThis.indexedDB.open(PAIRING_KEY_DB_NAME, PAIRING_KEY_DB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(CRYPTO_KEYS_STORE)) {
+        db.createObjectStore(CRYPTO_KEYS_STORE);
+      }
+    };
+    req.onsuccess = () => {
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      reject(req.error || new Error("Failed to open Coyote IndexedDB key store."));
+    };
+    req.onblocked = () => {
+      reject(new Error("Coyote IndexedDB key store open was blocked."));
+    };
+  });
+}
+
+/**
+ * Reads a structured-cloned record from the `"crypto_keys"` IndexedDB store.
+ * @param {string} recordKey - Object store key (`"active_pairing_hmac_key"` or `"ephemeral_session_stage_key"`).
+ * @returns {Promise<any | null>} Stored key record or `null`.
+ */
+async function idbGetCryptoRecord(recordKey) {
+  const db = await openPairingKeyDb();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (typeof db.close === "function") db.close();
+      } catch (_closeErr) {
+        // Ignore close errors.
+      }
+      if (err) reject(err);
+      else resolve(value ?? null);
+    };
+    try {
+      const tx = db.transaction(CRYPTO_KEYS_STORE, "readonly");
+      const store = tx.objectStore(CRYPTO_KEYS_STORE);
+      const req = store.get(recordKey);
+      req.onsuccess = () => finish(null, req.result ?? null);
+      req.onerror = () => finish(req.error || new Error("IndexedDB key read failed."), null);
+      tx.onabort = () => finish(tx.error || new Error("IndexedDB key read aborted."), null);
+      tx.onerror = () => finish(tx.error || new Error("IndexedDB key read tx error."), null);
+    } catch (err) {
+      finish(err, null);
+    }
+  });
+}
+
+/**
+ * Persists a structured-cloned record inside the `"crypto_keys"` IndexedDB store.
+ * @param {string} recordKey - Object store key.
+ * @param {any} value - Record containing a non-extractable `CryptoKey`.
+ * @returns {Promise<void>} Resolves once committed.
+ */
+async function idbPutCryptoRecord(recordKey, value) {
+  const db = await openPairingKeyDb();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (typeof db.close === "function") db.close();
+      } catch (_closeErr) {
+        // Ignore close errors.
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    try {
+      const tx = db.transaction(CRYPTO_KEYS_STORE, "readwrite");
+      const store = tx.objectStore(CRYPTO_KEYS_STORE);
+      const req = store.put(value, recordKey);
+      req.onerror = () => finish(req.error || new Error("IndexedDB key write failed."));
+      tx.oncomplete = () => finish(null);
+      tx.onabort = () => finish(tx.error || new Error("IndexedDB key write aborted."));
+      tx.onerror = () => finish(tx.error || new Error("IndexedDB key write tx error."));
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+/**
+ * Deletes `recordKey` from the `"crypto_keys"` IndexedDB store.
+ * @param {string} recordKey - Object store key.
+ * @returns {Promise<void>} Resolves once committed.
+ */
+async function idbDeleteCryptoRecord(recordKey) {
+  const db = await openPairingKeyDb();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (typeof db.close === "function") db.close();
+      } catch (_closeErr) {
+        // Ignore close errors.
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    try {
+      const tx = db.transaction(CRYPTO_KEYS_STORE, "readwrite");
+      const store = tx.objectStore(CRYPTO_KEYS_STORE);
+      const req = store.delete(recordKey);
+      req.onerror = () => finish(req.error || new Error("IndexedDB key delete failed."));
+      tx.oncomplete = () => finish(null);
+      tx.onabort = () => finish(tx.error || new Error("IndexedDB key delete aborted."));
+      tx.onerror = () => finish(tx.error || new Error("IndexedDB key delete tx error."));
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+/**
+ * Reads a `CryptoKey` record from IndexedDB when available, falling back strictly to the ephemeral
+ * in-memory `ephemeralKeyFallbackMap` in headless Node.js tests without `globalThis.indexedDB`.
+ * @param {string} recordKey - Store key.
+ * @returns {Promise<any | null>} Stored record or `null`.
+ */
+async function readCryptoKeyRecord(recordKey) {
+  if (hasIndexedDb()) {
+    return idbGetCryptoRecord(recordKey);
+  }
+  return ephemeralKeyFallbackMap.get(recordKey) ?? null;
+}
+
+/**
+ * Writes a `CryptoKey` record to IndexedDB when available, or to `ephemeralKeyFallbackMap` in
+ * headless Node.js unit tests without `globalThis.indexedDB`.
+ * @param {string} recordKey - Store key.
+ * @param {any} value - Record containing a non-extractable `CryptoKey`.
+ * @returns {Promise<void>} Resolves once stored.
+ */
+async function writeCryptoKeyRecord(recordKey, value) {
+  if (hasIndexedDb()) {
+    ephemeralKeyFallbackMap.delete(recordKey);
+    await idbPutCryptoRecord(recordKey, value);
+    return;
+  }
+  ephemeralKeyFallbackMap.set(recordKey, value);
+}
+
+/**
+ * Deletes `recordKey` from both `ephemeralKeyFallbackMap` and IndexedDB (when available).
+ * @param {string} recordKey - Store key.
+ * @returns {Promise<void>} Resolves once removed.
+ */
+async function deleteCryptoKeyRecord(recordKey) {
+  ephemeralKeyFallbackMap.delete(recordKey);
+  if (hasIndexedDb()) {
+    try {
+      await idbDeleteCryptoRecord(recordKey);
+    } catch (_err) {
+      // Best-effort cleanup if IndexedDB was already cleared or blocked.
+    }
+  }
+}
+
+/**
+ * Decodes a 32-byte Base64 pairing secret, imports it into WebCrypto as a non-extractable
+ * `HMAC-SHA256` signing `CryptoKey` (`extractable: false`), and zeroizes `rawBytes` in `finally`.
+ * @param {string} secretBase64 - 32-byte Base64 pairing secret.
+ * @returns {Promise<CryptoKey>} Non-extractable `HMAC-SHA256` `CryptoKey`.
+ */
+async function importPairingHmacKey(secretBase64) {
+  const rawBytes = base64ToBytes(secretBase64);
+  try {
+    if (rawBytes.byteLength !== 32) {
+      throw new Error(`Invalid pairing secret length (${rawBytes.byteLength} bytes).`);
+    }
+    return await globalThis.crypto.subtle.importKey(
+      "raw",
+      rawBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  } finally {
+    rawBytes.fill(0);
+  }
+}
+
+/**
+ * Invokes `get`, `set`, or `remove` on a WebExtension storage area (`local` or `session`),
+ * enforcing strict 1-argument Promise arity on Firefox (`globalThis.browser`) while supporting
+ * both callback (`chrome.runtime.lastError`) and Promise APIs on Chromium (`globalThis.chrome`).
+ * @param {object} area - WebExtension `StorageArea`.
+ * @param {boolean} isFirefoxBrowser - Whether `area` belongs to `globalThis.browser`.
+ * @param {"get" | "set" | "remove"} methodName - Storage method to invoke.
+ * @param {string | Array<string> | object} arg - Single storage argument.
+ * @returns {Promise<any>} Resolved storage response.
+ */
+async function invokeExtensionStorageMethod(area, isFirefoxBrowser, methodName, arg) {
+  const fn = area?.[methodName];
+  if (typeof fn !== "function") {
+    throw new Error(`Storage method ${methodName} is unavailable.`);
+  }
+  if (isFirefoxBrowser) {
+    return await fn.call(area, arg);
+  }
+  if (fn.length >= 2) {
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        const lastErr = globalThis.chrome?.runtime?.lastError;
+        if (lastErr) {
+          reject(new Error(lastErr.message || `chrome.storage ${methodName} failed.`));
+        } else {
+          resolve(val);
+        }
+      };
+      try {
+        const maybe = fn.call(area, arg, finish);
+        if (maybe && typeof maybe.then === "function") {
+          maybe.then(finish).catch((err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+        }
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    });
+  }
+  return await fn.call(area, arg);
+}
+
+/**
+ * Resolves `storage.local` alongside whether the active namespace is `globalThis.browser`.
+ * @returns {{ area: object, isFirefox: boolean } | null} Local storage descriptor or `null`.
+ */
+function resolveLocalStorageArea() {
+  if (globalThis.browser?.storage?.local) {
+    return { area: globalThis.browser.storage.local, isFirefox: true };
+  }
+  if (globalThis.chrome?.storage?.local) {
+    return { area: globalThis.chrome.storage.local, isFirefox: false };
+  }
+  return null;
+}
+
+/**
+ * Resolves RAM-only `storage.session` alongside whether the active namespace is `globalThis.browser`.
+ * @returns {{ area: object, isFirefox: boolean } | null} Session storage descriptor or `null`.
+ */
+function resolveSessionStorageArea() {
+  if (globalThis.browser?.storage?.session) {
+    return { area: globalThis.browser.storage.session, isFirefox: true };
+  }
+  if (globalThis.chrome?.storage?.session) {
+    return { area: globalThis.chrome.storage.session, isFirefox: false };
+  }
+  return null;
+}
+
+/**
+ * Checks whether RAM-only `storage.session` is available in the current WebExtension runtime.
+ * @returns {boolean} `true` when `storage.session` is supported.
+ */
+function hasStorageSession() {
+  const desc = resolveSessionStorageArea();
+  return Boolean(
+    desc &&
+      typeof desc.area.get === "function" &&
+      typeof desc.area.set === "function" &&
+      typeof desc.area.remove === "function"
+  );
+}
+
+/**
+ * Reads `key` from `storage.local` across Firefox Promise and Chromium callback/Promise APIs.
+ * @param {string} key - Storage key.
+ * @returns {Promise<object>} Key-value result object.
+ */
+async function storageLocalGet(key) {
+  const desc = resolveLocalStorageArea();
+  if (!desc) return {};
+  return (await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "get", key)) || {};
+}
+
+/**
+ * Writes `items` into `storage.local` across Firefox Promise and Chromium callback/Promise APIs.
+ * @param {object} items - Key-value pairs to store.
+ * @returns {Promise<void>}
+ */
+async function storageLocalSet(items) {
+  const desc = resolveLocalStorageArea();
+  if (!desc) return;
+  await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "set", items);
+}
+
+/**
+ * Removes `key` from `storage.local` across Firefox Promise and Chromium callback/Promise APIs.
+ * @param {string} key - Storage key to delete.
+ * @returns {Promise<void>}
+ */
+async function storageLocalRemove(key) {
+  const desc = resolveLocalStorageArea();
+  if (!desc) return;
+  await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "remove", key);
+}
+
+/**
+ * Reads `key` from RAM-only `storage.session`, enforcing strict 1-arg Promise arity on
+ * `globalThis.browser.storage.session` and degrading gracefully to `{}` when unavailable.
+ * @param {string} key - Session storage key.
+ * @returns {Promise<object>} Key-value result object (or `{}` if unavailable).
+ */
+export async function storageSessionGet(key) {
+  const desc = resolveSessionStorageArea();
+  if (!desc || typeof desc.area.get !== "function") return {};
+  try {
+    return (await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "get", key)) || {};
+  } catch (_err) {
+    return {};
+  }
+}
+
+/**
+ * Writes `items` into RAM-only `storage.session`, enforcing strict 1-arg Promise arity on
+ * `globalThis.browser.storage.session` and degrading gracefully to in-memory-only when unavailable.
+ * @param {object} items - Key-value pairs to store in `storage.session`.
+ * @returns {Promise<boolean>} `true` if persisted to `storage.session`; `false` if unavailable.
+ */
+export async function storageSessionSet(items) {
+  const desc = resolveSessionStorageArea();
+  if (!desc || typeof desc.area.set !== "function") return false;
+  try {
+    await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "set", items);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+/**
+ * Removes `key` from RAM-only `storage.session`, enforcing strict 1-arg Promise arity on
+ * `globalThis.browser.storage.session` and degrading gracefully when unavailable.
+ * @param {string} key - Session storage key to remove.
+ * @returns {Promise<boolean>} `true` if removed; `false` if unavailable.
+ */
+export async function storageSessionRemove(key) {
+  const desc = resolveSessionStorageArea();
+  if (!desc || typeof desc.area.remove !== "function") return false;
+  try {
+    await invokeExtensionStorageMethod(desc.area, desc.isFirefox, "remove", key);
+    return true;
+  } catch (_err) {
+    return false;
+  }
 }
 
 /**
@@ -243,8 +722,9 @@ export function encodeLengthPrefixedHmacFields(fields) {
  * @param {object} params - Signing parameters.
  * @param {string} params.pairingId - Paired browser UUID.
  * @param {string} params.profileId - Bound vault profile UUID.
- * @param {string} [params.secretBase64] - 32-byte unpadded Base64 HMAC secret.
- * @param {string} [params.secretHex] - Optional 64-hex HMAC secret alternative for tests.
+ * @param {CryptoKey | null} [params.cryptoKey] - Non-extractable WebCrypto `HMAC-SHA256` signing key.
+ * @param {string} [params.secretBase64] - Optional 32-byte unpadded Base64 HMAC secret for standalone tests.
+ * @param {string} [params.secretHex] - Optional 64-hex HMAC secret alternative for standalone tests.
  * @param {string} params.extensionOrigin - Canonical lowercase extension origin.
  * @param {string} params.operation - Canonical operation name.
  * @param {number} [params.seq] - Monotonic sequence number (`>= 1`).
@@ -263,6 +743,7 @@ export function encodeLengthPrefixedHmacFields(fields) {
 export async function signBrowserRequest({
   pairingId,
   profileId,
+  cryptoKey = null,
   secretBase64 = "",
   secretHex = "",
   extensionOrigin,
@@ -283,15 +764,24 @@ export async function signBrowserRequest({
     typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 1
       ? seq
       : (standaloneFallbackSeq += 1);
-  const rawKey = secretBase64 ? base64ToBytes(secretBase64) : hexToBytes(secretHex);
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    rawKey,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  rawKey.fill(0);
+  let signingKey = isValidHmacCryptoKey(cryptoKey) ? cryptoKey : null;
+  if (!signingKey) {
+    if (!secretBase64 && !secretHex) {
+      throw new Error("Missing pairing HMAC CryptoKey for signBrowserRequest.");
+    }
+    const rawKey = secretBase64 ? base64ToBytes(secretBase64) : hexToBytes(secretHex);
+    try {
+      signingKey = await globalThis.crypto.subtle.importKey(
+        "raw",
+        rawKey,
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+    } finally {
+      rawKey.fill(0);
+    }
+  }
 
   const cleanPairingId = String(pairingId).trim().toLowerCase();
   const cleanProfileId = String(profileId).trim().toLowerCase();
@@ -315,7 +805,7 @@ export async function signBrowserRequest({
     password,
   ]);
   try {
-    const sigBuf = await crypto.subtle.sign("HMAC", cryptoKey, frame);
+    const sigBuf = await globalThis.crypto.subtle.sign("HMAC", signingKey, frame);
     return {
       pairing_id: cleanPairingId,
       seq: effectiveSeq,
@@ -371,31 +861,144 @@ export function verifySenderTabOrigin(sender) {
 }
 
 /**
- * Loads stored pairing credentials (`{ pairingId, profileId, secretBase64, label, nextSeq }`) from `storage.local`.
- * @returns {Promise<object | null>} Stored pairing record or `null`.
+ * Persists strictly non-secret pairing metadata (`{ pairingId, profileId, label, nextSeq }`)
+ * inside extension-isolated `storage.local` (`secretBase64` is never written to `storage.local`).
+ * @param {{ pairingId: string, profileId: string, label?: string | null, nextSeq?: number }} metadata - Non-secret pairing metadata.
+ * @returns {Promise<void>} Resolves once persisted.
  */
-async function loadStoredPairing() {
-  const api = extApi();
-  if (!api?.storage?.local) return null;
-  const data = await api.storage.local.get(PAIRING_STORAGE_KEY);
-  const entry = data?.[PAIRING_STORAGE_KEY];
-  if (!entry?.pairingId || !entry?.profileId || !entry?.secretBase64) return null;
-  return entry;
+async function saveStoredPairingMetadata({ pairingId, profileId, label = null, nextSeq = 1 }) {
+  if (!resolveLocalStorageArea()) return;
+  const normalizedSeq =
+    typeof nextSeq === "number" && Number.isSafeInteger(nextSeq) && nextSeq >= 1 ? nextSeq : 1;
+  await storageLocalSet({
+    [PAIRING_STORAGE_KEY]: {
+      pairingId: String(pairingId),
+      profileId: String(profileId),
+      label: label ?? null,
+      nextSeq: normalizedSeq,
+    },
+  });
 }
 
 /**
- * Persists pairing credentials inside extension-isolated `storage.local`.
- * @param {object | null} record - Pairing record or `null` to clear.
- * @returns {Promise<void>} Resolves once persisted.
+ * Deletes both the non-extractable pairing `CryptoKey` from IndexedDB (plus in-memory fallback)
+ * and the `storage.local[PAIRING_STORAGE_KEY]` metadata record.
+ * @returns {Promise<void>} Resolves once cleared.
  */
-async function saveStoredPairing(record) {
-  const api = extApi();
-  if (!api?.storage?.local) return;
-  if (!record) {
-    await api.storage.local.remove(PAIRING_STORAGE_KEY);
-  } else {
-    await api.storage.local.set({ [PAIRING_STORAGE_KEY]: record });
+async function clearStoredPairing() {
+  await deleteCryptoKeyRecord(ACTIVE_PAIRING_HMAC_KEY_ID);
+  try {
+    await storageLocalRemove(PAIRING_STORAGE_KEY);
+  } catch (_err) {
+    // Ignore teardown storage errors.
   }
+}
+
+/**
+ * Loads stored pairing metadata from `storage.local` alongside its non-extractable `CryptoKey`
+ * from IndexedDB (`"coyote_browser_bridge_v1"` / `"crypto_keys"` / `"active_pairing_hmac_key"`),
+ * transparently migrating any legacy `secretBase64` entry once and cleaning up orphaned metadata
+ * if IndexedDB no longer holds a matching `CryptoKey`.
+ * @returns {Promise<{ pairingId: string, profileId: string, label: string | null, nextSeq: number, cryptoKey: CryptoKey } | null>} Active pairing or `null`.
+ */
+async function loadStoredPairing() {
+  if (!resolveLocalStorageArea()) return null;
+  const data = await storageLocalGet(PAIRING_STORAGE_KEY);
+  const entry = data?.[PAIRING_STORAGE_KEY];
+  if (!entry || typeof entry !== "object") return null;
+  if (!entry.pairingId || !entry.profileId) {
+    await clearStoredPairing();
+    return null;
+  }
+  const pairingId = String(entry.pairingId);
+  const profileId = String(entry.profileId);
+  const label = entry.label ?? null;
+  const nextSeq =
+    typeof entry.nextSeq === "number" && Number.isSafeInteger(entry.nextSeq) && entry.nextSeq >= 1
+      ? entry.nextSeq
+      : 1;
+
+  if (typeof entry.secretBase64 === "string" && entry.secretBase64.length > 0) {
+    try {
+      const migratedKey = await importPairingHmacKey(entry.secretBase64);
+      entry.secretBase64 = "";
+      await writeCryptoKeyRecord(ACTIVE_PAIRING_HMAC_KEY_ID, {
+        pairingId,
+        cryptoKey: migratedKey,
+      });
+      await saveStoredPairingMetadata({ pairingId, profileId, label, nextSeq });
+      return { pairingId, profileId, label, nextSeq, cryptoKey: migratedKey };
+    } catch (_err) {
+      entry.secretBase64 = "";
+      await clearStoredPairing();
+      return null;
+    }
+  }
+
+  let storedKeyRecord = null;
+  try {
+    storedKeyRecord = await readCryptoKeyRecord(ACTIVE_PAIRING_HMAC_KEY_ID);
+  } catch (_err) {
+    storedKeyRecord = null;
+  }
+  if (
+    !storedKeyRecord ||
+    storedKeyRecord.pairingId !== pairingId ||
+    !isValidHmacCryptoKey(storedKeyRecord.cryptoKey)
+  ) {
+    await clearStoredPairing();
+    return null;
+  }
+  if ("secretBase64" in entry) {
+    await saveStoredPairingMetadata({ pairingId, profileId, label, nextSeq });
+  }
+  return {
+    pairingId,
+    profileId,
+    label,
+    nextSeq,
+    cryptoKey: storedKeyRecord.cryptoKey,
+  };
+}
+
+/**
+ * Loads the active pairing without blocking `rpcMutexTail` on steady-state reads, while routing
+ * one-time legacy `secretBase64` migration or orphan cleanup through `enqueueAuthenticatedRpc` so
+ * `nextSeq` updates never race.
+ * @returns {Promise<{ pairingId: string, profileId: string, label: string | null, nextSeq: number, cryptoKey: CryptoKey } | null>} Active pairing or `null`.
+ */
+async function loadStoredPairingSafe() {
+  if (!resolveLocalStorageArea()) return null;
+  const data = await storageLocalGet(PAIRING_STORAGE_KEY);
+  const entry = data?.[PAIRING_STORAGE_KEY];
+  if (!entry || typeof entry !== "object") return null;
+  if (!entry.pairingId || !entry.profileId || "secretBase64" in entry) {
+    return enqueueAuthenticatedRpc(() => loadStoredPairing());
+  }
+  let storedKeyRecord = null;
+  try {
+    storedKeyRecord = await readCryptoKeyRecord(ACTIVE_PAIRING_HMAC_KEY_ID);
+  } catch (_err) {
+    storedKeyRecord = null;
+  }
+  if (
+    !storedKeyRecord ||
+    storedKeyRecord.pairingId !== String(entry.pairingId) ||
+    !isValidHmacCryptoKey(storedKeyRecord.cryptoKey)
+  ) {
+    return enqueueAuthenticatedRpc(() => loadStoredPairing());
+  }
+  const nextSeq =
+    typeof entry.nextSeq === "number" && Number.isSafeInteger(entry.nextSeq) && entry.nextSeq >= 1
+      ? entry.nextSeq
+      : 1;
+  return {
+    pairingId: String(entry.pairingId),
+    profileId: String(entry.profileId),
+    label: entry.label ?? null,
+    nextSeq,
+    cryptoKey: storedKeyRecord.cryptoKey,
+  };
 }
 
 /**
@@ -486,7 +1089,7 @@ async function computeAutofillDigest(origin, username, password) {
   combined.set(payload, ephemeralAutofillSalt.byteLength);
   payload.fill(0);
   try {
-    const digest = await crypto.subtle.digest("SHA-256", combined);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", combined);
     return bytesToHex(new Uint8Array(digest));
   } finally {
     combined.fill(0);
@@ -531,16 +1134,378 @@ async function recordRecentAutofill(tabId, origin, username, password) {
 }
 
 /**
- * Zeroizes and deletes any staged login submission and autofill fingerprint for `tabId`.
+ * Builds the canonical `AES-GCM` additional authenticated data (AAD) binding a staged login
+ * ciphertext in `storage.session` to `(sessionEpoch, tabId, origin, hostname, title, step1Username, username, hasCompleteLogin, expiresAtMs)`.
+ * @param {string} sessionEpoch - Active random browser-session epoch marker.
+ * @param {object} meta - Staged tab metadata.
+ * @returns {Uint8Array} UTF-8 AAD byte buffer (caller zeroizes in `finally`).
+ */
+function encodeSessionStageAad(sessionEpoch, meta) {
+  const encoder = new TextEncoder();
+  return encoder.encode(
+    [
+      "coyote-session-stage-v1",
+      sessionEpoch,
+      String(meta.tabId),
+      String(meta.origin || ""),
+      String(meta.hostname || ""),
+      String(meta.title || ""),
+      String(meta.step1Username || ""),
+      String(meta.username || ""),
+      meta.hasCompleteLogin ? "1" : "0",
+      String(meta.expiresAtMs),
+    ].join("\0")
+  );
+}
+
+/**
+ * Validates, prunes expired (`<= nowMs` or `> nowMs + STAGED_LOGIN_TTL_MS`), and enforces the
+ * `<= MAX_STAGED_TABS` (`16`) ceiling on serialized `storage.session` staged-login records.
+ * @param {any} rawMap - Candidate map stored under `STAGED_LOGINS_SESSION_KEY`.
+ * @param {number} [nowMs] - Current Unix timestamp in milliseconds.
+ * @returns {{ cleanedMap: Record<string, any>, mutated: boolean }} Pruned map and mutation flag.
+ */
+function pruneStagedSessionRecords(rawMap, nowMs = Date.now()) {
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+    return { cleanedMap: {}, mutated: Boolean(rawMap) };
+  }
+  let mutated = false;
+  const validEntries = [];
+  for (const [key, rec] of Object.entries(rawMap)) {
+    const tabIdNum = Number(key);
+    if (
+      !rec ||
+      typeof rec !== "object" ||
+      !Number.isInteger(tabIdNum) ||
+      tabIdNum < 0 ||
+      rec.tabId !== tabIdNum ||
+      typeof rec.origin !== "string" ||
+      !rec.origin ||
+      typeof rec.expiresAtMs !== "number" ||
+      !Number.isFinite(rec.expiresAtMs) ||
+      rec.expiresAtMs <= nowMs ||
+      rec.expiresAtMs > nowMs + STAGED_LOGIN_TTL_MS + 1_000 ||
+      typeof rec.ivBase64 !== "string" ||
+      !rec.ivBase64 ||
+      typeof rec.sealedPasswordBase64 !== "string"
+    ) {
+      mutated = true;
+      continue;
+    }
+    validEntries.push([String(tabIdNum), rec]);
+  }
+  if (validEntries.length > MAX_STAGED_TABS) {
+    mutated = true;
+    validEntries.sort((a, b) => a[1].expiresAtMs - b[1].expiresAtMs);
+    validEntries.splice(0, validEntries.length - MAX_STAGED_TABS);
+  }
+  const cleanedMap = {};
+  for (const [k, v] of validEntries) {
+    cleanedMap[k] = v;
+  }
+  return { cleanedMap, mutated };
+}
+
+/**
+ * Ensures an active browser-session `AES-GCM` 256-bit non-extractable `CryptoKey` exists under
+ * `"ephemeral_session_stage_key"` in IndexedDB matching `"coyote_session_epoch"` in `storage.session`,
+ * rotating both whenever `storage.session` has no epoch marker (browser restart or post-lock wipe).
+ * @returns {Promise<{ sessionEpoch: string, cryptoKey: CryptoKey }>} Active session epoch and key.
+ */
+async function ensureSessionStageCryptoKey() {
+  const epochData = await storageSessionGet(SESSION_EPOCH_STORAGE_KEY);
+  const existingEpoch =
+    typeof epochData?.[SESSION_EPOCH_STORAGE_KEY] === "string"
+      ? epochData[SESSION_EPOCH_STORAGE_KEY]
+      : "";
+  if (existingEpoch.length >= 32) {
+    let existingRecord = null;
+    try {
+      existingRecord = await readCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+    } catch (_err) {
+      existingRecord = null;
+    }
+    if (
+      existingRecord &&
+      existingRecord.sessionEpoch === existingEpoch &&
+      isValidAesGcmCryptoKey(existingRecord.cryptoKey)
+    ) {
+      return { sessionEpoch: existingEpoch, cryptoKey: existingRecord.cryptoKey };
+    }
+  }
+
+  const freshEpoch = generateNonceHex32();
+  const freshKey = await globalThis.crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  await writeCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID, {
+    sessionEpoch: freshEpoch,
+    cryptoKey: freshKey,
+  });
+  await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+  await storageSessionSet({ [SESSION_EPOCH_STORAGE_KEY]: freshEpoch });
+  return { sessionEpoch: freshEpoch, cryptoKey: freshKey };
+}
+
+/**
+ * Reconciles `"ephemeral_session_stage_key"` in IndexedDB against `"coyote_session_epoch"` in
+ * `storage.session` on worker boot: destroys stale keys from prior browser runs when `storage.session`
+ * was wiped by browser quit, while preserving and pruning active staged tabs across MV3 idle reloads.
+ * @returns {Promise<void>}
+ */
+function reconcileSessionStageEpochOnBoot() {
+  if (!hasStorageSession()) return Promise.resolve();
+  return enqueueSessionStageOp(async () => {
+    const epochData = await storageSessionGet(SESSION_EPOCH_STORAGE_KEY);
+    const existingEpoch =
+      typeof epochData?.[SESSION_EPOCH_STORAGE_KEY] === "string"
+        ? epochData[SESSION_EPOCH_STORAGE_KEY]
+        : "";
+    if (existingEpoch.length < 32) {
+      await deleteCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+      await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      return;
+    }
+    const rawStageData = await storageSessionGet(STAGED_LOGINS_SESSION_KEY);
+    const rawMap = rawStageData?.[STAGED_LOGINS_SESSION_KEY];
+    if (!rawMap) return;
+    const { cleanedMap, mutated } = pruneStagedSessionRecords(rawMap, Date.now());
+    if (mutated) {
+      if (Object.keys(cleanedMap).length === 0) {
+        await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      } else {
+        await storageSessionSet({ [STAGED_LOGINS_SESSION_KEY]: cleanedMap });
+      }
+    }
+  });
+}
+
+/**
+ * Seals `entry.passwordBytes` under the ephemeral session `AES-GCM` 256-bit `CryptoKey` and writes
+ * the bounded (`<= 16` tabs, `60,000 ms` TTL) record into RAM-only `storage.session`.
+ * @param {number} tabId - Browser tab ID.
+ * @param {object} entry - In-memory `stagedLoginsByTab` record.
+ * @param {number} startWipeEpoch - Snapshot of `volatileStateWipeEpoch` captured before staging.
+ * @returns {Promise<void>}
+ */
+async function persistStagedTabToSession(tabId, entry, startWipeEpoch) {
+  if (!hasStorageSession()) return;
+  await enqueueSessionStageOp(async () => {
+    if (startWipeEpoch !== volatileStateWipeEpoch || stagedLoginsByTab.get(tabId) !== entry) {
+      return;
+    }
+    let sessionEpoch;
+    let cryptoKey;
+    try {
+      ({ sessionEpoch, cryptoKey } = await ensureSessionStageCryptoKey());
+    } catch (_err) {
+      return;
+    }
+    if (startWipeEpoch !== volatileStateWipeEpoch || stagedLoginsByTab.get(tabId) !== entry) {
+      return;
+    }
+    const recordMeta = {
+      tabId,
+      origin: entry.origin,
+      hostname: entry.hostname,
+      title: entry.title,
+      step1Username: entry.step1Username,
+      username: entry.username,
+      hasCompleteLogin: Boolean(entry.hasCompleteLogin),
+      expiresAtMs: entry.expiresAt,
+    };
+    const iv = new Uint8Array(12);
+    globalThis.crypto.getRandomValues(iv);
+    const aad = encodeSessionStageAad(sessionEpoch, recordMeta);
+    const ptCopy = new Uint8Array(entry.passwordBytes);
+    let sealedPasswordBase64 = "";
+    try {
+      const ctBuf = await globalThis.crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: aad },
+        cryptoKey,
+        ptCopy
+      );
+      sealedPasswordBase64 = bytesToBase64NoPad(new Uint8Array(ctBuf));
+    } catch (_err) {
+      return;
+    } finally {
+      ptCopy.fill(0);
+      aad.fill(0);
+    }
+    if (startWipeEpoch !== volatileStateWipeEpoch || stagedLoginsByTab.get(tabId) !== entry) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (entry.expiresAt <= nowMs) {
+      return;
+    }
+    const rawStageData = await storageSessionGet(STAGED_LOGINS_SESSION_KEY);
+    const { cleanedMap } = pruneStagedSessionRecords(
+      rawStageData?.[STAGED_LOGINS_SESSION_KEY],
+      nowMs
+    );
+    delete cleanedMap[String(tabId)];
+    const existingKeys = Object.keys(cleanedMap);
+    if (existingKeys.length >= MAX_STAGED_TABS) {
+      existingKeys.sort((a, b) => cleanedMap[a].expiresAtMs - cleanedMap[b].expiresAtMs);
+      while (existingKeys.length >= MAX_STAGED_TABS) {
+        const evictKey = existingKeys.shift();
+        if (evictKey !== undefined) {
+          delete cleanedMap[evictKey];
+        }
+      }
+    }
+    cleanedMap[String(tabId)] = {
+      ...recordMeta,
+      ivBase64: bytesToBase64NoPad(iv),
+      sealedPasswordBase64,
+    };
+    await storageSessionSet({ [STAGED_LOGINS_SESSION_KEY]: cleanedMap });
+  });
+}
+
+/**
+ * Resolves the active staged login for `tabId` from in-memory `stagedLoginsByTab`, or hydrates and
+ * decrypts it from `storage.session` after an MV3 service-worker suspension/reload.
+ * @param {number} tabId - Browser tab ID.
+ * @returns {Promise<object | null>} Hydrated staged login entry or `null` if absent/expired/unrecoverable.
+ */
+async function getOrHydrateStagedTab(tabId) {
+  const inMem = stagedLoginsByTab.get(tabId);
+  if (inMem) {
+    if (Date.now() >= inMem.expiresAt) {
+      await purgeStagedTab(tabId);
+      return null;
+    }
+    return inMem;
+  }
+  if (!hasStorageSession()) {
+    return null;
+  }
+  const startWipeEpoch = volatileStateWipeEpoch;
+  return enqueueSessionStageOp(async () => {
+    if (startWipeEpoch !== volatileStateWipeEpoch) {
+      return null;
+    }
+    const raced = stagedLoginsByTab.get(tabId);
+    if (raced) {
+      return Date.now() < raced.expiresAt ? raced : null;
+    }
+    const epochData = await storageSessionGet(SESSION_EPOCH_STORAGE_KEY);
+    const sessionEpoch =
+      typeof epochData?.[SESSION_EPOCH_STORAGE_KEY] === "string"
+        ? epochData[SESSION_EPOCH_STORAGE_KEY]
+        : "";
+    if (sessionEpoch.length < 32) {
+      await deleteCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+      await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      return null;
+    }
+    const rawStageData = await storageSessionGet(STAGED_LOGINS_SESSION_KEY);
+    const rawMap = rawStageData?.[STAGED_LOGINS_SESSION_KEY];
+    if (!rawMap || typeof rawMap !== "object") {
+      return null;
+    }
+    const nowMs = Date.now();
+    const { cleanedMap, mutated } = pruneStagedSessionRecords(rawMap, nowMs);
+    if (mutated) {
+      if (Object.keys(cleanedMap).length === 0) {
+        await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      } else {
+        await storageSessionSet({ [STAGED_LOGINS_SESSION_KEY]: cleanedMap });
+      }
+    }
+    const sealed = cleanedMap[String(tabId)];
+    if (!sealed) {
+      return null;
+    }
+    let keyRecord = null;
+    try {
+      keyRecord = await readCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+    } catch (_err) {
+      keyRecord = null;
+    }
+    if (
+      !keyRecord ||
+      keyRecord.sessionEpoch !== sessionEpoch ||
+      !isValidAesGcmCryptoKey(keyRecord.cryptoKey)
+    ) {
+      await deleteCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+      await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      await storageSessionRemove(SESSION_EPOCH_STORAGE_KEY);
+      return null;
+    }
+    const iv = base64ToBytes(sealed.ivBase64);
+    const ciphertext = base64ToBytes(sealed.sealedPasswordBase64);
+    const aad = encodeSessionStageAad(sessionEpoch, sealed);
+    let passwordBytes;
+    try {
+      const plainBuf = await globalThis.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: aad },
+        keyRecord.cryptoKey,
+        ciphertext
+      );
+      passwordBytes = new Uint8Array(plainBuf);
+    } catch (_err) {
+      delete cleanedMap[String(tabId)];
+      if (Object.keys(cleanedMap).length === 0) {
+        await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      } else {
+        await storageSessionSet({ [STAGED_LOGINS_SESSION_KEY]: cleanedMap });
+      }
+      return null;
+    } finally {
+      iv.fill(0);
+      ciphertext.fill(0);
+      aad.fill(0);
+    }
+    if (startWipeEpoch !== volatileStateWipeEpoch || Date.now() >= sealed.expiresAtMs) {
+      passwordBytes.fill(0);
+      return null;
+    }
+    if (!stagedLoginsByTab.has(tabId) && stagedLoginsByTab.size >= MAX_STAGED_TABS) {
+      const oldestKey = stagedLoginsByTab.keys().next().value;
+      if (oldestKey !== undefined) {
+        purgeStagedTabMemoryOnly(oldestKey, false);
+      }
+    }
+    const remainingMs = Math.max(1, sealed.expiresAtMs - Date.now());
+    const hydratedEntry = {
+      origin: sealed.origin,
+      hostname: sealed.hostname || sealed.origin,
+      title: sealed.title || sealed.hostname || sealed.origin,
+      step1Username: sealed.step1Username || "",
+      username: sealed.username || "",
+      passwordBytes,
+      hasCompleteLogin: Boolean(sealed.hasCompleteLogin),
+      expiresAt: sealed.expiresAtMs,
+      timerId: null,
+    };
+    const timerId = setTimeout(() => {
+      if (stagedLoginsByTab.get(tabId) === hydratedEntry) {
+        void purgeStagedTab(tabId);
+      }
+    }, remainingMs);
+    if (typeof timerId?.unref === "function") timerId.unref();
+    hydratedEntry.timerId = timerId;
+    stagedLoginsByTab.set(tabId, hydratedEntry);
+    return hydratedEntry;
+  });
+}
+
+/**
+ * Synchronously zeroizes and deletes any in-memory staged login and optional autofill digest for `tabId`.
  * @param {number} tabId - Browser tab ID.
  * @param {boolean} [alsoClearAutofill] - Whether to also remove `recentAutofillsByTab` entry.
  * @returns {void}
  */
-function purgeStagedTab(tabId, alsoClearAutofill = false) {
+function purgeStagedTabMemoryOnly(tabId, alsoClearAutofill = false) {
   const entry = stagedLoginsByTab.get(tabId);
   if (entry) {
     if (entry.timerId) clearTimeout(entry.timerId);
-    if (entry.passwordBytes instanceof Uint8Array) {
+    if (typeof entry.passwordBytes?.fill === "function") {
       entry.passwordBytes.fill(0);
     }
     entry.step1Username = "";
@@ -555,18 +1520,62 @@ function purgeStagedTab(tabId, alsoClearAutofill = false) {
 }
 
 /**
- * Purges and zeroizes all staged login forms and autofill digests across every tab (invoked on
- * lock, unpair, harvest lock, or revocations).
- * @returns {void}
+ * Zeroizes and deletes any staged login submission (and optional autofill fingerprint) for `tabId`
+ * from both in-memory `stagedLoginsByTab` and encrypted `storage.session`.
+ * @param {number} tabId - Browser tab ID.
+ * @param {boolean} [alsoClearAutofill] - Whether to also remove `recentAutofillsByTab` entry.
+ * @returns {Promise<void>}
  */
-function clearAllVolatileTabState() {
+async function purgeStagedTab(tabId, alsoClearAutofill = false) {
+  purgeStagedTabMemoryOnly(tabId, alsoClearAutofill);
+  if (!hasStorageSession()) return;
+  await enqueueSessionStageOp(async () => {
+    if (stagedLoginsByTab.has(tabId)) {
+      return;
+    }
+    const rawStageData = await storageSessionGet(STAGED_LOGINS_SESSION_KEY);
+    const rawMap = rawStageData?.[STAGED_LOGINS_SESSION_KEY];
+    if (!rawMap || typeof rawMap !== "object") {
+      return;
+    }
+    const { cleanedMap, mutated } = pruneStagedSessionRecords(rawMap, Date.now());
+    const tabKey = String(tabId);
+    if (!(tabKey in cleanedMap) && !mutated) {
+      return;
+    }
+    delete cleanedMap[tabKey];
+    if (Object.keys(cleanedMap).length === 0) {
+      await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+    } else {
+      await storageSessionSet({ [STAGED_LOGINS_SESSION_KEY]: cleanedMap });
+    }
+  });
+}
+
+/**
+ * Purges and zeroizes all staged login forms and autofill digests across every tab from both
+ * in-memory Maps and `storage.session`, and destroys `"ephemeral_session_stage_key"` in IndexedDB
+ * so any prior session ciphertext is cryptographically unrecoverable (invoked on lock, harvest
+ * lock, unpair, or pairing revocations).
+ * @returns {Promise<void>}
+ */
+async function clearAllVolatileTabState() {
+  volatileStateWipeEpoch += 1;
   for (const tabId of Array.from(stagedLoginsByTab.keys())) {
-    purgeStagedTab(tabId, true);
+    purgeStagedTabMemoryOnly(tabId, true);
   }
   for (const [tabId, entry] of recentAutofillsByTab.entries()) {
     if (entry?.timerId) clearTimeout(entry.timerId);
     recentAutofillsByTab.delete(tabId);
   }
+  ephemeralKeyFallbackMap.delete(EPHEMERAL_SESSION_STAGE_KEY_ID);
+  await enqueueSessionStageOp(async () => {
+    await deleteCryptoKeyRecord(EPHEMERAL_SESSION_STAGE_KEY_ID);
+    if (hasStorageSession()) {
+      await storageSessionRemove(STAGED_LOGINS_SESSION_KEY);
+      await storageSessionRemove(SESSION_EPOCH_STORAGE_KEY);
+    }
+  });
 }
 
 /**
@@ -841,22 +1850,24 @@ function callAuthenticatedNative(hmacFields, buildPayload) {
     }
     const seq =
       Number.isSafeInteger(pairing.nextSeq) && pairing.nextSeq >= 1 ? pairing.nextSeq : 1;
-    await saveStoredPairing({
-      ...pairing,
+    await saveStoredPairingMetadata({
+      pairingId: pairing.pairingId,
+      profileId: pairing.profileId,
+      label: pairing.label,
       nextSeq: seq + 1,
     });
     const extensionOrigin = resolveCanonicalExtensionOrigin();
     const auth = await signBrowserRequest({
       pairingId: pairing.pairingId,
       profileId: pairing.profileId,
-      secretBase64: pairing.secretBase64,
+      cryptoKey: pairing.cryptoKey,
       extensionOrigin,
       seq,
       ...hmacFields,
     });
     const resp = await sendNativeHostRequest(buildPayload(auth));
     if (resp?.code === "harvest_locked") {
-      clearAllVolatileTabState();
+      await clearAllVolatileTabState();
       updateToolbarBadge({ mode: "locked" });
     }
     return resp;
@@ -978,14 +1989,16 @@ export async function handleExtensionMessage(message, sender) {
         if (pairing) {
           const seq =
             Number.isSafeInteger(pairing.nextSeq) && pairing.nextSeq >= 1 ? pairing.nextSeq : 1;
-          await saveStoredPairing({
-            ...pairing,
+          await saveStoredPairingMetadata({
+            pairingId: pairing.pairingId,
+            profileId: pairing.profileId,
+            label: pairing.label,
             nextSeq: seq + 1,
           });
           auth = await signBrowserRequest({
             pairingId: pairing.pairingId,
             profileId: pairing.profileId,
-            secretBase64: pairing.secretBase64,
+            cryptoKey: pairing.cryptoKey,
             extensionOrigin,
             operation: "status",
             seq,
@@ -999,8 +2012,8 @@ export async function handleExtensionMessage(message, sender) {
           pairing &&
           nativeResp.pairing_revoked === true
         ) {
-          await saveStoredPairing(null);
-          clearAllVolatileTabState();
+          await clearStoredPairing();
+          await clearAllVolatileTabState();
         }
         return nativeResp;
       });
@@ -1016,7 +2029,7 @@ export async function handleExtensionMessage(message, sender) {
       if (!resp?.daemon_running || !resp?.paired || resp?.pairing_revoked === true) {
         updateToolbarBadge({ mode: "clear" });
       } else if (resp.state !== "unlocked") {
-        clearAllVolatileTabState();
+        await clearAllVolatileTabState();
         updateToolbarBadge({ mode: "locked" });
       } else {
         if (resp.status === "bridge_state" && badgeShowingLocked) {
@@ -1058,11 +2071,17 @@ export async function handleExtensionMessage(message, sender) {
           boundProfileId &&
           resp.pairing_secret_base64
         ) {
-          await saveStoredPairing({
-            pairingId: resp.pairing.pairing_id,
+          const pairingId = String(resp.pairing.pairing_id);
+          const cryptoKey = await importPairingHmacKey(resp.pairing_secret_base64);
+          resp.pairing_secret_base64 = "";
+          await writeCryptoKeyRecord(ACTIVE_PAIRING_HMAC_KEY_ID, {
+            pairingId,
+            cryptoKey,
+          });
+          await saveStoredPairingMetadata({
+            pairingId,
             profileId: boundProfileId,
-            secretBase64: resp.pairing_secret_base64,
-            label: resp.pairing.label,
+            label: resp.pairing.label ?? null,
             nextSeq: 1,
           });
           return { status: "paired", profile_id: boundProfileId, pairing: resp.pairing };
@@ -1076,7 +2095,7 @@ export async function handleExtensionMessage(message, sender) {
       if (!isPopupCaller) {
         return { status: "error", code: "forbidden", message: "Forbidden caller." };
       }
-      clearAllVolatileTabState();
+      await clearAllVolatileTabState();
       return enqueueAuthenticatedRpc(async () => {
         const pairing = await loadStoredPairing();
         if (pairing && message.type === "disconnect_pairing") {
@@ -1086,14 +2105,15 @@ export async function handleExtensionMessage(message, sender) {
           const auth = await signBrowserRequest({
             pairingId: pairing.pairingId,
             profileId: pairing.profileId,
-            secretBase64: pairing.secretBase64,
+            cryptoKey: pairing.cryptoKey,
             extensionOrigin,
             operation: "revoke_self",
             seq,
           });
           await sendNativeHostRequest({ op: "revoke_self", auth });
         }
-        await saveStoredPairing(null);
+        await clearStoredPairing();
+        await clearAllVolatileTabState();
         updateToolbarBadge({ mode: "clear" });
         return { status: message.type === "unpair_local" ? "ok" : "unpaired" };
       });
@@ -1107,7 +2127,7 @@ export async function handleExtensionMessage(message, sender) {
           message: "Locking is restricted to the toolbar popup.",
         };
       }
-      clearAllVolatileTabState();
+      await clearAllVolatileTabState();
       const resp = await callAuthenticatedNative({ operation: "lock" }, (auth) => ({
         op: "lock",
         auth,
@@ -1415,7 +2435,7 @@ export async function handleExtensionMessage(message, sender) {
       const cleanUsername = String(message.username || "").slice(0, 512);
       const rawPassword = String(message.password || "");
       if (typeof tabInfo.tabId === "number") {
-        purgeStagedTab(tabInfo.tabId);
+        await purgeStagedTab(tabInfo.tabId);
       }
       return callAuthenticatedNative(
         {
@@ -1442,7 +2462,7 @@ export async function handleExtensionMessage(message, sender) {
       if (!senderOrigin || typeof tabId !== "number") {
         return { status: "error", code: "forbidden", message: "Untrusted form submission sender." };
       }
-      const pairing = await loadStoredPairing();
+      const pairing = await loadStoredPairingSafe();
       if (!pairing) {
         return { status: "ignored" };
       }
@@ -1456,20 +2476,19 @@ export async function handleExtensionMessage(message, sender) {
       const cleanUsername = String(message.username || "").trim().slice(0, 512);
       const rawPassword = typeof message.password === "string" ? message.password : "";
 
-      const prior = stagedLoginsByTab.get(tabId);
+      const prior = await getOrHydrateStagedTab(tabId);
       // Step-1 username-only submission (multi-step login wizard):
       if (!rawPassword) {
         if (!cleanUsername) {
           return { status: "ignored" };
         }
-        purgeStagedTab(tabId);
+        const startWipeEpoch = volatileStateWipeEpoch;
+        await purgeStagedTab(tabId);
         if (stagedLoginsByTab.size >= MAX_STAGED_TABS) {
           const oldestKey = stagedLoginsByTab.keys().next().value;
-          if (oldestKey !== undefined) purgeStagedTab(oldestKey);
+          if (oldestKey !== undefined) await purgeStagedTab(oldestKey);
         }
-        const timerId = setTimeout(() => purgeStagedTab(tabId), STAGED_LOGIN_TTL_MS);
-        if (typeof timerId?.unref === "function") timerId.unref();
-        stagedLoginsByTab.set(tabId, {
+        const step1Entry = {
           origin: senderOrigin,
           hostname,
           title: cleanTitle,
@@ -1478,8 +2497,17 @@ export async function handleExtensionMessage(message, sender) {
           passwordBytes: new Uint8Array(0),
           hasCompleteLogin: false,
           expiresAt: Date.now() + STAGED_LOGIN_TTL_MS,
-          timerId,
-        });
+          timerId: null,
+        };
+        const timerId = setTimeout(() => {
+          if (stagedLoginsByTab.get(tabId) === step1Entry) {
+            void purgeStagedTab(tabId);
+          }
+        }, STAGED_LOGIN_TTL_MS);
+        if (typeof timerId?.unref === "function") timerId.unref();
+        step1Entry.timerId = timerId;
+        stagedLoginsByTab.set(tabId, step1Entry);
+        await persistStagedTabToSession(tabId, step1Entry, startWipeEpoch);
         return { status: "staged_step1" };
       }
 
@@ -1498,21 +2526,20 @@ export async function handleExtensionMessage(message, sender) {
           rawPassword
         );
         if (subDigest === recentAf.digestHex) {
-          purgeStagedTab(tabId);
+          await purgeStagedTab(tabId);
           return { status: "skipped_autofilled" };
         }
       }
 
-      purgeStagedTab(tabId);
+      const startWipeEpoch = volatileStateWipeEpoch;
+      await purgeStagedTab(tabId);
       if (stagedLoginsByTab.size >= MAX_STAGED_TABS) {
         const oldestKey = stagedLoginsByTab.keys().next().value;
-        if (oldestKey !== undefined) purgeStagedTab(oldestKey);
+        if (oldestKey !== undefined) await purgeStagedTab(oldestKey);
       }
       const encoder = new TextEncoder();
       const passwordBytes = encoder.encode(rawPassword);
-      const timerId = setTimeout(() => purgeStagedTab(tabId), STAGED_LOGIN_TTL_MS);
-      if (typeof timerId?.unref === "function") timerId.unref();
-      stagedLoginsByTab.set(tabId, {
+      const stagedEntry = {
         origin: senderOrigin,
         hostname,
         title: cleanTitle,
@@ -1521,8 +2548,17 @@ export async function handleExtensionMessage(message, sender) {
         passwordBytes,
         hasCompleteLogin: true,
         expiresAt: Date.now() + STAGED_LOGIN_TTL_MS,
-        timerId,
-      });
+        timerId: null,
+      };
+      const timerId = setTimeout(() => {
+        if (stagedLoginsByTab.get(tabId) === stagedEntry) {
+          void purgeStagedTab(tabId);
+        }
+      }, STAGED_LOGIN_TTL_MS);
+      if (typeof timerId?.unref === "function") timerId.unref();
+      stagedEntry.timerId = timerId;
+      stagedLoginsByTab.set(tabId, stagedEntry);
+      await persistStagedTabToSession(tabId, stagedEntry, startWipeEpoch);
       return { status: "staged" };
     }
 
@@ -1532,10 +2568,10 @@ export async function handleExtensionMessage(message, sender) {
       if (!senderOrigin || typeof tabId !== "number") {
         return { status: "none", hasPending: false };
       }
-      const entry = stagedLoginsByTab.get(tabId);
+      const entry = await getOrHydrateStagedTab(tabId);
       if (!entry || !entry.hasCompleteLogin || Date.now() >= entry.expiresAt) {
         if (entry && Date.now() >= entry.expiresAt) {
-          purgeStagedTab(tabId);
+          await purgeStagedTab(tabId);
         }
         return { status: "none", hasPending: false };
       }
@@ -1554,7 +2590,7 @@ export async function handleExtensionMessage(message, sender) {
         })
       );
       if (candResp?.status !== "candidates") {
-        purgeStagedTab(tabId);
+        await purgeStagedTab(tabId);
         return { status: "none", hasPending: false };
       }
       const existingList = Array.isArray(candResp.candidates) ? candResp.candidates : [];
@@ -1582,9 +2618,9 @@ export async function handleExtensionMessage(message, sender) {
       if (!senderOrigin || typeof tabId !== "number") {
         return { status: "error", code: "forbidden", message: "Untrusted confirmation sender." };
       }
-      const entry = stagedLoginsByTab.get(tabId);
+      const entry = await getOrHydrateStagedTab(tabId);
       if (!entry || !entry.hasCompleteLogin || Date.now() >= entry.expiresAt) {
-        purgeStagedTab(tabId);
+        await purgeStagedTab(tabId);
         return {
           status: "error",
           code: "expired",
@@ -1626,7 +2662,7 @@ export async function handleExtensionMessage(message, sender) {
         );
         if (res?.status === "login_saved") {
           if (stagedLoginsByTab.get(tabId) === entry) {
-            purgeStagedTab(tabId);
+            await purgeStagedTab(tabId);
           }
         }
         return res;
@@ -1639,7 +2675,7 @@ export async function handleExtensionMessage(message, sender) {
     case "dismiss_pending_save_login": {
       const tabId = sender?.tab?.id;
       if (typeof tabId === "number" && sender?.frameId === 0) {
-        purgeStagedTab(tabId);
+        await purgeStagedTab(tabId);
       }
       return { status: "ok" };
     }
@@ -1650,6 +2686,8 @@ export async function handleExtensionMessage(message, sender) {
 }
 
 const runtimeApi = extApi();
+void reconcileSessionStageEpochOnBoot();
+
 if (runtimeApi?.runtime?.onMessage) {
   runtimeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleExtensionMessage(message, sender)
@@ -1667,7 +2705,7 @@ if (runtimeApi?.runtime?.onMessage) {
 
 if (runtimeApi?.tabs?.onRemoved) {
   runtimeApi.tabs.onRemoved.addListener((tabId) => {
-    purgeStagedTab(tabId, true);
+    void purgeStagedTab(tabId, true);
     badgedTabIds.delete(tabId);
   });
 }

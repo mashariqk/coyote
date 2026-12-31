@@ -20,9 +20,9 @@
 //!   `coyote-sync-relay` child process speaking length-prefixed JSON over stdio with strict frame caps.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, mpsc},
@@ -34,11 +34,12 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
     sync::{
-        CloudSyncFrame, PendingSyncCapsule, SYNC_BLIND_TAG_BYTES, SYNC_CHURN_CHAFF_COUNT,
-        SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES, SYNC_OBJECT_BYTES_V1, SYNC_OUTER_SALT_BYTES,
-        SYNC_POOL_QUANTUM, ShardDescriptor, SyncChannelId, SyncChannelSecrets,
-        blind_channel_id_hex, bootstrap_capsule_locator_with_bytes, ensure_supported_object_bytes,
-        new_chaff_object_with_bytes, personal_shard_locator, shared_shard_locator,
+        CloudSyncFrame, FUTURE_PROBE_OBJECT_BYTES, PendingSyncCapsule, SYNC_BLIND_TAG_BYTES,
+        SYNC_CHURN_CHAFF_COUNT, SYNC_MIN_CHAFF_OBJECTS, SYNC_OBJECT_BYTES, SYNC_OBJECT_BYTES_V1,
+        SYNC_OUTER_SALT_BYTES, SYNC_POOL_QUANTUM, ShardDescriptor, SyncChannelId,
+        SyncChannelSecrets, blind_channel_id_hex, bootstrap_capsule_locator_with_bytes,
+        ensure_supported_object_bytes, is_valid_object_bytes_shape, new_chaff_object_with_bytes,
+        personal_shard_locator, shared_shard_locator,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -60,6 +61,8 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCATOR_PREFIX_BYTES: usize = SYNC_OUTER_SALT_BYTES + SYNC_BLIND_TAG_BYTES;
 /// Maximum number of `.bin` sync objects permitted in a single `<blind_channel_id>/` directory (`8,192`).
 const MAX_SYNC_POOL_OBJECTS: usize = 8192;
+/// Maximum number of `<64-hex>` subchannel directories scanned during `0x07` emergency capsule discovery (`4,352`).
+const MAX_EMERGENCY_SCAN_SUBCHANNELS: usize = 4_352;
 
 /// Validates an ASCII sync relay token (`1..=512` chars, free of whitespace, quotes, backslashes, or control chars).
 ///
@@ -903,19 +906,23 @@ impl BlindSyncPool {
 
     /// Locates and authenticates the highest-`policy_epoch` Emergency Capsule (`kind = 0x07`)
     /// across `<data_dir>/<64-hex>/*.bin` (or `<data_dir>/*.bin` when `self.root` itself is named
-    /// as a 64-character lowercase hex blind channel directory).
+    /// as a 64-character lowercase hex blind channel directory), capping enumerated `<64-hex>`
+    /// subchannels to `MAX_EMERGENCY_SCAN_SUBCHANNELS` (`4,352`).
     ///
-    /// Performs uniform `SYNC_OBJECT_BYTES_V1` (`524,288`-byte) non-symlink reads, probes the
-    /// 64-byte outer locator under `locator_key`, authenticates matching `0x07` bodies via
-    /// [`coyote_vault_core::emergency::open_emergency_capsule_object`], and verifies that the
-    /// authenticated `body.blind_channel_id` matches the enclosing 64-hex channel directory name.
+    /// Probes the `64`-byte (`outer_salt || blind_locator`) prefix under `locator_key` first on
+    /// `SYNC_OBJECT_BYTES_V1` (`524,288`-byte) regular non-symlink objects, reading the full
+    /// `512 KiB` frame and authenticating [`coyote_vault_core::emergency::open_emergency_capsule_object`]
+    /// strictly when [`coyote_vault_core::emergency::probe_emergency_locator`] matches, and
+    /// falling back to `64`-byte locator probes across [`FUTURE_PROBE_OBJECT_BYTES`] (`1..=8 MiB`)
+    /// when no `v1` capsule matches so future `0x07` block sizes surface [`VaultError::UpdateRequired`].
     ///
     /// # Arguments
     /// * `locator_key` - 32-byte emergency locator key ($K_{\text{loc}}$) unwrapped from `CYEL1`.
     ///
     /// # Returns
     /// * `Ok((normalized_data_dir, channel_hex, frame, body))` for the highest `(policy_epoch, object_id)`
-    ///   authenticated `0x07` capsule, or `Err(VaultError::AuthenticationFailed)` if none match.
+    ///   authenticated `0x07` capsule, `Err(VaultError::UpdateRequired)` if a future `1..=8 MiB` `0x07`
+    ///   capsule authenticates under `locator_key`, or `Err(VaultError::AuthenticationFailed)` if none match.
     pub fn find_latest_emergency_capsule(
         &self,
         locator_key: &[u8; 32],
@@ -939,7 +946,7 @@ impl BlindSyncPool {
         }
         match fs::read_dir(&self.root) {
             Ok(entries) => {
-                let mut subchannels = Vec::new();
+                let mut subchannel_heap: BinaryHeap<String> = BinaryHeap::new();
                 for entry in entries {
                     let path = match entry {
                         Ok(entry) => entry.path(),
@@ -954,6 +961,13 @@ impl BlindSyncPool {
                     if validate_channel(name).is_err() {
                         continue;
                     }
+                    if subchannel_heap.len() >= MAX_EMERGENCY_SCAN_SUBCHANNELS
+                        && subchannel_heap
+                            .peek()
+                            .is_some_and(|max_name| name >= max_name.as_str())
+                    {
+                        continue;
+                    }
                     let meta = match retry_transient_io(|| fs::symlink_metadata(&path)) {
                         Ok(meta) => meta,
                         Err(err) => {
@@ -962,11 +976,13 @@ impl BlindSyncPool {
                         }
                     };
                     if meta.is_dir() && !meta.file_type().is_symlink() {
-                        subchannels.push(name.to_owned());
+                        if subchannel_heap.len() >= MAX_EMERGENCY_SCAN_SUBCHANNELS {
+                            let _ = subchannel_heap.pop();
+                        }
+                        subchannel_heap.push(name.to_owned());
                     }
                 }
-                subchannels.sort();
-                for channel_hex in subchannels {
+                for channel_hex in subchannel_heap.into_sorted_vec() {
                     candidate_pools.push((self.root.clone(), channel_hex));
                 }
             }
@@ -982,8 +998,8 @@ impl BlindSyncPool {
             CloudSyncFrame,
             coyote_vault_core::emergency::EmergencyCapsuleBody,
         )> = None;
-        for (pool_root, channel_hex) in candidate_pools {
-            let Ok(channel_bytes) = coyote_vault_core::sync::parse_hex_array::<32>(&channel_hex)
+        for (pool_root, channel_hex) in &candidate_pools {
+            let Ok(channel_bytes) = coyote_vault_core::sync::parse_hex_array::<32>(channel_hex)
             else {
                 continue;
             };
@@ -994,7 +1010,7 @@ impl BlindSyncPool {
                     continue;
                 }
             };
-            let paths = match pool.object_paths_for_bytes(&channel_hex, object_bytes) {
+            let paths = match pool.object_paths_for_bytes(channel_hex, object_bytes) {
                 Ok(paths) => paths,
                 Err(error) => {
                     first_fault.get_or_insert(error);
@@ -1008,6 +1024,29 @@ impl BlindSyncPool {
                         first_fault.get_or_insert(error);
                         continue;
                     }
+                };
+                let prefix = match read_sync_locator_prefix_for_bytes(&path, object_bytes) {
+                    Ok(prefix) => prefix,
+                    Err(error) if is_vanished(&error) => continue,
+                    Err(VaultError::AuthenticationFailed | VaultError::Serialization) => continue,
+                    Err(VaultError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        first_fault.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let Ok(Some(_descriptor)) = coyote_vault_core::emergency::probe_emergency_locator(
+                    locator_key,
+                    &channel_bytes,
+                    object_bytes,
+                    &id,
+                    prefix.as_slice(),
+                ) else {
+                    continue;
                 };
                 let frame = match read_sync_object_for_bytes(&path, id, object_bytes) {
                     Ok(frame) => frame,
@@ -1023,18 +1062,6 @@ impl BlindSyncPool {
                         continue;
                     }
                 };
-                let Some(prefix) = frame.bytes.get(..LOCATOR_PREFIX_BYTES) else {
-                    continue;
-                };
-                let Ok(Some(_descriptor)) = coyote_vault_core::emergency::probe_emergency_locator(
-                    locator_key,
-                    &channel_bytes,
-                    object_bytes,
-                    &id,
-                    prefix,
-                ) else {
-                    continue;
-                };
                 let Ok(body) = coyote_vault_core::emergency::open_emergency_capsule_object(
                     locator_key,
                     &channel_bytes,
@@ -1043,7 +1070,7 @@ impl BlindSyncPool {
                 ) else {
                     continue;
                 };
-                if coyote_vault_core::sync::hex_lower(&body.blind_channel_id) != channel_hex {
+                if coyote_vault_core::sync::hex_lower(&body.blind_channel_id) != *channel_hex {
                     continue;
                 }
                 let replace = latest.as_ref().is_none_or(|(_, _, prev_frame, prev_body)| {
@@ -1055,7 +1082,48 @@ impl BlindSyncPool {
                 }
             }
         }
-        latest.ok_or_else(|| first_fault.unwrap_or(VaultError::AuthenticationFailed))
+        if let Some(found) = latest {
+            return Ok(found);
+        }
+
+        for &future_bytes in FUTURE_PROBE_OBJECT_BYTES {
+            for (pool_root, channel_hex) in &candidate_pools {
+                let Ok(channel_bytes) = coyote_vault_core::sync::parse_hex_array::<32>(channel_hex)
+                else {
+                    continue;
+                };
+                let Ok(pool) = BlindSyncPool::new(pool_root.clone()) else {
+                    continue;
+                };
+                let Ok(paths) = pool.object_paths_for_bytes(channel_hex, future_bytes) else {
+                    continue;
+                };
+                for path in paths {
+                    let Ok(id) = object_id_from_path(&path) else {
+                        continue;
+                    };
+                    let Ok(prefix) = read_sync_locator_prefix_for_bytes(&path, future_bytes) else {
+                        continue;
+                    };
+                    if matches!(
+                        coyote_vault_core::emergency::probe_emergency_locator(
+                            locator_key,
+                            &channel_bytes,
+                            future_bytes,
+                            &id,
+                            prefix.as_slice(),
+                        ),
+                        Ok(Some(_))
+                    ) {
+                        return Err(VaultError::UpdateRequired {
+                            required_object_bytes: future_bytes,
+                        });
+                    }
+                }
+            }
+        }
+
+        Err(first_fault.unwrap_or(VaultError::AuthenticationFailed))
     }
 
     /// Locates and reads the highest-sequence Setup Capsule (`kind = 0x01`) in `<data_dir>/<channel>/`.
@@ -1595,16 +1663,18 @@ impl BlindSyncPool {
     ///
     /// # Arguments
     /// * `channel` - 64-character lowercase hex blind channel identifier.
-    /// * `object_bytes` - Expected exact `.bin` file size in bytes.
+    /// * `object_bytes` - Expected exact power-of-two `.bin` file size in bytes (`[512 KiB, 64 MiB]`).
     ///
     /// # Returns
-    /// * `Ok((valid_entries, anomalous_paths))` sorted deterministically, or `Err(VaultError)` if valid object count exceeds [`MAX_SYNC_POOL_OBJECTS`].
+    /// * `Ok((valid_entries, anomalous_paths))` sorted deterministically, or `Err(VaultError)` if `object_bytes` shape is invalid or valid object count exceeds [`MAX_SYNC_POOL_OBJECTS`].
     fn enumerate_channel_entries(
         &self,
         channel: &str,
         object_bytes: u32,
     ) -> Result<ClassifiedChannelEntries, VaultError> {
-        ensure_supported_object_bytes(object_bytes)?;
+        if !is_valid_object_bytes_shape(object_bytes) {
+            return Err(VaultError::AuthenticationFailed);
+        }
         let directory = self.channel_path(channel)?;
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -2620,6 +2690,32 @@ fn open_regular_object(path: &Path, object_bytes: u32) -> Result<fs::File, Vault
         }
     }
     Ok(file)
+}
+
+/// Reads the leading `64`-byte (`outer_salt || blind_locator`) prefix from `path` after verifying
+/// with [`retry_transient_io`] that `path` is a regular non-symlink file of exact `expected_bytes` length.
+///
+/// # Arguments
+/// * `path` - Filesystem path to the `.bin` sync object.
+/// * `expected_bytes` - Expected exact power-of-two `.bin` file size in bytes (`[512 KiB, 64 MiB]`).
+///
+/// # Returns
+/// * `Ok(Zeroizing<[u8; LOCATOR_PREFIX_BYTES]>)` containing the `64`-byte header prefix, or `Err(VaultError)`.
+fn read_sync_locator_prefix_for_bytes(
+    path: &Path,
+    expected_bytes: u32,
+) -> Result<Zeroizing<[u8; LOCATOR_PREFIX_BYTES]>, VaultError> {
+    if !is_valid_object_bytes_shape(expected_bytes) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let mut file = open_regular_object(path, expected_bytes)?;
+    let mut prefix = Zeroizing::new([0u8; LOCATOR_PREFIX_BYTES]);
+    retry_transient_io(|| {
+        file.rewind()?;
+        file.read_exact(prefix.as_mut_slice())
+    })?;
+    record_read_telemetry(path, LOCATOR_PREFIX_BYTES);
+    Ok(prefix)
 }
 
 /// Reads the 64-byte (`outer_salt || blind_locator`) prefix after verifying exact `512 KiB` length

@@ -4,9 +4,10 @@
 // Non-exported `FragmentActivity` handling Android Autofill authentication (`BiometricPrompt` or
 // Master Password fallback with Distress PIN support), live candidate search, 30s expiring TOTP
 // clipboard copy, single-dataset decryption (`1` Velocity Guard slot per tap), and authenticated
-// locked-vault credential saving, locking `CoyoteMobileVault` in `finally`/`onDestroy`.
+// locked-vault credential saving, locking `CoyoteMobileVault` when unlocked by this activity or on
+// Velocity Guard / Distress triggers while preserving an already-unlocked `MainActivity` session.
 
-package security.coyote.vault.autofill
+package com.coyotevault.android.autofill
 
 import android.app.Activity
 import android.app.assist.AssistStructure
@@ -56,9 +57,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import security.coyote.vault.security.AndroidKeystoreStore
-import security.coyote.vault.security.SensitiveClipboard
-import security.coyote.vault.ui.CoyoteVaultRuntime
+import com.coyotevault.android.security.AndroidKeystoreStore
+import com.coyotevault.android.security.SensitiveClipboard
+import com.coyotevault.android.ui.CoyoteVaultRuntime
 import uniffi.coyote_mobile.CoyoteMobileVault
 import uniffi.coyote_mobile.MobileAutofillCandidate
 import uniffi.coyote_mobile.MobileAutofillCredential
@@ -69,6 +70,7 @@ class AutofillAuthActivity : FragmentActivity() {
     private lateinit var vault: CoyoteMobileVault
     private var fillTicket: AutofillPendingTicket? = null
     private var saveTicket: AutofillPendingSaveTicket? = null
+    private var unlockedByThisActivity: Boolean = false
 
     private var isBusy by mutableStateOf(false)
     private var requiresMasterPassword by mutableStateOf(false)
@@ -82,6 +84,8 @@ class AutofillAuthActivity : FragmentActivity() {
 
     private var searchJob: Job? = null
     private val searchSequence = AtomicLong(0L)
+    private var activeFillTicketId: String? = null
+    private var activeSaveTicketId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.setFlags(
@@ -89,19 +93,23 @@ class AutofillAuthActivity : FragmentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
         )
         super.onCreate(savedInstanceState)
+        unlockedByThisActivity =
+            savedInstanceState?.getBoolean(STATE_UNLOCKED_BY_THIS_ACTIVITY, false) ?: false
         AndroidKeystoreStore.attachForegroundActivity(this)
         vault = CoyoteVaultRuntime.get(applicationContext)
 
         val saveTicketId = intent?.getStringExtra(AutofillPendingTicketStore.EXTRA_SAVE_TICKET_ID)
         val fillTicketId = intent?.getStringExtra(AutofillPendingTicketStore.EXTRA_TICKET_ID)
+        activeSaveTicketId = saveTicketId
+        activeFillTicketId = fillTicketId
 
         val consumedSave = if (!saveTicketId.isNullOrBlank()) {
-            AutofillPendingTicketStore.consumeSave(saveTicketId)
+            AutofillPendingTicketStore.peekSave(saveTicketId)
         } else {
             null
         }
         val consumedFill = if (consumedSave == null) {
-            AutofillPendingTicketStore.consumeFill(fillTicketId)
+            AutofillPendingTicketStore.peekFill(fillTicketId)
         } else {
             null
         }
@@ -110,7 +118,6 @@ class AutofillAuthActivity : FragmentActivity() {
         if (activeOrigin == null ||
             (consumedFill != null && !verifyOptionalAssistStructureMatches(activeOrigin))
         ) {
-            consumedSave?.scrub()
             cancelAndLock()
             return
         }
@@ -119,9 +126,11 @@ class AutofillAuthActivity : FragmentActivity() {
 
         val st = runCatching { vault.status() }.getOrNull()
         if (st == null || !st.vaultExists) {
-            consumedSave?.scrub()
             cancelAndLock()
             return
+        }
+        if (savedInstanceState == null) {
+            unlockedByThisActivity = false
         }
         biometricAvailable = st.biometricEnrolled && !st.lockedByHarvestGuard
         requiresMasterPassword = st.lockedByHarvestGuard || !st.biometricEnrolled
@@ -294,16 +303,25 @@ class AutofillAuthActivity : FragmentActivity() {
                 lifecycleScope.launch {
                     completeSaveTicketAndLock(consumedSave)
                 }
-            } else if (biometricAvailable && !requiresMasterPassword) {
+            } else if (savedInstanceState == null && biometricAvailable && !requiresMasterPassword) {
                 authenticateWithBiometrics()
             }
         } else if (consumedFill != null) {
             if (st.unlocked && consumedFill.candidateItemId != null) {
                 fulfillSingleItemAndLock(consumedFill, consumedFill.candidateItemId)
-            } else if (biometricAvailable && !requiresMasterPassword) {
+            } else if (st.unlocked) {
+                lifecycleScope.launch {
+                    proceedAfterUnlock()
+                }
+            } else if (savedInstanceState == null && biometricAvailable && !requiresMasterPassword) {
                 authenticateWithBiometrics()
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_UNLOCKED_BY_THIS_ACTIVITY, unlockedByThisActivity)
     }
 
     override fun onStart() {
@@ -318,22 +336,40 @@ class AutofillAuthActivity : FragmentActivity() {
 
     override fun onStop() {
         AndroidKeystoreStore.detachForegroundActivity(this)
-        if (!isChangingConfigurations && unlockedForPicker) {
-            cancelAndLock()
+        if (!isChangingConfigurations) {
+            if (!isFinishing) {
+                cancelAndLock()
+            } else {
+                releaseActiveTickets()
+                lockIfOwnedOrHarvested(forceLock = false)
+            }
         }
         super.onStop()
     }
 
     override fun onDestroy() {
         searchJob?.cancel()
-        saveTicket?.scrub()
         AndroidKeystoreStore.detachForegroundActivity(this)
-        runCatching {
-            if (::vault.isInitialized) {
-                vault.lock()
-            }
+        if (!isChangingConfigurations) {
+            releaseActiveTickets()
+            lockIfOwnedOrHarvested(forceLock = false)
         }
         super.onDestroy()
+    }
+
+    private fun releaseActiveTickets() {
+        AutofillPendingTicketStore.consumeFill(activeFillTicketId)
+        AutofillPendingTicketStore.consumeSave(activeSaveTicketId)?.scrub()
+        saveTicket?.scrub()
+        fillTicket = null
+        saveTicket = null
+    }
+
+    private fun lockIfOwnedOrHarvested(forceLock: Boolean = false) {
+        if ((forceLock || unlockedByThisActivity) && ::vault.isInitialized) {
+            runCatching { vault.lock() }
+            unlockedByThisActivity = false
+        }
     }
 
     private fun scheduleCandidateSearch(origin: String, rawQuery: String) {
@@ -382,10 +418,11 @@ class AutofillAuthActivity : FragmentActivity() {
                 withContext(Dispatchers.IO) {
                     vault.unlockWithBiometricFast(promptLabel)
                 }
+                unlockedByThisActivity = true
                 proceedAfterUnlock()
             } catch (_: MobileVaultException.HarvestLocked) {
                 SensitiveClipboard.clearNow(this@AutofillAuthActivity)
-                runCatching { vault.lock() }
+                lockIfOwnedOrHarvested(forceLock = true)
                 requiresMasterPassword = true
                 biometricAvailable = false
                 errorMessage =
@@ -406,10 +443,17 @@ class AutofillAuthActivity : FragmentActivity() {
                 withContext(Dispatchers.IO) {
                     vault.unlockWithPassword(submittedPassword)
                 }
+                unlockedByThisActivity = true
                 proceedAfterUnlock()
+            } catch (_: MobileVaultException.HarvestLocked) {
+                SensitiveClipboard.clearNow(this@AutofillAuthActivity)
+                lockIfOwnedOrHarvested(forceLock = true)
+                errorMessage =
+                    "Rapid secret reads tripped Velocity Guard. Enter your Master Password."
             } catch (_: Throwable) {
-                // Do NOT refresh `biometricAvailable` on failed password submission so Distress PIN
-                // execution never alters the biometric button visibility as a coercion oracle!
+                // Ensure cold-lock on Distress / authentication failure without refreshing
+                // `biometricAvailable` so Distress PIN execution never alters button visibility.
+                lockIfOwnedOrHarvested(forceLock = true)
                 errorMessage = "Authentication failed. Verify your credentials."
             } finally {
                 isBusy = false
@@ -474,13 +518,19 @@ class AutofillAuthActivity : FragmentActivity() {
             }
             setResult(Activity.RESULT_OK)
             finish()
+        } catch (_: MobileVaultException.HarvestLocked) {
+            SensitiveClipboard.clearNow(this@AutofillAuthActivity)
+            lockIfOwnedOrHarvested(forceLock = true)
+            setResult(Activity.RESULT_CANCELED)
+            finish()
         } catch (_: Throwable) {
             setResult(Activity.RESULT_CANCELED)
             finish()
         } finally {
             activeSave.scrub()
+            releaseActiveTickets()
             isBusy = false
-            runCatching { vault.lock() }
+            lockIfOwnedOrHarvested(forceLock = false)
         }
     }
 
@@ -546,10 +596,12 @@ class AutofillAuthActivity : FragmentActivity() {
                 }
                 setResult(Activity.RESULT_OK, replyIntent)
             }
+            unlockedForPicker = false
+            releaseActiveTickets()
             finish()
         } catch (_: MobileVaultException.HarvestLocked) {
             SensitiveClipboard.clearNow(this@AutofillAuthActivity)
-            runCatching { vault.lock() }
+            lockIfOwnedOrHarvested(forceLock = true)
             candidates = emptyList()
             unlockedForPicker = false
             requiresMasterPassword = true
@@ -557,23 +609,27 @@ class AutofillAuthActivity : FragmentActivity() {
             errorMessage =
                 "Velocity Guard locked the session. Unlock with your Master Password to continue."
         } catch (_: Throwable) {
+            unlockedForPicker = false
+            releaseActiveTickets()
             setResult(Activity.RESULT_CANCELED)
             finish()
         } finally {
             isBusy = false
-            runCatching { vault.lock() }
+            lockIfOwnedOrHarvested(forceLock = false)
         }
     }
 
     private fun cancelAndLock() {
         searchJob?.cancel()
-        saveTicket?.scrub()
-        runCatching {
-            if (::vault.isInitialized) {
-                vault.lock()
-            }
-        }
+        unlockedForPicker = false
+        releaseActiveTickets()
+        lockIfOwnedOrHarvested(forceLock = false)
         setResult(Activity.RESULT_CANCELED)
         finish()
+    }
+
+    companion object {
+        private const val STATE_UNLOCKED_BY_THIS_ACTIVITY =
+            "com.coyotevault.android.autofill.STATE_UNLOCKED_BY_THIS_ACTIVITY"
     }
 }

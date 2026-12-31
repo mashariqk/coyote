@@ -40,6 +40,22 @@ pub enum MobileVaultError {
     Network { reason: String },
 }
 
+impl From<uniffi::UnexpectedUniFFICallbackError> for MobileVaultError {
+    /// Converts unexpected Swift/Kotlin callback exceptions across `UniFFI` trait interfaces into
+    /// [`MobileVaultError::Storage`] so native `panic = "abort"` builds never abort on platform I/O throws.
+    ///
+    /// # Arguments
+    /// * `error` - Unexpected callback error bridged by `UniFFI`.
+    ///
+    /// # Returns
+    /// * [`MobileVaultError::Storage`] carrying the sanitized callback reason.
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Storage {
+            reason: error.reason,
+        }
+    }
+}
+
 impl From<VaultError> for MobileVaultError {
     /// Maps a core [`VaultError`] into an opaque [`MobileVaultError`] without leaking key material.
     ///
@@ -169,6 +185,42 @@ pub trait MobileBlindPoolTransport: Send + Sync {
         channel_hex: String,
         object_id_hex: String,
     ) -> Result<Vec<u8>, MobileVaultError>;
+
+    /// Validates that `<channel_hex>/<object_id_hex>.bin` is a regular non-symlink file of exact
+    /// byte length `expected_bytes` and reads strictly its first `prefix_bytes` bytes (`64` bytes
+    /// for `SYNC_LOCATOR_PREFIX_BYTES`).
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-character lowercase hex blind channel directory name.
+    /// * `object_id_hex` - 32-character lowercase hex object identifier.
+    /// * `expected_bytes` - Required exact total file size in bytes (`524,288` or a probed future power-of-two size).
+    /// * `prefix_bytes` - Exact prefix length to read in bytes (`64` for outer locator probes).
+    ///
+    /// # Returns
+    /// * `Ok(Vec<u8>)` of length `prefix_bytes`, or `Err(MobileVaultError)`.
+    fn read_channel_object_prefix(
+        &self,
+        channel_hex: String,
+        object_id_hex: String,
+        expected_bytes: u32,
+        prefix_bytes: u32,
+    ) -> Result<Vec<u8>, MobileVaultError>;
+
+    /// Lists all 32-character lowercase hex `.bin` object stems in `<data_dir>/<channel_hex>/`
+    /// whose exact regular non-symlink byte length equals `expected_bytes` (used to probe
+    /// `1..8 MiB` `FUTURE_PROBE_OBJECT_BYTES` channels for `MobileVaultError::UpdateRequired`).
+    ///
+    /// # Arguments
+    /// * `channel_hex` - 64-character lowercase hex blind channel directory name.
+    /// * `expected_bytes` - Exact power-of-two object byte size to match.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<String>)` of matching 32-hex object stems, or `Err(MobileVaultError)`.
+    fn probe_future_object_ids(
+        &self,
+        channel_hex: String,
+        expected_bytes: u32,
+    ) -> Result<Vec<String>, MobileVaultError>;
 
     /// Atomically writes a `524,288`-byte `.bin` ciphertext object to `<channel_hex>/<object_id_hex>.bin`
     /// (creating `<channel_hex>/` if needed).

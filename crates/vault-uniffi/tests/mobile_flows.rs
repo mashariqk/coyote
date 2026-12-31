@@ -844,7 +844,7 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
         .save_login(
             None,
             "Production AWS Root".into(),
-            "root@coyote.security".into(),
+            "root@coyotevault.com".into(),
             "CriticalRootSecret!99".into(),
             Some("https://console.aws.amazon.com".into()),
             Some("JBSWY3DPEHPK3PXP".into()),
@@ -1344,7 +1344,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             card: None,
             identity: Some(MobileIdentityDetails {
                 full_name: "Alice Example".into(),
-                email: Some("alice@coyote.security".into()),
+                email: Some("alice@coyotevault.com".into()),
                 phone: Some("+1-555-0100".into()),
                 company: Some("Coyote".into()),
                 address_line1: Some("100 Market St".into()),
@@ -1697,6 +1697,30 @@ fn non_blocking_lock_preempts_inflight_cloud_sync_and_lazy_index_paginates_clean
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             self.inner.read_channel_object(channel_hex, object_id_hex)
+        }
+
+        fn read_channel_object_prefix(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            expected_bytes: u32,
+            prefix_bytes: u32,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.inner.read_channel_object_prefix(
+                channel_hex,
+                object_id_hex,
+                expected_bytes,
+                prefix_bytes,
+            )
+        }
+
+        fn probe_future_object_ids(
+            &self,
+            channel_hex: String,
+            expected_bytes: u32,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner
+                .probe_future_object_ids(channel_hex, expected_bytes)
         }
 
         fn write_channel_object(
@@ -2149,6 +2173,30 @@ fn mobile_interleaved_sync_and_external_write_invalidate_summary_index_before_lo
             self.inner.read_channel_object(channel_hex, object_id_hex)
         }
 
+        fn read_channel_object_prefix(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            expected_bytes: u32,
+            prefix_bytes: u32,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.inner.read_channel_object_prefix(
+                channel_hex,
+                object_id_hex,
+                expected_bytes,
+                prefix_bytes,
+            )
+        }
+
+        fn probe_future_object_ids(
+            &self,
+            channel_hex: String,
+            expected_bytes: u32,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner
+                .probe_future_object_ids(channel_hex, expected_bytes)
+        }
+
         fn write_channel_object(
             &self,
             _channel_hex: String,
@@ -2589,4 +2637,723 @@ fn mobile_complete_emergency_recovery_keystore_error_rolls_back_primary_vault() 
         "Failed complete_emergency_recovery must remove primary.vault on keystore error"
     );
     assert!(!replacement.status().unwrap().vault_exists);
+}
+
+#[test]
+fn saf_and_mobile_prefix_scanner_preserve_existing_object_on_rename_failure_and_surface_update_required()
+ {
+    use coyote_vault_core::{
+        emergency::{
+            EmergencyLocatorReply, EmergencyRecoveryRequest, SYNC_KIND_EMERGENCY_CAPSULE,
+            probe_emergency_locator,
+        },
+        keyfile::derive_keyfile_slices_factor,
+        memory::LockedHybridSeed,
+        pqc::derive_public_key_from_seed,
+        recovery_qr::open_recovery_qr,
+        storage::{UnlockFactors, Vault},
+        sync::{
+            SYNC_LOCATOR_PREFIX_BYTES, SYNC_OBJECT_BYTES_V1, blind_channel_id_hex,
+            derive_sync_root_key, hex_lower, hkdf_sha384_32, parse_hex_array, random_object_id,
+            seal_capsule_object_with_bytes,
+        },
+    };
+    use secrecy::SecretString;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Fault-injecting mock `MobileBlindPoolTransport` modelling Android SAF overwrite semantics
+    /// and asserting that `read_channel_object` (`512 KiB`) is NEVER invoked on non-matching chaff!
+    #[derive(Clone)]
+    struct StrictPrefixAndSafFaultTransport {
+        inner: Arc<DirectoryBlindPoolTransport>,
+        forbidden_chaff_ids: Arc<Mutex<BTreeSet<String>>>,
+        fail_overwrite_rename: Arc<AtomicBool>,
+        prefix_reads: Arc<AtomicUsize>,
+        full_reads: Arc<AtomicUsize>,
+    }
+
+    impl MobileBlindPoolTransport for StrictPrefixAndSafFaultTransport {
+        fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channels()
+        }
+
+        fn list_channel_objects(
+            &self,
+            channel_hex: String,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channel_objects(channel_hex)
+        }
+
+        fn read_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            if self
+                .forbidden_chaff_ids
+                .lock()
+                .unwrap()
+                .contains(&object_id_hex)
+            {
+                return Err(MobileVaultError::Storage {
+                    reason: format!(
+                        "BUG: read_channel_object (512 KiB) called on chaff object {object_id_hex}!"
+                    ),
+                });
+            }
+            self.full_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_channel_object(channel_hex, object_id_hex)
+        }
+
+        fn read_channel_object_prefix(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            expected_bytes: u32,
+            prefix_bytes: u32,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            assert_eq!(
+                prefix_bytes, SYNC_LOCATOR_PREFIX_BYTES as u32,
+                "outer locator prefix reads must request strictly 64 bytes"
+            );
+            self.prefix_reads.fetch_add(1, Ordering::SeqCst);
+            let bytes = self.inner.read_channel_object_prefix(
+                channel_hex,
+                object_id_hex,
+                expected_bytes,
+                prefix_bytes,
+            )?;
+            assert_eq!(bytes.len(), SYNC_LOCATOR_PREFIX_BYTES);
+            Ok(bytes)
+        }
+
+        fn probe_future_object_ids(
+            &self,
+            channel_hex: String,
+            expected_bytes: u32,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner
+                .probe_future_object_ids(channel_hex, expected_bytes)
+        }
+
+        fn write_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            bytes: Vec<u8>,
+        ) -> Result<(), MobileVaultError> {
+            let exists = self
+                .inner
+                .list_channel_objects(channel_hex.clone())?
+                .contains(&object_id_hex);
+            if exists && self.fail_overwrite_rename.load(Ordering::SeqCst) {
+                // Simulate SAF staged replacement failing before commit: existing `<id>.bin` MUST
+                // NEVER be unlinked prior to replacement commit!
+                return Err(MobileVaultError::Storage {
+                    reason: "Simulated SAF renameDocument failure on existing object.".to_owned(),
+                });
+            }
+            self.inner
+                .write_channel_object(channel_hex, object_id_hex, bytes)
+        }
+
+        fn delete_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<(), MobileVaultError> {
+            self.inner.delete_channel_object(channel_hex, object_id_hex)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let pool_dir = tmp.path().join("slice2-pool");
+    std::fs::create_dir_all(&pool_dir).unwrap();
+
+    // 1. Seed a vault with a login, shared folder, and Trusted Contact Emergency Capsule (`0x07`).
+    let alice_state = tmp.path().join("alice-state");
+    let alice_ks = SharedKeystore::new();
+    let alice = CoyoteMobileVault::new_for_testing(
+        alice_state.to_string_lossy().into_owned(),
+        Box::new(alice_ks.clone()),
+    )
+    .unwrap();
+    let guardian = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("guardian-state")
+            .to_string_lossy()
+            .into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+
+    let created = alice
+        .create_vault(
+            "Slice2Master!2026".into(),
+            "Alice Phone".into(),
+            true,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(pool_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let _ = alice
+        .save_login(
+            None,
+            "Prefix Scanned Login".into(),
+            "alice@coyotevault.com".into(),
+            "PrefixSecret!2026".into(),
+            Some("https://vault.coyotevault.com".into()),
+            None,
+            false,
+            None,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+    let shared_folder_id = alice.create_shared_folder("Ops Team".into()).unwrap();
+    let _ = guardian
+        .create_vault("GuardianSlice2!2026".into(), "Guardian".into(), false, None)
+        .unwrap();
+    let g_card = guardian.export_contact_card_json().unwrap();
+    let invites = alice
+        .configure_emergency_recovery(
+            "Slice2Master!2026".into(),
+            "Alice".into(),
+            1,
+            0,
+            None,
+            vec![MobileGuardianInput {
+                label: "Guardian 1".into(),
+                contact_card_json: g_card,
+            }],
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(pool_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let _ = alice
+        .sync_directory(pool_dir.to_string_lossy().into_owned())
+        .unwrap();
+
+    // Verify Item 6: revoking the biometric slot directly in SQLite *without* re-sealing
+    // `PRIMARY_SLOT_STAMP_ACCOUNT` NEVER falsely classifies the intact human-slot vault as shredded!
+    alice.lock();
+    let alice_vault_path = alice_state.join("vaults").join("primary.vault");
+    {
+        let raw_dk = alice_ks
+            .0
+            .load_secret(
+                MOBILE_SLOT_KEY_SERVICE.into(),
+                PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+                String::new(),
+            )
+            .unwrap()
+            .unwrap();
+        let canonical = format!("{}\n", raw_dk.trim_ascii());
+        let kf = derive_keyfile_slices_factor(&[canonical.as_bytes()]).unwrap();
+        let pw = SecretString::from("Slice2Master!2026".to_owned());
+        let mut direct_vault = Vault::open_with_factors(
+            &alice_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &kf,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let bio_slot_id = direct_vault
+            .list_slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.label.starts_with("biometric:"))
+            .unwrap()
+            .slot_id;
+        direct_vault
+            .revoke_slot(
+                UnlockFactors {
+                    master_password: &pw,
+                    keyfile_factor: &kf,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+                &bio_slot_id,
+            )
+            .unwrap();
+    }
+    assert!(
+        !is_local_vault_shredded_or_unopenable(&alice_state, &alice_ks, &alice_vault_path).unwrap(),
+        "All-slot PRIMARY_SLOT_STAMP_ACCOUNT must keep vault intact when secondary biometric slot is revoked before re-sealing"
+    );
+
+    // Record all decoy chaff IDs from Alice's `local_chaff_ids` across personal & shared channels!
+    let (personal_chaff_hex, forbidden_chaff) = {
+        let raw_dk = alice_ks
+            .0
+            .load_secret(
+                MOBILE_SLOT_KEY_SERVICE.into(),
+                PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+                String::new(),
+            )
+            .unwrap()
+            .unwrap();
+        let canonical = format!("{}\n", raw_dk.trim_ascii());
+        let kf = derive_keyfile_slices_factor(&[canonical.as_bytes()]).unwrap();
+        let pw = SecretString::from("Slice2Master!2026".to_owned());
+        let direct_vault = Vault::open_with_factors(
+            &alice_vault_path,
+            UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &kf,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let mut set = BTreeSet::new();
+        let mut first_personal = None;
+        for id in direct_vault
+            .sync_local_chaff_ids(&created.blind_channel_id)
+            .unwrap()
+        {
+            let h = hex_lower(&id);
+            if first_personal.is_none() {
+                first_personal = Some(h.clone());
+            }
+            set.insert(h);
+        }
+        let shared_uuid = uuid::Uuid::parse_str(&shared_folder_id).unwrap();
+        let shared_ch = direct_vault
+            .shared_folder_sync_channel_id(&shared_uuid)
+            .unwrap()
+            .to_hex();
+        for id in direct_vault.sync_local_chaff_ids(&shared_ch).unwrap() {
+            set.insert(hex_lower(&id));
+        }
+        assert!(
+            set.len() >= 6,
+            "Expected at least 3 personal + 3 shared decoy chaff objects"
+        );
+        (first_personal.unwrap(), set)
+    };
+
+    let strict_transport = StrictPrefixAndSafFaultTransport {
+        inner: Arc::new(DirectoryBlindPoolTransport::new(pool_dir.clone()).unwrap()),
+        forbidden_chaff_ids: Arc::new(Mutex::new(forbidden_chaff.clone())),
+        fail_overwrite_rename: Arc::new(AtomicBool::new(true)),
+        prefix_reads: Arc::new(AtomicUsize::new(0)),
+        full_reads: Arc::new(AtomicUsize::new(0)),
+    };
+
+    // 2. Verify overwrite failure preserves existing `<object_id>.bin` bytes intact on disk!
+    let existing_chaff_hex = personal_chaff_hex;
+    let original_bytes = strict_transport
+        .inner
+        .read_channel_object(created.blind_channel_id.clone(), existing_chaff_hex.clone())
+        .unwrap();
+    let replacement_bytes = vec![0xA5u8; SYNC_OBJECT_BYTES_V1 as usize];
+    assert!(
+        strict_transport
+            .write_channel_object(
+                created.blind_channel_id.clone(),
+                existing_chaff_hex.clone(),
+                replacement_bytes.clone(),
+            )
+            .is_err(),
+        "Simulated rename failure must surface storage error"
+    );
+    let preserved_after_fail = strict_transport
+        .inner
+        .read_channel_object(created.blind_channel_id.clone(), existing_chaff_hex.clone())
+        .unwrap();
+    assert_eq!(
+        preserved_after_fail, original_bytes,
+        "Existing 512 KiB object must remain completely intact when overwrite/rename fails"
+    );
+    strict_transport
+        .fail_overwrite_rename
+        .store(false, Ordering::SeqCst);
+
+    // 3. Pair a brand-new mobile device via `connect_vault_with_cyq1` AND run `sync_with_transport`
+    //    AND run `apply_emergency_locator` through `StrictPrefixAndSafFaultTransport`:
+    //    ANY `512 KiB` `read_channel_object` on chaff fails immediately!
+    let bob = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("bob-state").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let connect_rep = bob
+        .connect_vault_with_cyq1(
+            Box::new(strict_transport.clone()),
+            created.recovery_grouped_code.clone(),
+            "Slice2Master!2026".into(),
+            false,
+        )
+        .unwrap();
+    assert!(connect_rep.applied_items >= 1);
+    assert!(
+        strict_transport.prefix_reads.load(Ordering::SeqCst) >= forbidden_chaff.len(),
+        "All unseen objects (including chaff) must be probed via 64-byte prefix reads"
+    );
+    let _ = bob
+        .sync_with_transport(Box::new(strict_transport.clone()))
+        .unwrap();
+    bob.lock();
+
+    // Test emergency locator scan through `StrictPrefixAndSafFaultTransport` (0 full reads on chaff)
+    // and verify cached `recovery_public_key` ceremony status resumption!
+    let pass = guardian
+        .accept_guardian_invite(invites[0].invite_token.clone())
+        .unwrap();
+    let recovering = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("recovering-state")
+            .to_string_lossy()
+            .into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let ceremony_started = recovering
+        .begin_emergency_recovery(Some("Prefix probe check".into()))
+        .unwrap();
+    let resumed_status = recovering.emergency_recovery_ceremony_status().unwrap();
+    assert_eq!(resumed_status.request_token, ceremony_started.request_token);
+    assert_eq!(
+        resumed_status.recovery_fingerprint,
+        ceremony_started.recovery_fingerprint
+    );
+    let req_tok = ceremony_started.request_token.unwrap();
+    let locator_tok = guardian
+        .start_or_approve_guardian_locator(
+            pass.pass_id.clone(),
+            req_tok.clone(),
+            "GuardianSlice2!2026".into(),
+        )
+        .unwrap()
+        .unwrap();
+    let located = recovering
+        .apply_emergency_locator(Box::new(strict_transport.clone()), locator_tok.clone())
+        .unwrap();
+    assert!(located.locator_applied);
+    assert_eq!(located.threshold, 1);
+
+    // 4. Now prove `1 MiB` (`1,048,576` B) `0x01` Setup Capsule AND `1 MiB` `0x07` Emergency Capsule
+    //    surface `MobileVaultError::UpdateRequired { object_bytes: 1_048_576 }` via 64-byte future probes!
+    let future_pool_dir = tmp.path().join("future-1mib-pool");
+    std::fs::create_dir_all(&future_pool_dir).unwrap();
+
+    // 4a. `1 MiB` (`1,048,576` B) `0x01` Setup Capsule under `sync_root`:
+    let seed = open_recovery_qr(&created.recovery_grouped_code).unwrap();
+    let sync_root = derive_sync_root_key(seed.expose()).unwrap();
+    let future_bytes: u32 = 1_048_576;
+    let future_01_channel = blind_channel_id_hex(&sync_root, future_bytes).unwrap();
+    let future_01_id = random_object_id().unwrap();
+    let future_01_frame = seal_capsule_object_with_bytes(
+        &sync_root,
+        future_bytes,
+        b"opaque-future-v2-capsule-box",
+        1,
+        &future_01_id,
+    )
+    .unwrap();
+    assert_eq!(future_01_frame.bytes.len(), future_bytes as usize);
+    let future_01_dir = future_pool_dir.join(&future_01_channel);
+    std::fs::create_dir_all(&future_01_dir).unwrap();
+    std::fs::write(
+        future_01_dir.join(format!("{}.bin", hex_lower(&future_01_id))),
+        future_01_frame.bytes.as_slice(),
+    )
+    .unwrap();
+
+    let future_strict = StrictPrefixAndSafFaultTransport {
+        inner: Arc::new(DirectoryBlindPoolTransport::new(future_pool_dir.clone()).unwrap()),
+        forbidden_chaff_ids: Arc::new(Mutex::new([hex_lower(&future_01_id)].into_iter().collect())),
+        fail_overwrite_rename: Arc::new(AtomicBool::new(false)),
+        prefix_reads: Arc::new(AtomicUsize::new(0)),
+        full_reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let future_joiner = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("future-joiner")
+            .to_string_lossy()
+            .into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let connect_future_err = future_joiner
+        .connect_vault_with_cyq1(
+            Box::new(future_strict.clone()),
+            created.recovery_grouped_code,
+            "Slice2Master!2026".into(),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(
+        connect_future_err,
+        MobileVaultError::UpdateRequired {
+            object_bytes: 1_048_576
+        }
+    );
+    assert_eq!(
+        future_strict.full_reads.load(Ordering::SeqCst),
+        0,
+        "1 MiB 0x01 UpdateRequired probe must only read 64-byte prefix, never full object"
+    );
+
+    // 4b. `1 MiB` (`1,048,576` B) `0x07` Emergency Capsule under `locator_key`:
+    // Seal a genuine `1 MiB` `0x07` outer locator prefix (`outer_salt || AES-256-GCM(descriptor)`)
+    // verified by `coyote_vault_core::emergency::probe_emergency_locator` and prove
+    // `apply_emergency_locator` surfaces `MobileVaultError::UpdateRequired { object_bytes: 1_048_576 }`
+    // with zero full-object reads!
+    fn aes256_encrypt_block_test(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
+        const SBOX: [u8; 256] = [
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
+            0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf,
+            0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5,
+            0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a,
+            0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e,
+            0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed,
+            0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf, 0xd0, 0xef,
+            0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff,
+            0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d,
+            0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee,
+            0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
+            0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5,
+            0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08, 0xba, 0x78, 0x25, 0x2e,
+            0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e,
+            0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55,
+            0x28, 0xdf, 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f,
+            0xb0, 0x54, 0xbb, 0x16,
+        ];
+        const RCON: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
+        let xtime = |x: u8| -> u8 { (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 } };
+
+        let mut w = [[0u8; 4]; 60];
+        for i in 0..8 {
+            w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+        }
+        for i in 8..60 {
+            let mut temp = w[i - 1];
+            if i % 8 == 0 {
+                temp = [
+                    SBOX[temp[1] as usize] ^ RCON[(i / 8) - 1],
+                    SBOX[temp[2] as usize],
+                    SBOX[temp[3] as usize],
+                    SBOX[temp[0] as usize],
+                ];
+            } else if i % 8 == 4 {
+                temp = [
+                    SBOX[temp[0] as usize],
+                    SBOX[temp[1] as usize],
+                    SBOX[temp[2] as usize],
+                    SBOX[temp[3] as usize],
+                ];
+            }
+            let prev = w[i - 8];
+            w[i] = [
+                prev[0] ^ temp[0],
+                prev[1] ^ temp[1],
+                prev[2] ^ temp[2],
+                prev[3] ^ temp[3],
+            ];
+        }
+
+        let mut s = *block;
+        for col in 0..4 {
+            for row in 0..4 {
+                s[col * 4 + row] ^= w[col][row];
+            }
+        }
+        for round in 1..=14 {
+            for b in &mut s {
+                *b = SBOX[*b as usize];
+            }
+            let t = s;
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
+            if round < 14 {
+                for col in 0..4 {
+                    let i = col * 4;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    let all = a0 ^ a1 ^ a2 ^ a3;
+                    s[i] ^= all ^ xtime(a0 ^ a1);
+                    s[i + 1] ^= all ^ xtime(a1 ^ a2);
+                    s[i + 2] ^= all ^ xtime(a2 ^ a3);
+                    s[i + 3] ^= all ^ xtime(a3 ^ a0);
+                }
+            }
+            for col in 0..4 {
+                for row in 0..4 {
+                    s[col * 4 + row] ^= w[round * 4 + col][row];
+                }
+            }
+        }
+        s
+    }
+
+    fn seal_future_emergency_locator_prefix_test(
+        locator_key: &[u8; 32],
+        channel: &[u8; 32],
+        object_id: &[u8; 16],
+        object_bytes: u32,
+        threshold: u8,
+        total_guardians: u8,
+        policy_epoch: u64,
+    ) -> [u8; 64] {
+        let ghash_mul = |x: u128, y: u128| -> u128 {
+            let mut z = 0u128;
+            let mut v = y;
+            for i in 0..128 {
+                if ((x >> (127 - i)) & 1) != 0 {
+                    z ^= v;
+                }
+                let lsb = v & 1;
+                v >>= 1;
+                if lsb != 0 {
+                    v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000u128;
+                }
+            }
+            z
+        };
+
+        let salt = [0x42u8; 32];
+        let size_le = object_bytes.to_le_bytes();
+        let mut info = Vec::new();
+        info.extend_from_slice(b"coyote:v1:cnsa2:sync-emergency-locator:");
+        info.extend_from_slice(channel);
+        info.extend_from_slice(object_id);
+        info.extend_from_slice(&size_le);
+        let mut aad = Vec::new();
+        aad.extend_from_slice(b"coyote:v1:cnsa2:sync-emergency-locator-aad:");
+        aad.extend_from_slice(channel);
+        aad.extend_from_slice(object_id);
+        aad.extend_from_slice(&salt);
+        aad.extend_from_slice(&size_le);
+
+        let subkey = hkdf_sha384_32(locator_key, &salt, &info).unwrap();
+        let mut descriptor = [0u8; 16];
+        descriptor[0] = SYNC_KIND_EMERGENCY_CAPSULE;
+        descriptor[1] = threshold;
+        descriptor[2] = total_guardians;
+        descriptor[3] = 0;
+        descriptor[4..8].copy_from_slice(&size_le);
+        descriptor[8..16].copy_from_slice(&policy_epoch.to_le_bytes());
+
+        let h = u128::from_be_bytes(aes256_encrypt_block_test(&subkey, &[0u8; 16]));
+        let mut j0 = [0u8; 16];
+        j0[15] = 1;
+        let mut ctr1 = [0u8; 16];
+        ctr1[15] = 2;
+        let ks1 = aes256_encrypt_block_test(&subkey, &ctr1);
+        let mut c = [0u8; 16];
+        for i in 0..16 {
+            c[i] = descriptor[i] ^ ks1[i];
+        }
+
+        let mut y = 0u128;
+        for chunk in aad.chunks(16) {
+            let mut blk = [0u8; 16];
+            blk[..chunk.len()].copy_from_slice(chunk);
+            y = ghash_mul(y ^ u128::from_be_bytes(blk), h);
+        }
+        y = ghash_mul(y ^ u128::from_be_bytes(c), h);
+        let mut len_blk = [0u8; 16];
+        len_blk[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        len_blk[8..].copy_from_slice(&(128u64).to_be_bytes());
+        y = ghash_mul(y ^ u128::from_be_bytes(len_blk), h);
+
+        let tag_mask = u128::from_be_bytes(aes256_encrypt_block_test(&subkey, &j0));
+        let tag = (y ^ tag_mask).to_be_bytes();
+
+        let mut prefix = [0u8; 64];
+        prefix[..32].copy_from_slice(&salt);
+        prefix[32..48].copy_from_slice(&c);
+        prefix[48..64].copy_from_slice(&tag);
+        prefix
+    }
+
+    let sk_probe = LockedHybridSeed::generate().unwrap();
+    let pk_probe = derive_public_key_from_seed(&sk_probe);
+    let probe_req = EmergencyRecoveryRequest::new(&pk_probe, None, None).unwrap();
+    let probe_req_tok = probe_req.encode_token().unwrap();
+    let probe_loc_tok = guardian
+        .start_or_approve_guardian_locator(
+            pass.pass_id,
+            probe_req_tok,
+            "GuardianSlice2!2026".into(),
+        )
+        .unwrap()
+        .unwrap();
+    let parsed_reply = EmergencyLocatorReply::decode_token(&probe_loc_tok).unwrap();
+    let (_rel_id, locator_key) = parsed_reply.open(&sk_probe, &pk_probe).unwrap();
+
+    let orig_ch_bytes = parse_hex_array::<32>(&created.blind_channel_id).unwrap();
+    let future_07_id = random_object_id().unwrap();
+    let future_07_prefix = seal_future_emergency_locator_prefix_test(
+        &locator_key,
+        &orig_ch_bytes,
+        &future_07_id,
+        future_bytes,
+        1,
+        1,
+        2,
+    );
+    let verified_desc = probe_emergency_locator(
+        &locator_key,
+        &orig_ch_bytes,
+        future_bytes,
+        &future_07_id,
+        &future_07_prefix,
+    )
+    .unwrap()
+    .expect("1 MiB 0x07 prefix must authenticate under probe_emergency_locator");
+    assert_eq!(verified_desc.object_bytes, future_bytes);
+
+    let mut future_07_raw = vec![0xEEu8; future_bytes as usize];
+    future_07_raw[..64].copy_from_slice(&future_07_prefix);
+
+    let future_emg_pool = tmp.path().join("future-1mib-emg-pool");
+    let future_emg_ch_dir = future_emg_pool.join(&created.blind_channel_id);
+    std::fs::create_dir_all(&future_emg_ch_dir).unwrap();
+    std::fs::write(
+        future_emg_ch_dir.join(format!("{}.bin", hex_lower(&future_07_id))),
+        &future_07_raw,
+    )
+    .unwrap();
+
+    let future_emg_strict = StrictPrefixAndSafFaultTransport {
+        inner: Arc::new(DirectoryBlindPoolTransport::new(future_emg_pool).unwrap()),
+        forbidden_chaff_ids: Arc::new(Mutex::new([hex_lower(&future_07_id)].into_iter().collect())),
+        fail_overwrite_rename: Arc::new(AtomicBool::new(false)),
+        prefix_reads: Arc::new(AtomicUsize::new(0)),
+        full_reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let apply_future_err = recovering
+        .apply_emergency_locator(Box::new(future_emg_strict.clone()), locator_tok)
+        .unwrap_err();
+    assert_eq!(
+        apply_future_err,
+        MobileVaultError::UpdateRequired {
+            object_bytes: 1_048_576
+        }
+    );
+    assert_eq!(
+        future_emg_strict.full_reads.load(Ordering::SeqCst),
+        0,
+        "1 MiB 0x07 UpdateRequired probe must only read 64-byte prefix, never full object"
+    );
 }

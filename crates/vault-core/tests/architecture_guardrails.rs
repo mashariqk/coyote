@@ -488,9 +488,12 @@ fn test_cli_contains_at_most_one_unix_rlimit_unsafe_block_and_spdx_headers() {
         if source.contains("unsafe") {
             assert!(path.ends_with("main.rs"));
             assert!(source.contains("RLIMIT_CORE"));
+            assert!(source.contains("PT_DENY_ATTACH"));
+            assert!(source.contains("PR_SET_DUMPABLE"));
+            assert!(source.contains("WerSetFlags"));
         }
     }
-    assert!(unsafe_count <= 1);
+    assert_eq!(unsafe_count, 1);
 }
 
 #[test]
@@ -525,6 +528,11 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         if path.ends_with("main.rs") {
             assert_eq!(source.matches("unsafe {").count(), 1);
             assert!(source.contains("RLIMIT_CORE"));
+            assert!(source.contains("PT_DENY_ATTACH"));
+            assert!(source.contains("PR_SET_DUMPABLE"));
+            assert!(source.contains("is_confined_linux_snap"));
+            assert!(source.contains("WerSetFlags"));
+            assert!(source.contains("WinCreatorOwnerRightsSid"));
         } else {
             assert_eq!(source.matches("unsafe {").count(), 0);
             if path.ends_with("lib.rs") {
@@ -539,20 +547,45 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         let source = read_lf(&path);
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
-    for relative in ["src/lib.rs", "src/main.rs"] {
-        let source = read_lf(root.join("apps/coyote-desktop/src-tauri").join(relative));
-        assert!(source.contains("#![forbid(unsafe_code)]"));
-    }
+    let desktop_lib = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
+    assert!(desktop_lib.contains("#![forbid(unsafe_code)]"));
     for path in rust_files(&root.join("apps/coyote-desktop/src-tauri/src")) {
         assert_spdx(&path);
         let source = read_lf(&path);
-        assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+        if path.ends_with("main.rs") {
+            assert_eq!(source.matches("unsafe").count(), 1, "{path:?}");
+            assert_eq!(source.matches("unsafe {").count(), 1, "{path:?}");
+            assert!(source.contains("RLIMIT_CORE"));
+            assert!(source.contains("WerSetFlags"));
+            assert!(
+                !source.contains("PT_DENY_ATTACH")
+                    && !source.contains("PR_SET_DUMPABLE")
+                    && !source.contains("WinCreatorOwnerRightsSid"),
+                "coyote-desktop main.rs must preserve WebView child compositor visibility"
+            );
+        } else {
+            assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+        }
     }
     let nm_host_lib = read_lf(root.join("crates/vault-nm-host/src/lib.rs"));
     assert!(
         nm_host_lib.contains("#![forbid(unsafe_code)]"),
         "vault-nm-host missing #![forbid(unsafe_code)]"
     );
+    for path in rust_files(&root.join("crates/vault-nm-host/src")) {
+        assert_spdx(&path);
+        let source = read_lf(&path);
+        if path.ends_with("main.rs") {
+            assert_eq!(source.matches("unsafe").count(), 1, "{path:?}");
+            assert_eq!(source.matches("unsafe {").count(), 1, "{path:?}");
+            assert!(source.contains("RLIMIT_CORE"));
+            assert!(source.contains("PT_DENY_ATTACH"));
+            assert!(source.contains("PR_SET_DUMPABLE"));
+            assert!(source.contains("WerSetFlags"));
+        } else {
+            assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
+        }
+    }
     let wasm_lib = read_lf(root.join("crates/vault-browser-wasm/src/lib.rs"));
     assert!(
         wasm_lib.contains("#![cfg_attr(not(target_arch = \"wasm32\"), forbid(unsafe_code))]")
@@ -566,7 +599,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             && uniffi_lib.contains("#[forbid(unsafe_code)]\npub mod mobile_sync;"),
         "vault-uniffi missing #[forbid(unsafe_code)] on pure-Rust modules"
     );
-    for crate_name in ["vault-nm-host", "vault-browser-wasm", "vault-uniffi"] {
+    for crate_name in ["vault-browser-wasm", "vault-uniffi"] {
         for path in rust_files(&root.join("crates").join(crate_name).join("src")) {
             assert_spdx(&path);
             let source = read_lf(&path);
@@ -722,6 +755,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         ("vault-browser-wasm", wasm_lib.clone()),
         ("vault-uniffi", uniffi_lib.clone()),
         ("coyote-desktop", bridge.clone()),
+        (
+            "coyote-desktop-bin",
+            read_lf(root.join("apps/coyote-desktop/src-tauri/src/main.rs")),
+        ),
     ] {
         for lint in [
             "clippy::unwrap_used",
@@ -1209,6 +1246,10 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("guardrails:"));
     assert!(ci.contains("supply-chain:"));
     assert!(ci.contains("desktop-ui:"));
+    assert!(ci.contains("android-app:"));
+    assert!(ci.contains("*.pyc|*__pycache__*"));
+    assert!(ci.contains("coyote-uniffi-bindgen"));
+    assert!(ci.contains("/usr/bin/swiftc -parse"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
     assert!(!ci.contains("macos-latest"));
     assert!(
@@ -1422,6 +1463,8 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         "x86_64-unknown-linux-gnu",
         "wasm32-unknown-unknown",
         "COYOTE_TEST_WASM_PATH",
+        "coyote_wasm_classify_forms",
+        "coyote-uniffi-bindgen",
     ] {
         assert!(
             full_check_source.contains(required_target),
@@ -2057,10 +2100,10 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     let bio_src = read_lf(root.join("crates/vault-daemon/src/biometrics.rs"));
     assert!(
         bio_src.contains("EXPECTED_TOUCHID_HELPER_BUNDLE_ID")
-            && bio_src.contains("\"com.coyote.vault.touchid\"")
+            && bio_src.contains("\"com.coyotevault.touchid\"")
             && bio_src.contains("fn parse_codesign_identity_info(")
             && bio_src.contains("pub fn stage_embedded_macos_touchid_helper_bundle("),
-        "biometrics.rs must pin Identifier=com.coyote.vault.touchid and expose deterministic embedded helper staging"
+        "biometrics.rs must pin Identifier=com.coyotevault.touchid and expose deterministic embedded helper staging"
     );
 
     // ADR-033 structural invariants: deterministic embedded Touch ID staging in `package-macos-dmg.sh`
@@ -2229,7 +2272,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     for mobile_dir in [
         "apps/coyote-ios/CoyoteVault",
         "apps/coyote-ios/AutoFillExtension",
-        "apps/coyote-android/app/src/main/java/security/coyote/vault",
+        "apps/coyote-android/app/src/main/java/com/coyotevault/android",
     ] {
         for path in all_files(&root.join(mobile_dir)) {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -2248,4 +2291,26 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             }
         }
     }
+
+    // ADR-039 structural invariants: authoritative `psl` + `idna` domain parsing (zero hardcoded
+    // public-suffix lists) and non-extractable IndexedDB WebCrypto `CryptoKey` pairing storage.
+    for path in rust_files(&root.join("crates")) {
+        let src = read_lf(&path);
+        for legacy_psl in [
+            concat!("TWO_LABEL_", "PUBLIC_SUFFIXES"),
+            concat!("THREE_LABEL_", "PUBLIC_SUFFIXES"),
+            concat!("MULTI_LABEL_", "PUBLIC_SUFFIXES"),
+        ] {
+            assert!(
+                !src.contains(legacy_psl),
+                "hardcoded {legacy_psl} found in {path:?}; use authoritative psl + idna"
+            );
+        }
+    }
+    let ext_bg = read_lf(root.join("apps/coyote-extension/background.js"));
+    assert!(
+        ext_bg.contains("export function openPairingKeyDb(")
+            && ext_bg.contains("candidate.extractable === false"),
+        "apps/coyote-extension/background.js must store non-extractable WebCrypto CryptoKey handles in IndexedDB"
+    );
 }

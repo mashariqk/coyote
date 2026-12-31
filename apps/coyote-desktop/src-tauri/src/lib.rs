@@ -12262,7 +12262,7 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
         //    EOF even if its parent drops the pipe without sending `Q:\n` (simulating `SIGKILL`).
         #[cfg(target_os = "macos")]
         {
-            let pb_name = format!("com.coyote.eof-test.{}", Uuid::new_v4());
+            let pb_name = format!("com.coyotevault.eof-test.{}", Uuid::new_v4());
             let mut worker = super::MacosPasteboardWorker::spawn(Some(&pb_name)).unwrap();
             let _ = worker.stdin.take(); // close stdin pipe immediately without sending `Q:\n`
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
