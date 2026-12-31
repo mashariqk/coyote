@@ -49,8 +49,8 @@ cp "${EXT_SRC}/manifest.json" "${CHROME_DIR}/manifest.json"
 cp "${EXT_SRC}/manifest.firefox.json" "${FIREFOX_DIR}/manifest.json"
 
 rm -f "${OUT_ROOT}/coyote-chrome-extension.zip" "${OUT_ROOT}/coyote-firefox-extension.xpi"
-(cd "${CHROME_DIR}" && zip -qr "${OUT_ROOT}/coyote-chrome-extension.zip" .)
-(cd "${FIREFOX_DIR}" && zip -qr "${OUT_ROOT}/coyote-firefox-extension.xpi" .)
+(cd "${CHROME_DIR}" && zip -qrX "${OUT_ROOT}/coyote-chrome-extension.zip" . -x '*.DS_Store')
+(cd "${FIREFOX_DIR}" && zip -qrX "${OUT_ROOT}/coyote-firefox-extension.xpi" . -x '*.DS_Store')
 
 echo "Packaged Chrome MV3 extension:  ${OUT_ROOT}/coyote-chrome-extension.zip"
 echo "Packaged Firefox MV3 extension: ${OUT_ROOT}/coyote-firefox-extension.xpi"

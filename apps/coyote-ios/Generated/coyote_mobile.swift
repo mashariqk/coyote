@@ -599,9 +599,40 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func acceptSharedFolderInviteJson(inviteJson: String) throws  -> String
     
     /**
+     * Acknowledges all pending Anti-Harvesting Velocity Guard incidents after re-verifying the
+     * human Master Password + 512-bit Device Key.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once acknowledged, or `Err(MobileVaultError)`.
+     */
+    func acknowledgeHarvestIncident(currentMasterPassword: String) throws 
+    
+    /**
+     * Encrypts and stores a file or item attachment (`<= 12 MiB`) into the quantized `64 KiB`
+     * `vault_blocks` pool, inheriting any parent item's `folder_id` automatically.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `filename` - Sanitized filename (`1..=255` chars, no path separators).
+     * * `mime_type` - MIME content type (defaults to `"application/octet-stream"` when blank).
+     * * `bytes` - Raw plaintext bytes (`<= 12,582,912` bytes), zeroized on drop.
+     * * `attached_to_item_id` - Optional parent item UUID string.
+     * * `folder_id` - Optional Shared Folder UUID string.
+     *
+     * # Returns
+     * * `Ok(String)` created file UUID string, or `Err(MobileVaultError)`.
+     */
+    func addFileBytes(filename: String, mimeType: String, bytes: Data, attachedToItemId: String?, folderId: String?) throws  -> String
+    
+    /**
      * Applies a contact's Step-1 `CYEL1-...` Locator Token to the active mobile recovery ceremony,
-     * decapsulating $K_{\text{loc}}$, scanning `transport` for the highest-`policy_epoch`
-     * authenticated `0x07` Emergency Capsule, and staging its per-contact challenge grants.
+     * decapsulating $K_{\text{loc}}$, scanning `transport` outside the controller lock for the
+     * highest-`policy_epoch` authenticated `0x07` Emergency Capsule, and staging its per-contact
+     * challenge grants.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -630,23 +661,25 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     /**
      * Approves a Step-2 `CYEC1-...` Contact Challenge Ticket and returns the `CYRS1-...` Share
      * Reply once `effective_cooldown_hours = max(pass, grant)` has elapsed against both
-     * `claim.started_at_unix` and the monotonic `Instant` anchor, after re-verifying the contact's
-     * Master Password + Device Key.
+     * `claim.started_at_unix` and the monotonic `Instant` anchor, seamlessly auto-starting `0h`
+     * claims when `request_token` (`CYER1-...`) is provided and `effective_cooldown_hours == 0`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `pass_id` - Contact Pass UUID string.
      * * `challenge_token` - Armored `CYEC1-...` challenge token.
      * * `current_master_password` - Contact's Master Password.
+     * * `request_token` - Optional `CYER1-...` request token auto-starting instant `0h` claims.
      *
      * # Returns
      * * `Ok(String)` containing the `CYRS1-...` share reply token, or `Err(MobileVaultError)`.
      */
-    func approveGuardianShare(passId: String, challengeToken: String, currentMasterPassword: String) throws  -> String
+    func approveGuardianShare(passId: String, challengeToken: String, currentMasterPassword: String, requestToken: String?) throws  -> String
     
     /**
-     * Assigns `item_id` into Shared Folder `folder_id` (or removes it when `folder_id` is `None`)
-     * after verifying non-biometric human Step-Up credentials (`Master Password + Device Key`).
+     * Assigns personal `item_id` into Shared Folder `folder_id` (or clones/tombstones back to
+     * personal scope when `folder_id` is `None`) after verifying non-biometric human Step-Up
+     * credentials (`Master Password + Device Key`).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -660,13 +693,19 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func assignItemToSharedFolder(currentMasterPassword: String, itemId: String, folderId: String?) throws 
     
     /**
-     * Ranks non-secret login autofill candidates for a validated `https://`, loopback `http://`,
-     * or signed Android APK `android://<64-hex-sha256>@<package>` origin in `0` SQLite decrypts.
+     * Ranks non-secret login autofill candidates (evaluating BOTH primary `url` and
+     * `ItemSummary.additional_urls`) for a validated `https://`, loopback `http://`, or signed
+     * Android APK `android://<64-hex-sha256>@<package>` origin.
+     *
+     * Serves from `MobileSummaryIndex` in `0` SQLite decrypts when already warm, or streams
+     * `vault_items` in bounded `512`-row `< 2 MB` batches via [`Vault::visit_summaries_streaming`]
+     * into a `ZeroizeOnDrop` per-origin candidate cache when `summary_index` is `None` so
+     * subsequent AutoFill live-search keystrokes run with `0` SQLite decrypts.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `request_origin` - Web URL/origin or `android://<cert_sha256>@<package>` identifier.
-     * * `search_query` - Optional user filter string.
+     * * `search_query` - Optional conjunctive user filter string.
      *
      * # Returns
      * * `Ok(Vec<MobileAutofillCandidate>)` or `Err(MobileVaultError)`.
@@ -674,7 +713,8 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func autofillCandidatesForOrigin(requestOrigin: String, searchQuery: String?) throws  -> [MobileAutofillCandidate]
     
     /**
-     * Decrypts a single login credential for iOS/Android OS AutoFill strictly after enforcing the
+     * Decrypts a single login credential in `O(1)` (`1` primary-key lookup, `< 20 MB` Jetsam-safe
+     * at `100k` items) for iOS/Android OS AutoFill strictly after enforcing the cross-process
      * `10-in-10s` Velocity Guard and re-verifying `record_matches_autofill_origin` in Rust.
      *
      * # Arguments
@@ -712,6 +752,18 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `Ok(())`.
      */
     func cancelEmergencyRecovery() throws 
+    
+    /**
+     * Cancels any active waiting-period claim on Contact Pass `pass_id`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `pass_id` - Contact Pass UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once cleared, or `Err(MobileVaultError)`.
+     */
+    func cancelGuardianClaim(passId: String) throws 
     
     /**
      * Clears any enrolled Emergency Distress PIN after re-verifying the current Master Password.
@@ -778,7 +830,8 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     /**
      * Configures `ADR-036` Trusted Contact Emergency Recovery (`2-of-3`, `1-of-1`, up to `8`
      * contacts) after re-verifying the human Master Password + Device Key, immediately flushing
-     * the `0x07` Emergency Capsule and Quantum-8 decoys when `transport` is provided.
+     * the `0x07` Emergency Capsule and Quantum-8 decoys outside the controller lock when
+     * `transport` is provided.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -787,7 +840,7 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `threshold` - Quorum `M` (`1..=guardians.len()`).
      * * `cooldown_hours` - Waiting timer (`0 | 24 | 48 | 72`).
      * * `verification_question` - Optional personal live-call prompt.
-     * * `guardians` - Enrolled contacts (`1..=8`) with their `.coyote-contact` JSON cards.
+     * * `guardians` - Enrolled contacts (`1..=8`) with canonical `.coyote-contact` JSON cards.
      * * `transport` - Optional [`MobileBlindPoolTransport`] flushing `0x07` immediately when configured.
      *
      * # Returns
@@ -842,6 +895,18 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func connectVaultWithCyq1(transport: MobileBlindPoolTransport, recoveryQrCode: String, masterPassword: String, enrollBiometric: Bool) throws  -> MobileSyncReport
     
     /**
+     * Creates a new encrypted Personal Folder (`RecordKind::PersonalFolder`).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `name` - Personal folder display name (`1..=128` chars).
+     *
+     * # Returns
+     * * `Ok(String)` created folder UUID string, or `Err(MobileVaultError)`.
+     */
+    func createPersonalFolder(name: String) throws  -> String
+    
+    /**
      * Creates a new owner-managed post-quantum Shared Folder (`RecordKind::SharedFolder`) so
      * mobile devices can collaborate over `<data_dir>/<shared_channel>/` `0x05`/`0x06` pools.
      *
@@ -855,7 +920,7 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func createSharedFolder(folderName: String) throws  -> String
     
     /**
-     * Mints a random SimpleLogin email alias using the SSRF-hardened `rustls` integration client.
+     * Mints a random SimpleLogin word alias using the SSRF-hardened `rustls` integration client.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -867,10 +932,24 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func createSimpleloginAlias(note: String?) throws  -> String
     
     /**
-     * Initializes a brand-new encrypted vault, seals its 512-bit Device Key inside
-     * [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the initial `512 KiB`
-     * blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is provided, and returns
-     * the immutable 37-byte `CYQ1` Recovery Kit.
+     * Mints a random SimpleLogin email alias (`Word` or `Uuid`) outside the controller lock so
+     * outbound HTTPS requests never block `lock()` on backgrounding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `kind` - [`MobileAliasKind`] (`Word` or `Uuid`).
+     * * `note` - Optional domain/context note attached to the alias.
+     *
+     * # Returns
+     * * `Ok(String)` created email alias address, or `Err(MobileVaultError)`.
+     */
+    func createSimpleloginAliasWithKind(kind: MobileAliasKind, note: String?) throws  -> String
+    
+    /**
+     * Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
+     * stamp inside [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the
+     * initial `512 KiB` blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is
+     * provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -883,6 +962,71 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `Ok(MobileVaultCreated)` carrying the `CYQ1` QR matrix and grouped code, or `Err(MobileVaultError)`.
      */
     func createVault(masterPassword: String, deviceLabel: String, enrollBiometric: Bool, initialTransport: MobileBlindPoolTransport?) throws  -> MobileVaultCreated
+    
+    /**
+     * Permanently deletes encrypted file `file_id` and flushes the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - File UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once deleted, or `Err(MobileVaultError)`.
+     */
+    func deleteFile(fileId: String) throws 
+    
+    /**
+     * Permanently deletes Trusted Contact Pass `pass_id` from this mobile vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `pass_id` - Contact Pass UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once deleted, or `Err(MobileVaultError)`.
+     */
+    func deleteGuardianPass(passId: String) throws 
+    
+    /**
+     * Permanently deletes `item_id` (and any attached files) by replacing them with scrubbed CRDT
+     * tombstones and immediately flushing the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Target item UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once scrubbed and deleted, or `Err(MobileVaultError)`.
+     */
+    func deleteItem(itemId: String) throws 
+    
+    /**
+     * Deletes Personal Folder `folder_id`, unfiling any member items back to unfiled personal
+     * scope and updating affected entries in `MobileSummaryIndex` in `O(|affected|)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Personal folder UUID string.
+     *
+     * # Returns
+     * * `Ok(())` or `Err(MobileVaultError)`.
+     */
+    func deletePersonalFolder(folderId: String) throws 
+    
+    /**
+     * Disables Trusted Contact Emergency Recovery on this vault after re-verifying the human
+     * Master Password + Device Key, retiring active `0x07` Emergency Capsules (and unlinking +
+     * re-quantizing `<channel_hex>` immediately when `transport` is provided).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] unlinking retired `0x07` objects immediately.
+     *
+     * # Returns
+     * * `Ok(())` once disabled, or `Err(MobileVaultError)`.
+     */
+    func disableEmergencyRecovery(currentMasterPassword: String, transport: MobileBlindPoolTransport?) throws 
     
     /**
      * Returns the status of any unexpired Trusted Contact Emergency Recovery ceremony on this device.
@@ -907,6 +1051,18 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func emergencyRecoveryStatus() throws  -> MobileEmergencyStatus
     
     /**
+     * Permanently purges all items and files currently inside encrypted Trash and immediately
+     * flushes the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(u32)` count of permanently deleted Trash records, or `Err(MobileVaultError)`.
+     */
+    func emptyTrash() throws  -> UInt32
+    
+    /**
      * Enrolls a `< 20 MB` RAM hardware-biometric split-secret AutoFill slot after re-verifying
      * the human Master Password + 512-bit Device Key (revoking any previously enrolled biometric slot).
      *
@@ -921,20 +1077,32 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func enrollBiometricAutofill(currentMasterPassword: String, deviceLabel: String) throws 
     
     /**
-     * Exports this vault's authenticated post-quantum `.coyote-contact` public-key card as JSON
-     * so another Coyote user can enroll this mobile vault as a Trusted Contact.
+     * Exports this vault's canonical post-quantum `.coyote-contact` ([`RecipientKeyBundle`])
+     * public-key card as JSON, 100% wire-compatible with Coyote Desktop and `coyote export-pubkey`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
-     * * `label_hint` - Optional human-readable display name hint.
      *
      * # Returns
-     * * `Ok(String)` serialized `.coyote-contact` JSON, or `Err(MobileVaultError)`.
+     * * `Ok(String)` serialized [`RecipientKeyBundle`] JSON, or `Err(MobileVaultError)`.
      */
-    func exportContactCardJson(labelHint: String?) throws  -> String
+    func exportContactCardJson() throws  -> String
     
     /**
-     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase in Rust.
+     * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
+     * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(MobileRecoveryKitView)` or `Err(MobileVaultError)`.
+     */
+    func exportRecoveryKit(currentMasterPassword: String) throws  -> MobileRecoveryKitView
+    
+    /**
+     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase (`separator = '-'`) in Rust.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -948,7 +1116,22 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func generatePassphrase(words: UInt8, capitalize: Bool, includeNumber: Bool) throws  -> String
     
     /**
-     * Generates an unbiased CSPRNG random password in Rust.
+     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase with configurable separator.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `words` - Number of words (`4..=12`).
+     * * `separator` - Single-character word separator (e.g., `"-"`, `"."`, `"_"`).
+     * * `capitalize` - Title-case each word.
+     * * `include_number` - Append a random digit.
+     *
+     * # Returns
+     * * `Ok(String)` generated passphrase, or `Err(MobileVaultError)`.
+     */
+    func generatePassphraseFull(words: UInt8, separator: String, capitalize: Bool, includeNumber: Bool) throws  -> String
+    
+    /**
+     * Generates an unbiased CSPRNG random password in Rust (`lowercase = true`).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -961,6 +1144,22 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `Ok(String)` generated password, or `Err(MobileVaultError)`.
      */
     func generatePassword(length: UInt8, uppercase: Bool, digits: Bool, symbols: Bool) throws  -> String
+    
+    /**
+     * Generates an unbiased CSPRNG random password with full character-class controls in Rust.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `length` - Password length (`12..=128`).
+     * * `lowercase` - Include `a..=z`.
+     * * `uppercase` - Include `A..=Z`.
+     * * `digits` - Include `2..=9`.
+     * * `symbols` - Include ASCII symbols.
+     *
+     * # Returns
+     * * `Ok(String)` generated password, or `Err(MobileVaultError)`.
+     */
+    func generatePasswordFull(length: UInt8, lowercase: Bool, uppercase: Bool, digits: Bool, symbols: Bool) throws  -> String
     
     /**
      * Generates an OpenSSH (`Ed25519`, `ECDSA-P256`, or `ECDSA-P384`) keypair in pure Rust.
@@ -988,6 +1187,32 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func generateTotp(itemId: String) throws  -> MobileTotpCode
     
     /**
+     * Decrypts and verifies (`SHA-384`) the full plaintext bytes of `file_id` after enforcing the
+     * cross-process `10-in-10s` Velocity Guard (grouping attached files under their parent item).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - File UUID string.
+     *
+     * # Returns
+     * * `Ok(Vec<u8>)` verified plaintext file bytes, or `Err(MobileVaultError)`.
+     */
+    func getFileBytes(fileId: String) throws  -> Data
+    
+    /**
+     * Decrypts a single item's unified detail view (covering all 6 [`MobileItemType`] categories)
+     * under the cross-process `10-in-10s` Velocity Guard.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Item UUID string.
+     *
+     * # Returns
+     * * `Ok(MobileItemDetail)` or `Err(MobileVaultError)`.
+     */
+    func getItemDetail(itemId: String) throws  -> MobileItemDetail
+    
+    /**
      * Decrypts a single secret field for concealed/expiring clipboard copy under the `10-in-10s`
      * Velocity Guard.
      *
@@ -1002,7 +1227,7 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func getItemSecret(itemId: String, field: MobileSecretField) throws  -> String
     
     /**
-     * Decrypts a single item's full detail view under the `10-in-10s` Velocity Guard.
+     * Decrypts a single item's Login detail view under the cross-process `10-in-10s` Velocity Guard.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1027,14 +1252,14 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func inspectEmergencyRequest(requestToken: String) throws  -> MobileEmergencyRequestInspection
     
     /**
-     * Invites a recipient `.coyote-contact` JSON card to owner-managed Shared Folder `folder_id`
-     * and returns the serialized [`FolderInviteEnvelope`] JSON.
+     * Invites a canonical `.coyote-contact` ([`RecipientKeyBundle`]) JSON card to owner-managed
+     * Shared Folder `folder_id` and returns the serialized [`FolderInviteEnvelope`] JSON.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `folder_id` - Shared folder UUID string.
      * * `member_label` - Human-readable member label (`1..=64` chars).
-     * * `contact_card_json` - Recipient's `.coyote-contact` JSON card.
+     * * `contact_card_json` - Recipient's canonical `.coyote-contact` [`RecipientKeyBundle`] JSON.
      *
      * # Returns
      * * `Ok(String)` serialized [`FolderInviteEnvelope`] JSON, or `Err(MobileVaultError)`.
@@ -1054,6 +1279,20 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func issueEmergencyShareChallenges() throws  -> [MobileEmergencyChallenge]
     
     /**
+     * Lists non-secret encrypted file metadata (`<= 12 MiB` files) without decrypting `64 KiB`
+     * `vault_blocks` chunks (`0` SQLite reads when `attached_to_item_id` has no attachments!).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `attached_to_item_id` - Optional parent item UUID filter.
+     * * `include_trashed` - When `true`, returns trashed files; when `false`, active files only.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileFileSummary>)` or `Err(MobileVaultError)`.
+     */
+    func listFiles(attachedToItemId: String?, includeTrashed: Bool) throws  -> [MobileFileSummary]
+    
+    /**
      * Lists all Trusted Contact Passes (`GuardianPass`) stored in this mobile vault.
      *
      * # Arguments
@@ -1065,8 +1304,54 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func listGuardianPasses() throws  -> [MobileGuardianPassView]
     
     /**
-     * Immediately locks the vault, dropping and zeroizing all in-memory `DEK`s, subkeys, and
-     * cached item summaries.
+     * Lists recorded Anti-Harvesting Velocity Guard incidents stored inside `DEK`-encrypted `SlotsManifest`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileHarvestIncidentView>)` ordered newest-first, or `Err(MobileVaultError)`.
+     */
+    func listHarvestIncidents() throws  -> [MobileHarvestIncidentView]
+    
+    /**
+     * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePersonalFolderView>)` or `Err(MobileVaultError)`.
+     */
+    func listPersonalFolders() throws  -> [MobilePersonalFolderView]
+    
+    /**
+     * Lists the owner and invited member roster for Shared Folder `folder_id`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Shared folder UUID string.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileSharedFolderMemberView>)` or `Err(MobileVaultError)`.
+     */
+    func listSharedFolderMembers(folderId: String) throws  -> [MobileSharedFolderMemberView]
+    
+    /**
+     * Lists all post-quantum Shared Folders (`RecordKind::SharedFolder`) enrolled in this vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileSharedFolderView>)` or `Err(MobileVaultError)`.
+     */
+    func listSharedFolders() throws  -> [MobileSharedFolderView]
+    
+    /**
+     * Immediately bumps `session_epoch` (preempting any in-flight cloud/SAF sync), flushes
+     * deferred SQLite WAL commits, and drops and zeroizes all in-memory `DEK`s, subkeys, and
+     * cached item summaries without blocking on network/SAF I/O.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1077,12 +1362,16 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func lock() 
     
     /**
-     * Queries paginated, non-secret item summaries from unlocked RAM (`0` SQLite decrypts on warm hits).
+     * Queries paginated, non-secret item summaries from the lazy `100k`-scale `MobileSummaryIndex`
+     * using conjunctive token matching and `select_nth_unstable_by` partial sorting (`< 5 ms`,
+     * `0` heap allocations per comparison, `0` SQLite decrypts on warm hits).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `search_query` - Optional case-insensitive conjunctive search query.
      * * `category` - Optional [`MobileItemType`] filter.
+     * * `personal_folder_id` - Optional Personal Folder UUID filter.
+     * * `folder_id` - Optional Shared Folder UUID filter.
      * * `favorites_only` - Restrict results to favorited items.
      * * `include_trashed` - When `true`, returns only Trash items; when `false`, active items only.
      * * `offset` - Zero-based pagination offset.
@@ -1091,7 +1380,20 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * # Returns
      * * `Ok(Vec<MobileItemSummary>)` or `Err(MobileVaultError)`.
      */
-    func queryItems(searchQuery: String?, category: MobileItemType?, favoritesOnly: Bool, includeTrashed: Bool, offset: UInt32, limit: UInt32) throws  -> [MobileItemSummary]
+    func queryItems(searchQuery: String?, category: MobileItemType?, personalFolderId: String?, folderId: String?, favoritesOnly: Bool, includeTrashed: Bool, offset: UInt32, limit: UInt32) throws  -> [MobileItemSummary]
+    
+    /**
+     * Renames an existing Personal Folder (`folder_id`).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Personal folder UUID string.
+     * * `new_name` - Updated folder display name (`1..=128` chars).
+     *
+     * # Returns
+     * * `Ok(())` or `Err(MobileVaultError)`.
+     */
+    func renamePersonalFolder(folderId: String, newName: String) throws 
     
     /**
      * Authenticates `current_master_password` + 512-bit Device Key (screening pre-slot for any
@@ -1107,9 +1409,117 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func resetLocalVault(currentMasterPassword: String) throws 
     
     /**
-     * Creates or updates a login item (`item_id = None` creates a new item; `Some(uuid)` updates
-     * an existing [`ItemType::Login`] record, rejecting non-Login item types), wrapping transient
-     * secrets in `Zeroizing` and updating the in-memory summary cache in `O(1)`.
+     * Removes a post-Distress or provably unopenable `primary.vault` cache **strictly** when
+     * `primary.vault` exists on disk AND pre-authentication SQLite header/slot inspection +
+     * [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
+     * shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
+     * intact vault so [`Self::reset_local_vault`] is never weakened.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no `primary.vault` exists,
+     * or `Err(MobileVaultError::AuthenticationFailed)` if `primary.vault` is still intact.
+     */
+    func resetShreddedLocalVault() throws 
+    
+    /**
+     * Revokes any enrolled hardware-biometric split-secret AutoFill slot and wipes its OS Keychain
+     * / Keystore and `.bio` split-secret artifacts after re-verifying the human Master Password +
+     * 512-bit Device Key.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once revoked and verified wiped, or `Err(MobileVaultError)`.
+     */
+    func revokeBiometricAutofill(currentMasterPassword: String) throws 
+    
+    /**
+     * Revokes `member_fingerprint` from owner-managed Shared Folder `folder_id` (advancing
+     * `key_epoch` with a fresh 256-bit `FEK` and post-quantum grants for surviving members) after
+     * re-verifying human Step-Up credentials, optionally publishing the re-keyed `0x06` bundle to
+     * `transport` outside the controller lock.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `folder_id` - Shared folder UUID string.
+     * * `member_fingerprint` - Grouped or lowercase 32-hex member fingerprint to revoke.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] publishing the re-keyed `0x06` bundle.
+     *
+     * # Returns
+     * * `Ok(())` once revoked, or `Err(MobileVaultError)`.
+     */
+    func revokeSharedFolderMember(currentMasterPassword: String, folderId: String, memberFingerprint: String, transport: MobileBlindPoolTransport?) throws 
+    
+    /**
+     * Rotates the human Master Password across unlocked slots and seals a refreshed `0x01` Setup
+     * Capsule while preserving the device's 512-bit Device Key and immutable `CYQ1` Recovery Kit
+     * (flushing the rotated `0x01` Setup Capsule to `transport` when provided).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `new_master_password` - Newly chosen Master Password (`1..=1024` bytes).
+     * * `transport` - Optional [`MobileBlindPoolTransport`] flushing the rotated `0x01` capsule immediately.
+     *
+     * # Returns
+     * * `Ok(())` once rotated, or `Err(MobileVaultError)`.
+     */
+    func rotateMasterPassword(currentMasterPassword: String, newMasterPassword: String, transport: MobileBlindPoolTransport?) throws 
+    
+    /**
+     * Rotates the vault's 37-byte `CYQ1` Recovery Kit (`recovery_seed` and 64-hex blind channel),
+     * publishing the new channel's `0x01` Setup Capsule, `0x03` checkpoint, `0x04` CAS slices,
+     * refreshed `0x07` Emergency Capsule, and Quantum-8 decoys outside the controller lock when
+     * `transport` is provided.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] receiving `<new_channel_id_hex>/`.
+     *
+     * # Returns
+     * * `Ok(MobileRecoveryKitView)` carrying the newly rotated `CYQ1` kit, or `Err(MobileVaultError)`.
+     */
+    func rotateRecoveryKit(currentMasterPassword: String, transport: MobileBlindPoolTransport?) throws  -> MobileRecoveryKitView
+    
+    /**
+     * Runs a Step-Up authenticated local Lookout vault audit (`weak`, `reused`, `missing_two_factor`,
+     * `expired`, `expiring_soon`) in pure Rust without transmitting passwords over the network.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(MobileLookoutReport)` or `Err(MobileVaultError)`.
+     */
+    func runLookoutAudit(currentMasterPassword: String) throws  -> MobileLookoutReport
+    
+    /**
+     * Creates or updates any of the 6 [`MobileItemType`] categories (`Login`, `SecureNote`,
+     * `PaymentCard`, `Identity`, `SshKey`, `ApiCredential`), stripping bare `"https://"` / `"http://"`
+     * placeholder URLs, supporting explicit `clear_totp`, enforcing human Step-Up on shared-folder
+     * promotion, flushing WAL on secret rotation, and updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `input` - Unified [`MobileItemInput`] payload.
+     *
+     * # Returns
+     * * `Ok(String)` committed item UUID string, or `Err(MobileVaultError)`.
+     */
+    func saveItem(input: MobileItemInput) throws  -> String
+    
+    /**
+     * Creates or updates a [`MobileItemType::Login`] item (`item_id = None` creates a new item;
+     * `Some(uuid)` updates an existing [`ItemType::Login`] record, rejecting non-Login item types),
+     * stripping bare `"https://"` / `"http://"` placeholder URLs and updating `MobileSummaryIndex` in `O(1)`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1173,7 +1583,8 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func startOrApproveGuardianLocator(passId: String, requestToken: String, currentMasterPassword: String) throws  -> String?
     
     /**
-     * Returns the current non-secret lock, item-count, biometric, sync, and emergency posture.
+     * Returns the current non-secret lock, item-count, biometric, sync, Distress, Velocity Guard,
+     * and emergency posture in `O(1)` (`0` `vault_items` decrypts!).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1197,7 +1608,7 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     
     /**
      * Synchronizes the unlocked mobile vault against a callback [`MobileBlindPoolTransport`]
-     * (used for iOS `NSFileCoordinator` iCloud folders and Android SAF `DocumentFile` trees).
+     * without holding the controller mutex across cloud/SAF I/O so `lock()` preempts immediately.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1211,8 +1622,8 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     /**
      * Unlocks the vault via the hardware-biometric split-secret slot (`19 MiB` RFC 9106 Argon2id
      * floor, `< 20 MB` Jetsam RAM for iOS `ASCredentialProviderViewController` and Android
-     * `CoyoteAutofillService`), failing closed if the persistent `harvest-lock.flag` requires a
-     * human Master Password unlock.
+     * `CoyoteAutofillService`) **without** eagerly loading `100k` item summaries, failing closed
+     * if the persistent `harvest-lock.flag` requires a human Master Password unlock.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1225,7 +1636,8 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     
     /**
      * Unlocks the local mobile vault using the user's Master Password + OS-sealed 512-bit Device
-     * Key, screening pre-slot for any enrolled Emergency Distress PIN first.
+     * Key, screening pre-slot for any enrolled Emergency Distress PIN first without eagerly
+     * hydrating `100k` item summaries.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1235,6 +1647,36 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `Ok(MobileVaultStatus)` on unlock, or opaque `Err(MobileVaultError::AuthenticationFailed)`.
      */
     func unlockWithPassword(masterPassword: String) throws  -> MobileVaultStatus
+    
+    /**
+     * Clones a shared-folder item (`item_id`) and any attached files into a fresh personal item
+     * UUID (`folder_id = None`) and tombstones the original shared UUID (`delete_item`) so peers
+     * converge cleanly over CRDT sync, gated behind human Step-Up authentication.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `item_id` - Shared item UUID string to unshare.
+     *
+     * # Returns
+     * * `Ok(String)` newly minted personal item UUID string, or `Err(MobileVaultError)`.
+     */
+    func unshareItemToPersonal(currentMasterPassword: String, itemId: String) throws  -> String
+    
+    /**
+     * Verifies a remembered Emergency Distress PIN on an active **unlocked** session in a
+     * rate-limited (`5` per `60s`), non-destructive check that NEVER triggers Distress shredding
+     * or locks the vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `candidate_pin` - Remembered Distress PIN candidate to test.
+     *
+     * # Returns
+     * * `Ok(true)` if `candidate_pin` matches the enrolled Distress PIN, `Ok(false)` otherwise,
+     * or `Err(MobileVaultError)` if locked or rate-limited.
+     */
+    func verifyDistressPin(candidatePin: String) throws  -> Bool
     
 }
 /**
@@ -1349,9 +1791,55 @@ open func acceptSharedFolderInviteJson(inviteJson: String)throws  -> String  {
 }
     
     /**
+     * Acknowledges all pending Anti-Harvesting Velocity Guard incidents after re-verifying the
+     * human Master Password + 512-bit Device Key.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once acknowledged, or `Err(MobileVaultError)`.
+     */
+open func acknowledgeHarvestIncident(currentMasterPassword: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_acknowledge_harvest_incident(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),$0
+    )
+}
+}
+    
+    /**
+     * Encrypts and stores a file or item attachment (`<= 12 MiB`) into the quantized `64 KiB`
+     * `vault_blocks` pool, inheriting any parent item's `folder_id` automatically.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `filename` - Sanitized filename (`1..=255` chars, no path separators).
+     * * `mime_type` - MIME content type (defaults to `"application/octet-stream"` when blank).
+     * * `bytes` - Raw plaintext bytes (`<= 12,582,912` bytes), zeroized on drop.
+     * * `attached_to_item_id` - Optional parent item UUID string.
+     * * `folder_id` - Optional Shared Folder UUID string.
+     *
+     * # Returns
+     * * `Ok(String)` created file UUID string, or `Err(MobileVaultError)`.
+     */
+open func addFileBytes(filename: String, mimeType: String, bytes: Data, attachedToItemId: String?, folderId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_add_file_bytes(self.uniffiClonePointer(),
+        FfiConverterString.lower(filename),
+        FfiConverterString.lower(mimeType),
+        FfiConverterData.lower(bytes),
+        FfiConverterOptionString.lower(attachedToItemId),
+        FfiConverterOptionString.lower(folderId),$0
+    )
+})
+}
+    
+    /**
      * Applies a contact's Step-1 `CYEL1-...` Locator Token to the active mobile recovery ceremony,
-     * decapsulating $K_{\text{loc}}$, scanning `transport` for the highest-`policy_epoch`
-     * authenticated `0x07` Emergency Capsule, and staging its per-contact challenge grants.
+     * decapsulating $K_{\text{loc}}$, scanning `transport` outside the controller lock for the
+     * highest-`policy_epoch` authenticated `0x07` Emergency Capsule, and staging its per-contact
+     * challenge grants.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1394,31 +1882,34 @@ open func applyEmergencyLocatorDirectory(dataDirPath: String, locatorToken: Stri
     /**
      * Approves a Step-2 `CYEC1-...` Contact Challenge Ticket and returns the `CYRS1-...` Share
      * Reply once `effective_cooldown_hours = max(pass, grant)` has elapsed against both
-     * `claim.started_at_unix` and the monotonic `Instant` anchor, after re-verifying the contact's
-     * Master Password + Device Key.
+     * `claim.started_at_unix` and the monotonic `Instant` anchor, seamlessly auto-starting `0h`
+     * claims when `request_token` (`CYER1-...`) is provided and `effective_cooldown_hours == 0`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `pass_id` - Contact Pass UUID string.
      * * `challenge_token` - Armored `CYEC1-...` challenge token.
      * * `current_master_password` - Contact's Master Password.
+     * * `request_token` - Optional `CYER1-...` request token auto-starting instant `0h` claims.
      *
      * # Returns
      * * `Ok(String)` containing the `CYRS1-...` share reply token, or `Err(MobileVaultError)`.
      */
-open func approveGuardianShare(passId: String, challengeToken: String, currentMasterPassword: String)throws  -> String  {
+open func approveGuardianShare(passId: String, challengeToken: String, currentMasterPassword: String, requestToken: String?)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_approve_guardian_share(self.uniffiClonePointer(),
         FfiConverterString.lower(passId),
         FfiConverterString.lower(challengeToken),
-        FfiConverterString.lower(currentMasterPassword),$0
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterOptionString.lower(requestToken),$0
     )
 })
 }
     
     /**
-     * Assigns `item_id` into Shared Folder `folder_id` (or removes it when `folder_id` is `None`)
-     * after verifying non-biometric human Step-Up credentials (`Master Password + Device Key`).
+     * Assigns personal `item_id` into Shared Folder `folder_id` (or clones/tombstones back to
+     * personal scope when `folder_id` is `None`) after verifying non-biometric human Step-Up
+     * credentials (`Master Password + Device Key`).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1439,13 +1930,19 @@ open func assignItemToSharedFolder(currentMasterPassword: String, itemId: String
 }
     
     /**
-     * Ranks non-secret login autofill candidates for a validated `https://`, loopback `http://`,
-     * or signed Android APK `android://<64-hex-sha256>@<package>` origin in `0` SQLite decrypts.
+     * Ranks non-secret login autofill candidates (evaluating BOTH primary `url` and
+     * `ItemSummary.additional_urls`) for a validated `https://`, loopback `http://`, or signed
+     * Android APK `android://<64-hex-sha256>@<package>` origin.
+     *
+     * Serves from `MobileSummaryIndex` in `0` SQLite decrypts when already warm, or streams
+     * `vault_items` in bounded `512`-row `< 2 MB` batches via [`Vault::visit_summaries_streaming`]
+     * into a `ZeroizeOnDrop` per-origin candidate cache when `summary_index` is `None` so
+     * subsequent AutoFill live-search keystrokes run with `0` SQLite decrypts.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `request_origin` - Web URL/origin or `android://<cert_sha256>@<package>` identifier.
-     * * `search_query` - Optional user filter string.
+     * * `search_query` - Optional conjunctive user filter string.
      *
      * # Returns
      * * `Ok(Vec<MobileAutofillCandidate>)` or `Err(MobileVaultError)`.
@@ -1460,7 +1957,8 @@ open func autofillCandidatesForOrigin(requestOrigin: String, searchQuery: String
 }
     
     /**
-     * Decrypts a single login credential for iOS/Android OS AutoFill strictly after enforcing the
+     * Decrypts a single login credential in `O(1)` (`1` primary-key lookup, `< 20 MB` Jetsam-safe
+     * at `100k` items) for iOS/Android OS AutoFill strictly after enforcing the cross-process
      * `10-in-10s` Velocity Guard and re-verifying `record_matches_autofill_origin` in Rust.
      *
      * # Arguments
@@ -1512,6 +2010,23 @@ open func beginEmergencyRecovery(requesterNote: String?)throws  -> MobileEmergen
      */
 open func cancelEmergencyRecovery()throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_cancel_emergency_recovery(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Cancels any active waiting-period claim on Contact Pass `pass_id`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `pass_id` - Contact Pass UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once cleared, or `Err(MobileVaultError)`.
+     */
+open func cancelGuardianClaim(passId: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_cancel_guardian_claim(self.uniffiClonePointer(),
+        FfiConverterString.lower(passId),$0
     )
 }
 }
@@ -1610,7 +2125,8 @@ open func completeEmergencyRecoveryDirectory(dataDirPath: String, newMasterPassw
     /**
      * Configures `ADR-036` Trusted Contact Emergency Recovery (`2-of-3`, `1-of-1`, up to `8`
      * contacts) after re-verifying the human Master Password + Device Key, immediately flushing
-     * the `0x07` Emergency Capsule and Quantum-8 decoys when `transport` is provided.
+     * the `0x07` Emergency Capsule and Quantum-8 decoys outside the controller lock when
+     * `transport` is provided.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1619,7 +2135,7 @@ open func completeEmergencyRecoveryDirectory(dataDirPath: String, newMasterPassw
      * * `threshold` - Quorum `M` (`1..=guardians.len()`).
      * * `cooldown_hours` - Waiting timer (`0 | 24 | 48 | 72`).
      * * `verification_question` - Optional personal live-call prompt.
-     * * `guardians` - Enrolled contacts (`1..=8`) with their `.coyote-contact` JSON cards.
+     * * `guardians` - Enrolled contacts (`1..=8`) with canonical `.coyote-contact` JSON cards.
      * * `transport` - Optional [`MobileBlindPoolTransport`] flushing `0x07` immediately when configured.
      *
      * # Returns
@@ -1710,6 +2226,24 @@ open func connectVaultWithCyq1(transport: MobileBlindPoolTransport, recoveryQrCo
 }
     
     /**
+     * Creates a new encrypted Personal Folder (`RecordKind::PersonalFolder`).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `name` - Personal folder display name (`1..=128` chars).
+     *
+     * # Returns
+     * * `Ok(String)` created folder UUID string, or `Err(MobileVaultError)`.
+     */
+open func createPersonalFolder(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_personal_folder(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
+}
+    
+    /**
      * Creates a new owner-managed post-quantum Shared Folder (`RecordKind::SharedFolder`) so
      * mobile devices can collaborate over `<data_dir>/<shared_channel>/` `0x05`/`0x06` pools.
      *
@@ -1729,7 +2263,7 @@ open func createSharedFolder(folderName: String)throws  -> String  {
 }
     
     /**
-     * Mints a random SimpleLogin email alias using the SSRF-hardened `rustls` integration client.
+     * Mints a random SimpleLogin word alias using the SSRF-hardened `rustls` integration client.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1747,10 +2281,31 @@ open func createSimpleloginAlias(note: String?)throws  -> String  {
 }
     
     /**
-     * Initializes a brand-new encrypted vault, seals its 512-bit Device Key inside
-     * [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the initial `512 KiB`
-     * blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is provided, and returns
-     * the immutable 37-byte `CYQ1` Recovery Kit.
+     * Mints a random SimpleLogin email alias (`Word` or `Uuid`) outside the controller lock so
+     * outbound HTTPS requests never block `lock()` on backgrounding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `kind` - [`MobileAliasKind`] (`Word` or `Uuid`).
+     * * `note` - Optional domain/context note attached to the alias.
+     *
+     * # Returns
+     * * `Ok(String)` created email alias address, or `Err(MobileVaultError)`.
+     */
+open func createSimpleloginAliasWithKind(kind: MobileAliasKind, note: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_simplelogin_alias_with_kind(self.uniffiClonePointer(),
+        FfiConverterTypeMobileAliasKind_lower(kind),
+        FfiConverterOptionString.lower(note),$0
+    )
+})
+}
+    
+    /**
+     * Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
+     * stamp inside [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the
+     * initial `512 KiB` blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is
+     * provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1771,6 +2326,97 @@ open func createVault(masterPassword: String, deviceLabel: String, enrollBiometr
         FfiConverterOptionCallbackInterfaceMobileBlindPoolTransport.lower(initialTransport),$0
     )
 })
+}
+    
+    /**
+     * Permanently deletes encrypted file `file_id` and flushes the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - File UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once deleted, or `Err(MobileVaultError)`.
+     */
+open func deleteFile(fileId: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_file(self.uniffiClonePointer(),
+        FfiConverterString.lower(fileId),$0
+    )
+}
+}
+    
+    /**
+     * Permanently deletes Trusted Contact Pass `pass_id` from this mobile vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `pass_id` - Contact Pass UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once deleted, or `Err(MobileVaultError)`.
+     */
+open func deleteGuardianPass(passId: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_guardian_pass(self.uniffiClonePointer(),
+        FfiConverterString.lower(passId),$0
+    )
+}
+}
+    
+    /**
+     * Permanently deletes `item_id` (and any attached files) by replacing them with scrubbed CRDT
+     * tombstones and immediately flushing the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Target item UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once scrubbed and deleted, or `Err(MobileVaultError)`.
+     */
+open func deleteItem(itemId: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_item(self.uniffiClonePointer(),
+        FfiConverterString.lower(itemId),$0
+    )
+}
+}
+    
+    /**
+     * Deletes Personal Folder `folder_id`, unfiling any member items back to unfiled personal
+     * scope and updating affected entries in `MobileSummaryIndex` in `O(|affected|)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Personal folder UUID string.
+     *
+     * # Returns
+     * * `Ok(())` or `Err(MobileVaultError)`.
+     */
+open func deletePersonalFolder(folderId: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_personal_folder(self.uniffiClonePointer(),
+        FfiConverterString.lower(folderId),$0
+    )
+}
+}
+    
+    /**
+     * Disables Trusted Contact Emergency Recovery on this vault after re-verifying the human
+     * Master Password + Device Key, retiring active `0x07` Emergency Capsules (and unlinking +
+     * re-quantizing `<channel_hex>` immediately when `transport` is provided).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] unlinking retired `0x07` objects immediately.
+     *
+     * # Returns
+     * * `Ok(())` once disabled, or `Err(MobileVaultError)`.
+     */
+open func disableEmergencyRecovery(currentMasterPassword: String, transport: MobileBlindPoolTransport?)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_disable_emergency_recovery(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterOptionCallbackInterfaceMobileBlindPoolTransport.lower(transport),$0
+    )
+}
 }
     
     /**
@@ -1806,6 +2452,23 @@ open func emergencyRecoveryStatus()throws  -> MobileEmergencyStatus  {
 }
     
     /**
+     * Permanently purges all items and files currently inside encrypted Trash and immediately
+     * flushes the SQLite WAL checkpoint.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(u32)` count of permanently deleted Trash records, or `Err(MobileVaultError)`.
+     */
+open func emptyTrash()throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_empty_trash(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Enrolls a `< 20 MB` RAM hardware-biometric split-secret AutoFill slot after re-verifying
      * the human Master Password + 512-bit Device Key (revoking any previously enrolled biometric slot).
      *
@@ -1826,26 +2489,43 @@ open func enrollBiometricAutofill(currentMasterPassword: String, deviceLabel: St
 }
     
     /**
-     * Exports this vault's authenticated post-quantum `.coyote-contact` public-key card as JSON
-     * so another Coyote user can enroll this mobile vault as a Trusted Contact.
+     * Exports this vault's canonical post-quantum `.coyote-contact` ([`RecipientKeyBundle`])
+     * public-key card as JSON, 100% wire-compatible with Coyote Desktop and `coyote export-pubkey`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
-     * * `label_hint` - Optional human-readable display name hint.
      *
      * # Returns
-     * * `Ok(String)` serialized `.coyote-contact` JSON, or `Err(MobileVaultError)`.
+     * * `Ok(String)` serialized [`RecipientKeyBundle`] JSON, or `Err(MobileVaultError)`.
      */
-open func exportContactCardJson(labelHint: String?)throws  -> String  {
+open func exportContactCardJson()throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
-    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_contact_card_json(self.uniffiClonePointer(),
-        FfiConverterOptionString.lower(labelHint),$0
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_contact_card_json(self.uniffiClonePointer(),$0
     )
 })
 }
     
     /**
-     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase in Rust.
+     * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
+     * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(MobileRecoveryKitView)` or `Err(MobileVaultError)`.
+     */
+open func exportRecoveryKit(currentMasterPassword: String)throws  -> MobileRecoveryKitView  {
+    return try  FfiConverterTypeMobileRecoveryKitView_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_recovery_kit(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),$0
+    )
+})
+}
+    
+    /**
+     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase (`separator = '-'`) in Rust.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1867,7 +2547,31 @@ open func generatePassphrase(words: UInt8, capitalize: Bool, includeNumber: Bool
 }
     
     /**
-     * Generates an unbiased CSPRNG random password in Rust.
+     * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase with configurable separator.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `words` - Number of words (`4..=12`).
+     * * `separator` - Single-character word separator (e.g., `"-"`, `"."`, `"_"`).
+     * * `capitalize` - Title-case each word.
+     * * `include_number` - Append a random digit.
+     *
+     * # Returns
+     * * `Ok(String)` generated passphrase, or `Err(MobileVaultError)`.
+     */
+open func generatePassphraseFull(words: UInt8, separator: String, capitalize: Bool, includeNumber: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_generate_passphrase_full(self.uniffiClonePointer(),
+        FfiConverterUInt8.lower(words),
+        FfiConverterString.lower(separator),
+        FfiConverterBool.lower(capitalize),
+        FfiConverterBool.lower(includeNumber),$0
+    )
+})
+}
+    
+    /**
+     * Generates an unbiased CSPRNG random password in Rust (`lowercase = true`).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1883,6 +2587,32 @@ open func generatePassword(length: UInt8, uppercase: Bool, digits: Bool, symbols
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_generate_password(self.uniffiClonePointer(),
         FfiConverterUInt8.lower(length),
+        FfiConverterBool.lower(uppercase),
+        FfiConverterBool.lower(digits),
+        FfiConverterBool.lower(symbols),$0
+    )
+})
+}
+    
+    /**
+     * Generates an unbiased CSPRNG random password with full character-class controls in Rust.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `length` - Password length (`12..=128`).
+     * * `lowercase` - Include `a..=z`.
+     * * `uppercase` - Include `A..=Z`.
+     * * `digits` - Include `2..=9`.
+     * * `symbols` - Include ASCII symbols.
+     *
+     * # Returns
+     * * `Ok(String)` generated password, or `Err(MobileVaultError)`.
+     */
+open func generatePasswordFull(length: UInt8, lowercase: Bool, uppercase: Bool, digits: Bool, symbols: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_generate_password_full(self.uniffiClonePointer(),
+        FfiConverterUInt8.lower(length),
+        FfiConverterBool.lower(lowercase),
         FfiConverterBool.lower(uppercase),
         FfiConverterBool.lower(digits),
         FfiConverterBool.lower(symbols),$0
@@ -1929,6 +2659,44 @@ open func generateTotp(itemId: String)throws  -> MobileTotpCode  {
 }
     
     /**
+     * Decrypts and verifies (`SHA-384`) the full plaintext bytes of `file_id` after enforcing the
+     * cross-process `10-in-10s` Velocity Guard (grouping attached files under their parent item).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - File UUID string.
+     *
+     * # Returns
+     * * `Ok(Vec<u8>)` verified plaintext file bytes, or `Err(MobileVaultError)`.
+     */
+open func getFileBytes(fileId: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_file_bytes(self.uniffiClonePointer(),
+        FfiConverterString.lower(fileId),$0
+    )
+})
+}
+    
+    /**
+     * Decrypts a single item's unified detail view (covering all 6 [`MobileItemType`] categories)
+     * under the cross-process `10-in-10s` Velocity Guard.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Item UUID string.
+     *
+     * # Returns
+     * * `Ok(MobileItemDetail)` or `Err(MobileVaultError)`.
+     */
+open func getItemDetail(itemId: String)throws  -> MobileItemDetail  {
+    return try  FfiConverterTypeMobileItemDetail_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_item_detail(self.uniffiClonePointer(),
+        FfiConverterString.lower(itemId),$0
+    )
+})
+}
+    
+    /**
      * Decrypts a single secret field for concealed/expiring clipboard copy under the `10-in-10s`
      * Velocity Guard.
      *
@@ -1950,7 +2718,7 @@ open func getItemSecret(itemId: String, field: MobileSecretField)throws  -> Stri
 }
     
     /**
-     * Decrypts a single item's full detail view under the `10-in-10s` Velocity Guard.
+     * Decrypts a single item's Login detail view under the cross-process `10-in-10s` Velocity Guard.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -1987,14 +2755,14 @@ open func inspectEmergencyRequest(requestToken: String)throws  -> MobileEmergenc
 }
     
     /**
-     * Invites a recipient `.coyote-contact` JSON card to owner-managed Shared Folder `folder_id`
-     * and returns the serialized [`FolderInviteEnvelope`] JSON.
+     * Invites a canonical `.coyote-contact` ([`RecipientKeyBundle`]) JSON card to owner-managed
+     * Shared Folder `folder_id` and returns the serialized [`FolderInviteEnvelope`] JSON.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `folder_id` - Shared folder UUID string.
      * * `member_label` - Human-readable member label (`1..=64` chars).
-     * * `contact_card_json` - Recipient's `.coyote-contact` JSON card.
+     * * `contact_card_json` - Recipient's canonical `.coyote-contact` [`RecipientKeyBundle`] JSON.
      *
      * # Returns
      * * `Ok(String)` serialized [`FolderInviteEnvelope`] JSON, or `Err(MobileVaultError)`.
@@ -2027,6 +2795,27 @@ open func issueEmergencyShareChallenges()throws  -> [MobileEmergencyChallenge]  
 }
     
     /**
+     * Lists non-secret encrypted file metadata (`<= 12 MiB` files) without decrypting `64 KiB`
+     * `vault_blocks` chunks (`0` SQLite reads when `attached_to_item_id` has no attachments!).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `attached_to_item_id` - Optional parent item UUID filter.
+     * * `include_trashed` - When `true`, returns trashed files; when `false`, active files only.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileFileSummary>)` or `Err(MobileVaultError)`.
+     */
+open func listFiles(attachedToItemId: String?, includeTrashed: Bool)throws  -> [MobileFileSummary]  {
+    return try  FfiConverterSequenceTypeMobileFileSummary.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_files(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(attachedToItemId),
+        FfiConverterBool.lower(includeTrashed),$0
+    )
+})
+}
+    
+    /**
      * Lists all Trusted Contact Passes (`GuardianPass`) stored in this mobile vault.
      *
      * # Arguments
@@ -2043,8 +2832,75 @@ open func listGuardianPasses()throws  -> [MobileGuardianPassView]  {
 }
     
     /**
-     * Immediately locks the vault, dropping and zeroizing all in-memory `DEK`s, subkeys, and
-     * cached item summaries.
+     * Lists recorded Anti-Harvesting Velocity Guard incidents stored inside `DEK`-encrypted `SlotsManifest`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileHarvestIncidentView>)` ordered newest-first, or `Err(MobileVaultError)`.
+     */
+open func listHarvestIncidents()throws  -> [MobileHarvestIncidentView]  {
+    return try  FfiConverterSequenceTypeMobileHarvestIncidentView.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_harvest_incidents(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePersonalFolderView>)` or `Err(MobileVaultError)`.
+     */
+open func listPersonalFolders()throws  -> [MobilePersonalFolderView]  {
+    return try  FfiConverterSequenceTypeMobilePersonalFolderView.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_personal_folders(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Lists the owner and invited member roster for Shared Folder `folder_id`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Shared folder UUID string.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileSharedFolderMemberView>)` or `Err(MobileVaultError)`.
+     */
+open func listSharedFolderMembers(folderId: String)throws  -> [MobileSharedFolderMemberView]  {
+    return try  FfiConverterSequenceTypeMobileSharedFolderMemberView.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_shared_folder_members(self.uniffiClonePointer(),
+        FfiConverterString.lower(folderId),$0
+    )
+})
+}
+    
+    /**
+     * Lists all post-quantum Shared Folders (`RecordKind::SharedFolder`) enrolled in this vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileSharedFolderView>)` or `Err(MobileVaultError)`.
+     */
+open func listSharedFolders()throws  -> [MobileSharedFolderView]  {
+    return try  FfiConverterSequenceTypeMobileSharedFolderView.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_shared_folders(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Immediately bumps `session_epoch` (preempting any in-flight cloud/SAF sync), flushes
+     * deferred SQLite WAL commits, and drops and zeroizes all in-memory `DEK`s, subkeys, and
+     * cached item summaries without blocking on network/SAF I/O.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2059,12 +2915,16 @@ open func lock()  {try! rustCall() {
 }
     
     /**
-     * Queries paginated, non-secret item summaries from unlocked RAM (`0` SQLite decrypts on warm hits).
+     * Queries paginated, non-secret item summaries from the lazy `100k`-scale `MobileSummaryIndex`
+     * using conjunctive token matching and `select_nth_unstable_by` partial sorting (`< 5 ms`,
+     * `0` heap allocations per comparison, `0` SQLite decrypts on warm hits).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `search_query` - Optional case-insensitive conjunctive search query.
      * * `category` - Optional [`MobileItemType`] filter.
+     * * `personal_folder_id` - Optional Personal Folder UUID filter.
+     * * `folder_id` - Optional Shared Folder UUID filter.
      * * `favorites_only` - Restrict results to favorited items.
      * * `include_trashed` - When `true`, returns only Trash items; when `false`, active items only.
      * * `offset` - Zero-based pagination offset.
@@ -2073,17 +2933,38 @@ open func lock()  {try! rustCall() {
      * # Returns
      * * `Ok(Vec<MobileItemSummary>)` or `Err(MobileVaultError)`.
      */
-open func queryItems(searchQuery: String?, category: MobileItemType?, favoritesOnly: Bool, includeTrashed: Bool, offset: UInt32, limit: UInt32)throws  -> [MobileItemSummary]  {
+open func queryItems(searchQuery: String?, category: MobileItemType?, personalFolderId: String?, folderId: String?, favoritesOnly: Bool, includeTrashed: Bool, offset: UInt32, limit: UInt32)throws  -> [MobileItemSummary]  {
     return try  FfiConverterSequenceTypeMobileItemSummary.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_query_items(self.uniffiClonePointer(),
         FfiConverterOptionString.lower(searchQuery),
         FfiConverterOptionTypeMobileItemType.lower(category),
+        FfiConverterOptionString.lower(personalFolderId),
+        FfiConverterOptionString.lower(folderId),
         FfiConverterBool.lower(favoritesOnly),
         FfiConverterBool.lower(includeTrashed),
         FfiConverterUInt32.lower(offset),
         FfiConverterUInt32.lower(limit),$0
     )
 })
+}
+    
+    /**
+     * Renames an existing Personal Folder (`folder_id`).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `folder_id` - Personal folder UUID string.
+     * * `new_name` - Updated folder display name (`1..=128` chars).
+     *
+     * # Returns
+     * * `Ok(())` or `Err(MobileVaultError)`.
+     */
+open func renamePersonalFolder(folderId: String, newName: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rename_personal_folder(self.uniffiClonePointer(),
+        FfiConverterString.lower(folderId),
+        FfiConverterString.lower(newName),$0
+    )
+}
 }
     
     /**
@@ -2105,9 +2986,160 @@ open func resetLocalVault(currentMasterPassword: String)throws   {try rustCallWi
 }
     
     /**
-     * Creates or updates a login item (`item_id = None` creates a new item; `Some(uuid)` updates
-     * an existing [`ItemType::Login`] record, rejecting non-Login item types), wrapping transient
-     * secrets in `Zeroizing` and updating the in-memory summary cache in `O(1)`.
+     * Removes a post-Distress or provably unopenable `primary.vault` cache **strictly** when
+     * `primary.vault` exists on disk AND pre-authentication SQLite header/slot inspection +
+     * [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
+     * shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
+     * intact vault so [`Self::reset_local_vault`] is never weakened.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no `primary.vault` exists,
+     * or `Err(MobileVaultError::AuthenticationFailed)` if `primary.vault` is still intact.
+     */
+open func resetShreddedLocalVault()throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_reset_shredded_local_vault(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Revokes any enrolled hardware-biometric split-secret AutoFill slot and wipes its OS Keychain
+     * / Keystore and `.bio` split-secret artifacts after re-verifying the human Master Password +
+     * 512-bit Device Key.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once revoked and verified wiped, or `Err(MobileVaultError)`.
+     */
+open func revokeBiometricAutofill(currentMasterPassword: String)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_revoke_biometric_autofill(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),$0
+    )
+}
+}
+    
+    /**
+     * Revokes `member_fingerprint` from owner-managed Shared Folder `folder_id` (advancing
+     * `key_epoch` with a fresh 256-bit `FEK` and post-quantum grants for surviving members) after
+     * re-verifying human Step-Up credentials, optionally publishing the re-keyed `0x06` bundle to
+     * `transport` outside the controller lock.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `folder_id` - Shared folder UUID string.
+     * * `member_fingerprint` - Grouped or lowercase 32-hex member fingerprint to revoke.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] publishing the re-keyed `0x06` bundle.
+     *
+     * # Returns
+     * * `Ok(())` once revoked, or `Err(MobileVaultError)`.
+     */
+open func revokeSharedFolderMember(currentMasterPassword: String, folderId: String, memberFingerprint: String, transport: MobileBlindPoolTransport?)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_revoke_shared_folder_member(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterString.lower(folderId),
+        FfiConverterString.lower(memberFingerprint),
+        FfiConverterOptionCallbackInterfaceMobileBlindPoolTransport.lower(transport),$0
+    )
+}
+}
+    
+    /**
+     * Rotates the human Master Password across unlocked slots and seals a refreshed `0x01` Setup
+     * Capsule while preserving the device's 512-bit Device Key and immutable `CYQ1` Recovery Kit
+     * (flushing the rotated `0x01` Setup Capsule to `transport` when provided).
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `new_master_password` - Newly chosen Master Password (`1..=1024` bytes).
+     * * `transport` - Optional [`MobileBlindPoolTransport`] flushing the rotated `0x01` capsule immediately.
+     *
+     * # Returns
+     * * `Ok(())` once rotated, or `Err(MobileVaultError)`.
+     */
+open func rotateMasterPassword(currentMasterPassword: String, newMasterPassword: String, transport: MobileBlindPoolTransport?)throws   {try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rotate_master_password(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterString.lower(newMasterPassword),
+        FfiConverterOptionCallbackInterfaceMobileBlindPoolTransport.lower(transport),$0
+    )
+}
+}
+    
+    /**
+     * Rotates the vault's 37-byte `CYQ1` Recovery Kit (`recovery_seed` and 64-hex blind channel),
+     * publishing the new channel's `0x01` Setup Capsule, `0x03` checkpoint, `0x04` CAS slices,
+     * refreshed `0x07` Emergency Capsule, and Quantum-8 decoys outside the controller lock when
+     * `transport` is provided.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `transport` - Optional [`MobileBlindPoolTransport`] receiving `<new_channel_id_hex>/`.
+     *
+     * # Returns
+     * * `Ok(MobileRecoveryKitView)` carrying the newly rotated `CYQ1` kit, or `Err(MobileVaultError)`.
+     */
+open func rotateRecoveryKit(currentMasterPassword: String, transport: MobileBlindPoolTransport?)throws  -> MobileRecoveryKitView  {
+    return try  FfiConverterTypeMobileRecoveryKitView_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rotate_recovery_kit(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterOptionCallbackInterfaceMobileBlindPoolTransport.lower(transport),$0
+    )
+})
+}
+    
+    /**
+     * Runs a Step-Up authenticated local Lookout vault audit (`weak`, `reused`, `missing_two_factor`,
+     * `expired`, `expiring_soon`) in pure Rust without transmitting passwords over the network.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(MobileLookoutReport)` or `Err(MobileVaultError)`.
+     */
+open func runLookoutAudit(currentMasterPassword: String)throws  -> MobileLookoutReport  {
+    return try  FfiConverterTypeMobileLookoutReport_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_run_lookout_audit(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),$0
+    )
+})
+}
+    
+    /**
+     * Creates or updates any of the 6 [`MobileItemType`] categories (`Login`, `SecureNote`,
+     * `PaymentCard`, `Identity`, `SshKey`, `ApiCredential`), stripping bare `"https://"` / `"http://"`
+     * placeholder URLs, supporting explicit `clear_totp`, enforcing human Step-Up on shared-folder
+     * promotion, flushing WAL on secret rotation, and updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `input` - Unified [`MobileItemInput`] payload.
+     *
+     * # Returns
+     * * `Ok(String)` committed item UUID string, or `Err(MobileVaultError)`.
+     */
+open func saveItem(input: MobileItemInput)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_item(self.uniffiClonePointer(),
+        FfiConverterTypeMobileItemInput_lower(input),$0
+    )
+})
+}
+    
+    /**
+     * Creates or updates a [`MobileItemType::Login`] item (`item_id = None` creates a new item;
+     * `Some(uuid)` updates an existing [`ItemType::Login`] record, rejecting non-Login item types),
+     * stripping bare `"https://"` / `"http://"` placeholder URLs and updating `MobileSummaryIndex` in `O(1)`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2206,7 +3238,8 @@ open func startOrApproveGuardianLocator(passId: String, requestToken: String, cu
 }
     
     /**
-     * Returns the current non-secret lock, item-count, biometric, sync, and emergency posture.
+     * Returns the current non-secret lock, item-count, biometric, sync, Distress, Velocity Guard,
+     * and emergency posture in `O(1)` (`0` `vault_items` decrypts!).
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2241,7 +3274,7 @@ open func syncDirectory(dataDirPath: String)throws  -> MobileSyncReport  {
     
     /**
      * Synchronizes the unlocked mobile vault against a callback [`MobileBlindPoolTransport`]
-     * (used for iOS `NSFileCoordinator` iCloud folders and Android SAF `DocumentFile` trees).
+     * without holding the controller mutex across cloud/SAF I/O so `lock()` preempts immediately.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2261,8 +3294,8 @@ open func syncWithTransport(transport: MobileBlindPoolTransport)throws  -> Mobil
     /**
      * Unlocks the vault via the hardware-biometric split-secret slot (`19 MiB` RFC 9106 Argon2id
      * floor, `< 20 MB` Jetsam RAM for iOS `ASCredentialProviderViewController` and Android
-     * `CoyoteAutofillService`), failing closed if the persistent `harvest-lock.flag` requires a
-     * human Master Password unlock.
+     * `CoyoteAutofillService`) **without** eagerly loading `100k` item summaries, failing closed
+     * if the persistent `harvest-lock.flag` requires a human Master Password unlock.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2281,7 +3314,8 @@ open func unlockWithBiometricFast(prompt: String)throws  -> MobileVaultStatus  {
     
     /**
      * Unlocks the local mobile vault using the user's Master Password + OS-sealed 512-bit Device
-     * Key, screening pre-slot for any enrolled Emergency Distress PIN first.
+     * Key, screening pre-slot for any enrolled Emergency Distress PIN first without eagerly
+     * hydrating `100k` item summaries.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2294,6 +3328,49 @@ open func unlockWithPassword(masterPassword: String)throws  -> MobileVaultStatus
     return try  FfiConverterTypeMobileVaultStatus_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unlock_with_password(self.uniffiClonePointer(),
         FfiConverterString.lower(masterPassword),$0
+    )
+})
+}
+    
+    /**
+     * Clones a shared-folder item (`item_id`) and any attached files into a fresh personal item
+     * UUID (`folder_id = None`) and tombstones the original shared UUID (`delete_item`) so peers
+     * converge cleanly over CRDT sync, gated behind human Step-Up authentication.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `current_master_password` - Active human Master Password.
+     * * `item_id` - Shared item UUID string to unshare.
+     *
+     * # Returns
+     * * `Ok(String)` newly minted personal item UUID string, or `Err(MobileVaultError)`.
+     */
+open func unshareItemToPersonal(currentMasterPassword: String, itemId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_item_to_personal(self.uniffiClonePointer(),
+        FfiConverterString.lower(currentMasterPassword),
+        FfiConverterString.lower(itemId),$0
+    )
+})
+}
+    
+    /**
+     * Verifies a remembered Emergency Distress PIN on an active **unlocked** session in a
+     * rate-limited (`5` per `60s`), non-destructive check that NEVER triggers Distress shredding
+     * or locks the vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `candidate_pin` - Remembered Distress PIN candidate to test.
+     *
+     * # Returns
+     * * `Ok(true)` if `candidate_pin` matches the enrolled Distress PIN, `Ok(false)` otherwise,
+     * or `Err(MobileVaultError)` if locked or rate-limited.
+     */
+open func verifyDistressPin(candidatePin: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_verify_distress_pin(self.uniffiClonePointer(),
+        FfiConverterString.lower(candidatePin),$0
     )
 })
 }
@@ -2355,8 +3432,89 @@ public func FfiConverterTypeCoyoteMobileVault_lower(_ value: CoyoteMobileVault) 
 
 
 /**
+ * Structured API credential fields (`MobileItemType::ApiCredential`; secret token lives in `password`).
+ */
+public struct MobileApiCredentialDetails {
+    public var accessKeyId: String
+    public var scope: String?
+    public var expiresAtUnix: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accessKeyId: String, scope: String?, expiresAtUnix: Int64?) {
+        self.accessKeyId = accessKeyId
+        self.scope = scope
+        self.expiresAtUnix = expiresAtUnix
+    }
+}
+
+#if compiler(>=6)
+extension MobileApiCredentialDetails: Sendable {}
+#endif
+
+
+extension MobileApiCredentialDetails: Equatable, Hashable {
+    public static func ==(lhs: MobileApiCredentialDetails, rhs: MobileApiCredentialDetails) -> Bool {
+        if lhs.accessKeyId != rhs.accessKeyId {
+            return false
+        }
+        if lhs.scope != rhs.scope {
+            return false
+        }
+        if lhs.expiresAtUnix != rhs.expiresAtUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(accessKeyId)
+        hasher.combine(scope)
+        hasher.combine(expiresAtUnix)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileApiCredentialDetails: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileApiCredentialDetails {
+        return
+            try MobileApiCredentialDetails(
+                accessKeyId: FfiConverterString.read(from: &buf), 
+                scope: FfiConverterOptionString.read(from: &buf), 
+                expiresAtUnix: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileApiCredentialDetails, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.accessKeyId, into: &buf)
+        FfiConverterOptionString.write(value.scope, into: &buf)
+        FfiConverterOptionInt64.write(value.expiresAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileApiCredentialDetails_lift(_ buf: RustBuffer) throws -> MobileApiCredentialDetails {
+    return try FfiConverterTypeMobileApiCredentialDetails.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileApiCredentialDetails_lower(_ value: MobileApiCredentialDetails) -> RustBuffer {
+    return FfiConverterTypeMobileApiCredentialDetails.lower(value)
+}
+
+
+/**
  * Non-secret origin-matched login candidate for iOS `ASCredentialProviderViewController` and
- * Android `CoyoteAutofillService` (`0` SQLite decrypts).
+ * Android `CoyoteAutofillService` (`0` SQLite decrypts when warm).
  */
 public struct MobileAutofillCandidate {
     public var itemId: String
@@ -2566,7 +3724,241 @@ public func FfiConverterTypeMobileAutofillCredential_lower(_ value: MobileAutofi
 
 
 /**
- * Custom field key-value record attached to a mobile item detail view.
+ * Structured payment-card fields (`MobileItemType::PaymentCard`).
+ */
+public struct MobileCardDetails {
+    public var cardholderName: String
+    public var brand: String?
+    public var cardNumber: String
+    public var expiryMonth: UInt8?
+    public var expiryYear: UInt16?
+    public var cvv: String?
+    public var pin: String?
+    public var billingZip: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(cardholderName: String, brand: String?, cardNumber: String, expiryMonth: UInt8?, expiryYear: UInt16?, cvv: String?, pin: String?, billingZip: String?) {
+        self.cardholderName = cardholderName
+        self.brand = brand
+        self.cardNumber = cardNumber
+        self.expiryMonth = expiryMonth
+        self.expiryYear = expiryYear
+        self.cvv = cvv
+        self.pin = pin
+        self.billingZip = billingZip
+    }
+}
+
+#if compiler(>=6)
+extension MobileCardDetails: Sendable {}
+#endif
+
+
+extension MobileCardDetails: Equatable, Hashable {
+    public static func ==(lhs: MobileCardDetails, rhs: MobileCardDetails) -> Bool {
+        if lhs.cardholderName != rhs.cardholderName {
+            return false
+        }
+        if lhs.brand != rhs.brand {
+            return false
+        }
+        if lhs.cardNumber != rhs.cardNumber {
+            return false
+        }
+        if lhs.expiryMonth != rhs.expiryMonth {
+            return false
+        }
+        if lhs.expiryYear != rhs.expiryYear {
+            return false
+        }
+        if lhs.cvv != rhs.cvv {
+            return false
+        }
+        if lhs.pin != rhs.pin {
+            return false
+        }
+        if lhs.billingZip != rhs.billingZip {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(cardholderName)
+        hasher.combine(brand)
+        hasher.combine(cardNumber)
+        hasher.combine(expiryMonth)
+        hasher.combine(expiryYear)
+        hasher.combine(cvv)
+        hasher.combine(pin)
+        hasher.combine(billingZip)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileCardDetails: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileCardDetails {
+        return
+            try MobileCardDetails(
+                cardholderName: FfiConverterString.read(from: &buf), 
+                brand: FfiConverterOptionString.read(from: &buf), 
+                cardNumber: FfiConverterString.read(from: &buf), 
+                expiryMonth: FfiConverterOptionUInt8.read(from: &buf), 
+                expiryYear: FfiConverterOptionUInt16.read(from: &buf), 
+                cvv: FfiConverterOptionString.read(from: &buf), 
+                pin: FfiConverterOptionString.read(from: &buf), 
+                billingZip: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileCardDetails, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.cardholderName, into: &buf)
+        FfiConverterOptionString.write(value.brand, into: &buf)
+        FfiConverterString.write(value.cardNumber, into: &buf)
+        FfiConverterOptionUInt8.write(value.expiryMonth, into: &buf)
+        FfiConverterOptionUInt16.write(value.expiryYear, into: &buf)
+        FfiConverterOptionString.write(value.cvv, into: &buf)
+        FfiConverterOptionString.write(value.pin, into: &buf)
+        FfiConverterOptionString.write(value.billingZip, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileCardDetails_lift(_ buf: RustBuffer) throws -> MobileCardDetails {
+    return try FfiConverterTypeMobileCardDetails.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileCardDetails_lower(_ value: MobileCardDetails) -> RustBuffer {
+    return FfiConverterTypeMobileCardDetails.lower(value)
+}
+
+
+/**
+ * Forensic reference to a secret-bearing item or file accessed inside a Velocity Guard burst window.
+ */
+public struct MobileCompromisedItemView {
+    public var id: String
+    public var isFile: Bool
+    public var title: String
+    public var itemType: MobileItemType?
+    public var accessedAtUnix: Int64
+    public var accessKind: String
+    public var rotatedSinceIncident: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, isFile: Bool, title: String, itemType: MobileItemType?, accessedAtUnix: Int64, accessKind: String, rotatedSinceIncident: Bool) {
+        self.id = id
+        self.isFile = isFile
+        self.title = title
+        self.itemType = itemType
+        self.accessedAtUnix = accessedAtUnix
+        self.accessKind = accessKind
+        self.rotatedSinceIncident = rotatedSinceIncident
+    }
+}
+
+#if compiler(>=6)
+extension MobileCompromisedItemView: Sendable {}
+#endif
+
+
+extension MobileCompromisedItemView: Equatable, Hashable {
+    public static func ==(lhs: MobileCompromisedItemView, rhs: MobileCompromisedItemView) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.isFile != rhs.isFile {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.itemType != rhs.itemType {
+            return false
+        }
+        if lhs.accessedAtUnix != rhs.accessedAtUnix {
+            return false
+        }
+        if lhs.accessKind != rhs.accessKind {
+            return false
+        }
+        if lhs.rotatedSinceIncident != rhs.rotatedSinceIncident {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(isFile)
+        hasher.combine(title)
+        hasher.combine(itemType)
+        hasher.combine(accessedAtUnix)
+        hasher.combine(accessKind)
+        hasher.combine(rotatedSinceIncident)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileCompromisedItemView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileCompromisedItemView {
+        return
+            try MobileCompromisedItemView(
+                id: FfiConverterString.read(from: &buf), 
+                isFile: FfiConverterBool.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                itemType: FfiConverterOptionTypeMobileItemType.read(from: &buf), 
+                accessedAtUnix: FfiConverterInt64.read(from: &buf), 
+                accessKind: FfiConverterString.read(from: &buf), 
+                rotatedSinceIncident: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileCompromisedItemView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterBool.write(value.isFile, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionTypeMobileItemType.write(value.itemType, into: &buf)
+        FfiConverterInt64.write(value.accessedAtUnix, into: &buf)
+        FfiConverterString.write(value.accessKind, into: &buf)
+        FfiConverterBool.write(value.rotatedSinceIncident, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileCompromisedItemView_lift(_ buf: RustBuffer) throws -> MobileCompromisedItemView {
+    return try FfiConverterTypeMobileCompromisedItemView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileCompromisedItemView_lower(_ value: MobileCompromisedItemView) -> RustBuffer {
+    return FfiConverterTypeMobileCompromisedItemView.lower(value)
+}
+
+
+/**
+ * Custom field key-value record (`"text"`, `"hidden"`, `"url"`, or `"item_link"`) attached to a mobile item.
  */
 public struct MobileCustomField {
     public var label: String
@@ -3182,6 +4574,127 @@ public func FfiConverterTypeMobileEmergencyStatus_lower(_ value: MobileEmergency
 
 
 /**
+ * Non-secret metadata summary for an encrypted vault file or item attachment (`<= 12 MiB`).
+ */
+public struct MobileFileSummary {
+    public var fileId: String
+    public var filename: String
+    public var mimeType: String
+    public var byteLen: UInt32
+    public var attachedToItemId: String?
+    public var folderId: String?
+    public var updatedAtUnix: Int64
+    public var trashedAtUnix: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(fileId: String, filename: String, mimeType: String, byteLen: UInt32, attachedToItemId: String?, folderId: String?, updatedAtUnix: Int64, trashedAtUnix: Int64?) {
+        self.fileId = fileId
+        self.filename = filename
+        self.mimeType = mimeType
+        self.byteLen = byteLen
+        self.attachedToItemId = attachedToItemId
+        self.folderId = folderId
+        self.updatedAtUnix = updatedAtUnix
+        self.trashedAtUnix = trashedAtUnix
+    }
+}
+
+#if compiler(>=6)
+extension MobileFileSummary: Sendable {}
+#endif
+
+
+extension MobileFileSummary: Equatable, Hashable {
+    public static func ==(lhs: MobileFileSummary, rhs: MobileFileSummary) -> Bool {
+        if lhs.fileId != rhs.fileId {
+            return false
+        }
+        if lhs.filename != rhs.filename {
+            return false
+        }
+        if lhs.mimeType != rhs.mimeType {
+            return false
+        }
+        if lhs.byteLen != rhs.byteLen {
+            return false
+        }
+        if lhs.attachedToItemId != rhs.attachedToItemId {
+            return false
+        }
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.updatedAtUnix != rhs.updatedAtUnix {
+            return false
+        }
+        if lhs.trashedAtUnix != rhs.trashedAtUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fileId)
+        hasher.combine(filename)
+        hasher.combine(mimeType)
+        hasher.combine(byteLen)
+        hasher.combine(attachedToItemId)
+        hasher.combine(folderId)
+        hasher.combine(updatedAtUnix)
+        hasher.combine(trashedAtUnix)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileFileSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileFileSummary {
+        return
+            try MobileFileSummary(
+                fileId: FfiConverterString.read(from: &buf), 
+                filename: FfiConverterString.read(from: &buf), 
+                mimeType: FfiConverterString.read(from: &buf), 
+                byteLen: FfiConverterUInt32.read(from: &buf), 
+                attachedToItemId: FfiConverterOptionString.read(from: &buf), 
+                folderId: FfiConverterOptionString.read(from: &buf), 
+                updatedAtUnix: FfiConverterInt64.read(from: &buf), 
+                trashedAtUnix: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileFileSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fileId, into: &buf)
+        FfiConverterString.write(value.filename, into: &buf)
+        FfiConverterString.write(value.mimeType, into: &buf)
+        FfiConverterUInt32.write(value.byteLen, into: &buf)
+        FfiConverterOptionString.write(value.attachedToItemId, into: &buf)
+        FfiConverterOptionString.write(value.folderId, into: &buf)
+        FfiConverterInt64.write(value.updatedAtUnix, into: &buf)
+        FfiConverterOptionInt64.write(value.trashedAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFileSummary_lift(_ buf: RustBuffer) throws -> MobileFileSummary {
+    return try FfiConverterTypeMobileFileSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFileSummary_lower(_ value: MobileFileSummary) -> RustBuffer {
+    return FfiConverterTypeMobileFileSummary.lower(value)
+}
+
+
+/**
  * Enrolled trusted contact entry submitted when configuring Trusted Contact Emergency Recovery on mobile.
  */
 public struct MobileGuardianInput {
@@ -3266,10 +4779,12 @@ public struct MobileGuardianPassView {
     public var cooldownHours: UInt16
     public var verificationQuestion: String?
     public var activeClaimUnlockAtUnix: Int64?
+    public var activeClaimSasPhrase: String?
+    public var activeClaimRequesterNote: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(passId: String, ownerDisplayName: String, guardianIndex: UInt8, threshold: UInt8, totalGuardians: UInt8, cooldownHours: UInt16, verificationQuestion: String?, activeClaimUnlockAtUnix: Int64?) {
+    public init(passId: String, ownerDisplayName: String, guardianIndex: UInt8, threshold: UInt8, totalGuardians: UInt8, cooldownHours: UInt16, verificationQuestion: String?, activeClaimUnlockAtUnix: Int64?, activeClaimSasPhrase: String?, activeClaimRequesterNote: String?) {
         self.passId = passId
         self.ownerDisplayName = ownerDisplayName
         self.guardianIndex = guardianIndex
@@ -3278,6 +4793,8 @@ public struct MobileGuardianPassView {
         self.cooldownHours = cooldownHours
         self.verificationQuestion = verificationQuestion
         self.activeClaimUnlockAtUnix = activeClaimUnlockAtUnix
+        self.activeClaimSasPhrase = activeClaimSasPhrase
+        self.activeClaimRequesterNote = activeClaimRequesterNote
     }
 }
 
@@ -3312,6 +4829,12 @@ extension MobileGuardianPassView: Equatable, Hashable {
         if lhs.activeClaimUnlockAtUnix != rhs.activeClaimUnlockAtUnix {
             return false
         }
+        if lhs.activeClaimSasPhrase != rhs.activeClaimSasPhrase {
+            return false
+        }
+        if lhs.activeClaimRequesterNote != rhs.activeClaimRequesterNote {
+            return false
+        }
         return true
     }
 
@@ -3324,6 +4847,8 @@ extension MobileGuardianPassView: Equatable, Hashable {
         hasher.combine(cooldownHours)
         hasher.combine(verificationQuestion)
         hasher.combine(activeClaimUnlockAtUnix)
+        hasher.combine(activeClaimSasPhrase)
+        hasher.combine(activeClaimRequesterNote)
     }
 }
 
@@ -3343,7 +4868,9 @@ public struct FfiConverterTypeMobileGuardianPassView: FfiConverterRustBuffer {
                 totalGuardians: FfiConverterUInt8.read(from: &buf), 
                 cooldownHours: FfiConverterUInt16.read(from: &buf), 
                 verificationQuestion: FfiConverterOptionString.read(from: &buf), 
-                activeClaimUnlockAtUnix: FfiConverterOptionInt64.read(from: &buf)
+                activeClaimUnlockAtUnix: FfiConverterOptionInt64.read(from: &buf), 
+                activeClaimSasPhrase: FfiConverterOptionString.read(from: &buf), 
+                activeClaimRequesterNote: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -3356,6 +4883,8 @@ public struct FfiConverterTypeMobileGuardianPassView: FfiConverterRustBuffer {
         FfiConverterUInt16.write(value.cooldownHours, into: &buf)
         FfiConverterOptionString.write(value.verificationQuestion, into: &buf)
         FfiConverterOptionInt64.write(value.activeClaimUnlockAtUnix, into: &buf)
+        FfiConverterOptionString.write(value.activeClaimSasPhrase, into: &buf)
+        FfiConverterOptionString.write(value.activeClaimRequesterNote, into: &buf)
     }
 }
 
@@ -3376,6 +4905,699 @@ public func FfiConverterTypeMobileGuardianPassView_lower(_ value: MobileGuardian
 
 
 /**
+ * Encrypted Anti-Harvesting Velocity Guard incident recorded in `SlotsManifest` before cold-lock.
+ */
+public struct MobileHarvestIncidentView {
+    public var incidentId: String
+    public var detectedAtUnix: Int64
+    public var windowSeconds: UInt32
+    public var blockedTargetId: String
+    public var blockedTargetTitle: String?
+    public var exposedItems: [MobileCompromisedItemView]
+    public var acknowledgedAtUnix: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(incidentId: String, detectedAtUnix: Int64, windowSeconds: UInt32, blockedTargetId: String, blockedTargetTitle: String?, exposedItems: [MobileCompromisedItemView], acknowledgedAtUnix: Int64?) {
+        self.incidentId = incidentId
+        self.detectedAtUnix = detectedAtUnix
+        self.windowSeconds = windowSeconds
+        self.blockedTargetId = blockedTargetId
+        self.blockedTargetTitle = blockedTargetTitle
+        self.exposedItems = exposedItems
+        self.acknowledgedAtUnix = acknowledgedAtUnix
+    }
+}
+
+#if compiler(>=6)
+extension MobileHarvestIncidentView: Sendable {}
+#endif
+
+
+extension MobileHarvestIncidentView: Equatable, Hashable {
+    public static func ==(lhs: MobileHarvestIncidentView, rhs: MobileHarvestIncidentView) -> Bool {
+        if lhs.incidentId != rhs.incidentId {
+            return false
+        }
+        if lhs.detectedAtUnix != rhs.detectedAtUnix {
+            return false
+        }
+        if lhs.windowSeconds != rhs.windowSeconds {
+            return false
+        }
+        if lhs.blockedTargetId != rhs.blockedTargetId {
+            return false
+        }
+        if lhs.blockedTargetTitle != rhs.blockedTargetTitle {
+            return false
+        }
+        if lhs.exposedItems != rhs.exposedItems {
+            return false
+        }
+        if lhs.acknowledgedAtUnix != rhs.acknowledgedAtUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(incidentId)
+        hasher.combine(detectedAtUnix)
+        hasher.combine(windowSeconds)
+        hasher.combine(blockedTargetId)
+        hasher.combine(blockedTargetTitle)
+        hasher.combine(exposedItems)
+        hasher.combine(acknowledgedAtUnix)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileHarvestIncidentView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileHarvestIncidentView {
+        return
+            try MobileHarvestIncidentView(
+                incidentId: FfiConverterString.read(from: &buf), 
+                detectedAtUnix: FfiConverterInt64.read(from: &buf), 
+                windowSeconds: FfiConverterUInt32.read(from: &buf), 
+                blockedTargetId: FfiConverterString.read(from: &buf), 
+                blockedTargetTitle: FfiConverterOptionString.read(from: &buf), 
+                exposedItems: FfiConverterSequenceTypeMobileCompromisedItemView.read(from: &buf), 
+                acknowledgedAtUnix: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileHarvestIncidentView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.incidentId, into: &buf)
+        FfiConverterInt64.write(value.detectedAtUnix, into: &buf)
+        FfiConverterUInt32.write(value.windowSeconds, into: &buf)
+        FfiConverterString.write(value.blockedTargetId, into: &buf)
+        FfiConverterOptionString.write(value.blockedTargetTitle, into: &buf)
+        FfiConverterSequenceTypeMobileCompromisedItemView.write(value.exposedItems, into: &buf)
+        FfiConverterOptionInt64.write(value.acknowledgedAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileHarvestIncidentView_lift(_ buf: RustBuffer) throws -> MobileHarvestIncidentView {
+    return try FfiConverterTypeMobileHarvestIncidentView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileHarvestIncidentView_lower(_ value: MobileHarvestIncidentView) -> RustBuffer {
+    return FfiConverterTypeMobileHarvestIncidentView.lower(value)
+}
+
+
+/**
+ * Structured identity and address fields (`MobileItemType::Identity`).
+ */
+public struct MobileIdentityDetails {
+    public var fullName: String
+    public var email: String?
+    public var phone: String?
+    public var company: String?
+    public var addressLine1: String?
+    public var addressLine2: String?
+    public var city: String?
+    public var stateOrRegion: String?
+    public var postalCode: String?
+    public var country: String?
+    public var idNumber: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(fullName: String, email: String?, phone: String?, company: String?, addressLine1: String?, addressLine2: String?, city: String?, stateOrRegion: String?, postalCode: String?, country: String?, idNumber: String?) {
+        self.fullName = fullName
+        self.email = email
+        self.phone = phone
+        self.company = company
+        self.addressLine1 = addressLine1
+        self.addressLine2 = addressLine2
+        self.city = city
+        self.stateOrRegion = stateOrRegion
+        self.postalCode = postalCode
+        self.country = country
+        self.idNumber = idNumber
+    }
+}
+
+#if compiler(>=6)
+extension MobileIdentityDetails: Sendable {}
+#endif
+
+
+extension MobileIdentityDetails: Equatable, Hashable {
+    public static func ==(lhs: MobileIdentityDetails, rhs: MobileIdentityDetails) -> Bool {
+        if lhs.fullName != rhs.fullName {
+            return false
+        }
+        if lhs.email != rhs.email {
+            return false
+        }
+        if lhs.phone != rhs.phone {
+            return false
+        }
+        if lhs.company != rhs.company {
+            return false
+        }
+        if lhs.addressLine1 != rhs.addressLine1 {
+            return false
+        }
+        if lhs.addressLine2 != rhs.addressLine2 {
+            return false
+        }
+        if lhs.city != rhs.city {
+            return false
+        }
+        if lhs.stateOrRegion != rhs.stateOrRegion {
+            return false
+        }
+        if lhs.postalCode != rhs.postalCode {
+            return false
+        }
+        if lhs.country != rhs.country {
+            return false
+        }
+        if lhs.idNumber != rhs.idNumber {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fullName)
+        hasher.combine(email)
+        hasher.combine(phone)
+        hasher.combine(company)
+        hasher.combine(addressLine1)
+        hasher.combine(addressLine2)
+        hasher.combine(city)
+        hasher.combine(stateOrRegion)
+        hasher.combine(postalCode)
+        hasher.combine(country)
+        hasher.combine(idNumber)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileIdentityDetails: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileIdentityDetails {
+        return
+            try MobileIdentityDetails(
+                fullName: FfiConverterString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf), 
+                company: FfiConverterOptionString.read(from: &buf), 
+                addressLine1: FfiConverterOptionString.read(from: &buf), 
+                addressLine2: FfiConverterOptionString.read(from: &buf), 
+                city: FfiConverterOptionString.read(from: &buf), 
+                stateOrRegion: FfiConverterOptionString.read(from: &buf), 
+                postalCode: FfiConverterOptionString.read(from: &buf), 
+                country: FfiConverterOptionString.read(from: &buf), 
+                idNumber: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileIdentityDetails, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fullName, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
+        FfiConverterOptionString.write(value.company, into: &buf)
+        FfiConverterOptionString.write(value.addressLine1, into: &buf)
+        FfiConverterOptionString.write(value.addressLine2, into: &buf)
+        FfiConverterOptionString.write(value.city, into: &buf)
+        FfiConverterOptionString.write(value.stateOrRegion, into: &buf)
+        FfiConverterOptionString.write(value.postalCode, into: &buf)
+        FfiConverterOptionString.write(value.country, into: &buf)
+        FfiConverterOptionString.write(value.idNumber, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileIdentityDetails_lift(_ buf: RustBuffer) throws -> MobileIdentityDetails {
+    return try FfiConverterTypeMobileIdentityDetails.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileIdentityDetails_lower(_ value: MobileIdentityDetails) -> RustBuffer {
+    return FfiConverterTypeMobileIdentityDetails.lower(value)
+}
+
+
+/**
+ * Unified decrypted single-item detail record covering all 6 [`MobileItemType`] categories
+ * (subject to `10-in-10s` Velocity Guard accounting).
+ */
+public struct MobileItemDetail {
+    public var itemId: String
+    public var revision: UInt64
+    public var itemType: MobileItemType
+    public var title: String
+    public var username: String
+    public var password: String
+    public var url: String?
+    public var notes: String?
+    public var hasTotp: Bool
+    public var favorite: Bool
+    public var personalFolderId: String?
+    public var folderId: String?
+    public var attachmentCount: UInt32
+    public var tags: [String]
+    public var customFields: [MobileCustomField]
+    public var card: MobileCardDetails?
+    public var identity: MobileIdentityDetails?
+    public var sshKey: MobileSshKeyDetails?
+    public var apiCredential: MobileApiCredentialDetails?
+    public var updatedAtUnix: Int64
+    public var trashedAtUnix: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(itemId: String, revision: UInt64, itemType: MobileItemType, title: String, username: String, password: String, url: String?, notes: String?, hasTotp: Bool, favorite: Bool, personalFolderId: String?, folderId: String?, attachmentCount: UInt32, tags: [String], customFields: [MobileCustomField], card: MobileCardDetails?, identity: MobileIdentityDetails?, sshKey: MobileSshKeyDetails?, apiCredential: MobileApiCredentialDetails?, updatedAtUnix: Int64, trashedAtUnix: Int64?) {
+        self.itemId = itemId
+        self.revision = revision
+        self.itemType = itemType
+        self.title = title
+        self.username = username
+        self.password = password
+        self.url = url
+        self.notes = notes
+        self.hasTotp = hasTotp
+        self.favorite = favorite
+        self.personalFolderId = personalFolderId
+        self.folderId = folderId
+        self.attachmentCount = attachmentCount
+        self.tags = tags
+        self.customFields = customFields
+        self.card = card
+        self.identity = identity
+        self.sshKey = sshKey
+        self.apiCredential = apiCredential
+        self.updatedAtUnix = updatedAtUnix
+        self.trashedAtUnix = trashedAtUnix
+    }
+}
+
+#if compiler(>=6)
+extension MobileItemDetail: Sendable {}
+#endif
+
+
+extension MobileItemDetail: Equatable, Hashable {
+    public static func ==(lhs: MobileItemDetail, rhs: MobileItemDetail) -> Bool {
+        if lhs.itemId != rhs.itemId {
+            return false
+        }
+        if lhs.revision != rhs.revision {
+            return false
+        }
+        if lhs.itemType != rhs.itemType {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.username != rhs.username {
+            return false
+        }
+        if lhs.password != rhs.password {
+            return false
+        }
+        if lhs.url != rhs.url {
+            return false
+        }
+        if lhs.notes != rhs.notes {
+            return false
+        }
+        if lhs.hasTotp != rhs.hasTotp {
+            return false
+        }
+        if lhs.favorite != rhs.favorite {
+            return false
+        }
+        if lhs.personalFolderId != rhs.personalFolderId {
+            return false
+        }
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.attachmentCount != rhs.attachmentCount {
+            return false
+        }
+        if lhs.tags != rhs.tags {
+            return false
+        }
+        if lhs.customFields != rhs.customFields {
+            return false
+        }
+        if lhs.card != rhs.card {
+            return false
+        }
+        if lhs.identity != rhs.identity {
+            return false
+        }
+        if lhs.sshKey != rhs.sshKey {
+            return false
+        }
+        if lhs.apiCredential != rhs.apiCredential {
+            return false
+        }
+        if lhs.updatedAtUnix != rhs.updatedAtUnix {
+            return false
+        }
+        if lhs.trashedAtUnix != rhs.trashedAtUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(itemId)
+        hasher.combine(revision)
+        hasher.combine(itemType)
+        hasher.combine(title)
+        hasher.combine(username)
+        hasher.combine(password)
+        hasher.combine(url)
+        hasher.combine(notes)
+        hasher.combine(hasTotp)
+        hasher.combine(favorite)
+        hasher.combine(personalFolderId)
+        hasher.combine(folderId)
+        hasher.combine(attachmentCount)
+        hasher.combine(tags)
+        hasher.combine(customFields)
+        hasher.combine(card)
+        hasher.combine(identity)
+        hasher.combine(sshKey)
+        hasher.combine(apiCredential)
+        hasher.combine(updatedAtUnix)
+        hasher.combine(trashedAtUnix)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileItemDetail: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileItemDetail {
+        return
+            try MobileItemDetail(
+                itemId: FfiConverterString.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                itemType: FfiConverterTypeMobileItemType.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                username: FfiConverterString.read(from: &buf), 
+                password: FfiConverterString.read(from: &buf), 
+                url: FfiConverterOptionString.read(from: &buf), 
+                notes: FfiConverterOptionString.read(from: &buf), 
+                hasTotp: FfiConverterBool.read(from: &buf), 
+                favorite: FfiConverterBool.read(from: &buf), 
+                personalFolderId: FfiConverterOptionString.read(from: &buf), 
+                folderId: FfiConverterOptionString.read(from: &buf), 
+                attachmentCount: FfiConverterUInt32.read(from: &buf), 
+                tags: FfiConverterSequenceString.read(from: &buf), 
+                customFields: FfiConverterSequenceTypeMobileCustomField.read(from: &buf), 
+                card: FfiConverterOptionTypeMobileCardDetails.read(from: &buf), 
+                identity: FfiConverterOptionTypeMobileIdentityDetails.read(from: &buf), 
+                sshKey: FfiConverterOptionTypeMobileSshKeyDetails.read(from: &buf), 
+                apiCredential: FfiConverterOptionTypeMobileApiCredentialDetails.read(from: &buf), 
+                updatedAtUnix: FfiConverterInt64.read(from: &buf), 
+                trashedAtUnix: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileItemDetail, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.itemId, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterTypeMobileItemType.write(value.itemType, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.username, into: &buf)
+        FfiConverterString.write(value.password, into: &buf)
+        FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterOptionString.write(value.notes, into: &buf)
+        FfiConverterBool.write(value.hasTotp, into: &buf)
+        FfiConverterBool.write(value.favorite, into: &buf)
+        FfiConverterOptionString.write(value.personalFolderId, into: &buf)
+        FfiConverterOptionString.write(value.folderId, into: &buf)
+        FfiConverterUInt32.write(value.attachmentCount, into: &buf)
+        FfiConverterSequenceString.write(value.tags, into: &buf)
+        FfiConverterSequenceTypeMobileCustomField.write(value.customFields, into: &buf)
+        FfiConverterOptionTypeMobileCardDetails.write(value.card, into: &buf)
+        FfiConverterOptionTypeMobileIdentityDetails.write(value.identity, into: &buf)
+        FfiConverterOptionTypeMobileSshKeyDetails.write(value.sshKey, into: &buf)
+        FfiConverterOptionTypeMobileApiCredentialDetails.write(value.apiCredential, into: &buf)
+        FfiConverterInt64.write(value.updatedAtUnix, into: &buf)
+        FfiConverterOptionInt64.write(value.trashedAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileItemDetail_lift(_ buf: RustBuffer) throws -> MobileItemDetail {
+    return try FfiConverterTypeMobileItemDetail.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileItemDetail_lower(_ value: MobileItemDetail) -> RustBuffer {
+    return FfiConverterTypeMobileItemDetail.lower(value)
+}
+
+
+/**
+ * Unified item creation/update input covering all 6 [`MobileItemType`] categories.
+ */
+public struct MobileItemInput {
+    public var itemId: String?
+    public var itemType: MobileItemType
+    public var title: String
+    public var username: String
+    public var password: String
+    public var url: String?
+    public var notes: String?
+    public var totpUri: String?
+    public var clearTotp: Bool
+    public var favorite: Bool
+    public var personalFolderId: String?
+    public var folderId: String?
+    public var stepUpMasterPassword: String?
+    public var tags: [String]
+    public var customFields: [MobileCustomField]
+    public var card: MobileCardDetails?
+    public var identity: MobileIdentityDetails?
+    public var sshKey: MobileSshKeyDetails?
+    public var apiCredential: MobileApiCredentialDetails?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(itemId: String?, itemType: MobileItemType, title: String, username: String, password: String, url: String?, notes: String?, totpUri: String?, clearTotp: Bool, favorite: Bool, personalFolderId: String?, folderId: String?, stepUpMasterPassword: String?, tags: [String], customFields: [MobileCustomField], card: MobileCardDetails?, identity: MobileIdentityDetails?, sshKey: MobileSshKeyDetails?, apiCredential: MobileApiCredentialDetails?) {
+        self.itemId = itemId
+        self.itemType = itemType
+        self.title = title
+        self.username = username
+        self.password = password
+        self.url = url
+        self.notes = notes
+        self.totpUri = totpUri
+        self.clearTotp = clearTotp
+        self.favorite = favorite
+        self.personalFolderId = personalFolderId
+        self.folderId = folderId
+        self.stepUpMasterPassword = stepUpMasterPassword
+        self.tags = tags
+        self.customFields = customFields
+        self.card = card
+        self.identity = identity
+        self.sshKey = sshKey
+        self.apiCredential = apiCredential
+    }
+}
+
+#if compiler(>=6)
+extension MobileItemInput: Sendable {}
+#endif
+
+
+extension MobileItemInput: Equatable, Hashable {
+    public static func ==(lhs: MobileItemInput, rhs: MobileItemInput) -> Bool {
+        if lhs.itemId != rhs.itemId {
+            return false
+        }
+        if lhs.itemType != rhs.itemType {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.username != rhs.username {
+            return false
+        }
+        if lhs.password != rhs.password {
+            return false
+        }
+        if lhs.url != rhs.url {
+            return false
+        }
+        if lhs.notes != rhs.notes {
+            return false
+        }
+        if lhs.totpUri != rhs.totpUri {
+            return false
+        }
+        if lhs.clearTotp != rhs.clearTotp {
+            return false
+        }
+        if lhs.favorite != rhs.favorite {
+            return false
+        }
+        if lhs.personalFolderId != rhs.personalFolderId {
+            return false
+        }
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.stepUpMasterPassword != rhs.stepUpMasterPassword {
+            return false
+        }
+        if lhs.tags != rhs.tags {
+            return false
+        }
+        if lhs.customFields != rhs.customFields {
+            return false
+        }
+        if lhs.card != rhs.card {
+            return false
+        }
+        if lhs.identity != rhs.identity {
+            return false
+        }
+        if lhs.sshKey != rhs.sshKey {
+            return false
+        }
+        if lhs.apiCredential != rhs.apiCredential {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(itemId)
+        hasher.combine(itemType)
+        hasher.combine(title)
+        hasher.combine(username)
+        hasher.combine(password)
+        hasher.combine(url)
+        hasher.combine(notes)
+        hasher.combine(totpUri)
+        hasher.combine(clearTotp)
+        hasher.combine(favorite)
+        hasher.combine(personalFolderId)
+        hasher.combine(folderId)
+        hasher.combine(stepUpMasterPassword)
+        hasher.combine(tags)
+        hasher.combine(customFields)
+        hasher.combine(card)
+        hasher.combine(identity)
+        hasher.combine(sshKey)
+        hasher.combine(apiCredential)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileItemInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileItemInput {
+        return
+            try MobileItemInput(
+                itemId: FfiConverterOptionString.read(from: &buf), 
+                itemType: FfiConverterTypeMobileItemType.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                username: FfiConverterString.read(from: &buf), 
+                password: FfiConverterString.read(from: &buf), 
+                url: FfiConverterOptionString.read(from: &buf), 
+                notes: FfiConverterOptionString.read(from: &buf), 
+                totpUri: FfiConverterOptionString.read(from: &buf), 
+                clearTotp: FfiConverterBool.read(from: &buf), 
+                favorite: FfiConverterBool.read(from: &buf), 
+                personalFolderId: FfiConverterOptionString.read(from: &buf), 
+                folderId: FfiConverterOptionString.read(from: &buf), 
+                stepUpMasterPassword: FfiConverterOptionString.read(from: &buf), 
+                tags: FfiConverterSequenceString.read(from: &buf), 
+                customFields: FfiConverterSequenceTypeMobileCustomField.read(from: &buf), 
+                card: FfiConverterOptionTypeMobileCardDetails.read(from: &buf), 
+                identity: FfiConverterOptionTypeMobileIdentityDetails.read(from: &buf), 
+                sshKey: FfiConverterOptionTypeMobileSshKeyDetails.read(from: &buf), 
+                apiCredential: FfiConverterOptionTypeMobileApiCredentialDetails.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileItemInput, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.itemId, into: &buf)
+        FfiConverterTypeMobileItemType.write(value.itemType, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.username, into: &buf)
+        FfiConverterString.write(value.password, into: &buf)
+        FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterOptionString.write(value.notes, into: &buf)
+        FfiConverterOptionString.write(value.totpUri, into: &buf)
+        FfiConverterBool.write(value.clearTotp, into: &buf)
+        FfiConverterBool.write(value.favorite, into: &buf)
+        FfiConverterOptionString.write(value.personalFolderId, into: &buf)
+        FfiConverterOptionString.write(value.folderId, into: &buf)
+        FfiConverterOptionString.write(value.stepUpMasterPassword, into: &buf)
+        FfiConverterSequenceString.write(value.tags, into: &buf)
+        FfiConverterSequenceTypeMobileCustomField.write(value.customFields, into: &buf)
+        FfiConverterOptionTypeMobileCardDetails.write(value.card, into: &buf)
+        FfiConverterOptionTypeMobileIdentityDetails.write(value.identity, into: &buf)
+        FfiConverterOptionTypeMobileSshKeyDetails.write(value.sshKey, into: &buf)
+        FfiConverterOptionTypeMobileApiCredentialDetails.write(value.apiCredential, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileItemInput_lift(_ buf: RustBuffer) throws -> MobileItemInput {
+    return try FfiConverterTypeMobileItemInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileItemInput_lower(_ value: MobileItemInput) -> RustBuffer {
+    return FfiConverterTypeMobileItemInput.lower(value)
+}
+
+
+/**
  * Non-secret item summary projected from unlocked RAM for 60fps mobile list scrolling.
  */
 public struct MobileItemSummary {
@@ -3385,27 +5607,35 @@ public struct MobileItemSummary {
     public var username: String
     public var subtitle: String
     public var url: String?
+    public var additionalUrls: [String]
     public var itemType: MobileItemType
     public var favorite: Bool
     public var hasPassword: Bool
     public var hasTotp: Bool
+    public var personalFolderId: String?
+    public var folderId: String?
+    public var attachmentCount: UInt32
     public var tags: [String]
     public var updatedAtUnix: Int64
     public var trashedAtUnix: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(itemId: String, revision: UInt64, title: String, username: String, subtitle: String, url: String?, itemType: MobileItemType, favorite: Bool, hasPassword: Bool, hasTotp: Bool, tags: [String], updatedAtUnix: Int64, trashedAtUnix: Int64?) {
+    public init(itemId: String, revision: UInt64, title: String, username: String, subtitle: String, url: String?, additionalUrls: [String], itemType: MobileItemType, favorite: Bool, hasPassword: Bool, hasTotp: Bool, personalFolderId: String?, folderId: String?, attachmentCount: UInt32, tags: [String], updatedAtUnix: Int64, trashedAtUnix: Int64?) {
         self.itemId = itemId
         self.revision = revision
         self.title = title
         self.username = username
         self.subtitle = subtitle
         self.url = url
+        self.additionalUrls = additionalUrls
         self.itemType = itemType
         self.favorite = favorite
         self.hasPassword = hasPassword
         self.hasTotp = hasTotp
+        self.personalFolderId = personalFolderId
+        self.folderId = folderId
+        self.attachmentCount = attachmentCount
         self.tags = tags
         self.updatedAtUnix = updatedAtUnix
         self.trashedAtUnix = trashedAtUnix
@@ -3437,6 +5667,9 @@ extension MobileItemSummary: Equatable, Hashable {
         if lhs.url != rhs.url {
             return false
         }
+        if lhs.additionalUrls != rhs.additionalUrls {
+            return false
+        }
         if lhs.itemType != rhs.itemType {
             return false
         }
@@ -3447,6 +5680,15 @@ extension MobileItemSummary: Equatable, Hashable {
             return false
         }
         if lhs.hasTotp != rhs.hasTotp {
+            return false
+        }
+        if lhs.personalFolderId != rhs.personalFolderId {
+            return false
+        }
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.attachmentCount != rhs.attachmentCount {
             return false
         }
         if lhs.tags != rhs.tags {
@@ -3468,10 +5710,14 @@ extension MobileItemSummary: Equatable, Hashable {
         hasher.combine(username)
         hasher.combine(subtitle)
         hasher.combine(url)
+        hasher.combine(additionalUrls)
         hasher.combine(itemType)
         hasher.combine(favorite)
         hasher.combine(hasPassword)
         hasher.combine(hasTotp)
+        hasher.combine(personalFolderId)
+        hasher.combine(folderId)
+        hasher.combine(attachmentCount)
         hasher.combine(tags)
         hasher.combine(updatedAtUnix)
         hasher.combine(trashedAtUnix)
@@ -3493,10 +5739,14 @@ public struct FfiConverterTypeMobileItemSummary: FfiConverterRustBuffer {
                 username: FfiConverterString.read(from: &buf), 
                 subtitle: FfiConverterString.read(from: &buf), 
                 url: FfiConverterOptionString.read(from: &buf), 
+                additionalUrls: FfiConverterSequenceString.read(from: &buf), 
                 itemType: FfiConverterTypeMobileItemType.read(from: &buf), 
                 favorite: FfiConverterBool.read(from: &buf), 
                 hasPassword: FfiConverterBool.read(from: &buf), 
                 hasTotp: FfiConverterBool.read(from: &buf), 
+                personalFolderId: FfiConverterOptionString.read(from: &buf), 
+                folderId: FfiConverterOptionString.read(from: &buf), 
+                attachmentCount: FfiConverterUInt32.read(from: &buf), 
                 tags: FfiConverterSequenceString.read(from: &buf), 
                 updatedAtUnix: FfiConverterInt64.read(from: &buf), 
                 trashedAtUnix: FfiConverterOptionInt64.read(from: &buf)
@@ -3510,10 +5760,14 @@ public struct FfiConverterTypeMobileItemSummary: FfiConverterRustBuffer {
         FfiConverterString.write(value.username, into: &buf)
         FfiConverterString.write(value.subtitle, into: &buf)
         FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterSequenceString.write(value.additionalUrls, into: &buf)
         FfiConverterTypeMobileItemType.write(value.itemType, into: &buf)
         FfiConverterBool.write(value.favorite, into: &buf)
         FfiConverterBool.write(value.hasPassword, into: &buf)
         FfiConverterBool.write(value.hasTotp, into: &buf)
+        FfiConverterOptionString.write(value.personalFolderId, into: &buf)
+        FfiConverterOptionString.write(value.folderId, into: &buf)
+        FfiConverterUInt32.write(value.attachmentCount, into: &buf)
         FfiConverterSequenceString.write(value.tags, into: &buf)
         FfiConverterInt64.write(value.updatedAtUnix, into: &buf)
         FfiConverterOptionInt64.write(value.trashedAtUnix, into: &buf)
@@ -3537,7 +5791,7 @@ public func FfiConverterTypeMobileItemSummary_lower(_ value: MobileItemSummary) 
 
 
 /**
- * Decrypted single-item detail record (subject to `10-in-10s` Velocity Guard accounting).
+ * Decrypted single-login detail record preserved for Login-focused convenience callers.
  */
 public struct MobileLoginDetail {
     public var itemId: String
@@ -3678,6 +5932,661 @@ public func FfiConverterTypeMobileLoginDetail_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeMobileLoginDetail_lower(_ value: MobileLoginDetail) -> RustBuffer {
     return FfiConverterTypeMobileLoginDetail.lower(value)
+}
+
+
+/**
+ * Per-item finding row emitted by a Step-Up authenticated local Lookout vault audit.
+ */
+public struct MobileLookoutFinding {
+    public var itemId: String
+    public var title: String
+    public var itemType: MobileItemType
+    public var issues: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(itemId: String, title: String, itemType: MobileItemType, issues: [String]) {
+        self.itemId = itemId
+        self.title = title
+        self.itemType = itemType
+        self.issues = issues
+    }
+}
+
+#if compiler(>=6)
+extension MobileLookoutFinding: Sendable {}
+#endif
+
+
+extension MobileLookoutFinding: Equatable, Hashable {
+    public static func ==(lhs: MobileLookoutFinding, rhs: MobileLookoutFinding) -> Bool {
+        if lhs.itemId != rhs.itemId {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.itemType != rhs.itemType {
+            return false
+        }
+        if lhs.issues != rhs.issues {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(itemId)
+        hasher.combine(title)
+        hasher.combine(itemType)
+        hasher.combine(issues)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileLookoutFinding: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileLookoutFinding {
+        return
+            try MobileLookoutFinding(
+                itemId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                itemType: FfiConverterTypeMobileItemType.read(from: &buf), 
+                issues: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileLookoutFinding, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.itemId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterTypeMobileItemType.write(value.itemType, into: &buf)
+        FfiConverterSequenceString.write(value.issues, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLookoutFinding_lift(_ buf: RustBuffer) throws -> MobileLookoutFinding {
+    return try FfiConverterTypeMobileLookoutFinding.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLookoutFinding_lower(_ value: MobileLookoutFinding) -> RustBuffer {
+    return FfiConverterTypeMobileLookoutFinding.lower(value)
+}
+
+
+/**
+ * Aggregate Lookout security audit report returned to iOS and Android Lookout tabs.
+ */
+public struct MobileLookoutReport {
+    public var healthScore: UInt8
+    public var weakPasswords: UInt32
+    public var reusedPasswords: UInt32
+    public var missingTwoFactor: UInt32
+    public var expiringOrExpired: UInt32
+    public var findings: [MobileLookoutFinding]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(healthScore: UInt8, weakPasswords: UInt32, reusedPasswords: UInt32, missingTwoFactor: UInt32, expiringOrExpired: UInt32, findings: [MobileLookoutFinding]) {
+        self.healthScore = healthScore
+        self.weakPasswords = weakPasswords
+        self.reusedPasswords = reusedPasswords
+        self.missingTwoFactor = missingTwoFactor
+        self.expiringOrExpired = expiringOrExpired
+        self.findings = findings
+    }
+}
+
+#if compiler(>=6)
+extension MobileLookoutReport: Sendable {}
+#endif
+
+
+extension MobileLookoutReport: Equatable, Hashable {
+    public static func ==(lhs: MobileLookoutReport, rhs: MobileLookoutReport) -> Bool {
+        if lhs.healthScore != rhs.healthScore {
+            return false
+        }
+        if lhs.weakPasswords != rhs.weakPasswords {
+            return false
+        }
+        if lhs.reusedPasswords != rhs.reusedPasswords {
+            return false
+        }
+        if lhs.missingTwoFactor != rhs.missingTwoFactor {
+            return false
+        }
+        if lhs.expiringOrExpired != rhs.expiringOrExpired {
+            return false
+        }
+        if lhs.findings != rhs.findings {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(healthScore)
+        hasher.combine(weakPasswords)
+        hasher.combine(reusedPasswords)
+        hasher.combine(missingTwoFactor)
+        hasher.combine(expiringOrExpired)
+        hasher.combine(findings)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileLookoutReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileLookoutReport {
+        return
+            try MobileLookoutReport(
+                healthScore: FfiConverterUInt8.read(from: &buf), 
+                weakPasswords: FfiConverterUInt32.read(from: &buf), 
+                reusedPasswords: FfiConverterUInt32.read(from: &buf), 
+                missingTwoFactor: FfiConverterUInt32.read(from: &buf), 
+                expiringOrExpired: FfiConverterUInt32.read(from: &buf), 
+                findings: FfiConverterSequenceTypeMobileLookoutFinding.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileLookoutReport, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.healthScore, into: &buf)
+        FfiConverterUInt32.write(value.weakPasswords, into: &buf)
+        FfiConverterUInt32.write(value.reusedPasswords, into: &buf)
+        FfiConverterUInt32.write(value.missingTwoFactor, into: &buf)
+        FfiConverterUInt32.write(value.expiringOrExpired, into: &buf)
+        FfiConverterSequenceTypeMobileLookoutFinding.write(value.findings, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLookoutReport_lift(_ buf: RustBuffer) throws -> MobileLookoutReport {
+    return try FfiConverterTypeMobileLookoutReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLookoutReport_lower(_ value: MobileLookoutReport) -> RustBuffer {
+    return FfiConverterTypeMobileLookoutReport.lower(value)
+}
+
+
+/**
+ * Personal organizational folder summary projected to mobile UIs.
+ */
+public struct MobilePersonalFolderView {
+    public var folderId: String
+    public var name: String
+    public var revision: UInt64
+    public var updatedAtUnix: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(folderId: String, name: String, revision: UInt64, updatedAtUnix: Int64) {
+        self.folderId = folderId
+        self.name = name
+        self.revision = revision
+        self.updatedAtUnix = updatedAtUnix
+    }
+}
+
+#if compiler(>=6)
+extension MobilePersonalFolderView: Sendable {}
+#endif
+
+
+extension MobilePersonalFolderView: Equatable, Hashable {
+    public static func ==(lhs: MobilePersonalFolderView, rhs: MobilePersonalFolderView) -> Bool {
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.revision != rhs.revision {
+            return false
+        }
+        if lhs.updatedAtUnix != rhs.updatedAtUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(folderId)
+        hasher.combine(name)
+        hasher.combine(revision)
+        hasher.combine(updatedAtUnix)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePersonalFolderView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePersonalFolderView {
+        return
+            try MobilePersonalFolderView(
+                folderId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                updatedAtUnix: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobilePersonalFolderView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.folderId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterInt64.write(value.updatedAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePersonalFolderView_lift(_ buf: RustBuffer) throws -> MobilePersonalFolderView {
+    return try FfiConverterTypeMobilePersonalFolderView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePersonalFolderView_lower(_ value: MobilePersonalFolderView) -> RustBuffer {
+    return FfiConverterTypeMobilePersonalFolderView.lower(value)
+}
+
+
+/**
+ * Step-Up authenticated `CYQ1` Recovery Kit view for viewing or rotating an existing vault's kit.
+ */
+public struct MobileRecoveryKitView {
+    public var blindChannelId: String
+    public var recoveryCompactCode: String
+    public var recoveryGroupedCode: String
+    public var recoveryQrSize: UInt32
+    public var recoveryQrModules: [Bool]
+    public var publicKeyFingerprint: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(blindChannelId: String, recoveryCompactCode: String, recoveryGroupedCode: String, recoveryQrSize: UInt32, recoveryQrModules: [Bool], publicKeyFingerprint: String) {
+        self.blindChannelId = blindChannelId
+        self.recoveryCompactCode = recoveryCompactCode
+        self.recoveryGroupedCode = recoveryGroupedCode
+        self.recoveryQrSize = recoveryQrSize
+        self.recoveryQrModules = recoveryQrModules
+        self.publicKeyFingerprint = publicKeyFingerprint
+    }
+}
+
+#if compiler(>=6)
+extension MobileRecoveryKitView: Sendable {}
+#endif
+
+
+extension MobileRecoveryKitView: Equatable, Hashable {
+    public static func ==(lhs: MobileRecoveryKitView, rhs: MobileRecoveryKitView) -> Bool {
+        if lhs.blindChannelId != rhs.blindChannelId {
+            return false
+        }
+        if lhs.recoveryCompactCode != rhs.recoveryCompactCode {
+            return false
+        }
+        if lhs.recoveryGroupedCode != rhs.recoveryGroupedCode {
+            return false
+        }
+        if lhs.recoveryQrSize != rhs.recoveryQrSize {
+            return false
+        }
+        if lhs.recoveryQrModules != rhs.recoveryQrModules {
+            return false
+        }
+        if lhs.publicKeyFingerprint != rhs.publicKeyFingerprint {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(blindChannelId)
+        hasher.combine(recoveryCompactCode)
+        hasher.combine(recoveryGroupedCode)
+        hasher.combine(recoveryQrSize)
+        hasher.combine(recoveryQrModules)
+        hasher.combine(publicKeyFingerprint)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileRecoveryKitView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileRecoveryKitView {
+        return
+            try MobileRecoveryKitView(
+                blindChannelId: FfiConverterString.read(from: &buf), 
+                recoveryCompactCode: FfiConverterString.read(from: &buf), 
+                recoveryGroupedCode: FfiConverterString.read(from: &buf), 
+                recoveryQrSize: FfiConverterUInt32.read(from: &buf), 
+                recoveryQrModules: FfiConverterSequenceBool.read(from: &buf), 
+                publicKeyFingerprint: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileRecoveryKitView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.blindChannelId, into: &buf)
+        FfiConverterString.write(value.recoveryCompactCode, into: &buf)
+        FfiConverterString.write(value.recoveryGroupedCode, into: &buf)
+        FfiConverterUInt32.write(value.recoveryQrSize, into: &buf)
+        FfiConverterSequenceBool.write(value.recoveryQrModules, into: &buf)
+        FfiConverterString.write(value.publicKeyFingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileRecoveryKitView_lift(_ buf: RustBuffer) throws -> MobileRecoveryKitView {
+    return try FfiConverterTypeMobileRecoveryKitView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileRecoveryKitView_lower(_ value: MobileRecoveryKitView) -> RustBuffer {
+    return FfiConverterTypeMobileRecoveryKitView.lower(value)
+}
+
+
+/**
+ * Roster entry for an owner or invited member inside a post-quantum Shared Folder.
+ */
+public struct MobileSharedFolderMemberView {
+    public var label: String
+    public var fingerprint: String
+    public var isOwner: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, fingerprint: String, isOwner: Bool) {
+        self.label = label
+        self.fingerprint = fingerprint
+        self.isOwner = isOwner
+    }
+}
+
+#if compiler(>=6)
+extension MobileSharedFolderMemberView: Sendable {}
+#endif
+
+
+extension MobileSharedFolderMemberView: Equatable, Hashable {
+    public static func ==(lhs: MobileSharedFolderMemberView, rhs: MobileSharedFolderMemberView) -> Bool {
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.fingerprint != rhs.fingerprint {
+            return false
+        }
+        if lhs.isOwner != rhs.isOwner {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(label)
+        hasher.combine(fingerprint)
+        hasher.combine(isOwner)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSharedFolderMemberView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSharedFolderMemberView {
+        return
+            try MobileSharedFolderMemberView(
+                label: FfiConverterString.read(from: &buf), 
+                fingerprint: FfiConverterString.read(from: &buf), 
+                isOwner: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSharedFolderMemberView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.fingerprint, into: &buf)
+        FfiConverterBool.write(value.isOwner, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSharedFolderMemberView_lift(_ buf: RustBuffer) throws -> MobileSharedFolderMemberView {
+    return try FfiConverterTypeMobileSharedFolderMemberView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSharedFolderMemberView_lower(_ value: MobileSharedFolderMemberView) -> RustBuffer {
+    return FfiConverterTypeMobileSharedFolderMemberView.lower(value)
+}
+
+
+/**
+ * Post-quantum Shared Folder summary projected to mobile UIs.
+ */
+public struct MobileSharedFolderView {
+    public var folderId: String
+    public var name: String
+    public var keyEpoch: UInt64
+    public var memberCount: UInt32
+    public var isOwner: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(folderId: String, name: String, keyEpoch: UInt64, memberCount: UInt32, isOwner: Bool) {
+        self.folderId = folderId
+        self.name = name
+        self.keyEpoch = keyEpoch
+        self.memberCount = memberCount
+        self.isOwner = isOwner
+    }
+}
+
+#if compiler(>=6)
+extension MobileSharedFolderView: Sendable {}
+#endif
+
+
+extension MobileSharedFolderView: Equatable, Hashable {
+    public static func ==(lhs: MobileSharedFolderView, rhs: MobileSharedFolderView) -> Bool {
+        if lhs.folderId != rhs.folderId {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.keyEpoch != rhs.keyEpoch {
+            return false
+        }
+        if lhs.memberCount != rhs.memberCount {
+            return false
+        }
+        if lhs.isOwner != rhs.isOwner {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(folderId)
+        hasher.combine(name)
+        hasher.combine(keyEpoch)
+        hasher.combine(memberCount)
+        hasher.combine(isOwner)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSharedFolderView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSharedFolderView {
+        return
+            try MobileSharedFolderView(
+                folderId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                keyEpoch: FfiConverterUInt64.read(from: &buf), 
+                memberCount: FfiConverterUInt32.read(from: &buf), 
+                isOwner: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSharedFolderView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.folderId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt64.write(value.keyEpoch, into: &buf)
+        FfiConverterUInt32.write(value.memberCount, into: &buf)
+        FfiConverterBool.write(value.isOwner, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSharedFolderView_lift(_ buf: RustBuffer) throws -> MobileSharedFolderView {
+    return try FfiConverterTypeMobileSharedFolderView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSharedFolderView_lower(_ value: MobileSharedFolderView) -> RustBuffer {
+    return FfiConverterTypeMobileSharedFolderView.lower(value)
+}
+
+
+/**
+ * Structured OpenSSH keypair fields (`MobileItemType::SshKey`).
+ */
+public struct MobileSshKeyDetails {
+    public var publicKey: String
+    public var privateKey: String
+    public var fingerprint: String?
+    public var keyType: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(publicKey: String, privateKey: String, fingerprint: String?, keyType: String?) {
+        self.publicKey = publicKey
+        self.privateKey = privateKey
+        self.fingerprint = fingerprint
+        self.keyType = keyType
+    }
+}
+
+#if compiler(>=6)
+extension MobileSshKeyDetails: Sendable {}
+#endif
+
+
+extension MobileSshKeyDetails: Equatable, Hashable {
+    public static func ==(lhs: MobileSshKeyDetails, rhs: MobileSshKeyDetails) -> Bool {
+        if lhs.publicKey != rhs.publicKey {
+            return false
+        }
+        if lhs.privateKey != rhs.privateKey {
+            return false
+        }
+        if lhs.fingerprint != rhs.fingerprint {
+            return false
+        }
+        if lhs.keyType != rhs.keyType {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(publicKey)
+        hasher.combine(privateKey)
+        hasher.combine(fingerprint)
+        hasher.combine(keyType)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSshKeyDetails: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSshKeyDetails {
+        return
+            try MobileSshKeyDetails(
+                publicKey: FfiConverterString.read(from: &buf), 
+                privateKey: FfiConverterString.read(from: &buf), 
+                fingerprint: FfiConverterOptionString.read(from: &buf), 
+                keyType: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSshKeyDetails, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.publicKey, into: &buf)
+        FfiConverterString.write(value.privateKey, into: &buf)
+        FfiConverterOptionString.write(value.fingerprint, into: &buf)
+        FfiConverterOptionString.write(value.keyType, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSshKeyDetails_lift(_ buf: RustBuffer) throws -> MobileSshKeyDetails {
+    return try FfiConverterTypeMobileSshKeyDetails.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSshKeyDetails_lower(_ value: MobileSshKeyDetails) -> RustBuffer {
+    return FfiConverterTypeMobileSshKeyDetails.lower(value)
 }
 
 
@@ -4078,7 +6987,7 @@ public func FfiConverterTypeMobileVaultCreated_lower(_ value: MobileVaultCreated
 
 
 /**
- * Non-secret vault posture summary returned to SwiftUI and Jetpack Compose state holders.
+ * Non-secret `O(1)` vault posture summary returned to SwiftUI and Jetpack Compose state holders.
  */
 public struct MobileVaultStatus {
     public var vaultExists: Bool
@@ -4090,10 +6999,12 @@ public struct MobileVaultStatus {
     public var publicKeyFingerprint: String?
     public var simpleloginConfigured: Bool
     public var emergencyRecoveryActive: Bool
+    public var distressConfigured: Bool
+    public var pendingHarvestIncidents: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(vaultExists: Bool, unlocked: Bool, biometricEnrolled: Bool, lockedByHarvestGuard: Bool, activeItemCount: UInt32, blindChannelId: String?, publicKeyFingerprint: String?, simpleloginConfigured: Bool, emergencyRecoveryActive: Bool) {
+    public init(vaultExists: Bool, unlocked: Bool, biometricEnrolled: Bool, lockedByHarvestGuard: Bool, activeItemCount: UInt32, blindChannelId: String?, publicKeyFingerprint: String?, simpleloginConfigured: Bool, emergencyRecoveryActive: Bool, distressConfigured: Bool, pendingHarvestIncidents: UInt32) {
         self.vaultExists = vaultExists
         self.unlocked = unlocked
         self.biometricEnrolled = biometricEnrolled
@@ -4103,6 +7014,8 @@ public struct MobileVaultStatus {
         self.publicKeyFingerprint = publicKeyFingerprint
         self.simpleloginConfigured = simpleloginConfigured
         self.emergencyRecoveryActive = emergencyRecoveryActive
+        self.distressConfigured = distressConfigured
+        self.pendingHarvestIncidents = pendingHarvestIncidents
     }
 }
 
@@ -4140,6 +7053,12 @@ extension MobileVaultStatus: Equatable, Hashable {
         if lhs.emergencyRecoveryActive != rhs.emergencyRecoveryActive {
             return false
         }
+        if lhs.distressConfigured != rhs.distressConfigured {
+            return false
+        }
+        if lhs.pendingHarvestIncidents != rhs.pendingHarvestIncidents {
+            return false
+        }
         return true
     }
 
@@ -4153,6 +7072,8 @@ extension MobileVaultStatus: Equatable, Hashable {
         hasher.combine(publicKeyFingerprint)
         hasher.combine(simpleloginConfigured)
         hasher.combine(emergencyRecoveryActive)
+        hasher.combine(distressConfigured)
+        hasher.combine(pendingHarvestIncidents)
     }
 }
 
@@ -4173,7 +7094,9 @@ public struct FfiConverterTypeMobileVaultStatus: FfiConverterRustBuffer {
                 blindChannelId: FfiConverterOptionString.read(from: &buf), 
                 publicKeyFingerprint: FfiConverterOptionString.read(from: &buf), 
                 simpleloginConfigured: FfiConverterBool.read(from: &buf), 
-                emergencyRecoveryActive: FfiConverterBool.read(from: &buf)
+                emergencyRecoveryActive: FfiConverterBool.read(from: &buf), 
+                distressConfigured: FfiConverterBool.read(from: &buf), 
+                pendingHarvestIncidents: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -4187,6 +7110,8 @@ public struct FfiConverterTypeMobileVaultStatus: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.publicKeyFingerprint, into: &buf)
         FfiConverterBool.write(value.simpleloginConfigured, into: &buf)
         FfiConverterBool.write(value.emergencyRecoveryActive, into: &buf)
+        FfiConverterBool.write(value.distressConfigured, into: &buf)
+        FfiConverterUInt32.write(value.pendingHarvestIncidents, into: &buf)
     }
 }
 
@@ -4204,6 +7129,79 @@ public func FfiConverterTypeMobileVaultStatus_lift(_ buf: RustBuffer) throws -> 
 public func FfiConverterTypeMobileVaultStatus_lower(_ value: MobileVaultStatus) -> RustBuffer {
     return FfiConverterTypeMobileVaultStatus.lower(value)
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * SimpleLogin random email alias generation mode (`Word` or `Uuid`).
+ */
+
+public enum MobileAliasKind {
+    
+    case word
+    case uuid
+}
+
+
+#if compiler(>=6)
+extension MobileAliasKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileAliasKind: FfiConverterRustBuffer {
+    typealias SwiftType = MobileAliasKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileAliasKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .word
+        
+        case 2: return .uuid
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileAliasKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .word:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .uuid:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileAliasKind_lift(_ buf: RustBuffer) throws -> MobileAliasKind {
+    return try FfiConverterTypeMobileAliasKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileAliasKind_lower(_ value: MobileAliasKind) -> RustBuffer {
+    return FfiConverterTypeMobileAliasKind.lower(value)
+}
+
+
+extension MobileAliasKind: Equatable, Hashable {}
+
+
+
+
+
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
@@ -4318,6 +7316,7 @@ public enum MobileSecretField {
     case notes
     case cardCvv
     case cardPin
+    case identityIdNumber
     case customField(index: UInt32
     )
 }
@@ -4345,7 +7344,9 @@ public struct FfiConverterTypeMobileSecretField: FfiConverterRustBuffer {
         
         case 4: return .cardPin
         
-        case 5: return .customField(index: try FfiConverterUInt32.read(from: &buf)
+        case 5: return .identityIdNumber
+        
+        case 6: return .customField(index: try FfiConverterUInt32.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -4372,8 +7373,12 @@ public struct FfiConverterTypeMobileSecretField: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
         
         
-        case let .customField(index):
+        case .identityIdNumber:
             writeInt(&buf, Int32(5))
+        
+        
+        case let .customField(index):
+            writeInt(&buf, Int32(6))
             FfiConverterUInt32.write(index, into: &buf)
             
         }
@@ -4925,7 +7930,8 @@ public func FfiConverterCallbackInterfaceMobileBlindPoolTransport_lower(_ v: Mob
 /**
  * Platform callback interface implemented by Swift (iOS Keychain + Secure Enclave) and Kotlin
  * (Android Keystore StrongBox + `BiometricPrompt`) to seal Device Keys, Biometric Split-Secret
- * halves, Distress PIN peppers, and recovery ceremony sealing keys in hardware-backed OS storage.
+ * halves, Velocity Guard window keys, Distress PIN peppers, and recovery ceremony keys in
+ * hardware-backed OS storage.
  */
 public protocol MobileSecureStore: AnyObject, Sendable {
     
@@ -5147,6 +8153,54 @@ public func FfiConverterCallbackInterfaceMobileSecureStore_lower(_ v: MobileSecu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
+    typealias SwiftType = UInt16?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt16.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt16.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
     typealias SwiftType = Int64?
 
@@ -5187,6 +8241,102 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileApiCredentialDetails: FfiConverterRustBuffer {
+    typealias SwiftType = MobileApiCredentialDetails?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileApiCredentialDetails.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileApiCredentialDetails.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileCardDetails: FfiConverterRustBuffer {
+    typealias SwiftType = MobileCardDetails?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileCardDetails.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileCardDetails.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileIdentityDetails: FfiConverterRustBuffer {
+    typealias SwiftType = MobileIdentityDetails?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileIdentityDetails.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileIdentityDetails.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileSshKeyDetails: FfiConverterRustBuffer {
+    typealias SwiftType = MobileSshKeyDetails?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileSshKeyDetails.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileSshKeyDetails.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -5318,6 +8468,31 @@ fileprivate struct FfiConverterSequenceTypeMobileAutofillCandidate: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileCompromisedItemView: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileCompromisedItemView]
+
+    public static func write(_ value: [MobileCompromisedItemView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileCompromisedItemView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileCompromisedItemView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileCompromisedItemView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileCompromisedItemView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileCustomField: FfiConverterRustBuffer {
     typealias SwiftType = [MobileCustomField]
 
@@ -5393,6 +8568,31 @@ fileprivate struct FfiConverterSequenceTypeMobileEmergencyInvite: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileFileSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileFileSummary]
+
+    public static func write(_ value: [MobileFileSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileFileSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileFileSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileFileSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileFileSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileGuardianInput: FfiConverterRustBuffer {
     typealias SwiftType = [MobileGuardianInput]
 
@@ -5443,6 +8643,31 @@ fileprivate struct FfiConverterSequenceTypeMobileGuardianPassView: FfiConverterR
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileHarvestIncidentView: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileHarvestIncidentView]
+
+    public static func write(_ value: [MobileHarvestIncidentView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileHarvestIncidentView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileHarvestIncidentView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileHarvestIncidentView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileHarvestIncidentView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileItemSummary: FfiConverterRustBuffer {
     typealias SwiftType = [MobileItemSummary]
 
@@ -5460,6 +8685,106 @@ fileprivate struct FfiConverterSequenceTypeMobileItemSummary: FfiConverterRustBu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileItemSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileLookoutFinding: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileLookoutFinding]
+
+    public static func write(_ value: [MobileLookoutFinding], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileLookoutFinding.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileLookoutFinding] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileLookoutFinding]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileLookoutFinding.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobilePersonalFolderView: FfiConverterRustBuffer {
+    typealias SwiftType = [MobilePersonalFolderView]
+
+    public static func write(_ value: [MobilePersonalFolderView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobilePersonalFolderView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobilePersonalFolderView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobilePersonalFolderView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobilePersonalFolderView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileSharedFolderMemberView: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileSharedFolderMemberView]
+
+    public static func write(_ value: [MobileSharedFolderMemberView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileSharedFolderMemberView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileSharedFolderMemberView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileSharedFolderMemberView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileSharedFolderMemberView.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileSharedFolderView: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileSharedFolderView]
+
+    public static func write(_ value: [MobileSharedFolderView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileSharedFolderView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileSharedFolderView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileSharedFolderView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileSharedFolderView.read(from: &buf))
         }
         return seq
     }
@@ -5486,28 +8811,37 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_accept_shared_folder_invite_json() != 2690) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_apply_emergency_locator() != 27740) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_acknowledge_harvest_incident() != 54360) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_add_file_bytes() != 39894) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_apply_emergency_locator() != 37136) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_apply_emergency_locator_directory() != 59233) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_approve_guardian_share() != 39718) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_approve_guardian_share() != 10124) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assign_item_to_shared_folder() != 40663) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assign_item_to_shared_folder() != 56316) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_candidates_for_origin() != 3281) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_candidates_for_origin() != 43937) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_fill_credential() != 25403) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_fill_credential() != 49115) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_begin_emergency_recovery() != 2446) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_cancel_emergency_recovery() != 20696) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_cancel_guardian_claim() != 15251) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_clear_distress_pin() != 7740) {
@@ -5522,7 +8856,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_complete_emergency_recovery_directory() != 29174) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_configure_emergency_recovery() != 21696) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_configure_emergency_recovery() != 49414) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_configure_simplelogin() != 2760) {
@@ -5534,13 +8868,34 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_with_cyq1() != 19924) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_personal_folder() != 2278) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_shared_folder() != 7881) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_simplelogin_alias() != 7251) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_simplelogin_alias() != 9872) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault() != 65251) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_simplelogin_alias_with_kind() != 22745) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault() != 42794) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_file() != 54206) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_guardian_pass() != 41896) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_item() != 34433) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_personal_folder() != 45287) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_disable_emergency_recovery() != 53512) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_emergency_recovery_ceremony_status() != 4471) {
@@ -5549,16 +8904,28 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_emergency_recovery_status() != 19041) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_empty_trash() != 6689) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_enroll_biometric_autofill() != 62059) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json() != 23998) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json() != 46683) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_passphrase() != 43321) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit() != 44488) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_password() != 55026) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_passphrase() != 10017) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_passphrase_full() != 37329) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_password() != 17114) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_password_full() != 16938) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_ssh_keypair() != 6875) {
@@ -5567,34 +8934,79 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_totp() != 40947) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_file_bytes() != 18421) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_item_detail() != 47703) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_item_secret() != 19017) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_login_detail() != 44888) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_login_detail() != 13459) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_inspect_emergency_request() != 21807) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_invite_shared_folder_member_json() != 257) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_invite_shared_folder_member_json() != 5336) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_issue_emergency_share_challenges() != 38836) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_files() != 10664) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_guardian_passes() != 50553) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock() != 49100) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_harvest_incidents() != 5685) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_query_items() != 18139) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders() != 5693) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folder_members() != 30960) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folders() != 7644) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock() != 27325) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_query_items() != 29085) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rename_personal_folder() != 40941) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_local_vault() != 18773) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_login() != 27657) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_shredded_local_vault() != 21177) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_revoke_biometric_autofill() != 36316) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_revoke_shared_folder_member() != 16191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rotate_master_password() != 40548) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rotate_recovery_kit() != 53244) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_run_lookout_audit() != 5258) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_item() != 51927) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_login() != 3746) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_set_distress_pin() != 24409) {
@@ -5606,19 +9018,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_start_or_approve_guardian_locator() != 58822) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_status() != 51113) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_status() != 63806) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_directory() != 54088) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_with_transport() != 23092) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_with_transport() != 48471) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_biometric_fast() != 56794) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_biometric_fast() != 11522) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_password() != 16086) {
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_password() != 9720) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_item_to_personal() != 38625) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_verify_distress_pin() != 15670) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 24933) {

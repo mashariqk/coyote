@@ -145,6 +145,7 @@ mod tests {
             id_attr: String::new(),
             placeholder: String::new(),
             aria_label: String::new(),
+            label_text: String::new(),
             max_length: None,
             visible: true,
             opacity_milli: 1000,

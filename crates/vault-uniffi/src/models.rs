@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use coyote_vault_core::{VaultError, envelope::ItemType, ssh::SshKeyAlgorithm};
+use coyote_vault_integrations::RandomAliasKind;
 use zeroize::Zeroize;
 
 /// Opaque, FFI-safe error taxonomy returned by [`crate::CoyoteMobileVault`] operations.
@@ -77,7 +78,8 @@ impl From<VaultError> for MobileVaultError {
 
 /// Platform callback interface implemented by Swift (iOS Keychain + Secure Enclave) and Kotlin
 /// (Android Keystore StrongBox + `BiometricPrompt`) to seal Device Keys, Biometric Split-Secret
-/// halves, Distress PIN peppers, and recovery ceremony sealing keys in hardware-backed OS storage.
+/// halves, Velocity Guard window keys, Distress PIN peppers, and recovery ceremony keys in
+/// hardware-backed OS storage.
 #[uniffi::export(callback_interface)]
 pub trait MobileSecureStore: Send + Sync {
     /// Stores an unpadded Base64 or ASCII secret under `(service, account)`, gating reads behind
@@ -258,7 +260,31 @@ pub enum MobileSecretField {
     Notes,
     CardCvv,
     CardPin,
+    IdentityIdNumber,
     CustomField { index: u32 },
+}
+
+/// SimpleLogin random email alias generation mode (`Word` or `Uuid`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAliasKind {
+    Word,
+    Uuid,
+}
+
+impl From<MobileAliasKind> for RandomAliasKind {
+    /// Maps [`MobileAliasKind`] into [`RandomAliasKind`].
+    ///
+    /// # Arguments
+    /// * `value` - Mobile alias kind selector.
+    ///
+    /// # Returns
+    /// * Integration [`RandomAliasKind`].
+    fn from(value: MobileAliasKind) -> Self {
+        match value {
+            MobileAliasKind::Word => Self::Word,
+            MobileAliasKind::Uuid => Self::Uuid,
+        }
+    }
 }
 
 /// OpenSSH keypair algorithm selector exposed to iOS and Android UIs.
@@ -295,7 +321,7 @@ pub struct MobileSshKeypair {
     pub fingerprint: String,
 }
 
-/// Non-secret vault posture summary returned to SwiftUI and Jetpack Compose state holders.
+/// Non-secret `O(1)` vault posture summary returned to SwiftUI and Jetpack Compose state holders.
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
 pub struct MobileVaultStatus {
     pub vault_exists: bool,
@@ -307,6 +333,8 @@ pub struct MobileVaultStatus {
     pub public_key_fingerprint: Option<String>,
     pub simplelogin_configured: bool,
     pub emergency_recovery_active: bool,
+    pub distress_configured: bool,
+    pub pending_harvest_incidents: u32,
 }
 
 /// Result returned when initializing or cutting over an encrypted vault on iOS or Android.
@@ -321,6 +349,17 @@ pub struct MobileVaultCreated {
     pub biometric_enrolled: bool,
 }
 
+/// Step-Up authenticated `CYQ1` Recovery Kit view for viewing or rotating an existing vault's kit.
+#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+pub struct MobileRecoveryKitView {
+    pub blind_channel_id: String,
+    pub recovery_compact_code: String,
+    pub recovery_grouped_code: String,
+    pub recovery_qr_size: u32,
+    pub recovery_qr_modules: Vec<bool>,
+    pub public_key_fingerprint: String,
+}
+
 /// Non-secret item summary projected from unlocked RAM for 60fps mobile list scrolling.
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
 pub struct MobileItemSummary {
@@ -330,25 +369,128 @@ pub struct MobileItemSummary {
     pub username: String,
     pub subtitle: String,
     pub url: Option<String>,
+    pub additional_urls: Vec<String>,
     #[zeroize(skip)]
     pub item_type: MobileItemType,
     pub favorite: bool,
     pub has_password: bool,
     pub has_totp: bool,
+    pub personal_folder_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub attachment_count: u32,
     pub tags: Vec<String>,
     pub updated_at_unix: i64,
     pub trashed_at_unix: Option<i64>,
 }
 
-/// Custom field key-value record attached to a mobile item detail view.
-#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+/// Custom field key-value record (`"text"`, `"hidden"`, `"url"`, or `"item_link"`) attached to a mobile item.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
 pub struct MobileCustomField {
     pub label: String,
     pub kind: String,
     pub value: String,
 }
 
-/// Decrypted single-item detail record (subject to `10-in-10s` Velocity Guard accounting).
+/// Structured payment-card fields (`MobileItemType::PaymentCard`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileCardDetails {
+    pub cardholder_name: String,
+    pub brand: Option<String>,
+    pub card_number: String,
+    pub expiry_month: Option<u8>,
+    pub expiry_year: Option<u16>,
+    pub cvv: Option<String>,
+    pub pin: Option<String>,
+    pub billing_zip: Option<String>,
+}
+
+/// Structured identity and address fields (`MobileItemType::Identity`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileIdentityDetails {
+    pub full_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: Option<String>,
+    pub address_line1: Option<String>,
+    pub address_line2: Option<String>,
+    pub city: Option<String>,
+    pub state_or_region: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    pub id_number: Option<String>,
+}
+
+/// Structured OpenSSH keypair fields (`MobileItemType::SshKey`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileSshKeyDetails {
+    pub public_key: String,
+    pub private_key: String,
+    pub fingerprint: Option<String>,
+    pub key_type: Option<String>,
+}
+
+/// Structured API credential fields (`MobileItemType::ApiCredential`; secret token lives in `password`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileApiCredentialDetails {
+    pub access_key_id: String,
+    pub scope: Option<String>,
+    pub expires_at_unix: Option<i64>,
+}
+
+/// Unified decrypted single-item detail record covering all 6 [`MobileItemType`] categories
+/// (subject to `10-in-10s` Velocity Guard accounting).
+#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+pub struct MobileItemDetail {
+    pub item_id: String,
+    pub revision: u64,
+    #[zeroize(skip)]
+    pub item_type: MobileItemType,
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub url: Option<String>,
+    pub notes: Option<String>,
+    pub has_totp: bool,
+    pub favorite: bool,
+    pub personal_folder_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub attachment_count: u32,
+    pub tags: Vec<String>,
+    pub custom_fields: Vec<MobileCustomField>,
+    pub card: Option<MobileCardDetails>,
+    pub identity: Option<MobileIdentityDetails>,
+    pub ssh_key: Option<MobileSshKeyDetails>,
+    pub api_credential: Option<MobileApiCredentialDetails>,
+    pub updated_at_unix: i64,
+    pub trashed_at_unix: Option<i64>,
+}
+
+/// Unified item creation/update input covering all 6 [`MobileItemType`] categories.
+#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+pub struct MobileItemInput {
+    pub item_id: Option<String>,
+    #[zeroize(skip)]
+    pub item_type: MobileItemType,
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub url: Option<String>,
+    pub notes: Option<String>,
+    pub totp_uri: Option<String>,
+    pub clear_totp: bool,
+    pub favorite: bool,
+    pub personal_folder_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub step_up_master_password: Option<String>,
+    pub tags: Vec<String>,
+    pub custom_fields: Vec<MobileCustomField>,
+    pub card: Option<MobileCardDetails>,
+    pub identity: Option<MobileIdentityDetails>,
+    pub ssh_key: Option<MobileSshKeyDetails>,
+    pub api_credential: Option<MobileApiCredentialDetails>,
+}
+
+/// Decrypted single-login detail record preserved for Login-focused convenience callers.
 #[derive(Clone, Debug, Zeroize, uniffi::Record)]
 pub struct MobileLoginDetail {
     pub item_id: String,
@@ -364,8 +506,94 @@ pub struct MobileLoginDetail {
     pub custom_fields: Vec<MobileCustomField>,
 }
 
+/// Personal organizational folder summary projected to mobile UIs.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobilePersonalFolderView {
+    pub folder_id: String,
+    pub name: String,
+    pub revision: u64,
+    pub updated_at_unix: i64,
+}
+
+/// Post-quantum Shared Folder summary projected to mobile UIs.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileSharedFolderView {
+    pub folder_id: String,
+    pub name: String,
+    pub key_epoch: u64,
+    pub member_count: u32,
+    pub is_owner: bool,
+}
+
+/// Roster entry for an owner or invited member inside a post-quantum Shared Folder.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileSharedFolderMemberView {
+    pub label: String,
+    pub fingerprint: String,
+    pub is_owner: bool,
+}
+
+/// Non-secret metadata summary for an encrypted vault file or item attachment (`<= 12 MiB`).
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileFileSummary {
+    pub file_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_len: u32,
+    pub attached_to_item_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub updated_at_unix: i64,
+    pub trashed_at_unix: Option<i64>,
+}
+
+/// Per-item finding row emitted by a Step-Up authenticated local Lookout vault audit.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileLookoutFinding {
+    pub item_id: String,
+    pub title: String,
+    #[zeroize(skip)]
+    pub item_type: MobileItemType,
+    pub issues: Vec<String>,
+}
+
+/// Aggregate Lookout security audit report returned to iOS and Android Lookout tabs.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileLookoutReport {
+    pub health_score: u8,
+    pub weak_passwords: u32,
+    pub reused_passwords: u32,
+    pub missing_two_factor: u32,
+    pub expiring_or_expired: u32,
+    pub findings: Vec<MobileLookoutFinding>,
+}
+
+/// Forensic reference to a secret-bearing item or file accessed inside a Velocity Guard burst window.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileCompromisedItemView {
+    pub id: String,
+    pub is_file: bool,
+    pub title: String,
+    #[zeroize(skip)]
+    pub item_type: Option<MobileItemType>,
+    pub accessed_at_unix: i64,
+    pub access_kind: String,
+    pub rotated_since_incident: bool,
+}
+
+/// Encrypted Anti-Harvesting Velocity Guard incident recorded in `SlotsManifest` before cold-lock.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileHarvestIncidentView {
+    pub incident_id: String,
+    pub detected_at_unix: i64,
+    pub window_seconds: u32,
+    pub blocked_target_id: String,
+    pub blocked_target_title: Option<String>,
+    pub exposed_items: Vec<MobileCompromisedItemView>,
+    pub acknowledged_at_unix: Option<i64>,
+}
+
 /// Non-secret origin-matched login candidate for iOS `ASCredentialProviderViewController` and
-/// Android `CoyoteAutofillService` (`0` SQLite decrypts).
+/// Android `CoyoteAutofillService` (`0` SQLite decrypts when warm).
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
 pub struct MobileAutofillCandidate {
     pub item_id: String,
@@ -446,6 +674,8 @@ pub struct MobileGuardianPassView {
     pub cooldown_hours: u16,
     pub verification_question: Option<String>,
     pub active_claim_unlock_at_unix: Option<i64>,
+    pub active_claim_sas_phrase: Option<String>,
+    pub active_claim_requester_note: Option<String>,
 }
 
 /// Inspected `CYER1-...` recovery request showing the 4-Word Safety Phrase for a live voice/video call.

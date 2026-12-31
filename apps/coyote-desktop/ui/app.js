@@ -14995,7 +14995,11 @@ async function handleInstallBrowserNativeHostSubmit(event) {
     });
     if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     const count = Array.isArray(resp?.written_manifests) ? resp.written_manifests.length : 0;
-    notify(`Registered ${count} Native Messaging host manifest${count === 1 ? "" : "s"} for Coyote Browser Bridge.`);
+    if (chromeExtensionId) {
+      notify(`Registered ${count} Chrome/Chromium and Firefox Native Messaging host manifest${count === 1 ? "" : "s"} for Coyote Browser Bridge.`);
+    } else {
+      notify(`Registered ${count} Firefox Native Messaging host manifest${count === 1 ? "" : "s"}. Paste your 32-character Chrome Extension ID above to also register Chrome, Brave, or Edge.`);
+    }
   } catch (error) {
     if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     notify(friendlyError(error), true);

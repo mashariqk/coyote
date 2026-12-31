@@ -34,11 +34,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios
         INFOPLIST_KEY_CFBundleDisplayName: "Coyote Vault"
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Coyote uses Face ID to unlock your hardware-sealed biometric split-secret slot."
-        INFOPLIST_KEY_NSCameraUsageDescription: "Coyote uses the camera locally to scan CYQ1 Recovery Kits and TOTP QR codes."
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         SWIFT_OBJC_BRIDGING_HEADER: ""
-        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
     dependencies:
       - target: CoyoteAutoFill
         embed: true
@@ -51,6 +49,7 @@ targets:
     sources:
       - path: Generated/coyote_mobile.swift
       - path: CoyoteVault/Security/KeychainSecureStore.swift
+      - path: CoyoteVault/Security/ExpiringPasteboard.swift
       - path: AutoFillExtension
         excludes:
           - "**/*.entitlements"
@@ -72,7 +71,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: security.coyote.vault.ios.autofill
         APPLICATION_EXTENSION_API_ONLY: YES
-        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
     dependencies:
       - framework: Frameworks/CoyoteMobileCore.xcframework
         embed: false

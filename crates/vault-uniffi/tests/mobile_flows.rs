@@ -20,15 +20,20 @@ use std::{
 
 use coyote_vault_core::{
     envelope::{ItemType, RecordKind, VaultRecord},
+    failpoints::install_db_decrypt_counter,
+    pqc::RecipientKeyBundle,
     storage::{UnlockFactors, Vault},
     sync::HlcTimestamp,
 };
 use coyote_vault_uniffi::{
-    CoyoteMobileVault, MobileGuardianInput, MobileSecureStore, MobileSshKeyAlgorithm,
+    CoyoteMobileVault, MobileApiCredentialDetails, MobileBlindPoolTransport, MobileCardDetails,
+    MobileCustomField, MobileGuardianInput, MobileIdentityDetails, MobileItemInput, MobileItemType,
+    MobileSecretField, MobileSecureStore, MobileSshKeyAlgorithm, MobileSshKeyDetails,
     MobileVaultError,
     keystore::{
-        MOBILE_DISTRESS_PEPPER_SERVICE, MOBILE_SLOT_KEY_SERVICE, PRIMARY_DEVICE_KEY_ACCOUNT,
-        load_device_key_factor,
+        MOBILE_DISTRESS_PEPPER_SERVICE, MOBILE_SLOT_KEY_SERVICE, MOBILE_SLOT_STAMP_SERVICE,
+        PRIMARY_DEVICE_KEY_ACCOUNT, PRIMARY_SLOT_STAMP_ACCOUNT,
+        is_local_vault_shredded_or_unopenable, load_device_key_factor,
     },
     mobile_sync::DirectoryBlindPoolTransport,
 };
@@ -39,6 +44,8 @@ use tempfile::TempDir;
 struct InMemoryMobileKeystore {
     entries: Mutex<BTreeMap<(String, String), (String, bool)>>,
     fail_device_key_delete: AtomicBool,
+    fail_device_key_store: AtomicBool,
+    fail_slot_stamp_store: AtomicBool,
 }
 
 impl MobileSecureStore for InMemoryMobileKeystore {
@@ -49,6 +56,22 @@ impl MobileSecureStore for InMemoryMobileKeystore {
         secret_value: String,
         require_biometric: bool,
     ) -> Result<(), MobileVaultError> {
+        if self.fail_device_key_store.load(Ordering::SeqCst)
+            && service == MOBILE_SLOT_KEY_SERVICE
+            && account == PRIMARY_DEVICE_KEY_ACCOUNT
+        {
+            return Err(MobileVaultError::Storage {
+                reason: "Simulated transient keystore device-key store failure.".to_owned(),
+            });
+        }
+        if self.fail_slot_stamp_store.load(Ordering::SeqCst)
+            && service == MOBILE_SLOT_STAMP_SERVICE
+            && account == PRIMARY_SLOT_STAMP_ACCOUNT
+        {
+            return Err(MobileVaultError::Storage {
+                reason: "Simulated transient keystore stamp store failure.".to_owned(),
+            });
+        }
         self.entries
             .lock()
             .unwrap()
@@ -357,9 +380,10 @@ fn mobile_uniffi_sync_biometric_autofill_apk_isolation_persistent_harvest_lock_a
             None,
         )
         .unwrap();
-    let card_json = contact
-        .export_contact_card_json(Some("Trusted Friend".into()))
-        .unwrap();
+    let card_json = contact.export_contact_card_json().unwrap();
+    let parsed_bundle: RecipientKeyBundle = serde_json::from_str(&card_json)
+        .expect("mobile .coyote-contact must serialize directly as canonical RecipientKeyBundle");
+    assert!(parsed_bundle.to_public_key().is_ok());
     contact.lock();
 
     iphone
@@ -672,7 +696,8 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
     ));
 
     // 3. Create a post-quantum Shared Folder on Alice, invite Bob, assign a Login item, and sync `0x05`/`0x06`!
-    let bob_card = bob.export_contact_card_json(Some("Bob".into())).unwrap();
+    let bob_card = bob.export_contact_card_json().unwrap();
+    bob.lock();
     let folder_id = alice.create_shared_folder("Family Ops".into()).unwrap();
     let invite_json = alice
         .invite_shared_folder_member_json(folder_id.clone(), "Bob".into(), bob_card)
@@ -703,6 +728,7 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
         .sync_directory(sync_root.to_string_lossy().into_owned())
         .unwrap();
     assert!(alice_push.pushed_objects >= 2);
+    alice.lock();
 
     // Every channel directory inside `sync_root` (personal + shared folder) MUST be Quantum-8!
     let transport = DirectoryBlindPoolTransport::new(sync_root.clone()).unwrap();
@@ -723,6 +749,7 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
 
     // Bob accepts the shared-folder invite, syncs (`0x06` inbound pull), updates the shared password,
     // and pushes an incremental `0x05` shared-folder delta back to `sync_root`!
+    bob.unlock_with_password("BobPass!2026".into()).unwrap();
     let accepted_fid = bob.accept_shared_folder_invite_json(invite_json).unwrap();
     assert_eq!(accepted_fid, folder_id);
     let bob_pull = bob
@@ -750,14 +777,17 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
         .sync_directory(sync_root.to_string_lossy().into_owned())
         .unwrap();
     assert!(bob_push.pushed_objects >= 1);
+    bob.lock();
 
     // Alice syncs and receives Bob's `0x05` shared-folder delta update!
+    alice.unlock_with_password("AlicePass!2026".into()).unwrap();
     let alice_pull = alice
         .sync_directory(sync_root.to_string_lossy().into_owned())
         .unwrap();
     assert!(alice_pull.applied_items >= 1);
     let alice_updated = alice.get_login_detail(shared_item_id).unwrap();
     assert_eq!(alice_updated.password, "RotatedByBob#2");
+    alice.lock();
 }
 
 #[test]
@@ -827,33 +857,31 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
     owner
         .sync_directory(data_dir.to_string_lossy().into_owned())
         .unwrap();
+    owner.lock();
 
     let _ = guardian1
         .create_vault("G1Pass!2026".into(), "Guardian 1".into(), false, None)
         .unwrap();
-    let g1_card = guardian1
-        .export_contact_card_json(Some("G1".into()))
-        .unwrap();
+    let g1_card = guardian1.export_contact_card_json().unwrap();
     guardian1.lock();
 
     let _ = guardian2
         .create_vault("G2Pass!2026".into(), "Guardian 2".into(), false, None)
         .unwrap();
-    let g2_card = guardian2
-        .export_contact_card_json(Some("G2".into()))
-        .unwrap();
+    let g2_card = guardian2.export_contact_card_json().unwrap();
     guardian2.lock();
 
     let _ = guardian3
         .create_vault("G3Pass!2026".into(), "Guardian 3".into(), false, None)
         .unwrap();
-    let g3_card = guardian3
-        .export_contact_card_json(Some("G3".into()))
-        .unwrap();
+    let g3_card = guardian3.export_contact_card_json().unwrap();
     guardian3.lock();
 
     // First verify `24h` waiting-period enforcement (`start_or_approve_guardian_locator` returns `None`
     // and `approve_guardian_share` rejects before cooldown elapses).
+    owner
+        .unlock_with_password("OwnerOriginalPass!2026".into())
+        .unwrap();
     let timed_invites = owner
         .configure_emergency_recovery(
             "OwnerOriginalPass!2026".into(),
@@ -880,6 +908,7 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
             )),
         )
         .unwrap();
+    owner.lock();
     guardian3
         .unlock_with_password("G3Pass!2026".into())
         .unwrap();
@@ -906,6 +935,9 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
 
     // Now rotate policy to `2-of-3` (`policy_epoch = 2`, `0h` instant test cooldown) flushing `0x07`
     // immediately via `transport` (which also retires the epoch-1 `0x07` capsule & maintains Quantum-8!).
+    owner
+        .unlock_with_password("OwnerOriginalPass!2026".into())
+        .unwrap();
     let invites = owner
         .configure_emergency_recovery(
             "OwnerOriginalPass!2026".into(),
@@ -942,14 +974,8 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
     guardian1
         .unlock_with_password("G1Pass!2026".into())
         .unwrap();
-    guardian2
-        .unlock_with_password("G2Pass!2026".into())
-        .unwrap();
     let g1_pass = guardian1
         .accept_guardian_invite(invites[0].invite_token.clone())
-        .unwrap();
-    let g2_pass = guardian2
-        .accept_guardian_invite(invites[1].invite_token.clone())
         .unwrap();
 
     // Step 1: Replacement phone starts recovery ceremony -> `CYER1-...` + 4-word SAS phrase.
@@ -967,7 +993,7 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
         "Recovering owner and guardian SAS phrases must match identically"
     );
 
-    // Guardian #1 & Guardian #2 start/approve Step-1 locator (`0h` cooldown -> immediate `CYEL1-...`).
+    // Guardian #1 starts/approves Step-1 locator (`0h` cooldown -> immediate `CYEL1-...`).
     let cyel1 = guardian1
         .start_or_approve_guardian_locator(
             g1_pass.pass_id.clone(),
@@ -976,14 +1002,15 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
         )
         .unwrap()
         .expect("0h cooldown should immediately issue CYEL1");
-    let _ = guardian2
-        .start_or_approve_guardian_locator(
-            g2_pass.pass_id.clone(),
-            request_token,
-            "G2Pass!2026".into(),
-        )
-        .unwrap()
+    guardian1.lock();
+
+    guardian2
+        .unlock_with_password("G2Pass!2026".into())
         .unwrap();
+    let g2_pass = guardian2
+        .accept_guardian_invite(invites[1].invite_token.clone())
+        .unwrap();
+    guardian2.lock();
 
     // Replacement phone applies `CYEL1-...` to discover the `0x07` capsule (`policy_epoch == 2`)
     // and extracts per-contact `CYEC1-...` share challenge tickets.
@@ -1001,22 +1028,32 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
     assert_eq!(challenges.len(), 3);
     assert!(challenges[0].challenge_token.starts_with("CYEC1-"));
 
-    // Guardian #1 and Guardian #2 approve their respective `CYEC1-...` challenges -> `CYRS1-...`.
+    // Guardian #1 approves `CYEC1-...` after prior Step-1 claim; Guardian #2 approves `CYEC1-...`
+    // directly with `request_token: Some(cyer1)` auto-starting the `0h` claim seamlessly!
+    guardian1
+        .unlock_with_password("G1Pass!2026".into())
+        .unwrap();
     let share1 = guardian1
         .approve_guardian_share(
             g1_pass.pass_id,
             challenges[0].challenge_token.clone(),
             "G1Pass!2026".into(),
+            None,
         )
+        .unwrap();
+    guardian1.lock();
+
+    guardian2
+        .unlock_with_password("G2Pass!2026".into())
         .unwrap();
     let share2 = guardian2
         .approve_guardian_share(
             g2_pass.pass_id,
             challenges[1].challenge_token.clone(),
             "G2Pass!2026".into(),
+            Some(request_token),
         )
         .unwrap();
-    guardian1.lock();
     guardian2.lock();
 
     let after_one = replacement_phone.collect_emergency_share(share1).unwrap();
@@ -1087,4 +1124,1469 @@ fn mobile_trusted_contact_2_of_3_emergency_recovery_cutover_sas_parity_and_coold
         )
         .unwrap();
     assert!(reconnected.applied_items >= 1);
+    replacement_phone.lock();
+}
+
+#[test]
+fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_shredded_reset() {
+    let tmp = TempDir::new().unwrap();
+    let sync_dir = tmp.path().join("parity-sync-pool");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let alice_state = tmp.path().join("alice-parity");
+    let bob_state = tmp.path().join("bob-parity");
+    let alice_ks = SharedKeystore::new();
+    let bob_ks = SharedKeystore::new();
+
+    let alice = CoyoteMobileVault::new_for_testing(
+        alice_state.to_string_lossy().into_owned(),
+        Box::new(alice_ks.clone()),
+    )
+    .unwrap();
+    let _created = alice
+        .create_vault(
+            "ParityMaster!2026".into(),
+            "Alice Parity Phone".into(),
+            true,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+
+    // 1. Personal Folders CRUD.
+    let work_pf = alice.create_personal_folder("Work".into()).unwrap();
+    alice
+        .rename_personal_folder(work_pf.clone(), "Work Engineering".into())
+        .unwrap();
+    assert_eq!(
+        alice.list_personal_folders().unwrap()[0].name,
+        "Work Engineering"
+    );
+
+    // 2. All 6 MobileItemTypes + CustomFields (`Text`, `Hidden`, `Url`) + bare `"https://"` stripping + `clear_totp`.
+    let login_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Login,
+            title: "Multi-Domain SSO".into(),
+            username: "alice@sso.example.com".into(),
+            password: "weak".into(),
+            url: Some("https://".into()), // bare placeholder stripped to None!
+            notes: Some("SSO account".into()),
+            totp_uri: Some("JBSWY3DPEHPK3PXP".into()),
+            clear_totp: false,
+            favorite: true,
+            personal_folder_id: Some(work_pf.clone()),
+            folder_id: None,
+            step_up_master_password: None,
+            tags: vec!["sso".into()],
+            custom_fields: vec![
+                MobileCustomField {
+                    label: "Secondary Portal".into(),
+                    kind: "url".into(),
+                    value: "https://portal.sso-alt.example.com/login".into(),
+                },
+                MobileCustomField {
+                    label: "Recovery Code".into(),
+                    kind: "hidden".into(),
+                    value: "REC-9988".into(),
+                },
+                MobileCustomField {
+                    label: "Department".into(),
+                    kind: "text".into(),
+                    value: "Security".into(),
+                },
+            ],
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let login_det = alice.get_item_detail(login_id.clone()).unwrap();
+    assert_eq!(
+        login_det.url, None,
+        "Bare https:// placeholder must strip to None"
+    );
+    assert!(login_det.has_totp);
+    assert_eq!(
+        alice
+            .get_item_secret(
+                login_id.clone(),
+                MobileSecretField::CustomField { index: 1 }
+            )
+            .unwrap(),
+        "REC-9988"
+    );
+
+    // `additional_urls` (`CustomFieldKind::Url`) matches `autofill_candidates_for_origin` AND `autofill_fill_credential`!
+    let alt_cands = alice
+        .autofill_candidates_for_origin(
+            "https://portal.sso-alt.example.com".into(),
+            Some("Multi".into()),
+        )
+        .unwrap();
+    assert_eq!(alt_cands.len(), 1);
+    assert_eq!(alt_cands[0].item_id, login_id);
+
+    // Clear TOTP via `clear_totp: true`.
+    let _ = alice
+        .save_item(MobileItemInput {
+            item_id: Some(login_id.clone()),
+            item_type: MobileItemType::Login,
+            title: "Multi-Domain SSO".into(),
+            username: "alice@sso.example.com".into(),
+            password: "weak".into(),
+            url: Some("https://id.sso.example.com".into()),
+            notes: Some("SSO account".into()),
+            totp_uri: None,
+            clear_totp: true,
+            favorite: true,
+            personal_folder_id: Some(work_pf.clone()),
+            folder_id: None,
+            step_up_master_password: None,
+            tags: vec!["sso".into()],
+            custom_fields: login_det.custom_fields,
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    assert!(!alice.get_item_detail(login_id.clone()).unwrap().has_totp);
+
+    let note_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::SecureNote,
+            title: "Disaster Runbook".into(),
+            username: String::new(),
+            password: String::new(),
+            url: None,
+            notes: Some("Top-secret bunker procedures".into()),
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: Some(work_pf.clone()),
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    assert_eq!(
+        alice
+            .get_item_secret(note_id, MobileSecretField::PasswordOrPrimary)
+            .unwrap(),
+        "Top-secret bunker procedures"
+    );
+
+    let card_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::PaymentCard,
+            title: "Corporate Card".into(),
+            username: String::new(),
+            password: String::new(),
+            url: None,
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: Some(MobileCardDetails {
+                cardholder_name: "Alice Example".into(),
+                brand: Some("Visa".into()),
+                card_number: "4111222233334444".into(),
+                expiry_month: Some(1),
+                expiry_year: Some(2021), // expired for Lookout check!
+                cvv: Some("987".into()),
+                pin: Some("4321".into()),
+                billing_zip: Some("94107".into()),
+            }),
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    assert_eq!(
+        alice
+            .get_item_secret(card_id, MobileSecretField::CardCvv)
+            .unwrap(),
+        "987"
+    );
+
+    let _identity_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Identity,
+            title: "Alice Passport".into(),
+            username: String::new(),
+            password: String::new(),
+            url: None,
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: Some(MobileIdentityDetails {
+                full_name: "Alice Example".into(),
+                email: Some("alice@coyote.security".into()),
+                phone: Some("+1-555-0100".into()),
+                company: Some("Coyote".into()),
+                address_line1: Some("100 Market St".into()),
+                address_line2: None,
+                city: Some("San Francisco".into()),
+                state_or_region: Some("CA".into()),
+                postal_code: Some("94105".into()),
+                country: Some("US".into()),
+                id_number: Some("P-99887766".into()),
+            }),
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+
+    let gen_ssh = alice
+        .generate_ssh_keypair(MobileSshKeyAlgorithm::Ed25519, Some("alice@ios".into()))
+        .unwrap();
+    let _ssh_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::SshKey,
+            title: "Prod Bastion Key".into(),
+            username: "ubuntu".into(),
+            password: String::new(),
+            url: None,
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: Some(MobileSshKeyDetails {
+                public_key: gen_ssh.public_key,
+                private_key: gen_ssh.private_key,
+                fingerprint: Some(gen_ssh.fingerprint),
+                key_type: Some(gen_ssh.key_type),
+            }),
+            api_credential: None,
+        })
+        .unwrap();
+
+    let api_id = alice
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::ApiCredential,
+            title: "Deploy Token".into(),
+            username: String::new(),
+            password: "weak".into(), // reused with Multi-Domain SSO!
+            url: None,
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: Some(MobileApiCredentialDetails {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                scope: Some("repo:write".into()),
+                expires_at_unix: Some(1_600_000_000),
+            }),
+        })
+        .unwrap();
+
+    // 3. Encrypted File Attachments (`add_file_bytes`, `list_files`, `get_file_bytes`, `delete_file`).
+    let payload = b"coyote-encrypted-mobile-attachment".to_vec();
+    let file_id = alice
+        .add_file_bytes(
+            "cert.pem".into(),
+            "application/x-pem-file".into(),
+            payload.clone(),
+            Some(api_id.clone()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        alice.list_files(Some(api_id.clone()), false).unwrap().len(),
+        1
+    );
+    assert_eq!(alice.get_file_bytes(file_id.clone()).unwrap(), payload);
+    alice.delete_file(file_id).unwrap();
+    assert!(alice.list_files(Some(api_id), false).unwrap().is_empty());
+
+    // 4. Personal folder filtering & folder deletion unfiling items cleanly!
+    assert_eq!(
+        alice
+            .query_items(None, None, Some(work_pf.clone()), None, false, false, 0, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+    alice.delete_personal_folder(work_pf).unwrap();
+    assert_eq!(
+        alice
+            .get_item_detail(login_id.clone())
+            .unwrap()
+            .personal_folder_id,
+        None
+    );
+
+    // 5. Lookout Audit (`weak_passwords`, `reused_passwords`, `missing_two_factor`, `expiring_or_expired`).
+    let lookout = alice.run_lookout_audit("ParityMaster!2026".into()).unwrap();
+    assert!(lookout.weak_passwords >= 1);
+    assert!(lookout.reused_passwords >= 2);
+    assert!(lookout.missing_two_factor >= 1);
+    assert!(lookout.expiring_or_expired >= 2);
+    assert!(!lookout.findings.is_empty());
+
+    // 6. Full Generator controls, Distress PIN verify (`5` per `60s`), Biometric revoke, Password & Kit rotation!
+    let custom_pw = alice
+        .generate_password_full(24, true, false, true, false)
+        .unwrap();
+    assert_eq!(custom_pw.len(), 24);
+    assert!(
+        custom_pw
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    );
+    let custom_phrase = alice
+        .generate_passphrase_full(4, ".".into(), false, false)
+        .unwrap();
+    assert_eq!(custom_phrase.split('.').count(), 4);
+
+    alice
+        .set_distress_pin("ParityMaster!2026".into(), "8877-VerifyMe".into())
+        .unwrap();
+    assert!(alice.status().unwrap().distress_configured);
+    assert!(alice.verify_distress_pin("8877-VerifyMe".into()).unwrap());
+    assert!(!alice.verify_distress_pin("wrong-candidate".into()).unwrap());
+    assert!(
+        alice.status().unwrap().unlocked,
+        "verify_distress_pin must never lock or wipe"
+    );
+
+    alice
+        .revoke_biometric_autofill("ParityMaster!2026".into())
+        .unwrap();
+    assert!(!alice.status().unwrap().biometric_enrolled);
+    alice
+        .enroll_biometric_autofill("ParityMaster!2026".into(), "Alice Re-Enrolled".into())
+        .unwrap();
+    assert!(alice.status().unwrap().biometric_enrolled);
+
+    alice
+        .rotate_master_password(
+            "ParityMaster!2026".into(),
+            "RotatedMaster!2027".into(),
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let exported_kit = alice
+        .export_recovery_kit("RotatedMaster!2027".into())
+        .unwrap();
+    let rotated_kit = alice
+        .rotate_recovery_kit(
+            "RotatedMaster!2027".into(),
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    assert_ne!(exported_kit.blind_channel_id, rotated_kit.blind_channel_id);
+
+    // 7. Shared Folder member revocation (grouped fingerprint) & `unshare_item_to_personal`!
+    alice.lock();
+    let bob = CoyoteMobileVault::new_for_testing(
+        bob_state.to_string_lossy().into_owned(),
+        Box::new(bob_ks),
+    )
+    .unwrap();
+    let _ = bob
+        .create_vault("BobParity!2026".into(), "Bob Phone".into(), false, None)
+        .unwrap();
+    let bob_card = bob.export_contact_card_json().unwrap();
+    let bob_fp = bob.status().unwrap().public_key_fingerprint.unwrap();
+    bob.lock();
+
+    alice
+        .unlock_with_password("RotatedMaster!2027".into())
+        .unwrap();
+    let sf_id = alice.create_shared_folder("SecOps".into()).unwrap();
+    let _inv = alice
+        .invite_shared_folder_member_json(sf_id.clone(), "Bob".into(), bob_card)
+        .unwrap();
+    assert_eq!(
+        alice
+            .list_shared_folder_members(sf_id.clone())
+            .unwrap()
+            .len(),
+        2
+    );
+    alice
+        .assign_item_to_shared_folder(
+            "RotatedMaster!2027".into(),
+            login_id.clone(),
+            Some(sf_id.clone()),
+        )
+        .unwrap();
+    let cloned_personal_id = alice
+        .unshare_item_to_personal("RotatedMaster!2027".into(), login_id.clone())
+        .unwrap();
+    assert_ne!(cloned_personal_id, login_id);
+    assert!(
+        alice.get_item_detail(login_id).is_err(),
+        "Old shared UUID must be tombstoned"
+    );
+    assert_eq!(
+        alice.get_item_detail(cloned_personal_id).unwrap().folder_id,
+        None
+    );
+
+    let grouped_fp = format!("{}-{}", bob_fp[..4].to_uppercase(), &bob_fp[4..]);
+    alice
+        .revoke_shared_folder_member(
+            "RotatedMaster!2027".into(),
+            sf_id.clone(),
+            grouped_fp,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    assert_eq!(alice.list_shared_folder_members(sf_id).unwrap().len(), 1);
+
+    // 8. Trash, `delete_item`, `empty_trash`, and Cross-Process Persistent `10-in-10s` Velocity Guard across `.lock()`!
+    let mut autofill_ids = Vec::new();
+    for idx in 0..11usize {
+        autofill_ids.push(
+            alice
+                .save_login(
+                    None,
+                    format!("ExtFill {idx}"),
+                    format!("u{idx}@ext.example.com"),
+                    format!("ExtSecret#{idx}!99"),
+                    Some(format!("https://ext-{idx}.example.com")),
+                    None,
+                    false,
+                    None,
+                    false,
+                    Vec::new(),
+                )
+                .unwrap(),
+        );
+    }
+    let doomed = autofill_ids.pop().unwrap();
+    alice.set_item_trashed(doomed, true).unwrap();
+    assert_eq!(alice.empty_trash().unwrap(), 1);
+    alice.lock();
+
+    // Intact locked vault MUST refuse `reset_shredded_local_vault()`!
+    assert_eq!(
+        alice.reset_shredded_local_vault().unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+
+    // Simulate 10 consecutive AutoFill extension fills where EVERY fill unlocks via biometrics,
+    // fills 1 credential, and immediately calls `alice.lock()`!
+    // First clear any prior window by doing one clean password unlock + lock:
+    alice
+        .unlock_with_password("RotatedMaster!2027".into())
+        .unwrap();
+    alice.lock();
+
+    for (idx, item_id) in autofill_ids.iter().enumerate().take(9) {
+        alice
+            .unlock_with_biometric_fast("AutoFill Fill".into())
+            .unwrap();
+        let _ = alice
+            .autofill_fill_credential(format!("https://ext-{idx}.example.com"), item_id.clone())
+            .unwrap();
+        alice.lock();
+    }
+    // Fill #10 across `lock()` boundaries MUST trip `HarvestLocked` and record encrypted forensics!
+    alice
+        .unlock_with_biometric_fast("AutoFill Fill #10".into())
+        .unwrap();
+    let tenth_err = alice
+        .autofill_fill_credential("https://ext-9.example.com".into(), autofill_ids[9].clone())
+        .unwrap_err();
+    assert_eq!(tenth_err, MobileVaultError::HarvestLocked);
+
+    alice
+        .unlock_with_password("RotatedMaster!2027".into())
+        .unwrap();
+    assert_eq!(alice.status().unwrap().pending_harvest_incidents, 1);
+    let incidents = alice.list_harvest_incidents().unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].exposed_items.len(), 9);
+    alice
+        .acknowledge_harvest_incident("RotatedMaster!2027".into())
+        .unwrap();
+    assert_eq!(alice.status().unwrap().pending_harvest_incidents, 0);
+    alice.lock();
+
+    // 9. Execute Distress PIN and verify `reset_shredded_local_vault()` unbricks the post-Distress container!
+    assert_eq!(
+        alice
+            .unlock_with_password("8877-VerifyMe".into())
+            .unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+    assert!(alice.status().unwrap().vault_exists);
+    alice.reset_shredded_local_vault().unwrap();
+    assert!(!alice.status().unwrap().vault_exists);
+}
+
+#[test]
+fn non_blocking_lock_preempts_inflight_cloud_sync_and_lazy_index_paginates_cleanly() {
+    struct SlowTransport {
+        inner: DirectoryBlindPoolTransport,
+        in_read: Arc<AtomicBool>,
+        allow_continue: Arc<AtomicBool>,
+    }
+
+    impl MobileBlindPoolTransport for SlowTransport {
+        fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channels()
+        }
+
+        fn list_channel_objects(
+            &self,
+            channel_hex: String,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channel_objects(channel_hex)
+        }
+
+        fn read_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.in_read.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.allow_continue.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.inner.read_channel_object(channel_hex, object_id_hex)
+        }
+
+        fn write_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            bytes: Vec<u8>,
+        ) -> Result<(), MobileVaultError> {
+            self.inner
+                .write_channel_object(channel_hex, object_id_hex, bytes)
+        }
+
+        fn delete_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<(), MobileVaultError> {
+            self.inner.delete_channel_object(channel_hex, object_id_hex)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sync_dir = tmp.path().join("preempt-pool");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+
+    let writer = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("writer").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let created = writer
+        .create_vault(
+            "PreemptPass!2026".into(),
+            "Writer".into(),
+            true,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+
+    // Populate 450 items to verify offset += 200 partial-sort pagination & conjunctive search!
+    for i in 0..450usize {
+        let _ = writer
+            .save_login(
+                None,
+                format!("Item {:04}", 450 - i),
+                format!("user{i}@scale.example.com"),
+                format!("ScaleSecret#{i}"),
+                Some(format!("https://app-{i}.scale.example.com")),
+                None,
+                false,
+                None,
+                i == 449,
+                vec!["bulk".into()],
+            )
+            .unwrap();
+    }
+    let page0 = writer
+        .query_items(Some("bulk".into()), None, None, None, false, false, 0, 200)
+        .unwrap();
+    let page1 = writer
+        .query_items(
+            Some("bulk".into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            200,
+            200,
+        )
+        .unwrap();
+    let page2 = writer
+        .query_items(
+            Some("bulk".into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            400,
+            200,
+        )
+        .unwrap();
+    assert_eq!(page0.len(), 200);
+    assert_eq!(page1.len(), 200);
+    assert_eq!(page2.len(), 50);
+    assert!(
+        page0[0].favorite,
+        "Favorites must sort ahead of non-favorites"
+    );
+    writer.lock();
+
+    // Pair reader before writer pushes the 450-item delta so reader has unseen `.bin` objects to pull.
+    let reader = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("reader").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = reader
+        .connect_vault_directory_with_cyq1(
+            sync_dir.to_string_lossy().into_owned(),
+            created.recovery_grouped_code,
+            "PreemptPass!2026".into(),
+            false,
+        )
+        .unwrap();
+    reader.lock();
+
+    writer
+        .unlock_with_password("PreemptPass!2026".into())
+        .unwrap();
+    let _ = writer
+        .sync_directory(sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    writer.lock();
+
+    reader
+        .unlock_with_password("PreemptPass!2026".into())
+        .unwrap();
+    let in_read = Arc::new(AtomicBool::new(false));
+    let allow_continue = Arc::new(AtomicBool::new(false));
+    let slow_transport = SlowTransport {
+        inner: DirectoryBlindPoolTransport::new(sync_dir).unwrap(),
+        in_read: Arc::clone(&in_read),
+        allow_continue: Arc::clone(&allow_continue),
+    };
+    let reader_bg = Arc::clone(&reader);
+    let sync_handle =
+        std::thread::spawn(move || reader_bg.sync_with_transport(Box::new(slow_transport)));
+
+    while !in_read.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Call `reader.lock()` WHILE `SlowTransport::read_channel_object` is blocked on cloud I/O:
+    // `lock()` MUST finish immediately (`< 50 ms`) without waiting for `allow_continue`!
+    let lock_start = std::time::Instant::now();
+    reader.lock();
+    assert!(
+        lock_start.elapsed() < std::time::Duration::from_millis(100),
+        "lock() must never block on slow cloud/SAF transport I/O"
+    );
+    assert!(!reader.status().unwrap().unlocked);
+
+    allow_continue.store(true, Ordering::SeqCst);
+    let sync_res = sync_handle.join().unwrap();
+    assert_eq!(
+        sync_res.unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+}
+
+#[test]
+fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("autofill-stream-state");
+    let vault_path = state_dir.join("vaults").join("primary.vault");
+    let ks = SharedKeystore::new();
+
+    let mobile = CoyoteMobileVault::new_for_testing(
+        state_dir.to_string_lossy().into_owned(),
+        Box::new(ks.clone()),
+    )
+    .unwrap();
+    let _ = mobile
+        .create_vault(
+            "StreamAutoFill!2026".into(),
+            "AutoFill iPhone".into(),
+            true,
+            None,
+        )
+        .unwrap();
+
+    let folder_id = mobile.create_personal_folder("Engineering".into()).unwrap();
+
+    let primary_sso = mobile
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Login,
+            title: "Acme Production SSO".into(),
+            username: "ops-primary@acme.example.com".into(),
+            password: "SsoPrimarySecret!99".into(),
+            url: Some("https://login.acme.example.com/auth".into()),
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: true,
+            personal_folder_id: Some(folder_id),
+            folder_id: None,
+            step_up_master_password: None,
+            tags: vec!["prod-tag".into()],
+            custom_fields: vec![MobileCustomField {
+                label: "Portal".into(),
+                kind: "url".into(),
+                value: "https://portal.acme.example.com".into(),
+            }],
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let _ = mobile
+        .add_file_bytes(
+            "sso-recovery.txt".into(),
+            "text/plain".into(),
+            b"backup-codes".to_vec(),
+            Some(primary_sso.clone()),
+            None,
+        )
+        .unwrap();
+
+    let secondary_sso = mobile
+        .save_login(
+            None,
+            "Acme Staging Login".into(),
+            "staging-bot@acme.example.com".into(),
+            "SsoStagingSecret!88".into(),
+            Some("https://login.acme.example.com".into()),
+            None,
+            false,
+            None,
+            false,
+            vec!["staging".into()],
+        )
+        .unwrap();
+
+    // Verify canonical `username` / `password` normalization on non-Login types (`PaymentCard`).
+    let card_id = mobile
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::PaymentCard,
+            title: "Normalized Card".into(),
+            username: "SHOULD_BE_STRIPPED".into(),
+            password: "SHOULD_ALSO_BE_STRIPPED".into(),
+            url: None,
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: Some(MobileCardDetails {
+                cardholder_name: "Card Holder".into(),
+                brand: Some("Visa".into()),
+                card_number: "4242424242424242".into(),
+                expiry_month: Some(12),
+                expiry_year: Some(2030),
+                cvv: Some("123".into()),
+                pin: None,
+                billing_zip: None,
+            }),
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let card_detail = mobile.get_item_detail(card_id).unwrap();
+    assert!(card_detail.username.is_empty());
+    assert!(card_detail.password.is_empty());
+    assert_eq!(card_detail.card.unwrap().card_number, "4242424242424242");
+
+    mobile.lock();
+
+    // Bulk-import 1,100 background items in a single SQLite transaction so `visit_summaries_streaming`
+    // streams across 3 full `512`-row batches in `< 0.2s` test time.
+    {
+        let factor = load_device_key_factor(&ks, PRIMARY_DEVICE_KEY_ACCOUNT).unwrap();
+        let secret_pw = SecretString::from("StreamAutoFill!2026".to_owned());
+        let mut core_vault = Vault::open_with_factors(
+            &vault_path,
+            UnlockFactors {
+                master_password: &secret_pw,
+                keyfile_factor: &factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .unwrap();
+        let mut batch_entries = Vec::with_capacity(1100);
+        for idx in 0..1100usize {
+            let rec = VaultRecord {
+                kind: RecordKind::Real,
+                revision: 1,
+                title: format!("Background Site {idx}"),
+                username: format!("bg{idx}@other.example.net"),
+                password: format!("BgPass#{idx}!2026"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: Some(format!("https://site-{idx}.other.example.net")),
+                notes: None,
+                updated_at_unix: 1_700_000_000,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                hlc: HlcTimestamp::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
+            };
+            batch_entries.push((uuid::Uuid::new_v4(), rec, Vec::new()));
+        }
+        let _ = core_vault.import_prepared_entries(&batch_entries).unwrap();
+    }
+
+    // Unlock via `< 20 MB` biometric fast path (`summary_index == None`).
+    let counter = install_db_decrypt_counter(vault_path);
+    let st = mobile
+        .unlock_with_biometric_fast("AutoFill Biometric".into())
+        .unwrap();
+    assert!(st.unlocked);
+    assert_eq!(
+        counter.evaluations(),
+        0,
+        "unlock_with_biometric_fast must perform 0 vault_items decrypts"
+    );
+
+    // 1st AutoFill query streams `visit_summaries_streaming` in 512-row batches and populates the
+    // per-origin `ZeroizeOnDrop` candidate cache.
+    let first = mobile
+        .autofill_candidates_for_origin("https://login.acme.example.com/oauth".into(), None)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].item_id, primary_sso);
+    assert_eq!(first[1].item_id, secondary_sso);
+    assert!(
+        counter.evaluations() >= 1103,
+        "Initial cache-miss streaming pass must verify all rows across multiple 512-row batches"
+    );
+
+    // 2nd & 3rd live-search keystrokes for the same canonical origin MUST run with 0 SQLite decrypts!
+    counter.reset();
+    let filtered_staging = mobile
+        .autofill_candidates_for_origin(
+            "https://login.acme.example.com/callback".into(),
+            Some("staging-bot".into()),
+        )
+        .unwrap();
+    assert_eq!(filtered_staging.len(), 1);
+    assert_eq!(filtered_staging[0].item_id, secondary_sso);
+    assert_eq!(
+        counter.evaluations(),
+        0,
+        "2nd AutoFill search keystroke for cached origin must run with 0 SQLite decrypts"
+    );
+
+    let filtered_tag = mobile
+        .autofill_candidates_for_origin(
+            "https://login.acme.example.com".into(),
+            Some("prod-tag".into()),
+        )
+        .unwrap();
+    assert_eq!(filtered_tag.len(), 1);
+    assert_eq!(filtered_tag[0].item_id, primary_sso);
+    assert_eq!(
+        counter.evaluations(),
+        0,
+        "3rd AutoFill search keystroke matching tag must run with 0 SQLite decrypts"
+    );
+
+    // Local item mutation MUST invalidate `autofill_origin_cache`.
+    let added_sso = mobile
+        .save_login(
+            None,
+            "Acme Breakglass".into(),
+            "breakglass@acme.example.com".into(),
+            "Breakglass!2026".into(),
+            Some("https://login.acme.example.com".into()),
+            None,
+            false,
+            None,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+    counter.reset();
+    let after_edit = mobile
+        .autofill_candidates_for_origin("https://login.acme.example.com".into(), None)
+        .unwrap();
+    assert_eq!(after_edit.len(), 3);
+    assert!(after_edit.iter().any(|c| c.item_id == added_sso));
+    assert!(
+        counter.evaluations() >= 1104,
+        "Post-mutation AutoFill query must re-stream after origin cache invalidation"
+    );
+
+    counter.reset();
+    let post_edit_warm = mobile
+        .autofill_candidates_for_origin(
+            "https://login.acme.example.com".into(),
+            Some("breakglass".into()),
+        )
+        .unwrap();
+    assert_eq!(post_edit_warm.len(), 1);
+    assert_eq!(post_edit_warm[0].item_id, added_sso);
+    assert_eq!(counter.evaluations(), 0);
+
+    // `lock()` MUST drop and zeroize `autofill_origin_cache`.
+    mobile.lock();
+    mobile
+        .unlock_with_biometric_fast("AutoFill Biometric Re-open".into())
+        .unwrap();
+    counter.reset();
+    let reopened = mobile
+        .autofill_candidates_for_origin("https://login.acme.example.com".into(), None)
+        .unwrap();
+    assert_eq!(reopened.len(), 3);
+    assert!(
+        counter.evaluations() >= 1104,
+        "lock() must clear autofill_origin_cache so fresh session re-verifies"
+    );
+}
+
+#[test]
+fn mobile_interleaved_sync_and_external_write_invalidate_summary_index_before_local_mutation() {
+    struct FailOnWriteTransport {
+        inner: DirectoryBlindPoolTransport,
+    }
+
+    impl MobileBlindPoolTransport for FailOnWriteTransport {
+        fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channels()
+        }
+
+        fn list_channel_objects(
+            &self,
+            channel_hex: String,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channel_objects(channel_hex)
+        }
+
+        fn read_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.inner.read_channel_object(channel_hex, object_id_hex)
+        }
+
+        fn write_channel_object(
+            &self,
+            _channel_hex: String,
+            _object_id_hex: String,
+            _bytes: Vec<u8>,
+        ) -> Result<(), MobileVaultError> {
+            Err(MobileVaultError::Network {
+                reason: "Simulated cloud upload interruption after inbound merge.".to_owned(),
+            })
+        }
+
+        fn delete_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<(), MobileVaultError> {
+            self.inner.delete_channel_object(channel_hex, object_id_hex)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sync_dir = tmp.path().join("blind-pool");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+
+    let dev_a_state = tmp.path().join("device-a");
+    let dev_a_ks = SharedKeystore::new();
+    let app_a = CoyoteMobileVault::new_for_testing(
+        dev_a_state.to_string_lossy().into_owned(),
+        Box::new(dev_a_ks.clone()),
+    )
+    .unwrap();
+    let created = app_a
+        .create_vault(
+            "InterleavePass!2026".into(),
+            "Device A".into(),
+            true,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let _ = app_a
+        .save_login(
+            None,
+            "Initial Item".into(),
+            "init@example.com".into(),
+            "InitPass!123".into(),
+            Some("https://initial.example.com".into()),
+            None,
+            false,
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = app_a
+        .sync_directory(sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+
+    // Hydrate `app_a`'s `MobileSummaryIndex`.
+    assert_eq!(
+        app_a
+            .query_items(None, None, None, None, false, false, 0, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 1. Simulate a sibling AutoFill extension process writing a new login to the same `.vault`
+    //    while `app_a` holds a warm `MobileSummaryIndex`, followed by a non-item folder mutation
+    //    on `app_a` (`create_personal_folder` -> `refresh_summary_stamps_only`).
+    let autofill_ext = CoyoteMobileVault::new_for_testing(
+        dev_a_state.to_string_lossy().into_owned(),
+        Box::new(dev_a_ks),
+    )
+    .unwrap();
+    autofill_ext
+        .unlock_with_biometric_fast("AutoFill Save".into())
+        .unwrap();
+    let ext_saved_id = autofill_ext
+        .save_login(
+            None,
+            "Saved In Extension".into(),
+            "ext@example.com".into(),
+            "ExtSavedPass!123".into(),
+            Some("https://ext.example.com".into()),
+            None,
+            false,
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+    autofill_ext.lock();
+
+    let _ = app_a.create_personal_folder("Local Folder".into()).unwrap();
+    let after_ext = app_a
+        .query_items(None, None, None, None, false, false, 0, 50)
+        .unwrap();
+    assert_eq!(after_ext.len(), 2);
+    assert!(
+        after_ext.iter().any(|item| item.item_id == ext_saved_id),
+        "Pre-mutation freshness check must evict stale index instead of re-stamping over external AutoFill writes"
+    );
+
+    // 2. Pair Device B, push a synced item from Device B, and run an interrupted `sync_with_transport`
+    //    on Device A that merges Device B's delta via `with_epoch_bound_vault` and then fails on
+    //    outbound upload (`FailOnWriteTransport`), followed by another local folder mutation!
+    let dev_b = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("device-b").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = dev_b
+        .connect_vault_directory_with_cyq1(
+            sync_dir.to_string_lossy().into_owned(),
+            created.recovery_grouped_code,
+            "InterleavePass!2026".into(),
+            false,
+        )
+        .unwrap();
+    let peer_item_id = dev_b
+        .save_login(
+            None,
+            "Synced From Peer B".into(),
+            "peerb@example.com".into(),
+            "PeerBPass!123".into(),
+            Some("https://peerb.example.com".into()),
+            None,
+            false,
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = dev_b
+        .sync_directory(sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    dev_b.lock();
+
+    // `app_a` already has a dirty local folder record, so `FailOnWriteTransport` merges Peer B's
+    // inbound delta first and then errors during outbound `.bin` write!
+    let partial_sync = app_a.sync_with_transport(Box::new(FailOnWriteTransport {
+        inner: DirectoryBlindPoolTransport::new(sync_dir).unwrap(),
+    }));
+    assert!(partial_sync.is_err());
+
+    // Immediately run a local non-item mutation (`create_personal_folder`): `with_epoch_bound_vault`
+    // already invalidated `summary_index` before releasing `self.inner`, so `peer_item_id` MUST NOT
+    // be hidden behind a stale re-stamped index!
+    let _ = app_a
+        .create_personal_folder("Post-Partial-Sync".into())
+        .unwrap();
+    let after_partial_sync = app_a
+        .query_items(None, None, None, None, false, false, 0, 50)
+        .unwrap();
+    assert_eq!(after_partial_sync.len(), 3);
+    assert!(
+        after_partial_sync
+            .iter()
+            .any(|item| item.item_id == peer_item_id),
+        "with_epoch_bound_vault must invalidate summary_index even when sync returns Err mid-flight"
+    );
+}
+
+#[test]
+fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("stamp-fail-state");
+    let vault_path = state_dir.join("vaults").join("primary.vault");
+    let ks = SharedKeystore::new();
+
+    let mobile = CoyoteMobileVault::new_for_testing(
+        state_dir.to_string_lossy().into_owned(),
+        Box::new(ks.clone()),
+    )
+    .unwrap();
+    let _ = mobile
+        .create_vault("StampOrig!2026".into(), "Pixel".into(), false, None)
+        .unwrap();
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.into(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_some(),
+        "Initial vault creation must seal PRIMARY_SLOT_STAMP_ACCOUNT"
+    );
+
+    // Simulate a transient Keystore write failure on `PRIMARY_SLOT_STAMP_ACCOUNT` during
+    // `rotate_master_password` while `delete_secret` still works.
+    ks.0.fail_slot_stamp_store.store(true, Ordering::SeqCst);
+    mobile
+        .rotate_master_password("StampOrig!2026".into(), "StampRotated!2027".into(), None)
+        .unwrap();
+    mobile.lock();
+
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.into(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_none(),
+        "Failed seal_authenticated_slot_stamp must immediately wipe any stale pre-rotation stamp"
+    );
+    assert!(
+        !is_local_vault_shredded_or_unopenable(&state_dir, &ks, &vault_path).unwrap(),
+        "Intact rotated vault must never be misclassified as shredded when stamp write failed"
+    );
+    assert_eq!(
+        mobile.reset_shredded_local_vault().unwrap_err(),
+        MobileVaultError::AuthenticationFailed,
+        "reset_shredded_local_vault must fail closed on intact rotated vault"
+    );
+
+    // Clearing the simulated Keystore failure and unlocking with the new Master Password succeeds
+    // and re-seals the fresh slot stamp.
+    ks.0.fail_slot_stamp_store.store(false, Ordering::SeqCst);
+    let unlocked = mobile
+        .unlock_with_password("StampRotated!2027".into())
+        .unwrap();
+    assert!(unlocked.unlocked);
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.into(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[test]
+fn mobile_distress_device_key_delete_failure_preserves_slot_stamp_and_allows_shredded_reset() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("distress-partial-dk-state");
+    let vault_path = state_dir.join("vaults").join("primary.vault");
+    let ks = SharedKeystore::new();
+
+    let mobile = CoyoteMobileVault::new_for_testing(
+        state_dir.to_string_lossy().into_owned(),
+        Box::new(ks.clone()),
+    )
+    .unwrap();
+    let _ = mobile
+        .create_vault("PartialDistress!2026".into(), "iPhone".into(), true, None)
+        .unwrap();
+    mobile
+        .set_distress_pin("PartialDistress!2026".into(), "9900-Coerced!".into())
+        .unwrap();
+    mobile.lock();
+
+    // Simulate `PRIMARY_DEVICE_KEY_ACCOUNT` deletion failing while Stage-1 SQLite slot shredding succeeds.
+    ks.0.fail_device_key_delete.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mobile
+            .unlock_with_password("9900-Coerced!".into())
+            .unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+
+    // `PRIMARY_DEVICE_KEY_ACCOUNT` is still present due to the simulated deletion error, AND
+    // `PRIMARY_SLOT_STAMP_ACCOUNT` MUST remain intact so `is_local_vault_shredded_or_unopenable`
+    // detects the Stage-1 shredded `vault_key_slots` row!
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_KEY_SERVICE.into(),
+            PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_some(),
+        "Simulated failure keeps PRIMARY_DEVICE_KEY_ACCOUNT in keystore"
+    );
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.into(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_some(),
+        "PRIMARY_SLOT_STAMP_ACCOUNT must be preserved until device_key_verified_gone && biometrics_verified_gone"
+    );
+    assert!(
+        is_local_vault_shredded_or_unopenable(&state_dir, &ks, &vault_path).unwrap(),
+        "Stage-1 slot shredding must be detected via PRIMARY_SLOT_STAMP_ACCOUNT even when Device Key delete failed"
+    );
+
+    // Once the transient keystore error clears (or directly during `reset_shredded_local_vault`),
+    // `reset_shredded_local_vault()` recovers the bricked container cleanly without trapping the user!
+    ks.0.fail_device_key_delete.store(false, Ordering::SeqCst);
+    mobile.reset_shredded_local_vault().unwrap();
+    assert!(!mobile.status().unwrap().vault_exists);
+    assert!(!vault_path.exists());
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_KEY_SERVICE.into(),
+            PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        ks.0.load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.into(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            String::new(),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Creating a fresh vault afterward succeeds cleanly.
+    let fresh = mobile
+        .create_vault("RecoveredFresh!2027".into(), "iPhone".into(), false, None)
+        .unwrap();
+    assert!(!fresh.blind_channel_id.is_empty());
+}
+
+#[test]
+fn mobile_complete_emergency_recovery_keystore_error_rolls_back_primary_vault() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("cutover-rollback-pool");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let owner = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("owner").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let guardian = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("guardian").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let replacement_state = tmp.path().join("replacement");
+    let replacement_ks = SharedKeystore::new();
+    let replacement = CoyoteMobileVault::new_for_testing(
+        replacement_state.to_string_lossy().into_owned(),
+        Box::new(replacement_ks.clone()),
+    )
+    .unwrap();
+
+    let _ = owner
+        .create_vault(
+            "OwnerCutover!2026".into(),
+            "Owner".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(data_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let _ = guardian
+        .create_vault("GuardianCutover!2026".into(), "G1".into(), false, None)
+        .unwrap();
+    let g_card = guardian.export_contact_card_json().unwrap();
+    let invites = owner
+        .configure_emergency_recovery(
+            "OwnerCutover!2026".into(),
+            "Owner".into(),
+            1,
+            0,
+            None,
+            vec![MobileGuardianInput {
+                label: "G1".into(),
+                contact_card_json: g_card,
+            }],
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(data_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    owner.lock();
+
+    let pass = guardian
+        .accept_guardian_invite(invites[0].invite_token.clone())
+        .unwrap();
+
+    let ceremony = replacement
+        .begin_emergency_recovery(Some("Lost phone".into()))
+        .unwrap();
+    let req_tok = ceremony.request_token.unwrap();
+    let locator_tok = guardian
+        .start_or_approve_guardian_locator(
+            pass.pass_id.clone(),
+            req_tok.clone(),
+            "GuardianCutover!2026".into(),
+        )
+        .unwrap()
+        .unwrap();
+    let _located = replacement
+        .apply_emergency_locator(
+            Box::new(DirectoryBlindPoolTransport::new(data_dir.clone()).unwrap()),
+            locator_tok,
+        )
+        .unwrap();
+    let challenges = replacement.issue_emergency_share_challenges().unwrap();
+    let share_tok = guardian
+        .approve_guardian_share(
+            pass.pass_id,
+            challenges[0].challenge_token.clone(),
+            "GuardianCutover!2026".into(),
+            Some(req_tok),
+        )
+        .unwrap();
+    let ready = replacement.collect_emergency_share(share_tok).unwrap();
+    assert!(ready.ready_to_complete);
+
+    // Simulate a transient Keystore write failure on `PRIMARY_DEVICE_KEY_ACCOUNT` during cutover:
+    // `complete_emergency_recovery` MUST roll back `primary.vault` instead of leaving an unopenable
+    // `primary.vault` without a matching Device Key!
+    replacement_ks
+        .0
+        .fail_device_key_store
+        .store(true, Ordering::SeqCst);
+    let err = replacement
+        .complete_emergency_recovery(
+            Box::new(DirectoryBlindPoolTransport::new(data_dir.clone()).unwrap()),
+            "NewRecoveredPass!2027".into(),
+            "Replacement".into(),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, MobileVaultError::Storage { .. }));
+    assert!(
+        !replacement_state
+            .join("vaults")
+            .join("primary.vault")
+            .exists(),
+        "Failed complete_emergency_recovery must remove primary.vault on keystore error"
+    );
+    assert!(!replacement.status().unwrap().vault_exists);
 }

@@ -75,6 +75,9 @@ fn estimate_summary_json_bytes(summary: &ItemSummaryView) -> usize {
         .saturating_add(summary.subtitle.len())
         .saturating_add(summary.url.as_deref().map_or(0, str::len))
         .saturating_add(summary.linked_item_ids.len().saturating_mul(40));
+    let extra_urls_bytes = summary.additional_urls.iter().fold(24usize, |acc, url| {
+        acc.saturating_add(url.len()).saturating_add(4)
+    });
     let tags_bytes = summary.tags.iter().fold(0usize, |acc, tag| {
         acc.saturating_add(tag.len()).saturating_add(4)
     });
@@ -84,7 +87,9 @@ fn estimate_summary_json_bytes(summary: &ItemSummaryView) -> usize {
         .fold(0usize, |acc, label| {
             acc.saturating_add(label.len()).saturating_add(4)
         });
-    base.saturating_add(tags_bytes).saturating_add(labels_bytes)
+    base.saturating_add(extra_urls_bytes)
+        .saturating_add(tags_bytes)
+        .saturating_add(labels_bytes)
 }
 
 /// Checks whether two [`ItemSummaryView`] versions have identical scope, quick-filter, trash, and
@@ -172,6 +177,7 @@ fn item_summary_to_view_with_labels(mut summary: ItemSummary) -> (ItemSummaryVie
         personal_folder_id: summary.personal_folder_id,
         tags: std::mem::take(&mut summary.tags),
         url: summary.url.take(),
+        additional_urls: std::mem::take(&mut summary.additional_urls),
         updated_at_unix: summary.updated_at_unix,
         folder_id: summary.folder_id,
         attachment_count: summary.attachment_count,
@@ -531,6 +537,7 @@ impl IndexedEntry {
         shared_folders: &BTreeMap<Uuid, String>,
     ) -> Self {
         let url_raw = summary.url.as_deref().unwrap_or_default();
+        let extra_urls_len: usize = summary.additional_urls.iter().map(String::len).sum();
         let personal_raw = summary
             .personal_folder_id
             .and_then(|fid| personal_folders.get(&fid))
@@ -542,7 +549,12 @@ impl IndexedEntry {
         let approx_cap = summary
             .title
             .len()
-            .saturating_add(url_raw.len().saturating_mul(2))
+            .saturating_add(
+                url_raw
+                    .len()
+                    .saturating_add(extra_urls_len)
+                    .saturating_mul(2),
+            )
             .saturating_add(summary.username.len())
             .saturating_add(summary.subtitle.len())
             .saturating_add(personal_raw.len())
@@ -551,28 +563,69 @@ impl IndexedEntry {
         let mut blob = String::with_capacity(approx_cap);
 
         let title_span = push_lower_span(&mut blob, &summary.title);
-        let url_span = push_lower_span(&mut blob, url_raw);
+        let url_span = {
+            if !blob.is_empty() {
+                blob.push(' ');
+            }
+            let u_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
+            let mut wrote_any_url = false;
+            if !url_raw.is_empty() {
+                for ch in url_raw.chars() {
+                    for lower_ch in ch.to_lowercase() {
+                        blob.push(lower_ch);
+                    }
+                }
+                wrote_any_url = true;
+            }
+            for extra in &summary.additional_urls {
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if wrote_any_url {
+                    blob.push('\n');
+                }
+                for ch in trimmed.chars() {
+                    for lower_ch in ch.to_lowercase() {
+                        blob.push(lower_ch);
+                    }
+                }
+                wrote_any_url = true;
+            }
+            let u_end = u32::try_from(blob.len()).unwrap_or(u_start);
+            (u_start, u_end)
+        };
         let host_span = {
             let url_start = usize::try_from(url_span.0).unwrap_or(0);
             let url_end = usize::try_from(url_span.1).unwrap_or(url_start);
-            let host_start_and_len = blob.get(url_start..url_end).and_then(|url_slice| {
-                let host_slice = extract_host_from_lowercased_url(url_slice);
-                if host_slice.is_empty() {
-                    return None;
+            let mut host_ranges: Vec<(usize, usize)> = Vec::new();
+            if let Some(urls_slice) = blob.get(url_start..url_end) {
+                for single_url in urls_slice.split('\n') {
+                    let host_slice = extract_host_from_lowercased_url(single_url);
+                    if host_slice.is_empty() {
+                        continue;
+                    }
+                    if let Some(offset) =
+                        (host_slice.as_ptr() as usize).checked_sub(urls_slice.as_ptr() as usize)
+                        && offset
+                            .checked_add(host_slice.len())
+                            .is_some_and(|end| end <= urls_slice.len())
+                    {
+                        host_ranges.push((url_start.saturating_add(offset), host_slice.len()));
+                    }
                 }
-                let offset =
-                    (host_slice.as_ptr() as usize).checked_sub(url_slice.as_ptr() as usize)?;
-                (offset.checked_add(host_slice.len())? <= url_slice.len())
-                    .then(|| (url_start.saturating_add(offset), host_slice.len()))
-            });
+            }
             if !blob.is_empty() {
                 blob.push(' ');
             }
             let h_start = u32::try_from(blob.len()).unwrap_or(u32::MAX);
-            if let Some((src_start, src_len)) = host_start_and_len
-                && src_len > 0
-            {
-                blob.extend_from_within(src_start..src_start.saturating_add(src_len));
+            for (idx, (src_start, src_len)) in host_ranges.into_iter().enumerate() {
+                if src_len > 0 {
+                    if idx > 0 {
+                        blob.push('\n');
+                    }
+                    blob.extend_from_within(src_start..src_start.saturating_add(src_len));
+                }
             }
             let h_end = u32::try_from(blob.len()).unwrap_or(h_start);
             (h_start, h_end)
@@ -926,17 +979,21 @@ fn score_entry(
             score = score.saturating_add(85);
         }
 
-        if host_lower == term_str
-            || host_lower
-                .split('.')
-                .any(|part| !part.is_empty() && part == term_str)
-        {
+        if host_lower.split('\n').any(|host| {
+            !host.is_empty()
+                && (host == term_str
+                    || host
+                        .split('.')
+                        .any(|part| !part.is_empty() && part == term_str))
+        }) {
             score = score.saturating_add(170);
-        } else if host_lower.starts_with(term_str)
-            || host_lower
-                .split('.')
-                .any(|part| !part.is_empty() && part.starts_with(term_str))
-        {
+        } else if host_lower.split('\n').any(|host| {
+            !host.is_empty()
+                && (host.starts_with(term_str)
+                    || host
+                        .split('.')
+                        .any(|part| !part.is_empty() && part.starts_with(term_str)))
+        }) {
             score = score.saturating_add(130);
         } else if url_lower.contains(term_str) {
             score = score.saturating_add(65);
@@ -1840,6 +1897,7 @@ impl VaultSummaryIndex {
                 personal_folder_id: entry.summary.personal_folder_id,
                 tags: Vec::new(),
                 url: None,
+                additional_urls: Vec::new(),
                 updated_at_unix: entry.summary.updated_at_unix,
                 folder_id: entry.summary.folder_id,
                 attachment_count: entry.summary.attachment_count,
@@ -1939,13 +1997,14 @@ impl VaultSummaryIndex {
         Ok(links)
     }
 
-    /// Ranks active, non-trashed, non-expired [`ItemType::Login`] entries against `origin` in
-    /// `0` SQLite decryptions and zero per-entry heap allocations using the warm in-memory
+    /// Ranks active, non-trashed, non-expired [`ItemType::Login`] entries against `origin` across
+    /// both primary `summary.url` and `summary.additional_urls` (`CustomFieldKind::Url`) in `0`
+    /// SQLite decryptions and zero per-entry heap allocations using the warm in-memory
     /// [`VaultSummaryIndex`].
     ///
     /// # Arguments
     /// * `origin` - Validated HTTPS, loopback HTTP, or signed Android request origin.
-    /// * `search_query` - Optional case-insensitive filter matched against title, username, subtitle, or URL.
+    /// * `search_query` - Optional conjunctive whitespace-tokenized filter matched case-insensitively against title, username, subtitle, primary/additional URLs, or tags.
     /// * `now_unix` - Current Unix timestamp in seconds for excluding expired credentials.
     /// * `limit` - Maximum candidates to return (clamped to `1..=MAX_AUTOFILL_CANDIDATES`).
     ///
@@ -1964,10 +2023,16 @@ impl VaultSummaryIndex {
         };
 
         let capped_limit = limit.clamp(1, MAX_AUTOFILL_CANDIDATES);
-        let needle: Option<Zeroizing<String>> = search_query
+        let query_tokens: Vec<Zeroizing<String>> = search_query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| Zeroizing::new(q.to_lowercase()));
+            .map(|q| {
+                q.split_whitespace()
+                    .filter(|tok| !tok.is_empty())
+                    .map(|tok| Zeroizing::new(tok.to_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let web_reg_domain: Option<&str> = match origin {
             ParsedAutofillOrigin::Web { host, .. } => registrable_domain(host),
@@ -1983,46 +2048,73 @@ impl VaultSummaryIndex {
             {
                 continue;
             }
-            let Some(url) = summary.url.as_deref() else {
+            let has_primary_url = summary.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            if !has_primary_url && summary.additional_urls.is_empty() {
                 continue;
-            };
+            }
             // Zero-allocation pre-filter over `norm_blob` spans so 100,000-item scans skip
             // non-matching domains without parsing URLs or allocating heap strings.
             match origin {
                 ParsedAutofillOrigin::Web { host: req_host, .. } => {
-                    let entry_host = entry.span_str(entry.host_span);
-                    if let Some(reg_dom) = web_reg_domain {
-                        let suffix_ok = entry_host == reg_dom
-                            || entry_host
-                                .strip_suffix(reg_dom)
-                                .is_some_and(|prefix| prefix.ends_with('.'));
-                        if !suffix_ok {
-                            continue;
+                    let hosts_lower = entry.span_str(entry.host_span);
+                    let any_host_ok = hosts_lower.split('\n').any(|entry_host| {
+                        if entry_host.is_empty() {
+                            return false;
                         }
-                    } else if req_host.starts_with('[') {
-                        if !entry_host.contains(':') {
-                            continue;
+                        if let Some(reg_dom) = web_reg_domain {
+                            entry_host == reg_dom
+                                || entry_host
+                                    .strip_suffix(reg_dom)
+                                    .is_some_and(|prefix| prefix.ends_with('.'))
+                        } else if req_host.starts_with('[') {
+                            entry_host.contains(':')
+                        } else {
+                            entry_host == req_host.as_str()
                         }
-                    } else if entry_host != req_host.as_str() {
+                    });
+                    if !any_host_ok {
                         continue;
                     }
                 }
                 ParsedAutofillOrigin::AndroidApp { .. } => {
-                    if !entry.span_str(entry.url_span).starts_with("android://") {
+                    let urls_lower = entry.span_str(entry.url_span);
+                    if !urls_lower
+                        .split('\n')
+                        .any(|u| u.trim_start().starts_with("android://"))
+                    {
                         continue;
                     }
                 }
             }
-            let Some(rank) = match_stored_url_against_origin(url, origin) else {
+            let mut best_rank: Option<AutofillMatchRank> = None;
+            if let Some(primary) = summary.url.as_deref()
+                && let Some(rank) = match_stored_url_against_origin(primary, origin)
+            {
+                best_rank = Some(rank);
+            }
+            for extra in &summary.additional_urls {
+                if let Some(rank) = match_stored_url_against_origin(extra, origin) {
+                    best_rank = Some(best_rank.map_or(rank, |prev| prev.max(rank)));
+                }
+            }
+            let Some(rank) = best_rank else {
                 continue;
             };
-            if let Some(ref q) = needle {
-                let q_str = q.as_str();
-                let matches_filter = entry.span_str(entry.title_span).contains(q_str)
-                    || entry.span_str(entry.username_span).contains(q_str)
-                    || entry.span_str(entry.subtitle_span).contains(q_str)
-                    || entry.span_str(entry.url_span).contains(q_str);
-                if !matches_filter {
+            if !query_tokens.is_empty() {
+                let title_lower = entry.span_str(entry.title_span);
+                let username_lower = entry.span_str(entry.username_span);
+                let subtitle_lower = entry.span_str(entry.subtitle_span);
+                let urls_lower = entry.span_str(entry.url_span);
+                let tags_lower = entry.span_str(entry.tags_span);
+                let all_tokens_match = query_tokens.iter().all(|tok| {
+                    let t = tok.as_str();
+                    title_lower.contains(t)
+                        || username_lower.contains(t)
+                        || subtitle_lower.contains(t)
+                        || urls_lower.contains(t)
+                        || tags_lower.contains(t)
+                });
+                if !all_tokens_match {
                     continue;
                 }
             }
@@ -2480,6 +2572,7 @@ mod tests {
             personal_folder_id: None,
             tags: vec!["ops".into()],
             url: url.map(str::to_owned),
+            additional_urls: Vec::new(),
             updated_at_unix: 1_700_000_000 + i64::try_from(id_num).unwrap_or(0),
             trashed_at_unix: None,
             linked_item_ids: Vec::new(),
@@ -2984,5 +3077,65 @@ mod tests {
         assert_eq!(ipv6_candidates.len(), 1);
         assert_eq!(ipv6_candidates[0].title, "IPv6 Dev Server");
         assert_eq!(ipv6_candidates[0].match_rank, "exact_origin");
+    }
+
+    #[test]
+    fn autofill_candidates_matches_additional_urls_and_conjunctive_search_tokens() {
+        use coyote_vault_core::autofill::ParsedAutofillOrigin;
+
+        let mut sso_multi = sample_summary(
+            1,
+            "Corporate SSO",
+            Some("https://login.corp-primary.example"),
+            false,
+        );
+        sso_multi.username = "alice.ops@corp.example".into();
+        sso_multi.tags = vec!["production".into(), "infra".into()];
+        sso_multi.additional_urls = vec![
+            "https://console.corp-secondary.example/auth".into(),
+            "https://sub.corp-primary.example/portal".into(),
+        ];
+
+        let mut secondary_only = sample_summary(2, "Custom URL Field Login", None, false);
+        secondary_only.username = "bob@secondary.example".into();
+        secondary_only.additional_urls = vec!["https://console.corp-secondary.example".into()];
+
+        let index = VaultSummaryIndex::from_parts(vec![sso_multi, secondary_only], &[], &[], 1, 1);
+
+        // Both items match `https://console.corp-secondary.example` via `additional_urls` in 0 decrypts!
+        let sec_origin =
+            ParsedAutofillOrigin::parse("https://console.corp-secondary.example/dashboard")
+                .unwrap();
+        let sec_matches = index.autofill_candidates(&sec_origin, None, 1_700_100_000, 10);
+        assert_eq!(sec_matches.len(), 2);
+        assert_eq!(sec_matches[0].match_rank, "exact_origin");
+        assert_eq!(sec_matches[1].match_rank, "exact_origin");
+
+        // `sub.corp-primary.example` promotes `sso_multi` from `registrable_domain` (primary URL)
+        // to `exact_origin` via its secondary URL!
+        let sub_origin = ParsedAutofillOrigin::parse("https://sub.corp-primary.example").unwrap();
+        let sub_matches = index.autofill_candidates(&sub_origin, None, 1_700_100_000, 10);
+        assert_eq!(sub_matches.len(), 1);
+        assert_eq!(sub_matches[0].title, "Corporate SSO");
+        assert_eq!(sub_matches[0].match_rank, "exact_origin");
+
+        // Conjunctive lowercase whitespace tokens match across title + username + tag + additional URL!
+        let conj_ok = index.autofill_candidates(
+            &sec_origin,
+            Some("  corporate   ALICE   production  corp-secondary "),
+            1_700_100_000,
+            10,
+        );
+        assert_eq!(conj_ok.len(), 1);
+        assert_eq!(conj_ok[0].title, "Corporate SSO");
+
+        // If any single conjunctive token fails to match, candidate is excluded.
+        let conj_miss = index.autofill_candidates(
+            &sec_origin,
+            Some("corporate nonexistent-token"),
+            1_700_100_000,
+            10,
+        );
+        assert!(conj_miss.is_empty());
     }
 }

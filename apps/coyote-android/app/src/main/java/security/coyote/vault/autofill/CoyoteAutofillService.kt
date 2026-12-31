@@ -1,10 +1,11 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Android `AutofillService` resolving either a verified HTTPS browser subtree origin from an
-// allowlisted browser package or a cryptographic APK signing-certificate origin
-// (`android://<64-hex-sha256>@<package>`) when zero `webDomain` nodes exist, delegating all
-// authentication and single-item decryption to `AutofillAuthActivity` and Rust.
+// Android `AutofillService` resolving either a verified HTTPS (or loopback `http://`) browser
+// subtree origin from an allowlisted browser package or a cryptographic APK signing-certificate
+// origin (`android://<64-hex-sha256>@<package>`) when zero `webDomain` nodes exist, delegating all
+// authentication, single-item decryption, and locked credential saves to `AutofillAuthActivity`
+// and Rust (`crates/vault-uniffi`).
 
 package security.coyote.vault.autofill
 
@@ -66,7 +67,7 @@ class CoyoteAutofillService : AutofillService() {
                     callback.onSuccess(null)
                     return
                 }
-                val ticketId = AutofillPendingTicketStore.mint(
+                val ticketId = AutofillPendingTicketStore.mintFill(
                     AutofillPendingTicket(
                         origin = resolved.origin,
                         usernameId = resolved.usernameId,
@@ -106,7 +107,7 @@ class CoyoteAutofillService : AutofillService() {
             var addedDatasets = 0
             for (candidate in candidates.take(8)) {
                 if (cancellationSignal.isCanceled) break
-                val ticketId = AutofillPendingTicketStore.mint(
+                val ticketId = AutofillPendingTicketStore.mintFill(
                     AutofillPendingTicket(
                         origin = resolved.origin,
                         usernameId = resolved.usernameId,
@@ -116,14 +117,16 @@ class CoyoteAutofillService : AutofillService() {
                     )
                 )
                 val datasetPendingIntent = buildAuthPendingIntent(ticketId)
+                val subtitle = if (candidate.username.isNotBlank()) {
+                    "${candidate.title} (${candidate.username})"
+                } else {
+                    candidate.title
+                }
                 val presentation = RemoteViews(
                     packageName,
                     android.R.layout.simple_list_item_1,
                 ).apply {
-                    setTextViewText(
-                        android.R.id.text1,
-                        "${candidate.title} (${candidate.username})",
-                    )
+                    setTextViewText(android.R.id.text1, subtitle)
                 }
                 val datasetBuilder = Dataset.Builder()
                     .setAuthentication(datasetPendingIntent.intentSender)
@@ -157,20 +160,41 @@ class CoyoteAutofillService : AutofillService() {
         val resolved = CoyoteAutofillStructureParser.parseAndResolve(this, structure)
         val password = resolved?.passwordValue?.trim().orEmpty()
         if (resolved == null || password.isEmpty()) {
-            callback.onFailure("Unable to verify app or HTTPS origin to save credentials.")
+            callback.onFailure("Unable to verify app or origin to save credentials.")
             return
         }
+        val username = resolved.usernameValue.orEmpty().trim()
 
         val vault = CoyoteVaultRuntime.get(applicationContext)
         try {
-            if (!vault.status().unlocked) {
-                callback.onFailure("Unlock Coyote Vault to save new credentials.")
+            val st = vault.status()
+            if (!st.vaultExists) {
+                callback.onFailure("Create or pair a Coyote Vault before saving credentials.")
+                return
+            }
+            if (!st.unlocked) {
+                val passwordChars = password.toCharArray()
+                val saveTicketId = try {
+                    AutofillPendingTicketStore.mintSave(
+                        AutofillPendingSaveTicket(
+                            origin = resolved.origin,
+                            displayTitle = resolved.displayTitle,
+                            username = username,
+                            passwordChars = passwordChars,
+                            createdElapsedMs = SystemClock.elapsedRealtime(),
+                        )
+                    )
+                } finally {
+                    passwordChars.fill('\u0000')
+                }
+                val savePendingIntent = buildSavePendingIntent(saveTicketId)
+                callback.onSuccess(savePendingIntent.intentSender)
                 return
             }
             vault.saveLogin(
                 itemId = null,
                 title = resolved.displayTitle,
-                username = resolved.usernameValue.orEmpty().trim(),
+                username = username,
                 password = password,
                 url = resolved.origin,
                 totpUri = null,
@@ -181,7 +205,7 @@ class CoyoteAutofillService : AutofillService() {
             )
             callback.onSuccess()
         } catch (_: Exception) {
-            callback.onFailure("Unlock Coyote Vault to save new credentials.")
+            callback.onFailure("Unable to save credentials to Coyote Vault.")
         }
     }
 
@@ -200,6 +224,20 @@ class CoyoteAutofillService : AutofillService() {
             requestCodeSeq.incrementAndGet(),
             intent,
             mutableFlag or PendingIntent.FLAG_CANCEL_CURRENT,
+        )
+    }
+
+    private fun buildSavePendingIntent(saveTicketId: String): PendingIntent {
+        val intent = Intent(this, AutofillAuthActivity::class.java).apply {
+            action = "security.coyote.vault.AUTOFILL_SAVE_$saveTicketId"
+            putExtra(AutofillPendingTicketStore.EXTRA_SAVE_TICKET_ID, saveTicketId)
+        }
+        val immutableFlag = PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getActivity(
+            this,
+            requestCodeSeq.incrementAndGet(),
+            intent,
+            immutableFlag or PendingIntent.FLAG_CANCEL_CURRENT,
         )
     }
 
@@ -247,42 +285,107 @@ internal data class AutofillPendingTicket(
     val createdElapsedMs: Long,
 )
 
+internal class AutofillPendingSaveTicket(
+    val origin: String,
+    val displayTitle: String,
+    val username: String,
+    passwordChars: CharArray,
+    val createdElapsedMs: Long,
+) {
+    private var passwordBuf: CharArray? = passwordChars.copyOf()
+
+    @Synchronized
+    fun takePassword(): String? {
+        val buf = passwordBuf ?: return null
+        passwordBuf = null
+        return try {
+            String(buf)
+        } finally {
+            buf.fill('\u0000')
+        }
+    }
+
+    @Synchronized
+    fun scrub() {
+        passwordBuf?.fill('\u0000')
+        passwordBuf = null
+    }
+}
+
 internal object AutofillPendingTicketStore {
     const val EXTRA_TICKET_ID = "security.coyote.vault.extra.AUTOFILL_TICKET_ID"
+    const val EXTRA_SAVE_TICKET_ID = "security.coyote.vault.extra.AUTOFILL_SAVE_TICKET_ID"
     private const val TICKET_TTL_MS = 120_000L
     private const val MAX_ACTIVE_TICKETS = 64
     private val csprng = SecureRandom()
-    private val tickets = ConcurrentHashMap<String, AutofillPendingTicket>()
+    private val fillTickets = ConcurrentHashMap<String, AutofillPendingTicket>()
+    private val saveTickets = ConcurrentHashMap<String, AutofillPendingSaveTicket>()
 
-    fun mint(ticket: AutofillPendingTicket): String {
+    fun mintFill(ticket: AutofillPendingTicket): String {
         pruneExpired()
-        if (tickets.size >= MAX_ACTIVE_TICKETS) {
-            val oldestKey = tickets.entries.minByOrNull { it.value.createdElapsedMs }?.key
+        if (fillTickets.size >= MAX_ACTIVE_TICKETS) {
+            val oldestKey = fillTickets.entries.minByOrNull { it.value.createdElapsedMs }?.key
             if (oldestKey != null) {
-                tickets.remove(oldestKey)
+                fillTickets.remove(oldestKey)
             }
         }
-        val randomBytes = ByteArray(16).also { csprng.nextBytes(it) }
-        val id = randomBytes.joinToString("") { "%02x".format(it) }
-        tickets[id] = ticket
+        val id = generateRandomHexId()
+        fillTickets[id] = ticket
         return id
     }
 
-    fun consume(ticketId: String?): AutofillPendingTicket? {
+    fun consumeFill(ticketId: String?): AutofillPendingTicket? {
         if (ticketId.isNullOrBlank()) return null
         pruneExpired()
-        val removed = tickets.remove(ticketId) ?: return null
+        val removed = fillTickets.remove(ticketId) ?: return null
         val age = SystemClock.elapsedRealtime() - removed.createdElapsedMs
         return removed.takeIf { age in 0..TICKET_TTL_MS }
     }
 
+    fun mintSave(ticket: AutofillPendingSaveTicket): String {
+        pruneExpired()
+        if (saveTickets.size >= MAX_ACTIVE_TICKETS) {
+            val oldestKey = saveTickets.entries.minByOrNull { it.value.createdElapsedMs }?.key
+            if (oldestKey != null) {
+                saveTickets.remove(oldestKey)?.scrub()
+            }
+        }
+        val id = generateRandomHexId()
+        saveTickets[id] = ticket
+        return id
+    }
+
+    fun consumeSave(ticketId: String?): AutofillPendingSaveTicket? {
+        if (ticketId.isNullOrBlank()) return null
+        pruneExpired()
+        val removed = saveTickets.remove(ticketId) ?: return null
+        val age = SystemClock.elapsedRealtime() - removed.createdElapsedMs
+        return if (age in 0..TICKET_TTL_MS) {
+            removed
+        } else {
+            removed.scrub()
+            null
+        }
+    }
+
+    private fun generateRandomHexId(): String {
+        val randomBytes = ByteArray(16).also { csprng.nextBytes(it) }
+        return randomBytes.joinToString("") { "%02x".format(it) }
+    }
+
     private fun pruneExpired() {
         val now = SystemClock.elapsedRealtime()
-        val expiredKeys = tickets.entries
+        val expiredFillKeys = fillTickets.entries
             .filter { now - it.value.createdElapsedMs > TICKET_TTL_MS }
             .map { it.key }
-        for (key in expiredKeys) {
-            tickets.remove(key)
+        for (key in expiredFillKeys) {
+            fillTickets.remove(key)
+        }
+        val expiredSaveKeys = saveTickets.entries
+            .filter { now - it.value.createdElapsedMs > TICKET_TTL_MS }
+            .map { it.key }
+        for (key in expiredSaveKeys) {
+            saveTickets.remove(key)?.scrub()
         }
     }
 }
@@ -292,15 +395,22 @@ internal object CoyoteAutofillStructureParser {
         "com.android.chrome",
         "com.chrome.beta",
         "com.chrome.dev",
+        "com.chrome.canary",
         "org.mozilla.firefox",
         "org.mozilla.fenix",
+        "org.mozilla.fenix.nightly",
         "org.mozilla.focus",
+        "org.mozilla.iceraven",
+        "org.mozilla.fennec_fdroid",
+        "us.spotco.fennec_dos",
         "com.brave.browser",
         "com.microsoft.emmx",
         "com.sec.android.app.sbrowser",
         "com.duckduckgo.mobile.android",
         "com.vivaldi.browser",
+        "com.opera.browser",
         "org.chromium.chrome",
+        "org.cromite.cromite",
     )
 
     fun parseAndResolve(
@@ -334,16 +444,17 @@ internal object CoyoteAutofillStructureParser {
 
         if (isVerifiedBrowser) {
             // Browser packages MUST NEVER fall back to APK autofill; every captured field must
-            // share one verified HTTPS `effectiveDomain`.
-            val uDom = acc.usernameDomain
-            val pDom = acc.passwordDomain
-            if (acc.usernameId != null && uDom == null) return null
-            if (acc.passwordId != null && pDom == null) return null
-            if (uDom != null && pDom != null && uDom != pDom) return null
-            val verifiedDomain = pDom ?: uDom ?: return null
+            // share one verified `https://` (or loopback `http://`) origin.
+            val uOrigin = acc.usernameOrigin
+            val pOrigin = acc.passwordOrigin
+            if (acc.usernameId != null && uOrigin == null) return null
+            if (acc.passwordId != null && pOrigin == null) return null
+            if (uOrigin != null && pOrigin != null && uOrigin != pOrigin) return null
+            val verifiedOrigin = pOrigin ?: uOrigin ?: return null
+            val verifiedDomain = acc.passwordDomain ?: acc.usernameDomain ?: return null
             if (!isSanitizedWebDomain(verifiedDomain)) return null
             return ResolvedAutofillStructure(
-                origin = "https://$verifiedDomain",
+                origin = verifiedOrigin,
                 displayTitle = verifiedDomain,
                 usernameId = acc.usernameId,
                 passwordId = acc.passwordId,
@@ -387,14 +498,14 @@ internal object CoyoteAutofillStructureParser {
             }
             if (rawDomain.isNotBlank()) {
                 val cleaned = rawDomain.trim().lowercase()
-                if (!rawScheme.equals("https", ignoreCase = true)) {
-                    // Explicit `https` scheme is required; `null`, blank, or `http` fails closed!
+                val normalizedScheme = normalizeAllowedWebScheme(rawScheme, cleaned)
+                if (normalizedScheme == null) {
                     acc.sawInsecureWebScheme = true
                     effectiveDomain = cleaned
                     effectiveScheme = rawScheme.orEmpty()
                 } else {
                     effectiveDomain = cleaned
-                    effectiveScheme = "https"
+                    effectiveScheme = normalizedScheme
                 }
             }
         } else if (!rawScheme.isNullOrBlank()) {
@@ -402,9 +513,18 @@ internal object CoyoteAutofillStructureParser {
                 acc.sawUntrustedWebDomain = true
                 return
             }
-            if (!rawScheme.equals("https", ignoreCase = true)) {
+            val normalizedScheme = if (!effectiveDomain.isNullOrBlank()) {
+                normalizeAllowedWebScheme(rawScheme, effectiveDomain)
+            } else if (rawScheme.equals("https", ignoreCase = true)) {
+                "https"
+            } else {
+                null
+            }
+            if (normalizedScheme == null) {
                 acc.sawInsecureWebScheme = true
                 effectiveScheme = rawScheme
+            } else {
+                effectiveScheme = normalizedScheme
             }
         }
 
@@ -423,33 +543,38 @@ internal object CoyoteAutofillStructureParser {
                     hintText.contains("email") || hintText.contains("username")
                 )
 
-            val verifiedSubtreeDomain = if (
-                !effectiveDomain.isNullOrBlank() &&
-                effectiveScheme.equals("https", ignoreCase = true)
-            ) {
-                effectiveDomain
+            val verifiedScheme = if (!effectiveDomain.isNullOrBlank()) {
+                normalizeAllowedWebScheme(effectiveScheme, effectiveDomain)
+            } else {
+                null
+            }
+            val verifiedSubtreeDomain = if (verifiedScheme != null) effectiveDomain else null
+            val verifiedSubtreeOrigin = if (verifiedScheme != null && verifiedSubtreeDomain != null) {
+                "$verifiedScheme://$verifiedSubtreeDomain"
             } else {
                 null
             }
 
             if (isPassword) {
-                if (isVerifiedBrowser && verifiedSubtreeDomain == null) {
+                if (isVerifiedBrowser && verifiedSubtreeOrigin == null) {
                     acc.sawInvalidBrowserField = true
                 } else if (acc.passwordId == null) {
                     acc.passwordId = node.autofillId
                     acc.passwordValue = textVal
                     acc.passwordDomain = verifiedSubtreeDomain
-                } else if (isVerifiedBrowser && acc.passwordDomain != verifiedSubtreeDomain) {
+                    acc.passwordOrigin = verifiedSubtreeOrigin
+                } else if (isVerifiedBrowser && acc.passwordOrigin != verifiedSubtreeOrigin) {
                     acc.sawInvalidBrowserField = true
                 }
             } else if (isUsername) {
-                if (isVerifiedBrowser && verifiedSubtreeDomain == null) {
+                if (isVerifiedBrowser && verifiedSubtreeOrigin == null) {
                     acc.sawInvalidBrowserField = true
                 } else if (acc.usernameId == null) {
                     acc.usernameId = node.autofillId
                     acc.usernameValue = textVal
                     acc.usernameDomain = verifiedSubtreeDomain
-                } else if (isVerifiedBrowser && acc.usernameDomain != verifiedSubtreeDomain) {
+                    acc.usernameOrigin = verifiedSubtreeOrigin
+                } else if (isVerifiedBrowser && acc.usernameOrigin != verifiedSubtreeOrigin) {
                     acc.sawInvalidBrowserField = true
                 }
             }
@@ -465,6 +590,48 @@ internal object CoyoteAutofillStructureParser {
             )
             if (acc.sawUntrustedWebDomain) return
         }
+    }
+
+    private fun normalizeAllowedWebScheme(rawScheme: String?, cleanedDomain: String): String? {
+        if (rawScheme.equals("https", ignoreCase = true)) {
+            return "https"
+        }
+        if (rawScheme.equals("http", ignoreCase = true) && isLoopbackWebDomain(cleanedDomain)) {
+            return "http"
+        }
+        return null
+    }
+
+    private fun isLoopbackWebDomain(domain: String): Boolean {
+        if (!isSanitizedWebDomain(domain)) return false
+        val host: String
+        val portPart: String?
+        if (domain.startsWith("[")) {
+            val closeIdx = domain.indexOf(']')
+            if (closeIdx <= 1) return false
+            host = domain.substring(0, closeIdx + 1)
+            val rest = domain.substring(closeIdx + 1)
+            portPart = when {
+                rest.isEmpty() -> null
+                rest.startsWith(":") -> rest.substring(1)
+                else -> return false
+            }
+        } else {
+            val colonIdx = domain.indexOf(':')
+            if (colonIdx == -1) {
+                host = domain
+                portPart = null
+            } else {
+                if (domain.indexOf(':', colonIdx + 1) != -1) return false
+                host = domain.substring(0, colonIdx)
+                portPart = domain.substring(colonIdx + 1)
+            }
+        }
+        if (portPart != null) {
+            val port = portPart.toIntOrNull() ?: return false
+            if (port !in 1..65535) return false
+        }
+        return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
     }
 
     private fun isSanitizedWebDomain(domain: String): Boolean {
@@ -525,6 +692,8 @@ internal object CoyoteAutofillStructureParser {
         var passwordValue: String? = null
         var usernameDomain: String? = null
         var passwordDomain: String? = null
+        var usernameOrigin: String? = null
+        var passwordOrigin: String? = null
         var sawUntrustedWebDomain: Boolean = false
         var sawInsecureWebScheme: Boolean = false
         var sawInvalidBrowserField: Boolean = false

@@ -356,6 +356,8 @@ struct ServerInner {
     emergency_ceremony_completing: AtomicBool,
     /// Coordinates OS-Keychain-sealed browser extension pairings, 4-word tickets, and HMAC replay caches.
     browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator,
+    /// Daemon-owned 30s auto-clearing concealed OS clipboard coordinator for browser extension copies.
+    clipboard: Arc<DaemonClipboardCoordinator>,
     /// Deterministic test-only wall-clock and waiting-timer offset in seconds (`0` in production).
     simulated_clock_offset_secs: AtomicI64,
 }
@@ -799,120 +801,25 @@ impl DaemonServer {
             Zeroizing::new(serde_json::to_vec(&auth).map_err(|_| VaultError::Serialization)?)
                 .as_slice(),
         )?;
-        let auto_compact_threshold = random_auto_compact_threshold()?;
-        let activity_notifier = Arc::new(VaultActivityNotifier::new());
-        let idle_probe_cache = Arc::new(IdleProbeCache::new());
-        let mut session = Session::with_all_providers(
-            config.state_dir.clone(),
-            Arc::clone(&biometric),
-            config.idle_timeout,
-            config.max_lifetime,
-            config.allow_soft_biometric,
-            Arc::clone(&hardware_factory),
-            Arc::clone(&keychain),
-        );
-        session.set_anti_harvest_policy(config.anti_harvest_policy);
-        session.set_idle_provider(Arc::clone(&idle_provider));
-        session.set_idle_probe_cache(
-            Arc::clone(&idle_probe_cache),
-            config.screen_lock_probe_grace,
-        );
-        session.set_activity_notifier(Arc::clone(&activity_notifier));
-        session.set_lock_on_screen_lock(config.lock_on_screen_lock, Instant::now());
-        let inner = Arc::new(ServerInner {
-            profile_sync_locks: Mutex::new(BTreeMap::new()),
-            sync_in_flight: (Mutex::new(SyncInFlightState::default()), Condvar::new()),
-            session: Mutex::new(session),
-            activity_notifier,
-            shutdown: AtomicBool::new(false),
-            shutdown_signal: (Mutex::new(false), Condvar::new()),
-            listener_endpoint: endpoint,
-            accept_exited: (Mutex::new(false), Condvar::new()),
-            active_clients: AtomicUsize::new(0),
-            state_dir: config.state_dir,
-            runtime_dir: config.runtime_dir.clone(),
+        let runtime_dir = config.runtime_dir.clone();
+        let idle_timeout = config.idle_timeout;
+        let idle_probe_interval = config.idle_probe_interval;
+        let autolock_check_interval = config.autolock_check_interval;
+        let auto_sync_interval = config.auto_sync_interval;
+        let (inner, idle_probe_cache) = build_server_inner(
+            config,
+            endpoint,
             biometric,
-            hardware_factory,
             keychain,
-            relay_helper_path: config.relay_helper_path,
-            archive_worker_path: config.archive_worker_path,
-            kdf_params: config.kdf_params,
-            argon2_evaluations: AtomicUsize::new(0),
-            idle_probe_exited: (Mutex::new(false), Condvar::new()),
-            auto_sync_exited: (Mutex::new(false), Condvar::new()),
-            unlocked_idle_timeout_secs: AtomicU64::new(if config.idle_timeout.is_zero() {
-                0
-            } else {
-                config.idle_timeout.as_secs().max(1)
-            }),
-            last_sampled_idle_secs: AtomicU64::new(0),
-            sync_blob_gc_grace: config.sync_blob_gc_grace,
-            watcher_paused: AtomicBool::new(false),
-            auto_compact_threshold: AtomicU32::new(auto_compact_threshold),
-            outbound_dirty: AtomicBool::new(false),
-            first_dirty_mutation_ms: AtomicU64::new(0),
-            last_local_mutation_ms: AtomicU64::new(0),
-            vault_generation: AtomicU64::new(0),
-            last_synced_unix: AtomicI64::new(0),
-            last_sync_error: Mutex::new(None),
-            sync_warning: Mutex::new(None),
-            distress_verify_attempts: Mutex::new(std::collections::VecDeque::new()),
-            profile_registry_lock: Mutex::new(()),
-            distress_artifact_lock: Mutex::new(()),
-            rotated_slot_stamps: Mutex::new(std::collections::VecDeque::new()),
-            distress_epoch: AtomicU64::new(1),
-            distress_wipe_epoch: AtomicU64::new(1),
-            active_distress_count: AtomicUsize::new(0),
-            started_at: Instant::now(),
-            external_distress_until_ms: AtomicU64::new(0),
-            distress_displaced_targets: Mutex::new((Vec::new(), Vec::new())),
-            distress_status_cache: Mutex::new(None),
-            provider_registry: config.provider_registry,
-            breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
-            guardian_claim_timers: Mutex::new(BTreeMap::new()),
-            emergency_ceremony_lock: Mutex::new(()),
-            emergency_ceremony_epoch: AtomicU64::new(1),
-            emergency_ceremony_completing: AtomicBool::new(false),
-            browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator::new(),
-            simulated_clock_offset_secs: AtomicI64::new(0),
-        });
-        {
-            let displaced_inner = Arc::downgrade(&inner);
-            if let Ok(mut session_guard) = inner.session.lock() {
-                session_guard.set_displaced_resident_hook(Arc::new(move |pid, paths| {
-                    if let Some(live_inner) = displaced_inner.upgrade() {
-                        live_inner.stash_displaced_resident_if_distress_active(pid, paths);
-                    }
-                }));
-            }
-        }
-        let cancel_breach = Arc::clone(&inner.breach_coordinator);
-        let lock_idle_provider = Arc::clone(&idle_provider);
-        let lock_inner = Arc::downgrade(&inner);
-        inner.activity_notifier.set_on_lock_hook(Arc::new(move || {
-            cancel_breach.request_cancel();
-            lock_idle_provider.on_session_locked();
-            if let Some(live_inner) = lock_inner.upgrade() {
-                live_inner.browser_bridge.clear_pending_ticket();
-                live_inner.last_sampled_idle_secs.store(0, Ordering::SeqCst);
-                live_inner.outbound_dirty.store(false, Ordering::SeqCst);
-                live_inner
-                    .first_dirty_mutation_ms
-                    .store(0, Ordering::SeqCst);
-                if let Ok(mut slot) = live_inner.last_sync_error.lock() {
-                    *slot = None;
-                }
-                if let Ok(mut warning) = live_inner.sync_warning.lock() {
-                    *warning = None;
-                }
-            }
-        }));
+            hardware_factory,
+            &idle_provider,
+        )?;
         let probe_inner = Arc::clone(&inner);
         let probe_cache = Arc::clone(&idle_probe_cache);
-        let probe_interval = if !config.idle_timeout.is_zero() {
-            config.idle_probe_interval.min(config.idle_timeout / 4)
+        let probe_interval = if !idle_timeout.is_zero() {
+            idle_probe_interval.min(idle_timeout / 4)
         } else {
-            config.idle_probe_interval
+            idle_probe_interval
         }
         .max(Duration::from_millis(10));
         let idle_probe_thread = thread::Builder::new()
@@ -977,9 +884,7 @@ impl DaemonServer {
             .map_err(VaultError::Io)?;
         let timer_inner = Arc::clone(&inner);
         let timer_key = Arc::clone(&ipc_key);
-        let autolock_interval = config
-            .autolock_check_interval
-            .max(Duration::from_millis(20));
+        let autolock_interval = autolock_check_interval.max(Duration::from_millis(20));
         let timer_thread = thread::Builder::new()
             .name("coyoted-autolock".into())
             .spawn(move || {
@@ -1019,14 +924,14 @@ impl DaemonServer {
             })
             .map_err(VaultError::Io)?;
         let auto_sync_inner = Arc::clone(&inner);
-        let auto_sync_interval = config.auto_sync_interval.max(Duration::from_millis(50));
+        let auto_sync_interval = auto_sync_interval.max(Duration::from_millis(50));
         let auto_sync_thread = thread::Builder::new()
             .name("coyoted-autosync".into())
             .spawn(move || auto_sync_loop(auto_sync_inner, auto_sync_interval))
             .map_err(VaultError::Io)?;
         Ok(Self {
             inner,
-            runtime_dir: config.runtime_dir,
+            runtime_dir,
             ipc_key,
             cleaned_up: AtomicBool::new(false),
             accept_thread: Some(accept_thread),
@@ -1128,6 +1033,47 @@ impl DaemonServer {
             .store(offset_secs, Ordering::SeqCst);
     }
 
+    /// Toggles `watcher_paused` in integration tests to verify non-destructive status handling
+    /// during transient pause windows without triggering Distress artifact destruction.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle.
+    /// * `paused` - Whether background watcher state should report paused.
+    ///
+    /// # Returns
+    /// `()` after storing `paused` atomically.
+    pub fn set_watcher_paused_for_testing(&self, paused: bool) {
+        self.inner.watcher_paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Installs an in-memory simulated clipboard sink on this daemon instance so integration tests
+    /// can verify concealed browser secret copies and lock/timeout scrubbing without touching the
+    /// host workstation's system pasteboard.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle whose concealed clipboard coordinator receives the sink.
+    ///
+    /// # Returns
+    /// Shared `Arc<Mutex<Option<SensitiveString>>>` capturing the current active clipboard value.
+    pub fn install_simulated_clipboard_for_testing(&self) -> Arc<Mutex<Option<SensitiveString>>> {
+        self.inner.clipboard.install_test_sink()
+    }
+
+    /// Overrides the daemon's concealed clipboard auto-clear countdown in milliseconds for fast
+    /// deterministic integration tests.
+    ///
+    /// # Arguments
+    /// * `&self` - `DaemonServer` handle.
+    /// * `delay_ms` - Auto-clear duration in milliseconds (`>= 10`).
+    ///
+    /// # Returns
+    /// `()` after storing `delay_ms` and waking any active clipboard timer thread.
+    pub fn set_clipboard_clear_delay_ms_for_testing(&self, delay_ms: u64) {
+        self.inner
+            .clipboard
+            .set_clear_delay_ms_for_testing(delay_ms);
+    }
+
     /// Cold-locks the in-memory `Session` (zeroizing all vault keys and soft capsules), cancels
     /// breach workers, joins background threads, and zero-wipes `coyoted.auth` (plus Unix socket)
     /// if still owned by this server's `ipc_key`.
@@ -1139,6 +1085,10 @@ impl DaemonServer {
     /// `()` after cold-locking session memory, joining workers, and removing owned runtime files.
     pub fn stop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.clipboard.shutdown();
+        self.inner
+            .browser_bridge
+            .flush_dirty_cache(&self.inner.state_dir, self.inner.keychain.as_ref());
         let pending_forced = {
             let mut session = self
                 .inner
@@ -1243,6 +1193,140 @@ impl DaemonServer {
             cleanup_endpoint_if_owned(&self.runtime_dir, &self.ipc_key);
         }
     }
+}
+
+/// Constructs and wires [`ServerInner`] (including `displaced_resident_hook` and non-blocking
+/// `on_lock_hook`) for [`DaemonServer::start_with_idle_provider`] and in-process unit tests.
+///
+/// # Arguments
+/// * `config` - Validated [`ServerConfig`] consumed into [`ServerInner`].
+/// * `endpoint` - Bound IPC endpoint descriptor string.
+/// * `biometric` - [`BiometricProvider`] implementation.
+/// * `keychain` - [`KeychainProvider`] implementation.
+/// * `hardware_factory` - [`HardwareProviderFactory`] implementation.
+/// * `idle_provider` - Shared [`crate::session::SystemIdleProvider`] notified on session lock.
+///
+/// # Returns
+/// * `Ok((Arc<ServerInner>, Arc<IdleProbeCache>))` ready to process requests, or `Err(VaultError)`.
+fn build_server_inner(
+    config: ServerConfig,
+    endpoint: String,
+    biometric: Arc<dyn BiometricProvider>,
+    keychain: Arc<dyn KeychainProvider>,
+    hardware_factory: Arc<dyn HardwareProviderFactory>,
+    idle_provider: &Arc<dyn crate::session::SystemIdleProvider>,
+) -> Result<(Arc<ServerInner>, Arc<IdleProbeCache>), VaultError> {
+    let auto_compact_threshold = random_auto_compact_threshold()?;
+    let activity_notifier = Arc::new(VaultActivityNotifier::new());
+    let idle_probe_cache = Arc::new(IdleProbeCache::new());
+    let mut session = Session::with_all_providers(
+        config.state_dir.clone(),
+        Arc::clone(&biometric),
+        config.idle_timeout,
+        config.max_lifetime,
+        config.allow_soft_biometric,
+        Arc::clone(&hardware_factory),
+        Arc::clone(&keychain),
+    );
+    session.set_anti_harvest_policy(config.anti_harvest_policy);
+    session.set_idle_provider(Arc::clone(idle_provider));
+    session.set_idle_probe_cache(
+        Arc::clone(&idle_probe_cache),
+        config.screen_lock_probe_grace,
+    );
+    session.set_activity_notifier(Arc::clone(&activity_notifier));
+    session.set_lock_on_screen_lock(config.lock_on_screen_lock, Instant::now());
+    let inner = Arc::new(ServerInner {
+        profile_sync_locks: Mutex::new(BTreeMap::new()),
+        sync_in_flight: (Mutex::new(SyncInFlightState::default()), Condvar::new()),
+        session: Mutex::new(session),
+        activity_notifier,
+        shutdown: AtomicBool::new(false),
+        shutdown_signal: (Mutex::new(false), Condvar::new()),
+        listener_endpoint: endpoint,
+        accept_exited: (Mutex::new(false), Condvar::new()),
+        active_clients: AtomicUsize::new(0),
+        state_dir: config.state_dir,
+        runtime_dir: config.runtime_dir,
+        biometric,
+        hardware_factory,
+        keychain,
+        relay_helper_path: config.relay_helper_path,
+        archive_worker_path: config.archive_worker_path,
+        kdf_params: config.kdf_params,
+        argon2_evaluations: AtomicUsize::new(0),
+        idle_probe_exited: (Mutex::new(false), Condvar::new()),
+        auto_sync_exited: (Mutex::new(false), Condvar::new()),
+        unlocked_idle_timeout_secs: AtomicU64::new(if config.idle_timeout.is_zero() {
+            0
+        } else {
+            config.idle_timeout.as_secs().max(1)
+        }),
+        last_sampled_idle_secs: AtomicU64::new(0),
+        sync_blob_gc_grace: config.sync_blob_gc_grace,
+        watcher_paused: AtomicBool::new(false),
+        auto_compact_threshold: AtomicU32::new(auto_compact_threshold),
+        outbound_dirty: AtomicBool::new(false),
+        first_dirty_mutation_ms: AtomicU64::new(0),
+        last_local_mutation_ms: AtomicU64::new(0),
+        vault_generation: AtomicU64::new(0),
+        last_synced_unix: AtomicI64::new(0),
+        last_sync_error: Mutex::new(None),
+        sync_warning: Mutex::new(None),
+        distress_verify_attempts: Mutex::new(std::collections::VecDeque::new()),
+        profile_registry_lock: Mutex::new(()),
+        distress_artifact_lock: Mutex::new(()),
+        rotated_slot_stamps: Mutex::new(std::collections::VecDeque::new()),
+        distress_epoch: AtomicU64::new(1),
+        distress_wipe_epoch: AtomicU64::new(1),
+        active_distress_count: AtomicUsize::new(0),
+        started_at: Instant::now(),
+        external_distress_until_ms: AtomicU64::new(0),
+        distress_displaced_targets: Mutex::new((Vec::new(), Vec::new())),
+        distress_status_cache: Mutex::new(None),
+        provider_registry: config.provider_registry,
+        breach_coordinator: Arc::new(BreachAuditCoordinator::new()),
+        guardian_claim_timers: Mutex::new(BTreeMap::new()),
+        emergency_ceremony_lock: Mutex::new(()),
+        emergency_ceremony_epoch: AtomicU64::new(1),
+        emergency_ceremony_completing: AtomicBool::new(false),
+        browser_bridge: crate::browser_bridge::BrowserBridgeCoordinator::new(),
+        clipboard: DaemonClipboardCoordinator::new(),
+        simulated_clock_offset_secs: AtomicI64::new(0),
+    });
+    {
+        let displaced_inner = Arc::downgrade(&inner);
+        if let Ok(mut session_guard) = inner.session.lock() {
+            session_guard.set_displaced_resident_hook(Arc::new(move |pid, paths| {
+                if let Some(live_inner) = displaced_inner.upgrade() {
+                    live_inner.stash_displaced_resident_if_distress_active(pid, paths);
+                }
+            }));
+        }
+    }
+    let cancel_breach = Arc::clone(&inner.breach_coordinator);
+    let lock_idle_provider = Arc::clone(idle_provider);
+    let lock_inner = Arc::downgrade(&inner);
+    inner.activity_notifier.set_on_lock_hook(Arc::new(move || {
+        cancel_breach.request_cancel();
+        lock_idle_provider.on_session_locked();
+        if let Some(live_inner) = lock_inner.upgrade() {
+            live_inner.browser_bridge.clear_pending_ticket();
+            live_inner.clipboard.request_scrub_nonblocking();
+            live_inner.last_sampled_idle_secs.store(0, Ordering::SeqCst);
+            live_inner.outbound_dirty.store(false, Ordering::SeqCst);
+            live_inner
+                .first_dirty_mutation_ms
+                .store(0, Ordering::SeqCst);
+            if let Ok(mut slot) = live_inner.last_sync_error.lock() {
+                *slot = None;
+            }
+            if let Ok(mut warning) = live_inner.sync_warning.lock() {
+                *warning = None;
+            }
+        }
+    }));
+    Ok((inner, idle_probe_cache))
 }
 
 impl Drop for DaemonServer {
@@ -2481,6 +2565,7 @@ pub fn default_runtime_dir() -> Result<PathBuf, VaultError> {
 
 /// Internal request-execution error distinguishing ordinary `VaultError` failures from
 /// Anti-Harvesting Velocity Guard cold-locks and missing/insufficient `StepUpAuth`.
+#[cfg_attr(test, derive(Debug))]
 enum RequestError {
     Vault(VaultError),
     HarvestLocked,
@@ -2573,6 +2658,9 @@ fn process_request_inner(
             | DaemonRequest::ReverifyMasterPassword { .. }
             | DaemonRequest::SetMasterPasswordCadence { .. }
             | DaemonRequest::FinalizeRecoveryKitRotation
+            | DaemonRequest::CompleteBrowserPairing { .. }
+            | DaemonRequest::RevokeBrowserPairing { .. }
+            | DaemonRequest::BrowserRevokeSelf { .. }
     );
     let unlocks = matches!(
         &request,
@@ -2793,6 +2881,7 @@ fn process_request_inner(
                 let st = session.lock(hard, now);
                 (prior, st)
             };
+            inner.clipboard.scrub_active();
             if hard && let Some(pid) = prior_pid {
                 inner.wait_for_inflight_sync_bounded(&[pid], Duration::from_millis(500));
             }
@@ -2805,6 +2894,7 @@ fn process_request_inner(
                 .and_then(|reg| reg.most_recent().map(|entry| entry.profile_id));
             let (state, locked_pid) =
                 lock_session(inner)?.lock_requiring_master_password(fallback_pid, now);
+            inner.clipboard.scrub_active();
             if let Some(pid) = locked_pid {
                 persist_forced_password_profiles(inner, &[pid]);
                 inner.wait_for_inflight_sync_bounded(&[pid], Duration::from_millis(500));
@@ -2858,6 +2948,38 @@ fn process_request_inner(
             ref current,
             ref distress_pin,
         } => Ok(set_distress_pin(inner, current, distress_pin, now)?),
+        DaemonRequest::GetDistressStatus => {
+            let (profile, vault_path) = {
+                let mut session = lock_session(inner)?;
+                let (profile, _) = session.unlocked_profile_with_epoch(now)?;
+                let vpath = session.current_vault_path(now)?;
+                (profile, vpath)
+            };
+            let current_epoch = inner.distress_epoch.load(Ordering::SeqCst);
+            let cached = inner
+                .distress_status_cache
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    (*guard).filter(|(id, ep, _)| *id == profile.profile_id && *ep == current_epoch)
+                })
+                .map(|(_, _, configured)| configured);
+            let configured = match cached {
+                Some(val) => val,
+                None => {
+                    let val = distress::configuration_status(
+                        &inner.state_dir,
+                        inner.keychain.as_ref(),
+                        &vault_path,
+                    )?;
+                    if let Ok(mut guard) = inner.distress_status_cache.lock() {
+                        *guard = Some((profile.profile_id, current_epoch, val));
+                    }
+                    val
+                }
+            };
+            Ok(DaemonResponse::DistressStatus { configured })
+        }
         DaemonRequest::VerifyDistressPin { ref candidate_pin } => {
             Ok(verify_distress_pin(inner, candidate_pin, now)?)
         }
@@ -2873,6 +2995,10 @@ fn process_request_inner(
         } => Ok(export_device_key_backup(inner, current, out_path, now)?),
         DaemonRequest::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
+            inner.clipboard.shutdown();
+            inner
+                .browser_bridge
+                .flush_dirty_cache(&inner.state_dir, inner.keychain.as_ref());
             inner.breach_coordinator.request_cancel();
             let pending_forced = {
                 let mut session = inner
@@ -3203,6 +3329,11 @@ fn process_request_inner(
             })?;
             Ok(DaemonResponse::Files { files })
         }
+        DaemonRequest::GetFileInfo { file_id } => {
+            let file = lock_session(inner)?
+                .with_vault(now, |vault| vault.get_file_summary(&file_id).map(file_view))?;
+            Ok(DaemonResponse::FileInfo { file })
+        }
         DaemonRequest::AddFileFromPath {
             ref input_path,
             ref filename,
@@ -3422,14 +3553,26 @@ fn process_request_inner(
                 Ok(vault
                     .list_slots()?
                     .into_iter()
-                    .map(|slot| KeySlotView {
-                        slot_id: slot.slot_id,
-                        label: slot.label.clone(),
-                        requires_keyfile: slot.requires_keyfile,
-                        keychain_backed: inner.keychain.has_slot_key(&slot.slot_id),
-                        has_yubikey: slot.yubikey_config.is_some(),
-                        created_at_unix: slot.created_at_unix,
-                        active: slot.slot_id == active,
+                    .map(|slot| {
+                        let yubikey_factor_label =
+                            slot.yubikey_config.as_ref().map(|config| match config {
+                                YubiKeyConfig::OtpHmacSha1 { slot: otp_slot, .. } => {
+                                    format!("yubikey-otp-slot-{}", otp_slot.number())
+                                }
+                                YubiKeyConfig::Fido2HmacSecret { .. } => {
+                                    "yubikey-fido2-hmac-secret".to_owned()
+                                }
+                            });
+                        KeySlotView {
+                            slot_id: slot.slot_id,
+                            label: slot.label.clone(),
+                            requires_keyfile: slot.requires_keyfile,
+                            keychain_backed: inner.keychain.has_slot_key(&slot.slot_id),
+                            has_yubikey: slot.yubikey_config.is_some(),
+                            yubikey_factor_label,
+                            created_at_unix: slot.created_at_unix,
+                            active: slot.slot_id == active,
+                        }
                     })
                     .collect())
             })?;
@@ -3516,6 +3659,90 @@ fn process_request_inner(
                     .collect())
             })?;
             Ok(DaemonResponse::Folders { folders })
+        }
+        DaemonRequest::ListFolderMembers { folder_id } => {
+            let (name, key_epoch, members) = lock_session(inner)?.with_vault(now, |vault| {
+                let record = vault.shared_folder_record(&folder_id)?;
+                let meta = record
+                    .shared_folder
+                    .as_ref()
+                    .ok_or(VaultError::AuthenticationFailed)?;
+                let members = meta
+                    .members
+                    .iter()
+                    .map(|member| crate::protocol::SharedFolderMemberView {
+                        label: member.label.clone(),
+                        fingerprint: member.fingerprint.clone(),
+                        is_owner: member.fingerprint == meta.owner_fingerprint,
+                    })
+                    .collect::<Vec<_>>();
+                Ok((record.title.clone(), meta.key_epoch, members))
+            })?;
+            Ok(DaemonResponse::FolderMembers {
+                folder_id,
+                name,
+                key_epoch,
+                members,
+            })
+        }
+        DaemonRequest::UnshareFolderItem { id } => {
+            let now_unix = current_unix_seconds()?;
+            let mut session = lock_session(inner)?;
+            let (new_id, attachments) = session.with_vault_mut(now, |vault| {
+                let existing = vault.get_item(&id)?;
+                if existing.trashed_at_unix.is_some() {
+                    return Err(VaultError::Crypto(
+                        "restore item from Trash before unsharing",
+                    ));
+                }
+                let Some(shared_fid) = existing.folder_id else {
+                    return Err(VaultError::Crypto("item is not in a shared folder"));
+                };
+                let mut personal_clone = existing;
+                if personal_clone.personal_folder_id.is_some() {
+                    personal_clone.personal_folder_id =
+                        vault.get_item_summary(&id)?.personal_folder_id;
+                }
+                personal_clone.folder_id = None;
+                personal_clone.updated_at_unix = now_unix.max(personal_clone.updated_at_unix);
+                let attachments: Vec<_> = vault
+                    .list_files_filtered(Some(shared_fid), Some(id))?
+                    .into_iter()
+                    .filter(|att| att.trashed_at_unix.is_none())
+                    .collect();
+                let created_id = vault.add_item(&personal_clone)?;
+                Ok((created_id, attachments))
+            })?;
+            session.sync_summary_index_items(&[new_id]);
+            for att in &attachments {
+                let clone_res = session.with_vault_mut(now, |vault| {
+                    let dec = vault.get_file(&att.id)?;
+                    vault.add_file(NewFileInput {
+                        filename: att.filename.clone(),
+                        mime_type: att.mime_type.clone(),
+                        notes: att.notes.clone(),
+                        updated_at_unix: now_unix,
+                        folder_id: None,
+                        parent_id: Some(new_id),
+                        bytes: &dec.bytes,
+                    })
+                });
+                match clone_res {
+                    Ok(_) => session.sync_summary_index_items(&[new_id]),
+                    Err(err) => {
+                        let _ = session.with_vault_mut(now, |vault| vault.delete_item(&new_id));
+                        session.sync_summary_index_removed_item(new_id);
+                        return Err(err.into());
+                    }
+                }
+            }
+            if let Err(err) = session.with_vault_mut(now, |vault| vault.delete_item(&id)) {
+                let _ = session.with_vault_mut(now, |vault| vault.delete_item(&new_id));
+                session.sync_summary_index_removed_item(new_id);
+                return Err(err.into());
+            }
+            session.sync_summary_index_removed_item(id);
+            Ok(DaemonResponse::ItemAdded { id: new_id })
         }
         DaemonRequest::CreateSharedFolder { ref name } => {
             validate_folder_name(name)?;
@@ -4530,6 +4757,29 @@ fn process_request_inner(
             item_id,
             now,
         )?),
+        DaemonRequest::BrowserCopyAutofillSecret {
+            ref extension_origin,
+            ref auth,
+            ref tab_origin,
+            item_id,
+            copy_field,
+        } => Ok(browser_copy_autofill_secret(
+            inner,
+            extension_origin,
+            auth,
+            tab_origin,
+            item_id,
+            copy_field,
+            now,
+        )?),
+        DaemonRequest::BrowserLockVault {
+            ref extension_origin,
+            ref auth,
+        } => Ok(browser_lock_vault(inner, extension_origin, auth, now)?),
+        DaemonRequest::BrowserRevokeSelf {
+            ref extension_origin,
+            ref auth,
+        } => Ok(browser_revoke_self(inner, extension_origin, auth)?),
         DaemonRequest::BrowserGenerateSecret {
             ref extension_origin,
             ref auth,
@@ -4885,6 +5135,7 @@ fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant)
     inner.watcher_paused.store(true, Ordering::SeqCst);
     inner.bump_distress_wipe_epoch();
     inner.breach_coordinator.request_cancel();
+    inner.clipboard.request_scrub_nonblocking();
     let mut drain_pids = Vec::new();
     let (mut active_paths, pending_forced) = {
         let mut session = inner
@@ -4934,6 +5185,7 @@ fn neutralize_external_distress(inner: &ServerInner, active: bool, now: Instant)
     inner
         .browser_bridge
         .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
+    inner.clipboard.request_scrub_nonblocking();
     inner.bump_distress_wipe_epoch();
     if !active {
         inner.clear_external_distress_lease();
@@ -5037,6 +5289,7 @@ fn execute_matched_distress(
     inner.watcher_paused.store(true, Ordering::SeqCst);
     inner.bump_distress_wipe_epoch();
     inner.breach_coordinator.request_cancel();
+    inner.clipboard.request_scrub_nonblocking();
     let _ = resolved_shred;
     let mut drain_pids = vec![profile.profile_id];
     let (mut active_paths, pending_forced) = {
@@ -5105,6 +5358,7 @@ fn execute_matched_distress(
     inner
         .browser_bridge
         .wipe_on_distress(&inner.state_dir, inner.keychain.as_ref());
+    inner.clipboard.request_scrub_nonblocking();
     inner.bump_distress_wipe_epoch();
     inner.drain_displaced_distress_targets(&mut drain_pids, &mut Vec::new());
     inner.wait_for_inflight_sync_bounded(&drain_pids, Duration::from_millis(250));
@@ -5133,6 +5387,7 @@ fn item_summary_to_view(mut summary: coyote_vault_core::storage::ItemSummary) ->
         personal_folder_id: summary.personal_folder_id,
         tags: std::mem::take(&mut summary.tags),
         url: summary.url.take(),
+        additional_urls: std::mem::take(&mut summary.additional_urls),
         updated_at_unix: summary.updated_at_unix,
         folder_id: summary.folder_id,
         attachment_count: summary.attachment_count,
@@ -5433,9 +5688,10 @@ fn flush_profile_before_switch(
     Ok(())
 }
 
-/// Resets `ServerInner`'s runtime sync and breach-coordinator posture when adopting an unlocked
-/// vault session, scrubbing any stale `outbound_dirty`, debounce, `last_sync_error`, `sync_warning`,
-/// or `last_synced_unix` state carried over from a previous profile on direct `Unlocked(A) -> Unlocked(B)` switches.
+/// Resets `ServerInner`'s runtime sync, browser-pairing ticket, clipboard, and breach-coordinator
+/// posture when adopting an unlocked vault session, scrubbing any stale `outbound_dirty`, debounce,
+/// `last_sync_error`, `sync_warning`, `last_synced_unix`, pending browser ticket, or concealed
+/// clipboard state carried over from a previous profile on direct `Unlocked(A) -> Unlocked(B)` switches.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -5464,6 +5720,8 @@ fn reset_runtime_sync_posture_on_adopt(
         .store(pending_outbound, Ordering::SeqCst);
     inner.first_dirty_mutation_ms.store(0, Ordering::SeqCst);
     if changed_profile {
+        inner.browser_bridge.clear_pending_ticket();
+        inner.clipboard.request_scrub_nonblocking();
         inner.breach_coordinator.request_cancel();
         if let Ok(mut slot) = inner.last_sync_error.lock() {
             *slot = None;
@@ -9374,6 +9632,7 @@ fn request_mutates_vault(request: &DaemonRequest) -> bool {
             | DaemonRequest::RenamePersonalFolder { .. }
             | DaemonRequest::DeletePersonalFolder { .. }
             | DaemonRequest::CreateSharedFolder { .. }
+            | DaemonRequest::UnshareFolderItem { .. }
             | DaemonRequest::InviteFolderMemberToPath { .. }
             | DaemonRequest::RevokeFolderMemberToPath { .. }
             | DaemonRequest::AcceptFolderInviteFromPath { .. }
@@ -16821,9 +17080,60 @@ fn install_browser_native_host(
     })
 }
 
+/// Lightweight zero-subprocess pre-auth probe reporting whether `profile_id` has an enrolled
+/// hardware-free biometric split-secret slot ready for cold unlock (`0` OS keychain subprocesses
+/// and `0` `<data_dir>` filesystem probes).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `profile_id` - Registered vault profile UUID bound to the browser pairing.
+///
+/// # Returns
+/// * `true` when `profile_id` does not require a Master Password, biometrics are available, and at
+///   least one enrolled biometric slot requires neither YubiKey nor FIDO2; `false` otherwise.
+fn is_biometric_unlock_ready_for_profile(inner: &Arc<ServerInner>, profile_id: Uuid) -> bool {
+    let Ok(registry) = VaultProfileRegistry::load(&inner.state_dir) else {
+        return false;
+    };
+    let Some(profile) = registry.get(&profile_id) else {
+        return false;
+    };
+    let now_unix = current_unix_seconds().ok();
+    let master_password_required = lock_session(inner)
+        .ok()
+        .is_some_and(|session| session.is_profile_master_password_required(profile, now_unix));
+    if master_password_required {
+        return false;
+    }
+    let enrolled = enrolled_biometric_slot_ids(&inner.state_dir);
+    if enrolled.is_empty() || !inner.biometric.is_available() {
+        return false;
+    }
+    let resolved_vault_path = if profile
+        .cache_vault_path
+        .parent()
+        .is_some_and(|parent| parent.exists())
+    {
+        resolve_with_existing_ancestor(&profile.cache_vault_path)
+            .unwrap_or_else(|_| profile.cache_vault_path.clone())
+    } else {
+        profile.cache_vault_path.clone()
+    };
+    if !resolved_vault_path.is_file() {
+        return false;
+    }
+    let Ok(slots) = Vault::inspect_preauth_slots(&resolved_vault_path) else {
+        return false;
+    };
+    slots
+        .iter()
+        .any(|slot| enrolled.contains(&slot.slot_id) && !slot.requires_yubikey && !slot.is_fido2)
+}
+
 /// Projects the browser-extension bridge posture (`BrowserBridgeState`), disclosing pairing label,
 /// biometric unlock availability, active profile name, and SimpleLogin readiness strictly when the
-/// daemon's active or selected profile matches `verified_pairing.profile_id`.
+/// daemon's active or selected profile matches `verified_pairing.profile_id`, and reporting
+/// `pairing_revoked: true` strictly when `pairing_id` was genuinely revoked or wiped by Distress.
 ///
 /// # Arguments
 /// * `inner` - Shared `ServerInner` state.
@@ -16840,33 +17150,127 @@ fn browser_bridge_status(
     now: Instant,
 ) -> Result<DaemonResponse, VaultError> {
     let _ = crate::browser_bridge::validate_extension_origin(extension_origin)?;
+    let Some(signed) = auth else {
+        return Ok(DaemonResponse::BrowserBridgeState {
+            state: SessionState::ColdLocked,
+            paired: false,
+            pairing_revoked: false,
+            pairing_label: None,
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        });
+    };
+    if inner.browser_bridge.is_distress_wiped() {
+        return Ok(DaemonResponse::BrowserBridgeState {
+            state: SessionState::ColdLocked,
+            paired: false,
+            pairing_revoked: true,
+            pairing_label: None,
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        });
+    }
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        let has_stored = inner.browser_bridge.has_stored_pairing(
+            &inner.state_dir,
+            inner.keychain.as_ref(),
+            signed.pairing_id,
+            extension_origin,
+        );
+        if inner.browser_bridge.is_distress_wiped() {
+            return Ok(DaemonResponse::BrowserBridgeState {
+                state: SessionState::ColdLocked,
+                paired: false,
+                pairing_revoked: true,
+                pairing_label: None,
+                biometric_unlock_available: false,
+                active_profile_name: None,
+                simplelogin_configured: false,
+            });
+        }
+        return Ok(DaemonResponse::BrowserBridgeState {
+            state: SessionState::ColdLocked,
+            paired: has_stored.unwrap_or(true),
+            pairing_revoked: false,
+            pairing_label: None,
+            biometric_unlock_available: false,
+            active_profile_name: None,
+            simplelogin_configured: false,
+        });
+    }
+
     let now_ms = server_unix_millis(inner)?;
     let status_fields = crate::browser_bridge::BrowserHmacFields {
         operation: "status",
         ..crate::browser_bridge::BrowserHmacFields::default()
     };
-    let verified_pairing = if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
-        None
-    } else {
-        auth.and_then(|signed| {
-            inner
-                .browser_bridge
-                .verify_authenticated_request(
-                    &inner.state_dir,
-                    inner.keychain.as_ref(),
-                    extension_origin,
-                    signed,
-                    &status_fields,
-                    now_ms,
-                )
-                .ok()
-        })
-        .filter(|pairing| {
-            VaultProfileRegistry::load(&inner.state_dir)
-                .ok()
-                .and_then(|reg| reg.get(&pairing.profile_id).cloned())
-                .is_some()
-        })
+    let pairing = match inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        signed,
+        &status_fields,
+        now_ms,
+    ) {
+        Ok(verified) => match VaultProfileRegistry::load(&inner.state_dir) {
+            Ok(reg) if reg.get(&verified.profile_id).is_some() => verified,
+            Ok(_) => {
+                return Ok(DaemonResponse::BrowserBridgeState {
+                    state: SessionState::ColdLocked,
+                    paired: false,
+                    pairing_revoked: true,
+                    pairing_label: None,
+                    biometric_unlock_available: false,
+                    active_profile_name: None,
+                    simplelogin_configured: false,
+                });
+            }
+            Err(_) => {
+                return Ok(DaemonResponse::BrowserBridgeState {
+                    state: SessionState::ColdLocked,
+                    paired: true,
+                    pairing_revoked: false,
+                    pairing_label: None,
+                    biometric_unlock_available: false,
+                    active_profile_name: None,
+                    simplelogin_configured: false,
+                });
+            }
+        },
+        Err(_) => {
+            if inner.browser_bridge.is_distress_wiped() {
+                return Ok(DaemonResponse::BrowserBridgeState {
+                    state: SessionState::ColdLocked,
+                    paired: false,
+                    pairing_revoked: true,
+                    pairing_label: None,
+                    biometric_unlock_available: false,
+                    active_profile_name: None,
+                    simplelogin_configured: false,
+                });
+            }
+            let (paired, pairing_revoked) = match inner.browser_bridge.has_stored_pairing(
+                &inner.state_dir,
+                inner.keychain.as_ref(),
+                signed.pairing_id,
+                extension_origin,
+            ) {
+                Ok(true) => (true, false),
+                Ok(false) => (false, true),
+                Err(_) => (false, inner.browser_bridge.is_distress_wiped()),
+            };
+            return Ok(DaemonResponse::BrowserBridgeState {
+                state: SessionState::ColdLocked,
+                paired,
+                pairing_revoked,
+                pairing_label: None,
+                biometric_unlock_available: false,
+                active_profile_name: None,
+                simplelogin_configured: false,
+            });
+        }
     };
 
     let (current_state, resident_pid, unlocked_profile_name, unlocked_sl) = {
@@ -16874,10 +17278,7 @@ fn browser_bridge_status(
         session.enforce_timeouts(now);
         let st = session.state();
         let res_pid = session.peek_resident_profile_and_keyfiles().0;
-        if let Some(ref pairing) = verified_pairing
-            && st == SessionState::Unlocked
-            && res_pid == Some(pairing.profile_id)
-        {
+        if st == SessionState::Unlocked && res_pid == Some(pairing.profile_id) {
             let profile_name = session
                 .active_profile(now)
                 .ok()
@@ -16901,17 +17302,6 @@ fn browser_bridge_status(
         }
     };
 
-    let Some(pairing) = verified_pairing else {
-        return Ok(DaemonResponse::BrowserBridgeState {
-            state: SessionState::ColdLocked,
-            paired: false,
-            pairing_label: None,
-            biometric_unlock_available: false,
-            active_profile_name: None,
-            simplelogin_configured: false,
-        });
-    };
-
     let selected_pid = match resident_pid {
         Some(pid) => Some(pid),
         None => resolve_requested_profile(&inner.state_dir, None)?.map(|p| p.profile_id),
@@ -16922,6 +17312,7 @@ fn browser_bridge_status(
         return Ok(DaemonResponse::BrowserBridgeState {
             state: SessionState::ColdLocked,
             paired: true,
+            pairing_revoked: false,
             pairing_label: Some(pairing.label.clone()),
             biometric_unlock_available: false,
             active_profile_name: None,
@@ -16930,17 +17321,7 @@ fn browser_bridge_status(
     }
 
     let biometric_unlock_available = if current_state != SessionState::Unlocked {
-        match inspect_profile(inner, Some(pairing.profile_id)) {
-            Ok(DaemonResponse::VaultInspection { ref inspection }) => {
-                inspection.valid_vault
-                    && inspection.biometric_available
-                    && inspection.biometric_enrolled
-                    && !inspection.biometric_requires_yubikey
-                    && !inspection.biometric_requires_fido2
-                    && !inspection.master_password_required
-            }
-            _ => false,
-        }
+        is_biometric_unlock_ready_for_profile(inner, pairing.profile_id)
     } else {
         false
     };
@@ -16948,6 +17329,7 @@ fn browser_bridge_status(
     Ok(DaemonResponse::BrowserBridgeState {
         state: current_state,
         paired: true,
+        pairing_revoked: false,
         pairing_label: Some(pairing.label.clone()),
         biometric_unlock_available,
         active_profile_name: unlocked_profile_name,
@@ -16994,6 +17376,7 @@ fn complete_browser_pairing(
         now,
         now_unix,
     )?;
+    inner.browser_bridge.clear_pending_ticket();
     Ok(DaemonResponse::BrowserPairingCompleted {
         profile_id: pairing.profile_id,
         pairing,
@@ -17110,6 +17493,7 @@ fn browser_unlock_with_biometric(
     Ok(DaemonResponse::BrowserBridgeState {
         state,
         paired: true,
+        pairing_revoked: false,
         pairing_label: Some(pairing.label.clone()),
         biometric_unlock_available: false,
         active_profile_name,
@@ -17279,6 +17663,1041 @@ fn browser_fill_autofill_credential(
         password,
         totp_code,
     })
+}
+
+/// Maximum secret byte size (`64 KiB`) accepted by [`DaemonClipboardCoordinator`].
+const MAX_DAEMON_CLIPBOARD_SECRET_BYTES: usize = 64 * 1024;
+/// Default auto-clear timeout (`30,000 ms`) for secrets copied to the concealed OS clipboard by `coyoted`.
+const DEFAULT_DAEMON_CLIPBOARD_CLEAR_MS: u64 = 30_000;
+/// Subprocess execution deadline (`5s`) for native pasteboard helpers (`osascript`, `powershell.exe`, `wl-copy`, `xclip`, `xsel`).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const DAEMON_CLIPBOARD_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One-shot macOS JXA (`osascript -l JavaScript`) script writing an atomic `NSPasteboardItem`
+/// tagged with `org.nspasteboard.ConcealedType`, `org.nspasteboard.LocalOnlyType`,
+/// `org.nspasteboard.TransientType`, and `org.nspasteboard.AutoGeneratedType` from UTF-8 `stdin`.
+#[cfg(target_os = "macos")]
+const DAEMON_MACOS_CONCEALED_PASTEBOARD_SCRIPT: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+const env = $.NSProcessInfo.processInfo.environment;
+const pbName = env.objectForKey('COYOTE_PASTEBOARD_NAME');
+const modeObj = env.objectForKey('COYOTE_PASTEBOARD_MODE');
+const concealed = modeObj.isNil() || ObjC.unwrap(modeObj) !== 'public';
+const pb = pbName.isNil() || ObjC.unwrap(pbName).length === 0
+    ? $.NSPasteboard.generalPasteboard
+    : $.NSPasteboard.pasteboardWithName(ObjC.unwrap(pbName));
+const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFileAndReturnError($());
+if (typeof pb.clearContents === 'function') {
+    pb.clearContents();
+}
+if (!data.isNil() && Number(data.length) > 0) {
+    const mutData = $.NSMutableData.dataWithData(data);
+    const text = $.NSString.alloc.initWithDataEncoding(mutData, $.NSUTF8StringEncoding);
+    if (text.isNil()) {
+        mutData.resetBytesInRange($.NSMakeRange(0, Number(mutData.length)));
+        throw new Error('pasteboard UTF-8 decode failed');
+    }
+    const item = $.NSPasteboardItem.alloc.init;
+    const empty = $.NSData.dataWithBytesLength($(), 0);
+    let markersOk = true;
+    if (concealed) {
+        markersOk = markersOk && Boolean(item.setDataForType(empty, 'org.nspasteboard.ConcealedType'));
+        markersOk = markersOk && Boolean(item.setDataForType(empty, 'org.nspasteboard.LocalOnlyType'));
+    }
+    markersOk = markersOk && Boolean(item.setDataForType(empty, 'org.nspasteboard.TransientType'));
+    markersOk = markersOk && Boolean(item.setDataForType(empty, 'org.nspasteboard.AutoGeneratedType'));
+    markersOk = markersOk && Boolean(item.setStringForType(text, 'public.utf8-plain-text'));
+    mutData.resetBytesInRange($.NSMakeRange(0, Number(mutData.length)));
+    if (!markersOk || !pb.writeObjects($.NSArray.arrayWithObject(item))) {
+        if (typeof pb.clearContents === 'function') {
+            pb.clearContents();
+        }
+        throw new Error('pasteboard atomic item write failed');
+    }
+}
+"#;
+
+/// Writes or clears UTF-8 text on macOS `NSPasteboard` with `ConcealedType` and `LocalOnlyType`
+/// markers via zeroizing `stdin` (`0` secret bytes on `argv` or environment).
+///
+/// # Arguments
+/// * `secret` - Optional [`SensitiveString`] to copy; `None` or empty clears the pasteboard.
+/// * `concealed` - `true` for concealed secrets; `false` for public text.
+///
+/// # Returns
+/// * `Ok(())` once committed or cleared, or `Err(VaultError)` if `osascript` fails or times out.
+#[cfg(target_os = "macos")]
+fn daemon_native_clipboard_write(
+    secret: Option<SensitiveString>,
+    concealed: bool,
+) -> Result<(), VaultError> {
+    let input = secret.unwrap_or_default();
+    let mut command = std::process::Command::new("/usr/bin/osascript");
+    command
+        .args([
+            "-l",
+            "JavaScript",
+            "-e",
+            DAEMON_MACOS_CONCEALED_PASTEBOARD_SCRIPT,
+        ])
+        .env(
+            "COYOTE_PASTEBOARD_MODE",
+            if concealed { "concealed" } else { "public" },
+        );
+    let status = crate::subprocess::run_command_stdin_null_io_with_timeout(
+        &mut command,
+        Some(input.as_str().as_bytes()),
+        DAEMON_CLIPBOARD_HELPER_TIMEOUT,
+    )
+    .map_err(VaultError::Io)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(VaultError::Crypto("native macOS pasteboard write failed"))
+    }
+}
+
+/// Writes or clears UTF-8 text on the Windows system clipboard via windowless STA PowerShell
+/// attaching `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+/// `CanIncludeInClipboardHistory = 0`, and `CanUploadToCloudClipboard = 0`.
+///
+/// # Arguments
+/// * `secret` - Optional [`SensitiveString`] piped over UTF-8 `stdin`; `None` or empty clears the clipboard.
+/// * `concealed` - `true` to attach monitor-exclusion markers for secrets.
+///
+/// # Returns
+/// * `Ok(())` when PowerShell commits or clears the clipboard, or `Err(VaultError)`.
+#[cfg(target_os = "windows")]
+fn daemon_native_clipboard_write(
+    secret: Option<SensitiveString>,
+    concealed: bool,
+) -> Result<(), VaultError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let powershell = sys_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !powershell.is_file() {
+        return Err(VaultError::Crypto(
+            "Windows System32 powershell.exe not found",
+        ));
+    }
+    let input = secret.unwrap_or_default();
+    let script = if input.as_str().is_empty() {
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear();"
+    } else if concealed {
+        r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false);
+$text = [Console]::In.ReadToEnd();
+try {
+    Add-Type -AssemblyName System.Windows.Forms;
+    $do = New-Object System.Windows.Forms.DataObject;
+    $do.SetText($text);
+    $zeroDword = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $zeroDwordCloud = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $ignoreMonitor = New-Object System.IO.MemoryStream (,[byte[]]@(0));
+    $ignoreViewer = New-Object System.IO.MemoryStream (,[byte[]]@(0));
+    $do.SetData('ExcludeClipboardContentFromMonitorProcessing', $false, $ignoreMonitor);
+    $do.SetData('Clipboard Viewer Ignore', $false, $ignoreViewer);
+    $do.SetData('CanIncludeInClipboardHistory', $false, $zeroDword);
+    $do.SetData('CanUploadToCloudClipboard', $false, $zeroDwordCloud);
+    [System.Windows.Forms.Clipboard]::SetDataObject($do, $true);
+} catch {
+    exit 1;
+}
+"#
+    } else {
+        r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false);
+$text = [Console]::In.ReadToEnd();
+try {
+    Add-Type -AssemblyName System.Windows.Forms;
+    $do = New-Object System.Windows.Forms.DataObject;
+    $do.SetText($text);
+    $zeroDword = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $zeroDwordCloud = New-Object System.IO.MemoryStream (,[byte[]]@(0,0,0,0));
+    $do.SetData('CanIncludeInClipboardHistory', $false, $zeroDword);
+    $do.SetData('CanUploadToCloudClipboard', $false, $zeroDwordCloud);
+    [System.Windows.Forms.Clipboard]::SetDataObject($do, $true);
+} catch {
+    exit 1;
+}
+"#
+    };
+    let mut command = std::process::Command::new(powershell);
+    command.creation_flags(CREATE_NO_WINDOW).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+        script,
+    ]);
+    let status = crate::subprocess::run_command_stdin_null_io_with_timeout(
+        &mut command,
+        Some(input.as_str().as_bytes()),
+        DAEMON_CLIPBOARD_HELPER_TIMEOUT,
+    )
+    .map_err(VaultError::Io)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(VaultError::Crypto("native Windows clipboard write failed"))
+    }
+}
+
+/// Verifies a trusted Linux clipboard executable under `/usr/bin`, `/bin`, `/usr/local/bin`, or
+/// NixOS `/run/current-system/sw/bin -> /nix/store/...` with `mode & 0o022 == 0`.
+///
+/// # Arguments
+/// * `candidate` - Candidate executable path.
+///
+/// # Returns
+/// * `true` when `candidate` is a verified root/system non-group/world-writable binary; `false` otherwise.
+#[cfg(target_os = "linux")]
+fn validate_trusted_linux_clipboard_helper(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(candidate).is_ok_and(|meta| {
+        meta.is_file() && !meta.file_type().is_symlink() && meta.permissions().mode() & 0o022 == 0
+    }) {
+        return true;
+    }
+    candidate.starts_with("/run/current-system/sw/bin")
+        && fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::canonicalize(candidate).is_ok_and(|resolved| {
+            resolved.starts_with("/nix/store/")
+                && fs::symlink_metadata(&resolved).is_ok_and(|meta| {
+                    meta.is_file()
+                        && !meta.file_type().is_symlink()
+                        && meta.permissions().mode() & 0o022 == 0
+                })
+        })
+}
+
+/// Writes or clears UTF-8 clipboard bytes on Linux by piping `stdin` to the first trusted Wayland
+/// (`wl-copy`) or X11 (`xclip`, `xsel`) helper binary.
+///
+/// # Arguments
+/// * `secret` - Optional [`SensitiveString`] piped over `stdin`; `None` or empty clears the selection.
+/// * `_concealed` - Unused on Wayland/X11 clipboard protocols.
+///
+/// # Returns
+/// * `Ok(())` once a trusted clipboard helper succeeds, or `Err(VaultError)`.
+#[cfg(target_os = "linux")]
+fn daemon_native_clipboard_write(
+    secret: Option<SensitiveString>,
+    _concealed: bool,
+) -> Result<(), VaultError> {
+    const TRUSTED_DIRS: &[&str] = &[
+        "/usr/bin",
+        "/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+    ];
+    let input = secret.unwrap_or_default();
+    let clearing = input.as_str().is_empty();
+    let mut candidates: Vec<(&str, &[&str])> = Vec::with_capacity(3);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        let args: &[&str] = if clearing { &["--clear"] } else { &[] };
+        candidates.push(("wl-copy", args));
+    }
+    candidates.push(("xclip", &["-selection", "clipboard"]));
+    candidates.push(("xsel", &["--clipboard", "--input"]));
+
+    for (program, arguments) in candidates {
+        let Some(binary_path) = TRUSTED_DIRS
+            .iter()
+            .map(|dir| Path::new(*dir).join(program))
+            .find(|candidate| validate_trusted_linux_clipboard_helper(candidate))
+        else {
+            continue;
+        };
+        let mut command = std::process::Command::new(binary_path);
+        command.args(arguments);
+        let stdin_payload = if program == "wl-copy" && clearing {
+            None
+        } else {
+            Some(input.as_str().as_bytes())
+        };
+        if let Ok(status) = crate::subprocess::run_command_stdin_null_io_with_timeout(
+            &mut command,
+            stdin_payload,
+            DAEMON_CLIPBOARD_HELPER_TIMEOUT,
+        ) && status.success()
+        {
+            return Ok(());
+        }
+    }
+    Err(VaultError::Crypto(
+        "no native Linux clipboard provider is available",
+    ))
+}
+
+/// Fallback clipboard stub on unsupported operating systems.
+///
+/// # Arguments
+/// * `_secret` - Ignored clipboard payload.
+/// * `_concealed` - Ignored concealment flag.
+///
+/// # Returns
+/// * `Err(VaultError::Crypto)` indicating native clipboard access is unsupported.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn daemon_native_clipboard_write(
+    _secret: Option<SensitiveString>,
+    _concealed: bool,
+) -> Result<(), VaultError> {
+    Err(VaultError::Crypto(
+        "native clipboard is unsupported on this platform",
+    ))
+}
+
+/// Daemon-managed `0%`-idle-CPU concealed clipboard coordinator enforcing 30-second auto-clear
+/// generations and immediate lock/Distress/profile-switch/shutdown pasteboard scrubbing.
+struct DaemonClipboardCoordinator {
+    io_lock: Mutex<()>,
+    lock_epoch: AtomicU64,
+    generation: AtomicU64,
+    active: AtomicBool,
+    scrub_requested: AtomicBool,
+    stopped: AtomicBool,
+    clear_delay_ms: AtomicU64,
+    clear_at: Mutex<Option<Instant>>,
+    signal: (Mutex<bool>, Condvar),
+    worker_started: AtomicBool,
+    test_sink: Mutex<Option<Arc<Mutex<Option<SensitiveString>>>>>,
+}
+
+impl DaemonClipboardCoordinator {
+    /// Constructs a new idle [`DaemonClipboardCoordinator`].
+    ///
+    /// # Arguments
+    /// * None.
+    ///
+    /// # Returns
+    /// * `Arc<DaemonClipboardCoordinator>` with a `30s` default clear countdown.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            io_lock: Mutex::new(()),
+            lock_epoch: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            scrub_requested: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            clear_delay_ms: AtomicU64::new(DEFAULT_DAEMON_CLIPBOARD_CLEAR_MS),
+            clear_at: Mutex::new(None),
+            signal: (Mutex::new(false), Condvar::new()),
+            worker_started: AtomicBool::new(false),
+            test_sink: Mutex::new(None),
+        })
+    }
+
+    /// Snapshots the current `lock_epoch` while the vault session is confirmed `Unlocked`.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * Monotonic `u64` lock epoch counter.
+    fn current_lock_epoch(&self) -> u64 {
+        self.lock_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Wakes `coyoted-clipboard` while synchronizing through `signal.0` so condition-variable
+    /// notifications cannot race sleep transitions.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * `()` after broadcasting on `self.signal.1`.
+    fn notify_worker(&self) {
+        let _guard = self
+            .signal
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.signal.1.notify_all();
+    }
+
+    /// Installs an isolated in-memory clipboard sink for deterministic integration testing.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * Shared `Arc<Mutex<Option<SensitiveString>>>` capturing active clipboard values.
+    fn install_test_sink(&self) -> Arc<Mutex<Option<SensitiveString>>> {
+        let sink = Arc::new(Mutex::new(None));
+        *self
+            .test_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&sink));
+        sink
+    }
+
+    /// Overrides the auto-clear delay in milliseconds for fast integration tests.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    /// * `delay_ms` - Clear countdown in milliseconds (`>= 10`).
+    ///
+    /// # Returns
+    /// * `()` after updating `clear_delay_ms`, refreshing any active `clear_at` deadline, and waking `Condvar`.
+    fn set_clear_delay_ms_for_testing(&self, delay_ms: u64) {
+        let clamped = delay_ms.max(10);
+        self.clear_delay_ms.store(clamped, Ordering::SeqCst);
+        let mut deadline = self
+            .clear_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.active.load(Ordering::SeqCst) {
+            *deadline = Some(Instant::now() + Duration::from_millis(clamped));
+        }
+        drop(deadline);
+        self.notify_worker();
+    }
+
+    /// Dispatches a concealed write or clear either to the installed test sink or to the platform
+    /// native pasteboard helper.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator (caller must hold `io_lock`).
+    /// * `secret` - `Some(SensitiveString)` to write concealed, or `None` to clear.
+    ///
+    /// # Returns
+    /// * `Ok(())` on write/clear success, or `Err(VaultError)`.
+    fn dispatch_write_locked(&self, secret: Option<SensitiveString>) -> Result<(), VaultError> {
+        let maybe_sink = self
+            .test_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sink) = maybe_sink {
+            *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                secret.filter(|s| !s.as_str().is_empty());
+            return Ok(());
+        }
+        daemon_native_clipboard_write(secret, true)
+    }
+
+    /// Copies `secret` onto the concealed OS clipboard strictly if `lock_epoch` has not advanced
+    /// since `expected_lock_epoch`, publishing `active = true` and `scrub_requested = false`
+    /// under `SeqCst` strictly before re-checking `lock_epoch` so a racing lock, profile switch,
+    /// or Distress event cannot miss `active` or lose `scrub_requested`.
+    ///
+    /// # Arguments
+    /// * `self` - Shared `Arc<DaemonClipboardCoordinator>`.
+    /// * `expected_lock_epoch` - `lock_epoch` snapshotted under the unlocked `Session` guard.
+    /// * `secret` - Zeroizing [`SensitiveString`] to copy (`1..=64 KiB`).
+    ///
+    /// # Returns
+    /// * `Ok(())` once copied and armed, or `Err(VaultError)` if locked mid-copy, oversized, or rejected.
+    fn copy_concealed_bound(
+        self: &Arc<Self>,
+        expected_lock_epoch: u64,
+        secret: SensitiveString,
+    ) -> Result<(), VaultError> {
+        if secret.as_str().is_empty() || secret.as_str().len() > MAX_DAEMON_CLIPBOARD_SECRET_BYTES {
+            return Err(VaultError::Crypto(
+                "clipboard secret must be non-empty and within 64 KiB",
+            ));
+        }
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stopped.load(Ordering::SeqCst)
+            || self.lock_epoch.load(Ordering::SeqCst) != expected_lock_epoch
+        {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        self.dispatch_write_locked(Some(secret))?;
+        let deadline =
+            Instant::now() + Duration::from_millis(self.clear_delay_ms.load(Ordering::SeqCst));
+        *self
+            .clear_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(deadline);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+        self.scrub_requested.store(false, Ordering::SeqCst);
+        if self.stopped.load(Ordering::SeqCst)
+            || self.lock_epoch.load(Ordering::SeqCst) != expected_lock_epoch
+        {
+            if self.dispatch_write_locked(None).is_ok() {
+                self.active.store(false, Ordering::SeqCst);
+                self.scrub_requested.store(false, Ordering::SeqCst);
+                *self
+                    .clear_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            } else {
+                *self
+                    .clear_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                if !self.stopped.load(Ordering::SeqCst) {
+                    self.scrub_requested.store(true, Ordering::SeqCst);
+                    self.ensure_worker_started();
+                    self.notify_worker();
+                }
+            }
+            return Err(VaultError::AuthenticationFailed);
+        }
+        self.ensure_worker_started();
+        self.notify_worker();
+        Ok(())
+    }
+
+    /// Atomically advances `lock_epoch` and schedules an asynchronous clipboard scrub on
+    /// `coyoted-clipboard` (clearing an uncontended in-memory `test_sink` immediately via
+    /// `try_lock`) with zero blocking `io_lock` waits and zero OS subprocess spawns.
+    ///
+    /// Safe to invoke while holding `Session`'s mutex (`on_lock_hook`, profile switches) and on
+    /// time-critical Emergency Distress destruction paths.
+    ///
+    /// # Arguments
+    /// * `self` - Shared `Arc<DaemonClipboardCoordinator>`.
+    ///
+    /// # Returns
+    /// * `()` after advancing `lock_epoch` and arming/waking the background scrub worker if active.
+    pub(crate) fn request_scrub_nonblocking(self: &Arc<Self>) {
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
+        let is_active = self.active.load(Ordering::SeqCst);
+        let has_test_sink = self
+            .test_sink
+            .try_lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some());
+        if !is_active && !has_test_sink {
+            return;
+        }
+        if has_test_sink {
+            let cleared = if let Ok(_io_guard) = self.io_lock.try_lock()
+                && let Ok(sink_guard) = self.test_sink.try_lock()
+                && let Some(ref sink) = *sink_guard
+                && let Ok(mut slot) = sink.try_lock()
+            {
+                if self.active.load(Ordering::SeqCst) || slot.is_some() {
+                    *slot = None;
+                    self.active.store(false, Ordering::SeqCst);
+                    self.scrub_requested.store(false, Ordering::SeqCst);
+                    if let Ok(mut deadline) = self.clear_at.try_lock() {
+                        *deadline = None;
+                    }
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            } else {
+                false
+            };
+            if cleared {
+                self.notify_worker();
+                return;
+            }
+        }
+        self.scrub_requested.store(true, Ordering::SeqCst);
+        self.ensure_worker_started();
+        self.notify_worker();
+    }
+
+    /// Immediately advances `lock_epoch` (aborting any racing copy) and synchronously clears any
+    /// active or pending-scrub Coyote secret from the OS clipboard outside `Session`'s mutex
+    /// without clobbering unrelated user clipboard contents when idle.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * `()` after best-effort synchronous clipboard scrub.
+    fn scrub_active(&self) {
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.active.load(Ordering::SeqCst) && !self.scrub_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.dispatch_write_locked(None).is_ok() {
+            self.active.store(false, Ordering::SeqCst);
+            self.scrub_requested.store(false, Ordering::SeqCst);
+            *self
+                .clear_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.notify_worker();
+        }
+    }
+
+    /// Scrubs any active clipboard secret and terminates the background `coyoted-clipboard` worker.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * `()`.
+    fn shutdown(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        {
+            let mut stopped = self
+                .signal
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stopped = true;
+        }
+        self.scrub_active();
+        self.notify_worker();
+    }
+
+    /// Lazily spawns the single `coyoted-clipboard` auto-clear and non-blocking scrub thread.
+    ///
+    /// # Arguments
+    /// * `self` - Shared `Arc<DaemonClipboardCoordinator>`.
+    ///
+    /// # Returns
+    /// * `()`.
+    fn ensure_worker_started(self: &Arc<Self>) {
+        if self.stopped.load(Ordering::SeqCst) || self.worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let coord = Arc::clone(self);
+        if thread::Builder::new()
+            .name("coyoted-clipboard".into())
+            .spawn(move || coord.worker_loop())
+            .is_err()
+        {
+            self.worker_started.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs the `0%`-idle-CPU condition-variable loop servicing immediate non-blocking scrub
+    /// requests and clearing active Coyote clipboard secrets when their 30-second `clear_at`
+    /// deadline expires.
+    ///
+    /// # Arguments
+    /// * `&self` - Clipboard coordinator.
+    ///
+    /// # Returns
+    /// * `()` when `shutdown()` is signaled.
+    fn worker_loop(&self) {
+        let mut consecutive_failures = 0u32;
+        let mut failure_generation: Option<u64> = None;
+        loop {
+            let guard = self
+                .signal
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard || self.stopped.load(Ordering::SeqCst) {
+                self.worker_started.store(false, Ordering::SeqCst);
+                return;
+            }
+            if self.scrub_requested.load(Ordering::SeqCst) {
+                drop(guard);
+                let scrub_failed_gen = {
+                    let _io_guard = self
+                        .io_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if self.scrub_requested.swap(false, Ordering::SeqCst) {
+                        match self.dispatch_write_locked(None) {
+                            Ok(()) => {
+                                self.active.store(false, Ordering::SeqCst);
+                                *self
+                                    .clear_at
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                                self.generation.fetch_add(1, Ordering::SeqCst);
+                                None
+                            }
+                            Err(_) => {
+                                self.scrub_requested.store(true, Ordering::SeqCst);
+                                Some(self.generation.load(Ordering::SeqCst))
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let Some(failed_gen) = scrub_failed_gen else {
+                    consecutive_failures = 0;
+                    failure_generation = None;
+                    continue;
+                };
+                if failure_generation != Some(failed_gen) {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                failure_generation = Some(failed_gen);
+                let backoff = if consecutive_failures < 10 {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(10)
+                };
+                let retry_guard = self
+                    .signal
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *retry_guard || self.stopped.load(Ordering::SeqCst) {
+                    self.worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if !self.scrub_requested.load(Ordering::SeqCst)
+                    || self.generation.load(Ordering::SeqCst) != failed_gen
+                {
+                    drop(retry_guard);
+                    continue;
+                }
+                let (after_guard, _) = self
+                    .signal
+                    .1
+                    .wait_timeout(retry_guard, backoff)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *after_guard || self.stopped.load(Ordering::SeqCst) {
+                    self.worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                continue;
+            }
+            if !self.active.load(Ordering::SeqCst) {
+                consecutive_failures = 0;
+                failure_generation = None;
+                let next_guard = self
+                    .signal
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *next_guard || self.stopped.load(Ordering::SeqCst) {
+                    self.worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                continue;
+            }
+            let generation = self.generation.load(Ordering::SeqCst);
+            if failure_generation != Some(generation) {
+                consecutive_failures = 0;
+                failure_generation = None;
+            }
+            let now = Instant::now();
+            let remaining = if consecutive_failures > 0 {
+                if consecutive_failures < 10 {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(10)
+                }
+            } else {
+                let deadline = *self
+                    .clear_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match deadline {
+                    Some(at) => at.saturating_duration_since(now),
+                    None => Duration::from_millis(self.clear_delay_ms.load(Ordering::SeqCst)),
+                }
+            };
+            if !remaining.is_zero() {
+                let (next_guard, _) = self
+                    .signal
+                    .1
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let is_stopped = *next_guard || self.stopped.load(Ordering::SeqCst);
+                drop(next_guard);
+                if is_stopped {
+                    self.worker_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if self.scrub_requested.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if self.generation.load(Ordering::SeqCst) != generation {
+                    consecutive_failures = 0;
+                    failure_generation = None;
+                    continue;
+                }
+                let expired = self
+                    .clear_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some_and(|at| Instant::now() >= at);
+                if !expired && consecutive_failures == 0 {
+                    continue;
+                }
+            } else {
+                drop(guard);
+            }
+            let _io_guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let should_clear_active = (failure_generation == Some(generation)
+                && consecutive_failures > 0)
+                || self
+                    .clear_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some_and(|at| Instant::now() >= at);
+            if self.generation.load(Ordering::SeqCst) == generation
+                && self.active.load(Ordering::SeqCst)
+                && should_clear_active
+            {
+                match self.dispatch_write_locked(None) {
+                    Ok(()) => {
+                        self.active.store(false, Ordering::SeqCst);
+                        self.scrub_requested.store(false, Ordering::SeqCst);
+                        *self
+                            .clear_at
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                        self.generation.fetch_add(1, Ordering::SeqCst);
+                        consecutive_failures = 0;
+                        failure_generation = None;
+                    }
+                    Err(_) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        failure_generation = Some(generation);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies an HMAC-signed browser extension `copy_password` / `copy_totp` request, enforces
+/// profile isolation, `record_matches_autofill_origin`, and `HarvestMonitor` (`10-in-10s` + 2s
+/// secret-access amber cue), and writes the secret directly into `coyoted`'s 30-second concealed
+/// OS clipboard without ever returning the secret over IPC or `stdio`.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] header (`operation = "copy_password" | "copy_totp"`).
+/// * `tab_origin` - Active browser tab URL or origin (must be HTTPS or loopback HTTP).
+/// * `item_id` - Target login item UUID.
+/// * `copy_field` - [`crate::protocol::BrowserCopyField`] selecting `Password` or `Totp`.
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::SecretCopied)` once copied to the concealed OS clipboard, or `Err(RequestError)`.
+fn browser_copy_autofill_secret(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    tab_origin: &str,
+    item_id: Uuid,
+    copy_field: crate::protocol::BrowserCopyField,
+    now: Instant,
+) -> Result<DaemonResponse, RequestError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(RequestError::from(VaultError::AuthenticationFailed));
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let target_str = item_id.to_string();
+    let (operation, access_kind) = match copy_field {
+        crate::protocol::BrowserCopyField::Password => {
+            ("copy_password", SecretAccessKind::SecretCopy)
+        }
+        crate::protocol::BrowserCopyField::Totp => ("copy_totp", SecretAccessKind::TotpCode),
+    };
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation,
+        tab_origin,
+        target_id: &target_str,
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let now_unix = now_ms / 1000;
+
+    let (clip_epoch, secret_to_copy) = lock_session(inner)?.with_vault_monitored_item_if(
+        now,
+        now_unix,
+        item_id,
+        pairing.profile_id,
+        access_kind,
+        |record| {
+            if record.item_type != ItemType::Login
+                || record.trashed_at_unix.is_some()
+                || coyote_vault_core::autofill::record_matches_autofill_origin(
+                    record,
+                    &parsed_origin,
+                )
+                .is_none()
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            match copy_field {
+                crate::protocol::BrowserCopyField::Password => {
+                    if record.password.is_empty() {
+                        return Err(VaultError::Crypto("requested secret is empty"));
+                    }
+                }
+                crate::protocol::BrowserCopyField::Totp => {
+                    let raw_totp = record
+                        .totp
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or(VaultError::Crypto(
+                            "item has no TOTP authenticator configured",
+                        ))?;
+                    let _ = coyote_vault_core::totp::TotpConfig::parse(raw_totp)?;
+                }
+            }
+            Ok(())
+        },
+        |_vault, record| {
+            let value = match copy_field {
+                crate::protocol::BrowserCopyField::Password => {
+                    SensitiveString::new(record.password.as_str())
+                }
+                crate::protocol::BrowserCopyField::Totp => {
+                    let raw_totp = record
+                        .totp
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or(VaultError::Crypto(
+                            "item has no TOTP authenticator configured",
+                        ))?;
+                    let cfg = coyote_vault_core::totp::TotpConfig::parse(raw_totp)?;
+                    let snap = cfg.generate_at(u64::try_from(now_unix).unwrap_or(0))?;
+                    SensitiveString::new(snap.code.as_str())
+                }
+            };
+            Ok((inner.clipboard.current_lock_epoch(), value))
+        },
+    )?;
+
+    inner
+        .clipboard
+        .copy_concealed_bound(clip_epoch, secret_to_copy)?;
+    Ok(DaemonResponse::SecretCopied)
+}
+
+/// Locks the paired vault profile on behalf of an HMAC-authenticated browser extension (`SoftLocked`
+/// when soft-lock policy is active and eligible, otherwise `ColdLocked`) and scrubs any active
+/// Coyote secret from the OS clipboard without affecting any other resident profile.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] header (`operation = "lock"`).
+/// * `now` - Monotonic timestamp.
+///
+/// # Returns
+/// * `Ok(DaemonResponse::Locked { state })` or `Err(VaultError)`.
+fn browser_lock_vault(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+    now: Instant,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "lock",
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    if VaultProfileRegistry::load(&inner.state_dir)?
+        .get(&pairing.profile_id)
+        .is_none()
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+
+    let (did_lock_paired, state, pending_forced) = {
+        let mut session = lock_session(inner)?;
+        session.enforce_timeouts(now);
+        let resident_pid = session.peek_resident_profile_and_keyfiles().0;
+        if resident_pid == Some(pairing.profile_id) {
+            inner.breach_coordinator.request_cancel();
+            let st = session.lock(false, now);
+            let pending = session.take_pending_forced_password_profiles();
+            (true, st, pending)
+        } else if resident_pid.is_none() {
+            let pending = session.take_pending_forced_password_profiles();
+            (false, SessionState::ColdLocked, pending)
+        } else {
+            return Err(VaultError::AuthenticationFailed);
+        }
+    };
+    if !pending_forced.is_empty() {
+        persist_forced_password_profiles(inner, &pending_forced);
+    }
+    inner.clipboard.scrub_active();
+    if did_lock_paired {
+        inner.bump_vault_generation();
+        if state == SessionState::ColdLocked {
+            inner.wait_for_inflight_sync_bounded(&[pairing.profile_id], Duration::from_millis(500));
+        }
+    }
+    Ok(DaemonResponse::Locked { state })
+}
+
+/// Verifies an HMAC-signed `revoke_self` request from a paired browser extension and removes
+/// `auth.pairing_id` from `<state_dir>/browser-pairings/registry.bin` (succeeding whether the
+/// vault is currently unlocked or locked).
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `extension_origin` - Browser-enforced caller origin.
+/// * `auth` - Signed [`crate::protocol::BrowserRequestAuth`] header (`operation = "revoke_self"`).
+///
+/// # Returns
+/// * `Ok(DaemonResponse::BrowserPairingRevoked)` or `Err(VaultError)`.
+fn browser_revoke_self(
+    inner: &Arc<ServerInner>,
+    extension_origin: &str,
+    auth: &crate::protocol::BrowserRequestAuth,
+) -> Result<DaemonResponse, VaultError> {
+    if inner.is_watcher_paused() || inner.shutdown.load(Ordering::SeqCst) {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    let now_ms = server_unix_millis(inner)?;
+    let fields = crate::browser_bridge::BrowserHmacFields {
+        operation: "revoke_self",
+        ..crate::browser_bridge::BrowserHmacFields::default()
+    };
+    let pairing = inner.browser_bridge.verify_authenticated_request(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        extension_origin,
+        auth,
+        &fields,
+        now_ms,
+    )?;
+    inner.browser_bridge.revoke_pairing(
+        &inner.state_dir,
+        inner.keychain.as_ref(),
+        pairing.profile_id,
+        pairing.pairing_id,
+    )?;
+    Ok(DaemonResponse::BrowserPairingRevoked)
 }
 
 /// Generates an unbiased CSPRNG random password or EFF passphrase in Rust for an HMAC-authenticated
@@ -17505,15 +18924,9 @@ fn browser_save_login(
         trimmed_title.to_owned()
     };
 
-    let mut record = new_record(
-        effective_title,
-        username.trim().to_owned(),
-        SensitiveString::new(password.as_str()),
-        Some(canonical_url),
-        None,
-        None,
-    )?;
-    record.item_type = ItemType::Login;
+    let trimmed_username = username.trim();
+    let trimmed_username_lower = Zeroizing::new(trimmed_username.to_lowercase());
+    let now_unix = now_ms / 1000;
     let mut session = lock_session(inner)?;
     let (active_entry, bound_epoch) = session
         .unlocked_profile_with_epoch_background(now)
@@ -17521,12 +18934,947 @@ fn browser_save_login(
     if active_entry.profile_id != pairing.profile_id {
         return Err(VaultError::AuthenticationFailed);
     }
-    let id =
+
+    let existing_match = session.with_summary_index(now, |_vault, index| {
+        let filter = (!trimmed_username.is_empty()).then_some(trimmed_username);
+        let candidates = index.autofill_candidates(
+            &parsed_origin,
+            filter,
+            now_unix,
+            crate::summary_index::MAX_AUTOFILL_CANDIDATES,
+        );
+        let matched_id = candidates
+            .into_iter()
+            .find(|cand| {
+                cand.match_rank == "exact_origin"
+                    && Zeroizing::new(cand.username.trim().to_lowercase()).as_str()
+                        == trimmed_username_lower.as_str()
+            })
+            .map(|cand| cand.item_id);
+        Ok(matched_id.map(|item_id| {
+            let effective_pf_id = index
+                .get_summaries(&[item_id])
+                .into_iter()
+                .next()
+                .and_then(|summary| summary.personal_folder_id);
+            (item_id, effective_pf_id)
+        }))
+    })?;
+
+    if let Some((target_id, effective_pf_id)) = existing_match {
+        let maybe_updated = session.with_vault_mut_bound(
+            now,
+            pairing.profile_id,
+            bound_epoch,
+            false,
+            |vault| -> Result<Option<coyote_vault_core::storage::ItemSummary>, VaultError> {
+                let Ok(mut existing) = vault.get_item(&target_id) else {
+                    return Ok(None);
+                };
+                if existing.kind != coyote_vault_core::envelope::RecordKind::Real
+                    || existing.item_type != ItemType::Login
+                    || existing.trashed_at_unix.is_some()
+                    || Zeroizing::new(existing.username.trim().to_lowercase()).as_str()
+                        != trimmed_username_lower.as_str()
+                    || coyote_vault_core::autofill::record_matches_autofill_origin(
+                        &existing,
+                        &parsed_origin,
+                    ) != Some(coyote_vault_core::autofill::AutofillMatchRank::ExactOrigin)
+                {
+                    return Ok(None);
+                }
+                if existing.title.trim().is_empty() {
+                    existing.title = effective_title.clone();
+                }
+                existing.personal_folder_id = effective_pf_id;
+                existing.password = password.as_str().to_owned();
+                existing.updated_at_unix = now_unix.max(existing.updated_at_unix);
+                let _ = vault.update_item(&target_id, &existing)?;
+                let summary = vault.get_item_summary(&target_id)?;
+                Ok(Some(summary))
+            },
+        )?;
+        if let Some(summary) = maybe_updated {
+            session.sync_summary_index_upserted_summary(summary);
+            return Ok(DaemonResponse::ItemAdded { id: target_id });
+        }
+    }
+
+    let mut record = new_record(
+        effective_title,
+        trimmed_username.to_owned(),
+        SensitiveString::new(password.as_str()),
+        Some(canonical_url),
+        None,
+        None,
+    )?;
+    record.item_type = ItemType::Login;
+    let (id, summary) =
         session.with_vault_mut_bound(now, pairing.profile_id, bound_epoch, false, |vault| {
-            vault.add_item(&record)
+            let created_id = vault.add_item(&record)?;
+            let summary = vault.get_item_summary(&created_id)?;
+            Ok((created_id, summary))
         })?;
-    session.sync_summary_index_items(&[id]);
+    session.sync_summary_index_upserted_summary(summary);
     Ok(DaemonResponse::ItemAdded { id })
 }
 
 use serde::Serialize;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        biometrics::SimulatedBiometricProvider,
+        browser_bridge::{BrowserHmacFields, compute_browser_request_hmac},
+        protocol::{
+            BrowserCopyField, BrowserRequestAuth, ItemQueryParams, ItemQueryScope, StepUpAuth,
+        },
+        summary_index::MAX_QUERY_ITEMS_LIMIT,
+    };
+    use coyote_vault_core::failpoints::install_db_decrypt_counter;
+    use tempfile::TempDir;
+
+    struct InProcessTestHarness {
+        inner: Arc<ServerInner>,
+    }
+
+    impl InProcessTestHarness {
+        fn new(root: &Path) -> Self {
+            let mut cfg = ServerConfig::new(root.join("runtime"), root.join("state")).unwrap();
+            cfg.set_kdf_costs(19_456, 3, 4).unwrap();
+            cfg.idle_timeout = Duration::from_secs(300);
+            cfg.max_lifetime = Duration::from_secs(600);
+            cfg.allow_soft_biometric = false;
+            cfg.lock_on_screen_lock = false;
+            create_private_directory(&cfg.runtime_dir).unwrap();
+            create_private_directory(&cfg.state_dir).unwrap();
+            let idle: Arc<dyn crate::session::SystemIdleProvider> =
+                Arc::new(crate::session::SimulatedIdleProvider::new());
+            let (inner, _) = build_server_inner(
+                cfg,
+                "in-process-test".into(),
+                Arc::new(SimulatedBiometricProvider::new()),
+                Arc::new(SimulatedKeychainProvider::new()),
+                Arc::new(SystemHardwareProviderFactory),
+                &idle,
+            )
+            .unwrap();
+            Self { inner }
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.inner.state_dir.clone()
+        }
+
+        fn install_clipboard(&self) -> Arc<Mutex<Option<SensitiveString>>> {
+            self.inner.clipboard.install_test_sink()
+        }
+
+        fn request(&self, req: DaemonRequest) -> Result<DaemonResponse, RequestError> {
+            process_request(&self.inner, req)
+        }
+    }
+
+    impl Drop for InProcessTestHarness {
+        fn drop(&mut self) {
+            self.inner.clipboard.shutdown();
+            self.inner.signal_shutdown();
+        }
+    }
+
+    fn sign_browser_auth(
+        secret: &[u8; 32],
+        pairing_id: Uuid,
+        profile_id: Uuid,
+        origin: &str,
+        seq: u64,
+        fields: &BrowserHmacFields<'_>,
+    ) -> BrowserRequestAuth {
+        let ts_ms = i64::try_from(current_millis()).unwrap();
+        let nonce_hex = "0102030405060708090a0b0c0d0e0f10";
+        let tag = compute_browser_request_hmac(
+            secret, pairing_id, profile_id, origin, seq, ts_ms, nonce_hex, fields,
+        )
+        .unwrap();
+        BrowserRequestAuth {
+            pairing_id,
+            extension_origin: origin.to_owned(),
+            seq,
+            timestamp_ms: ts_ms,
+            nonce_hex: nonce_hex.to_owned(),
+            signature_base64: SensitiveString::new(STANDARD_NO_PAD.encode(tag)),
+        }
+    }
+
+    #[test]
+    fn direct_profile_switch_scrubs_clipboard_and_clears_pending_pairing_ticket() {
+        let tmp = TempDir::new().unwrap();
+        let harness = InProcessTestHarness::new(tmp.path());
+        let sim_clipboard = harness.install_clipboard();
+
+        let pw_a = "ProfileA-MasterPassword!2026";
+        let pw_b = "ProfileB-MasterPassword!2026";
+        let data_a = tmp.path().join("data-a");
+        let data_b = tmp.path().join("data-b");
+        fs::create_dir_all(&data_a).unwrap();
+        fs::create_dir_all(&data_b).unwrap();
+
+        let profile_a_id = match harness
+            .request(DaemonRequest::CreateVault {
+                display_name: "Profile A".into(),
+                data_dir: data_a,
+                master_password: SensitiveString::new(pw_a),
+                label: "primary-a".into(),
+                keyfile_path: None,
+                remember_in_keychain: true,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+            _ => panic!("expected VaultCreated for Profile A"),
+        };
+
+        let login_a_id = match harness
+            .request(DaemonRequest::AddItem {
+                title: "GitHub A".into(),
+                username: "alice@example.com".into(),
+                password: SensitiveString::new("ProfileA-TopSecret-Clipboard!"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://github.com/login".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded"),
+        };
+
+        let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let pairing_code_1 = match harness
+            .request(DaemonRequest::BeginBrowserPairing {
+                label: "Chrome A".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingTicketIssued {
+                ref pairing_code, ..
+            } => pairing_code.clone(),
+            _ => panic!("expected BrowserPairingTicketIssued"),
+        };
+        let (pairing_id, secret_bytes) = match harness
+            .request(DaemonRequest::CompleteBrowserPairing {
+                extension_origin: ext_origin.into(),
+                pairing_code: pairing_code_1,
+                browser_label: None,
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingCompleted {
+                ref pairing,
+                ref pairing_secret_base64,
+                ..
+            } => {
+                let raw = STANDARD_NO_PAD
+                    .decode(pairing_secret_base64.as_str().as_bytes())
+                    .unwrap();
+                let arr: [u8; 32] = raw.try_into().unwrap();
+                (pairing.pairing_id, arr)
+            }
+            _ => panic!("expected BrowserPairingCompleted"),
+        };
+
+        // Create Profile B, then switch back to Profile A via `UnlockWithFactors` so we test
+        // direct `Unlocked(Profile A) -> Unlocked(Profile B)` switching without an explicit `Lock`.
+        let profile_b_id = match harness
+            .request(DaemonRequest::CreateVault {
+                display_name: "Profile B".into(),
+                data_dir: data_b,
+                master_password: SensitiveString::new(pw_b),
+                label: "primary-b".into(),
+                keyfile_path: None,
+                remember_in_keychain: true,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+            _ => panic!("expected VaultCreated for Profile B"),
+        };
+
+        harness
+            .request(DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_a_id),
+                target_slot_id: None,
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(pw_a),
+                    keyfile_paths: Vec::new(),
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .unwrap();
+
+        // Copy Profile A's password into the concealed clipboard and mint a second pending pairing ticket.
+        let target_str = login_a_id.to_string();
+        let copy_fields = BrowserHmacFields {
+            operation: "copy_password",
+            tab_origin: "https://github.com",
+            target_id: &target_str,
+            ..BrowserHmacFields::default()
+        };
+        let copy_auth = sign_browser_auth(
+            &secret_bytes,
+            pairing_id,
+            profile_a_id,
+            ext_origin,
+            1,
+            &copy_fields,
+        );
+        assert!(matches!(
+            harness
+                .request(DaemonRequest::BrowserCopyAutofillSecret {
+                    extension_origin: ext_origin.into(),
+                    auth: copy_auth,
+                    tab_origin: "https://github.com".into(),
+                    item_id: login_a_id,
+                    copy_field: BrowserCopyField::Password,
+                })
+                .unwrap(),
+            DaemonResponse::SecretCopied
+        ));
+        assert_eq!(
+            sim_clipboard
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(SensitiveString::as_str),
+            Some("ProfileA-TopSecret-Clipboard!")
+        );
+
+        let dangling_ticket = match harness
+            .request(DaemonRequest::BeginBrowserPairing {
+                label: "Firefox Pending A".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingTicketIssued {
+                ref pairing_code, ..
+            } => pairing_code.clone(),
+            _ => panic!("expected pending BrowserPairingTicketIssued"),
+        };
+
+        // Switch directly `Unlocked(Profile A) -> Unlocked(Profile B)` without calling `Lock`.
+        harness
+            .request(DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_b_id),
+                target_slot_id: None,
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(pw_b),
+                    keyfile_paths: Vec::new(),
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .unwrap();
+
+        assert!(
+            sim_clipboard.lock().unwrap().is_none(),
+            "direct switch from Profile A to Profile B must scrub Profile A's concealed clipboard secret"
+        );
+
+        let moz_origin = "moz-extension://12345678-1234-4234-8234-1234567890ab";
+        assert!(
+            harness
+                .request(DaemonRequest::CompleteBrowserPairing {
+                    extension_origin: moz_origin.into(),
+                    pairing_code: dangling_ticket.clone(),
+                    browser_label: None,
+                })
+                .is_err(),
+            "pending browser pairing ticket from Profile A must not redeem while Profile B is active"
+        );
+
+        // Switching back to Profile A must ALSO reject the pre-switch ticket because it was cleared on switch!
+        harness
+            .request(DaemonRequest::UnlockWithFactors {
+                profile_id: Some(profile_a_id),
+                target_slot_id: None,
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(pw_a),
+                    keyfile_paths: Vec::new(),
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            })
+            .unwrap();
+        assert!(
+            harness
+                .request(DaemonRequest::CompleteBrowserPairing {
+                    extension_origin: moz_origin.into(),
+                    pairing_code: dangling_ticket,
+                    browser_label: None,
+                })
+                .is_err(),
+            "pending browser pairing ticket must remain cleared even after returning to Profile A"
+        );
+    }
+
+    #[test]
+    fn unshare_folder_item_with_attachment_keeps_summary_index_warm() {
+        let tmp = TempDir::new().unwrap();
+        let root_a = tmp.path().join("peer-a");
+        let root_b = tmp.path().join("peer-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let harness_a = InProcessTestHarness::new(&root_a);
+        let harness_b = InProcessTestHarness::new(&root_b);
+        let state_b = harness_b.state_dir();
+
+        let pw_a = "PeerA-SharedOwner!2026";
+        let pw_b = "PeerB-SharedMember!2026";
+        let data_a = root_a.join("data");
+        let data_b = root_b.join("data");
+        fs::create_dir_all(&data_a).unwrap();
+        fs::create_dir_all(&data_b).unwrap();
+
+        harness_a
+            .request(DaemonRequest::CreateVault {
+                display_name: "Peer A".into(),
+                data_dir: data_a,
+                master_password: SensitiveString::new(pw_a),
+                label: "peer-a".into(),
+                keyfile_path: None,
+                remember_in_keychain: true,
+                enroll_biometric: false,
+            })
+            .unwrap();
+        let (profile_b_id, recipient_b) = match harness_b
+            .request(DaemonRequest::CreateVault {
+                display_name: "Peer B".into(),
+                data_dir: data_b,
+                master_password: SensitiveString::new(pw_b),
+                label: "peer-b".into(),
+                keyfile_path: None,
+                remember_in_keychain: true,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated {
+                ref profile,
+                ref public_key,
+                ..
+            } => (profile.profile_id, public_key.clone()),
+            _ => panic!("expected VaultCreated for Peer B"),
+        };
+
+        let shared_fid = match harness_a
+            .request(DaemonRequest::CreateSharedFolder {
+                name: "Infra Team".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::FolderCreated { folder_id } => folder_id,
+            _ => panic!("expected shared FolderCreated"),
+        };
+
+        let step_up_a = Some(StepUpAuth::HumanCredentials {
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(pw_a),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+        });
+        let invite_path = tmp.path().join("infra-invite.json");
+        harness_a
+            .request(DaemonRequest::InviteFolderMemberToPath {
+                folder_id: shared_fid,
+                member_label: "Peer B".into(),
+                recipient: recipient_b,
+                out_path: invite_path.clone(),
+                step_up_auth: step_up_a,
+            })
+            .unwrap();
+        harness_b
+            .request(DaemonRequest::AcceptFolderInviteFromPath {
+                input_path: invite_path,
+            })
+            .unwrap();
+
+        let shared_item_id = match harness_a
+            .request(DaemonRequest::AddItem {
+                title: "Shared Bastion Key".into(),
+                username: "ops@corp.example".into(),
+                password: SensitiveString::new("SharedSecret#4455"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://bastion.corp.example".into()),
+                notes: None,
+                folder_id: Some(shared_fid),
+                favorite: false,
+                personal_folder_id: None,
+                tags: vec!["infra".into()],
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected shared ItemAdded"),
+        };
+        let att_src = tmp.path().join("bastion-cert.pem");
+        fs::write(&att_src, b"-----BEGIN CERTIFICATE-----\ncoyote-test\n").unwrap();
+        harness_a
+            .request(DaemonRequest::AddFileFromPath {
+                input_path: att_src,
+                filename: "bastion-cert.pem".into(),
+                mime_type: "application/x-pem-file".into(),
+                notes: Some(" TLS cert ".into()),
+                folder_id: Some(shared_fid),
+                parent_id: Some(shared_item_id),
+            })
+            .unwrap();
+        let shared_pool_dir = tmp.path().join("shared-cloud-pool");
+        fs::create_dir_all(&shared_pool_dir).unwrap();
+        harness_a
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: Some(shared_fid),
+                shared_dir: Some(shared_pool_dir.clone()),
+            })
+            .unwrap();
+
+        // Seed 8 unrelated personal items on Peer B so a dropped summary index would force >= 9 decrypts.
+        for idx in 0..8usize {
+            harness_b
+                .request(DaemonRequest::AddItem {
+                    title: format!("Peer B Personal #{idx}"),
+                    username: format!("b{idx}@example.com"),
+                    password: SensitiveString::new("PersonalPass!123"),
+                    item_type: ItemType::Login,
+                    totp: None,
+                    details: None,
+                    custom_fields: Vec::new(),
+                    url: Some("https://personal.example.com".into()),
+                    notes: None,
+                    folder_id: None,
+                    favorite: false,
+                    personal_folder_id: None,
+                    tags: Vec::new(),
+                })
+                .unwrap();
+        }
+        harness_b
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: Some(shared_fid),
+                shared_dir: Some(shared_pool_dir),
+            })
+            .unwrap();
+
+        // Warm Peer B's `VaultSummaryIndex` via `QueryItems`.
+        let mut query = ItemQueryParams::default();
+        query.scope = ItemQueryScope::All;
+        query.limit = MAX_QUERY_ITEMS_LIMIT;
+        match harness_b
+            .request(DaemonRequest::QueryItems {
+                query: Box::new(query.clone()),
+            })
+            .unwrap()
+        {
+            DaemonResponse::QueriedItems { ref page } => {
+                assert_eq!(page.total_matched, 9);
+            }
+            _ => panic!("expected QueriedItems"),
+        }
+
+        let cache_b = VaultProfileRegistry::load(&state_b)
+            .unwrap()
+            .get(&profile_b_id)
+            .unwrap()
+            .cache_vault_path
+            .clone();
+        let db_decrypts = install_db_decrypt_counter(cache_b);
+
+        // `UnshareFolderItem` on Peer B must clone the attachment and keep `VaultSummaryIndex`
+        // warm across `add_item` + `add_file` + `delete_item`!
+        let unshared_id = match harness_b
+            .request(DaemonRequest::UnshareFolderItem { id: shared_item_id })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded from UnshareFolderItem"),
+        };
+
+        db_decrypts.reset();
+        match harness_b
+            .request(DaemonRequest::QueryItems {
+                query: Box::new(query),
+            })
+            .unwrap()
+        {
+            DaemonResponse::QueriedItems { ref page } => {
+                assert_eq!(page.total_matched, 9);
+                let cloned_summary = page
+                    .items
+                    .iter()
+                    .find(|item| item.id == unshared_id)
+                    .expect("expected unshared personal clone in warm summary index");
+                assert_eq!(cloned_summary.folder_id, None);
+                assert_eq!(cloned_summary.personal_folder_id, None);
+                assert_eq!(cloned_summary.attachment_count, 1);
+            }
+            _ => panic!("expected warm QueriedItems"),
+        }
+        assert_eq!(
+            db_decrypts.evaluations(),
+            0,
+            "subsequent QueryItems after UnshareFolderItem with attachments must perform 0 SQLite decrypts"
+        );
+    }
+
+    #[test]
+    fn browser_save_login_updates_unicode_username_when_personal_folder_unresolved_or_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let shared_data_dir = tmp.path().join("synced-data");
+        fs::create_dir_all(&shared_data_dir).unwrap();
+
+        let root_1 = tmp.path().join("dev-1");
+        let root_2 = tmp.path().join("dev-2");
+        fs::create_dir_all(&root_1).unwrap();
+        fs::create_dir_all(&root_2).unwrap();
+
+        let harness_1 = InProcessTestHarness::new(&root_1);
+        let harness_2 = InProcessTestHarness::new(&root_2);
+
+        let master_pw = "SyncDevices-MasterPassword!2026";
+        let (recovery_qr, channel_hex) = match harness_1
+            .request(DaemonRequest::CreateVault {
+                display_name: "Device 1".into(),
+                data_dir: shared_data_dir.clone(),
+                master_password: SensitiveString::new(master_pw),
+                label: "dev1".into(),
+                keyfile_path: None,
+                remember_in_keychain: true,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultCreated {
+                ref recovery_qr,
+                ref profile,
+                ..
+            } => (recovery_qr.clone(), profile.blind_channel_id.clone()),
+            _ => panic!("expected VaultCreated on Device 1"),
+        };
+        harness_1
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .unwrap();
+
+        let profile_2_id = match harness_2
+            .request(DaemonRequest::ConnectVaultDataFolder {
+                display_name: Some("Device 2".into()),
+                data_dir: shared_data_dir.clone(),
+                recovery_qr_code: SensitiveString::new(recovery_qr.compact_code.as_str()),
+                master_password: SensitiveString::new(master_pw),
+                remember_in_keychain: true,
+                keyfile_path: None,
+                enroll_biometric: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::VaultConnected { ref profile, .. } => profile.profile_id,
+            _ => panic!("expected VaultConnected on Device 2"),
+        };
+
+        // Simulate out-of-order cloud delivery where `CreatePersonalFolder(pf_id)` delta `.bin`
+        // has not arrived on Device 2 yet, while `AddItem(login_id)` referencing `Some(pf_id)`
+        // arrives first, leaving `VaultRecord.personal_folder_id == Some(pf_id)` in
+        // `unresolved_personal_folder_members` (`GetItemSummary` projects `None`).
+        let channel_dir = shared_data_dir.join(&channel_hex);
+        let baseline_bins: BTreeSet<_> = fs::read_dir(&channel_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+
+        let pf_id = match harness_1
+            .request(DaemonRequest::CreatePersonalFolder {
+                name: "Delayed Folder".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::PersonalFolderCreated { folder_id } => folder_id,
+            _ => panic!("expected PersonalFolderCreated"),
+        };
+        harness_1
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .unwrap();
+
+        // Hold back the `PersonalFolder` delta `.bin` objects so Device 2 sees `login_id` out-of-order.
+        for entry in fs::read_dir(&channel_dir).unwrap() {
+            let entry = entry.unwrap();
+            let fname = entry.file_name();
+            if fname.to_string_lossy().ends_with(".bin") && !baseline_bins.contains(&fname) {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        let login_id = match harness_1
+            .request(DaemonRequest::AddItem {
+                title: "Portal Login".into(),
+                username: "MÜLLER@portal.example".into(),
+                password: SensitiveString::new("InitialPortalPassword!1"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: Some("https://portal.example/login".into()),
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: Some(pf_id),
+                tags: Vec::new(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded on Device 1"),
+        };
+        harness_1
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .unwrap();
+
+        harness_2
+            .request(DaemonRequest::SyncDataDirectory {
+                folder_id: None,
+                shared_dir: None,
+            })
+            .unwrap();
+
+        // Confirm unresolved `Some(pf_id)` in `unresolved_personal_folder_members` projects cleanly as `None`
+        // across both `GetItem` and `GetItemSummary` without leaking a broken `FolderNotFound` handle.
+        match harness_2
+            .request(DaemonRequest::GetItem {
+                id: login_id,
+                reveal: false,
+            })
+            .unwrap()
+        {
+            DaemonResponse::Item { ref item } => {
+                assert_eq!(item.personal_folder_id, None);
+            }
+            _ => panic!("expected Item"),
+        }
+        match harness_2
+            .request(DaemonRequest::GetItemSummary { id: login_id })
+            .unwrap()
+        {
+            DaemonResponse::ItemSummary { ref item } => {
+                assert_eq!(item.personal_folder_id, None);
+            }
+            _ => panic!("expected ItemSummary"),
+        }
+
+        // Pair a browser extension on Device 2 and submit `BrowserSaveLogin` with lowercase `"müller@portal.example"`.
+        let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let pairing_code = match harness_2
+            .request(DaemonRequest::BeginBrowserPairing {
+                label: "Chrome Dev2".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingTicketIssued {
+                ref pairing_code, ..
+            } => pairing_code.clone(),
+            _ => panic!("expected BrowserPairingTicketIssued"),
+        };
+        let (pairing_id, secret_bytes) = match harness_2
+            .request(DaemonRequest::CompleteBrowserPairing {
+                extension_origin: ext_origin.into(),
+                pairing_code,
+                browser_label: None,
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingCompleted {
+                ref pairing,
+                ref pairing_secret_base64,
+                ..
+            } => {
+                let raw = STANDARD_NO_PAD
+                    .decode(pairing_secret_base64.as_str().as_bytes())
+                    .unwrap();
+                let arr: [u8; 32] = raw.try_into().unwrap();
+                (pairing.pairing_id, arr)
+            }
+            _ => panic!("expected BrowserPairingCompleted"),
+        };
+
+        let save_fields = BrowserHmacFields {
+            operation: "save_login",
+            tab_origin: "https://portal.example/account",
+            title: "Portal Login",
+            username: "  müller@portal.example  ",
+            password: "RotatedPortalPassword!2",
+            ..BrowserHmacFields::default()
+        };
+        let save_auth = sign_browser_auth(
+            &secret_bytes,
+            pairing_id,
+            profile_2_id,
+            ext_origin,
+            1,
+            &save_fields,
+        );
+        let saved_id = match harness_2
+            .request(DaemonRequest::BrowserSaveLogin {
+                extension_origin: ext_origin.into(),
+                auth: save_auth,
+                tab_origin: "https://portal.example/account".into(),
+                title: "Portal Login".into(),
+                username: "  müller@portal.example  ".into(),
+                password: SensitiveString::new("RotatedPortalPassword!2"),
+            })
+            .unwrap()
+        {
+            DaemonResponse::ItemAdded { id } => id,
+            _ => panic!("expected ItemAdded from BrowserSaveLogin"),
+        };
+        assert_eq!(
+            saved_id, login_id,
+            "BrowserSaveLogin must match Unicode username case-insensitively and update in-place without FolderNotFound"
+        );
+
+        match harness_2
+            .request(DaemonRequest::GetPasswordHistory { id: login_id })
+            .unwrap()
+        {
+            DaemonResponse::PasswordHistory { ref entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].password.as_str(), "InitialPortalPassword!1");
+            }
+            _ => panic!("expected PasswordHistory with rotated initial password"),
+        }
+    }
+
+    #[test]
+    fn clipboard_copy_concealed_bound_dekker_fence_aborts_and_scrubs_on_concurrent_lock() {
+        let coord = DaemonClipboardCoordinator::new();
+        let sink = coord.install_test_sink();
+        assert!(!coord.active.load(Ordering::SeqCst));
+
+        // 1. Deterministic mid-write lock race while `active` started as `false` and `io_lock` is held:
+        // hold `sink`'s mutex so `copy_concealed_bound` passes the pre-write `lock_epoch` check,
+        // enters `dispatch_write_locked(Some(secret))` holding `io_lock`, and blocks before `active` is set.
+        let epoch_before = coord.current_lock_epoch();
+        let sink_blocker = sink.lock().unwrap();
+        let writer_coord = Arc::clone(&coord);
+        let writer = thread::spawn(move || {
+            writer_coord.copy_concealed_bound(
+                epoch_before,
+                SensitiveString::new("MidCopyLockRaceSecret!2026"),
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while coord.io_lock.try_lock().is_ok() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "writer thread did not acquire io_lock within deadline"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !coord.active.load(Ordering::SeqCst),
+            "active must still be false while copy_concealed_bound is blocked mid-write"
+        );
+
+        // Fire lock-free `request_scrub_nonblocking()` while `io_lock` is held and `active == false`.
+        coord.request_scrub_nonblocking();
+        drop(sink_blocker);
+
+        let outcome = writer.join().unwrap();
+        assert!(
+            matches!(outcome, Err(VaultError::AuthenticationFailed)),
+            "copy_concealed_bound must fail closed with AuthenticationFailed when lock_epoch advances mid-write"
+        );
+
+        // Allow any queued background scrub to settle if scheduled, then verify clipboard is scrubbed.
+        let scrub_deadline = Instant::now() + Duration::from_secs(2);
+        while coord.scrub_requested.load(Ordering::SeqCst) {
+            assert!(Instant::now() < scrub_deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            sink.lock().unwrap().is_none(),
+            "clipboard sink must be scrubbed (None) after concurrent mid-copy lock"
+        );
+        assert!(!coord.active.load(Ordering::SeqCst));
+
+        // 2. Concurrent Barrier race across 64 iterations (starting from `active == false` each round):
+        // whether `copy_concealed_bound` aborts mid-copy or finishes microseconds before `request_scrub_nonblocking()`,
+        // no secret may ever survive on the clipboard after `request_scrub_nonblocking()` completes.
+        for iter in 0..64usize {
+            let start_epoch = coord.current_lock_epoch();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let c_copy = Arc::clone(&coord);
+            let b_copy = Arc::clone(&barrier);
+            let copy_handle = thread::spawn(move || {
+                b_copy.wait();
+                c_copy.copy_concealed_bound(
+                    start_epoch,
+                    SensitiveString::new(format!("BarrierRaceSecret#{iter}")),
+                )
+            });
+            let c_scrub = Arc::clone(&coord);
+            let b_scrub = Arc::clone(&barrier);
+            let scrub_handle = thread::spawn(move || {
+                b_scrub.wait();
+                c_scrub.request_scrub_nonblocking();
+            });
+            let copy_res = copy_handle.join().unwrap();
+            scrub_handle.join().unwrap();
+
+            let settle_deadline = Instant::now() + Duration::from_secs(2);
+            while sink.lock().unwrap().is_some() || coord.active.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < settle_deadline,
+                    "clipboard secret survived concurrent request_scrub_nonblocking on iteration {iter} (copy_res={copy_res:?})"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            if copy_res.is_err() {
+                assert!(matches!(copy_res, Err(VaultError::AuthenticationFailed)));
+            }
+        }
+
+        coord.shutdown();
+    }
+}

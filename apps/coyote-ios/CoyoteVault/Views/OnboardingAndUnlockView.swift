@@ -1,27 +1,85 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Onboarding, `CYQ1` Recovery Kit display, iCloud Vault Data Folder pairing, and unlock screens.
+// Pre-vault 3-flow onboarding (`New Vault`, `Pair Folder`, `Emergency Recovery`), post-vault
+// `Unlock` screen with dynamic `LAContext` biometry & static recovery escape hatch, and `CYQ1`
+// Recovery Kit QR presentation.
 
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Password input row with explicit Show/Hide eye toggle and disabled autocorrect/autocapitalization.
+struct CoyoteRevealableSecureField: View {
+    let placeholder: String
+    @Binding var text: String
+    var onSubmitAction: (() -> Void)? = nil
+
+    @State private var isRevealed: Bool = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Group {
+                if isRevealed {
+                    TextField(placeholder, text: $text)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } else {
+                    SecureField(placeholder, text: $text)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            .onSubmit {
+                onSubmitAction?()
+            }
+
+            Button {
+                isRevealed.toggle()
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(isRevealed ? "Hide password" : "Show password")
+        }
+    }
+}
+
 struct OnboardingAndUnlockView: View {
     @ObservedObject var viewModel: CoyoteMobileViewModel
 
-    @State private var mode: EntryMode = .unlock
+    @State private var preVaultTab: PreVaultTab = .create
+    @State private var showUnlockRecoveryOptions: Bool = false
+    @State private var showUnlockEmergencySheet: Bool = false
+
     @State private var masterPassword: String = ""
     @State private var confirmPassword: String = ""
     @State private var deviceLabel: String = "iPhone"
     @State private var cyq1Code: String = ""
     @State private var enrollBiometric: Bool = true
-    @State private var pickedFolderURL: URL?
-    @State private var showFolderPicker: Bool = false
 
-    private enum EntryMode: String, CaseIterable {
-        case unlock = "Unlock"
+    // Folder pickers
+    private enum FolderPickPurpose {
+        case createOptional
+        case pairRequired
+        case emergencyRecovery
+    }
+    @State private var folderPickPurpose: FolderPickPurpose = .pairRequired
+    @State private var showFolderPicker: Bool = false
+    @State private var createFolderURL: URL?
+    @State private var pairFolderURL: URL?
+    @State private var recoveryFolderURL: URL?
+
+    // Emergency Recovery wizard inputs
+    @State private var requesterNote: String = ""
+    @State private var locatorTokenInput: String = ""
+    @State private var shareReplyTokenInput: String = ""
+
+    private enum PreVaultTab: String, CaseIterable {
         case create = "New Vault"
         case connect = "Pair Folder"
+        case recovery = "Emergency Recovery"
     }
 
     var body: some View {
@@ -32,29 +90,18 @@ struct OnboardingAndUnlockView: View {
                         Label("Coyote Vault", systemImage: "lock.shield.fill")
                             .font(.title2.weight(.bold))
                             .foregroundStyle(.yellow)
-                        Text("Zero-knowledge, local-first vault backed by hardware-sealed device keys.")
+                        Text("Zero-knowledge, post-quantum vault backed by hardware-sealed 512-bit device keys.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
 
-                    if viewModel.status.vaultExists {
-                        Picker("Mode", selection: $mode) {
-                            ForEach(EntryMode.allCases, id: \.self) { tab in
-                                Text(tab.rawValue).tag(tab)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    } else {
-                        Picker("Setup", selection: $mode) {
-                            Text("New Vault").tag(EntryMode.create)
-                            Text("Pair Synced Folder").tag(EntryMode.connect)
-                        }
-                        .pickerStyle(.segmented)
-                        .onAppear {
-                            if mode == .unlock {
-                                mode = .create
-                            }
-                        }
+                    if let banner = viewModel.bannerMessage {
+                        Text(banner)
+                            .font(.footnote.weight(.medium))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.yellow.opacity(0.18))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
                     if viewModel.status.lockedByHarvestGuard {
@@ -76,13 +123,24 @@ struct OnboardingAndUnlockView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
-                    switch mode {
-                    case .unlock:
+                    if viewModel.status.vaultExists {
                         unlockCard
-                    case .create:
-                        createCard
-                    case .connect:
-                        connectCard
+                    } else {
+                        Picker("Onboarding", selection: $preVaultTab) {
+                            ForEach(PreVaultTab.allCases, id: \.self) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        switch preVaultTab {
+                        case .create:
+                            createCard
+                        case .connect:
+                            connectCard
+                        case .recovery:
+                            emergencyRecoveryWizard
+                        }
                     }
                 }
                 .padding(20)
@@ -92,8 +150,29 @@ struct OnboardingAndUnlockView: View {
                 allowedContentTypes: [.folder],
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result {
-                    pickedFolderURL = urls.first
+                if case .success(let urls) = result, let picked = urls.first {
+                    switch folderPickPurpose {
+                    case .createOptional:
+                        createFolderURL = picked
+                    case .pairRequired:
+                        pairFolderURL = picked
+                    case .emergencyRecovery:
+                        recoveryFolderURL = picked
+                    }
+                }
+            }
+            .sheet(isPresented: $showUnlockEmergencySheet) {
+                NavigationStack {
+                    ScrollView {
+                        emergencyRecoveryWizard
+                            .padding(20)
+                    }
+                    .navigationTitle("Emergency Recovery")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showUnlockEmergencySheet = false }
+                        }
+                    }
                 }
             }
         }
@@ -101,16 +180,13 @@ struct OnboardingAndUnlockView: View {
 
     private var unlockCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SecureField("Master Password", text: $masterPassword)
-                .textFieldStyle(.roundedBorder)
-                .submitLabel(.go)
-                .onSubmit {
-                    submitUnlock()
-                }
+            CoyoteRevealableSecureField(
+                placeholder: "Master Password",
+                text: $masterPassword,
+                onSubmitAction: submitUnlock
+            )
 
-            Button {
-                submitUnlock()
-            } label: {
+            Button(action: submitUnlock) {
                 Text(viewModel.isBusy ? "Unlocking..." : "Unlock with Master Password")
                     .fontWeight(.semibold)
                     .frame(maxWidth: .infinity)
@@ -126,12 +202,45 @@ struct OnboardingAndUnlockView: View {
                         await viewModel.unlockWithBiometrics()
                     }
                 } label: {
-                    Label("Unlock with Face ID", systemImage: "faceid")
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        "Unlock with \(viewModel.biometryLabel)",
+                        systemImage: viewModel.biometrySymbol
+                    )
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .disabled(viewModel.isBusy)
             }
+
+            DisclosureGroup("Recovery Options", isExpanded: $showUnlockRecoveryOptions) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Recover via Trusted Contacts (ADR-036) or remove a post-Distress unopenable local cache without touching your synced Data Folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        showUnlockEmergencySheet = true
+                    } label: {
+                        Label("Trusted Contact Emergency Recovery...", systemImage: "person.2.badge.key.fill")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(role: .destructive) {
+                        Task {
+                            await viewModel.resetShreddedVault()
+                        }
+                    } label: {
+                        Label("Reset Shredded Local Cache", systemImage: "trash.slash")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isBusy)
+                }
+                .padding(.top, 8)
+            }
+            .font(.footnote.weight(.medium))
+            .padding(.top, 4)
         }
     }
 
@@ -139,22 +248,57 @@ struct OnboardingAndUnlockView: View {
         VStack(alignment: .leading, spacing: 14) {
             TextField("Device Label (e.g. Personal iPhone)", text: $deviceLabel)
                 .textFieldStyle(.roundedBorder)
-            SecureField("Choose Master Password", text: $masterPassword)
-                .textFieldStyle(.roundedBorder)
-            SecureField("Confirm Master Password", text: $confirmPassword)
-                .textFieldStyle(.roundedBorder)
-            Toggle("Enable Face ID AutoFill (< 20 MB split-secret slot)", isOn: $enrollBiometric)
-                .font(.subheadline)
+
+            CoyoteRevealableSecureField(
+                placeholder: "Choose Master Password",
+                text: $masterPassword
+            )
+            CoyoteRevealableSecureField(
+                placeholder: "Confirm Master Password",
+                text: $confirmPassword
+            )
+
+            HStack {
+                Button {
+                    folderPickPurpose = .createOptional
+                    showFolderPicker = true
+                } label: {
+                    Label(
+                        createFolderURL?.lastPathComponent
+                            ?? viewModel.folderStore.savedFolderDisplayName()
+                            ?? "Optional: Select Synced Data Folder...",
+                        systemImage: "folder.badge.plus"
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+
+                if createFolderURL != nil || viewModel.folderStore.hasSavedFolder {
+                    Button("Clear") {
+                        createFolderURL = nil
+                        viewModel.clearSavedSyncFolder()
+                    }
+                    .font(.caption)
+                }
+            }
+
+            Toggle(
+                "Enable \(viewModel.biometryLabel) AutoFill (< 20 MB split-secret slot)",
+                isOn: $enrollBiometric
+            )
+            .font(.subheadline)
 
             Button {
                 let pw = masterPassword
+                let folder = createFolderURL
                 masterPassword = ""
                 confirmPassword = ""
                 Task {
                     await viewModel.createNewVault(
                         masterPassword: pw,
                         deviceLabel: deviceLabel,
-                        enrollBiometric: enrollBiometric
+                        enrollBiometric: enrollBiometric,
+                        initialFolderURL: folder
                     )
                 }
             } label: {
@@ -176,10 +320,11 @@ struct OnboardingAndUnlockView: View {
     private var connectCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Button {
+                folderPickPurpose = .pairRequired
                 showFolderPicker = true
             } label: {
                 Label(
-                    pickedFolderURL?.lastPathComponent ?? "Select Synced Vault Data Folder...",
+                    pairFolderURL?.lastPathComponent ?? "Select Synced Vault Data Folder...",
                     systemImage: "folder.badge.gearshape"
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -191,14 +336,16 @@ struct OnboardingAndUnlockView: View {
                 .autocorrectionDisabled()
                 .textFieldStyle(.roundedBorder)
 
-            SecureField("Current Master Password", text: $masterPassword)
-                .textFieldStyle(.roundedBorder)
+            CoyoteRevealableSecureField(
+                placeholder: "Current Master Password",
+                text: $masterPassword
+            )
 
-            Toggle("Enable Face ID AutoFill", isOn: $enrollBiometric)
+            Toggle("Enable \(viewModel.biometryLabel) AutoFill", isOn: $enrollBiometric)
                 .font(.subheadline)
 
             Button {
-                guard let folderURL = pickedFolderURL else { return }
+                guard let folderURL = pairFolderURL else { return }
                 let pw = masterPassword
                 let code = cyq1Code
                 masterPassword = ""
@@ -220,10 +367,221 @@ struct OnboardingAndUnlockView: View {
             .foregroundStyle(.black)
             .disabled(
                 viewModel.isBusy
-                    || pickedFolderURL == nil
+                    || pairFolderURL == nil
                     || cyq1Code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || masterPassword.isEmpty
             )
+        }
+    }
+
+    private var emergencyRecoveryWizard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Trusted Contact Emergency Recovery")
+                .font(.headline)
+            Text("Recover your synced vault via M-of-N Trusted Contacts without knowing your previous Master Password or CYQ1 kit.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let ceremony = viewModel.ceremonyStatus, ceremony.active {
+                // Step 1 summary: CYER1 + SAS phrase
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Step 1 — Share Request & Verify 4-Word Safety Phrase")
+                        .font(.subheadline.weight(.semibold))
+                    if let sas = ceremony.sasPhrase {
+                        Text("4-Word Safety Phrase: \(sas)")
+                            .font(.system(.footnote, design: .monospaced).weight(.bold))
+                            .foregroundStyle(.yellow)
+                    }
+                    if let reqToken = ceremony.requestToken {
+                        Button {
+                            ExpiringPasteboard.copyPublicText(reqToken)
+                            viewModel.bannerMessage = "Copied CYER1 request token."
+                        } label: {
+                            Label("Copy CYER1 Request Token", systemImage: "doc.on.doc")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(12)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                // Step 2: Select Data Folder & Apply CYEL1 Locator
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Step 2 — Select Vault Data Folder & Apply CYEL1 Locator")
+                        .font(.subheadline.weight(.semibold))
+
+                    Button {
+                        folderPickPurpose = .emergencyRecovery
+                        showFolderPicker = true
+                    } label: {
+                        Label(
+                            recoveryFolderURL?.lastPathComponent
+                                ?? viewModel.folderStore.savedFolderDisplayName()
+                                ?? "Select Synced Vault Data Folder...",
+                            systemImage: "folder"
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+
+                    TextField("Paste CYEL1-... Locator Token from any 1 Contact", text: $locatorTokenInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+
+                    Button("Locate 0x07 Emergency Capsule") {
+                        let tok = locatorTokenInput
+                        locatorTokenInput = ""
+                        Task {
+                            await viewModel.applyTrustedContactLocator(
+                                folderURL: recoveryFolderURL,
+                                locatorToken: tok
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.yellow)
+                    .foregroundStyle(.black)
+                    .disabled(
+                        viewModel.isBusy
+                            || locatorTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder)
+                    )
+                }
+                .padding(12)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                // Step 3: Per-Contact CYEC1 Challenges & CYRS1 Share Replies
+                if ceremony.locatorApplied {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(
+                            "Step 3 — Challenges & Shares (\(ceremony.collectedGuardianIndices.count)/\(ceremony.threshold) collected)"
+                        )
+                        .font(.subheadline.weight(.semibold))
+
+                        ForEach(viewModel.ceremonyChallenges, id: \.guardianIndex) { ch in
+                            HStack {
+                                Text("Contact #\(ch.guardianIndex) (\(String(ch.recipientFingerprint.prefix(8)))...)")
+                                    .font(.caption)
+                                Spacer()
+                                if ch.replyReceived {
+                                    Text("Received")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.green)
+                                }
+                                Button("Copy CYEC1") {
+                                    ExpiringPasteboard.copyPublicText(ch.challengeToken)
+                                    viewModel.bannerMessage = "Copied CYEC1 ticket for Contact #\(ch.guardianIndex)."
+                                }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+
+                        TextField("Paste CYRS1-... Share Reply from Contact", text: $shareReplyTokenInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+
+                        Button("Collect Contact Share Reply") {
+                            let reply = shareReplyTokenInput
+                            shareReplyTokenInput = ""
+                            Task {
+                                await viewModel.collectTrustedContactShare(shareReplyToken: reply)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(
+                            viewModel.isBusy
+                                || shareReplyTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+                    .padding(12)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                // Step 4: New Master Password Cutover
+                if ceremony.readyToComplete {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Step 4 — Set New Master Password & Rotate CYQ1 Kit")
+                            .font(.subheadline.weight(.semibold))
+                        TextField("Device Label", text: $deviceLabel)
+                            .textFieldStyle(.roundedBorder)
+                        CoyoteRevealableSecureField(
+                            placeholder: "New Master Password",
+                            text: $masterPassword
+                        )
+                        CoyoteRevealableSecureField(
+                            placeholder: "Confirm New Master Password",
+                            text: $confirmPassword
+                        )
+                        Toggle("Enable \(viewModel.biometryLabel) AutoFill", isOn: $enrollBiometric)
+                            .font(.footnote)
+
+                        Button {
+                            let pw = masterPassword
+                            let folder = recoveryFolderURL
+                            masterPassword = ""
+                            confirmPassword = ""
+                            showUnlockEmergencySheet = false
+                            Task {
+                                await viewModel.completeTrustedContactRecovery(
+                                    folderURL: folder,
+                                    newMasterPassword: pw,
+                                    deviceLabel: deviceLabel,
+                                    enrollBiometric: enrollBiometric
+                                )
+                            }
+                        } label: {
+                            Text(viewModel.isBusy ? "Rotating Channel & Recovering..." : "Complete Recovery Cutover")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .foregroundStyle(.black)
+                        .disabled(
+                            viewModel.isBusy
+                                || masterPassword.isEmpty
+                                || masterPassword != confirmPassword
+                                || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder)
+                        )
+                    }
+                    .padding(12)
+                    .background(Color.yellow.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                Button(role: .destructive) {
+                    viewModel.cancelTrustedContactRecovery()
+                } label: {
+                    Text("Cancel Recovery Ceremony")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                TextField("Optional context note for contacts (e.g. Lost phone while traveling)", text: $requesterNote)
+                    .textFieldStyle(.roundedBorder)
+
+                Button {
+                    let note = requesterNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        await viewModel.beginTrustedContactRecovery(note: note.isEmpty ? nil : note)
+                    }
+                } label: {
+                    Text(viewModel.isBusy ? "Generating Ephemeral PQ Keys..." : "Begin Emergency Recovery (CYER1)")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.yellow)
+                .foregroundStyle(.black)
+                .disabled(viewModel.isBusy)
+            }
         }
     }
 
@@ -236,10 +594,16 @@ struct OnboardingAndUnlockView: View {
     }
 }
 
-/// Presents the newly minted 37-byte `CYQ1` Recovery Kit QR matrix and grouped code once at creation.
+/// Presents the immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code at creation,
+/// cutover, or Step-Up inspection from `Security & Sync`.
 struct RecoveryKitPresentationView: View {
-    let created: MobileVaultCreated
-    let onConfirmSaved: () -> Void
+    let title: String
+    let blindChannelId: String
+    let groupedCode: String
+    let qrSize: Int
+    let qrModules: [Bool]
+    let requireConfirmation: Bool
+    let onDone: () -> Void
 
     @State private var confirmedSaved: Bool = false
 
@@ -247,47 +611,50 @@ struct RecoveryKitPresentationView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    Text("Save Your CYQ1 Recovery Kit")
+                    Text(title)
                         .font(.title3.weight(.bold))
                     Text("Print or store this kit offline. It contains zero password-derived bytes and pairs new devices alongside your Master Password.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
 
-                    Cyq1QrMatrixCanvas(
-                        size: Int(created.recoveryQrSize),
-                        modules: created.recoveryQrModules
-                    )
-                    .frame(width: 220, height: 220)
-                    .padding(14)
-                    .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    Cyq1QrMatrixCanvas(size: qrSize, modules: qrModules)
+                        .frame(width: 220, height: 220)
+                        .padding(14)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
 
-                    Text(created.recoveryGroupedCode)
+                    Text(groupedCode)
                         .font(.system(.footnote, design: .monospaced))
                         .padding(12)
                         .background(Color.secondary.opacity(0.16))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
 
+                    Text("Channel: \(String(blindChannelId.prefix(16)))...")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+
                     Button {
-                        ExpiringPasteboard.copySecret(created.recoveryGroupedCode)
+                        ExpiringPasteboard.copySecret(groupedCode)
                     } label: {
                         Label("Copy Recovery Code (30s local-only)", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
 
-                    Toggle("I have stored my CYQ1 Recovery Kit offline", isOn: $confirmedSaved)
-                        .font(.footnote)
+                    if requireConfirmation {
+                        Toggle("I have stored my CYQ1 Recovery Kit offline", isOn: $confirmedSaved)
+                            .font(.footnote)
+                    }
 
-                    Button(action: onConfirmSaved) {
-                        Text("Continue to Vault")
+                    Button(action: onDone) {
+                        Text(requireConfirmation ? "Continue to Vault" : "Done")
                             .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
                     .foregroundStyle(.black)
-                    .disabled(!confirmedSaved)
+                    .disabled(requireConfirmation && !confirmedSaved)
                 }
                 .padding(22)
             }
@@ -296,7 +663,7 @@ struct RecoveryKitPresentationView: View {
 }
 
 /// Pure SwiftUI `Canvas` renderer for the boolean QR module matrix returned by Rust `vault-core`.
-private struct Cyq1QrMatrixCanvas: View {
+struct Cyq1QrMatrixCanvas: View {
     let size: Int
     let modules: [Bool]
 

@@ -32,8 +32,9 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, KdfParams, aead_open_with_subkey, aead_seal_with_subkey},
-    envelope::is_bidi_control,
+    envelope::{ItemType, is_bidi_control},
     keyfile::{derive_keyfile_slices_factor, generate_keyfile_bytes},
+    lookout::SecretAccessKind,
     memory::LockedKey,
     storage::Vault,
     sync::hex_lower,
@@ -57,10 +58,18 @@ pub const MOBILE_BIOMETRIC_HALF_SERVICE: &str = "coyote.mobile.bio-half.v1";
 pub const MOBILE_DISTRESS_PEPPER_SERVICE: &str = "coyote.mobile.distress-pepper.v1";
 /// OS credential service identifier sealing active pre-auth Trusted Contact recovery ceremonies.
 pub const MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE: &str = "coyote.mobile.emergency-ceremony.v1";
+/// OS credential service identifier sealing the cross-process `10-in-10s` Velocity Guard window.
+pub const MOBILE_VELOCITY_KEY_SERVICE: &str = "coyote.mobile.velocity-window.v1";
+/// OS credential service identifier storing the authenticated pre-auth slot integrity stamp.
+pub const MOBILE_SLOT_STAMP_SERVICE: &str = "coyote.mobile.slot-stamp.v1";
 /// Account name used for the primary mobile profile's 512-bit Device Key.
 pub const PRIMARY_DEVICE_KEY_ACCOUNT: &str = "primary-device-key";
 /// Account name used for the active mobile Trusted Contact recovery ceremony sealing key.
 pub const PRIMARY_EMERGENCY_CEREMONY_ACCOUNT: &str = "active-emergency-ceremony";
+/// Account name used for the cross-process Velocity Guard window sealing key.
+pub const PRIMARY_VELOCITY_KEY_ACCOUNT: &str = "primary-velocity-key";
+/// Account name used for the primary slot pre-auth integrity stamp.
+pub const PRIMARY_SLOT_STAMP_ACCOUNT: &str = "primary-slot-stamp";
 /// Hard pre-KDF byte ceiling (`1,024` bytes) enforced on password and Distress PIN inputs.
 pub const MAX_MOBILE_PASSWORD_BYTES: usize = 1024;
 /// Minimum Unicode scalar length (`8` characters) enforced on mobile Emergency Distress PINs.
@@ -69,8 +78,14 @@ pub const MIN_MOBILE_DISTRESS_PIN_CHARS: usize = 8;
 const MIN_DISTRESS_PIN_EDIT_DISTANCE: usize = 4;
 const DISTRESS_ENROLLMENT_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-subkey";
 const DISTRESS_ENROLLMENT_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
+const VELOCITY_WINDOW_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-window-subkey";
+const VELOCITY_WINDOW_AAD: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-window-aad:v1";
 /// Filename of the persistent Velocity Guard cold-lock flag inside `<state_dir>/`.
 const HARVEST_LOCK_FLAG_FILE: &str = "harvest-lock.flag";
+/// Filename of the AEAD-sealed cross-process `10-in-10s` Velocity Guard sliding window inside `<state_dir>/`.
+const VELOCITY_WINDOW_FILE: &str = "velocity-window.bin";
+/// Maximum encrypted byte length (`64 KiB`) accepted for `<state_dir>/velocity-window.bin`.
+const MAX_VELOCITY_WINDOW_FILE_BYTES: u64 = 64 * 1024;
 
 type HmacSha384 = Hmac<Sha384>;
 
@@ -98,6 +113,46 @@ struct MobileDistressEnrollment {
     p_cost: u32,
     salt_base64: String,
     verifier_base64: String,
+}
+
+/// Cross-process secret-access entry persisted inside `<state_dir>/velocity-window.bin`.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedVelocityEntry {
+    #[zeroize(skip)]
+    pub target_id: Uuid,
+    pub is_file: bool,
+    pub title: String,
+    #[zeroize(skip)]
+    pub item_type: Option<ItemType>,
+    #[zeroize(skip)]
+    pub access_kind: SecretAccessKind,
+    pub accessed_at_unix_ms: i64,
+}
+
+/// AEAD-sealed payload stored at `<state_dir>/velocity-window.bin`.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct PersistedVelocityWindow {
+    #[zeroize(skip)]
+    version: u8,
+    entries: Vec<PersistedVelocityEntry>,
+}
+
+/// Authenticated pre-auth `(identity_commitment, slot_id, kdf_salt, dek_salt, dek_nonce)` stamp
+/// stored in [`MobileSecureStore`] so `reset_shredded_local_vault` can prove Stage-1/Stage-2
+/// SQLite slot/header shredding without weakening `reset_local_vault` on intact vaults.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct MobileAuthenticatedSlotStamp {
+    #[zeroize(skip)]
+    version: u8,
+    #[zeroize(skip)]
+    slot_id: Uuid,
+    identity_commitment_base64: String,
+    kdf_salt_base64: String,
+    dek_salt_base64: String,
+    dek_nonce_base64: String,
 }
 
 /// Seals caller-generated 512-bit printable ASCII Device Key `material` inside `store`, verifies
@@ -357,6 +412,382 @@ pub fn has_harvest_lock_flag(state_dir: &Path) -> bool {
 /// * `Ok(())` once removed or already absent, or `Err(MobileVaultError)`.
 pub fn clear_harvest_lock_flag(state_dir: &Path) -> Result<(), MobileVaultError> {
     zero_wipe_and_unlink(&state_dir.join(HARVEST_LOCK_FLAG_FILE))
+}
+
+/// Loads or creates the 256-bit Velocity Guard window sealing key in [`MobileSecureStore`].
+///
+/// # Arguments
+/// * `store` - Platform [`MobileSecureStore`].
+///
+/// # Returns
+/// * `Ok(LockedKey)` 32-byte sealing key, or `Err(MobileVaultError)`.
+fn load_or_create_velocity_window_key(
+    store: &dyn MobileSecureStore,
+) -> Result<LockedKey, MobileVaultError> {
+    if let Some(existing_b64) = store
+        .load_secret(
+            MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
+            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+            String::new(),
+        )?
+        .map(Zeroizing::new)
+    {
+        let decoded = Zeroizing::new(
+            STANDARD_NO_PAD
+                .decode(existing_b64.trim_ascii().as_bytes())
+                .map_err(|_| MobileVaultError::HarvestLocked)?,
+        );
+        let mut arr = Zeroizing::new(
+            <[u8; 32]>::try_from(decoded.as_slice())
+                .map_err(|_| MobileVaultError::HarvestLocked)?,
+        );
+        return Ok(LockedKey::from_mut_array(&mut arr)?);
+    }
+    let fresh = LockedKey::generate()?;
+    let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(fresh.expose()));
+    store.store_secret(
+        MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
+        PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+        encoded.as_str().to_owned(),
+        false,
+    )?;
+    Ok(fresh)
+}
+
+/// Loads and authenticates `<state_dir>/velocity-window.bin` across app and AutoFill processes,
+/// failing closed with [`MobileVaultError::HarvestLocked`] if the window file was tampered with.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `store` - Platform [`MobileSecureStore`].
+///
+/// # Returns
+/// * `Ok(Vec<PersistedVelocityEntry>)` on valid read or absent file, or `Err(MobileVaultError)`.
+pub fn load_velocity_window(
+    state_dir: &Path,
+    store: &dyn MobileSecureStore,
+) -> Result<Vec<PersistedVelocityEntry>, MobileVaultError> {
+    let path = state_dir.join(VELOCITY_WINDOW_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(MobileVaultError::Storage {
+                reason: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_VELOCITY_WINDOW_FILE_BYTES
+    {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    }
+    let raw = Zeroizing::new(fs::read(&path).map_err(|err| MobileVaultError::Storage {
+        reason: err.to_string(),
+    })?);
+    let Ok(envelope) = serde_json::from_slice::<DerivedAeadEnvelope>(&raw) else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    let Some(key_b64) = store
+        .load_secret(
+            MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
+            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+            String::new(),
+        )?
+        .map(Zeroizing::new)
+    else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    let Ok(decoded) = STANDARD_NO_PAD
+        .decode(key_b64.trim_ascii().as_bytes())
+        .map(Zeroizing::new)
+    else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    let Ok(key_arr) = <[u8; 32]>::try_from(decoded.as_slice()) else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    let mut key_zero = Zeroizing::new(key_arr);
+    let key = LockedKey::from_mut_array(&mut key_zero)?;
+    let Ok(plaintext) = aead_open_with_subkey(
+        key.expose(),
+        VELOCITY_WINDOW_SUBKEY_INFO,
+        &envelope,
+        VELOCITY_WINDOW_AAD,
+    ) else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    let Ok(mut window) = serde_json::from_slice::<PersistedVelocityWindow>(&plaintext) else {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    };
+    if window.version != 1 || window.entries.len() > 64 {
+        let _ = persist_harvest_lock_flag(state_dir);
+        return Err(MobileVaultError::HarvestLocked);
+    }
+    Ok(core::mem::take(&mut window.entries))
+}
+
+/// Seals and atomically persists `entries` to `<state_dir>/velocity-window.bin` (`0600`).
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `entries` - Bounded active sliding-window entries (`<= 16`).
+///
+/// # Returns
+/// * `Ok(())` once durably written, or `Err(MobileVaultError)`.
+pub fn save_velocity_window(
+    state_dir: &Path,
+    store: &dyn MobileSecureStore,
+    entries: &[PersistedVelocityEntry],
+) -> Result<(), MobileVaultError> {
+    let key = load_or_create_velocity_window_key(store)?;
+    let payload = PersistedVelocityWindow {
+        version: 1,
+        entries: entries.to_vec(),
+    };
+    let plain =
+        Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| VaultError::Serialization)?);
+    let envelope = aead_seal_with_subkey(
+        key.expose(),
+        VELOCITY_WINDOW_SUBKEY_INFO,
+        plain.as_slice(),
+        VELOCITY_WINDOW_AAD,
+    )?;
+    let wire =
+        Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| VaultError::Serialization)?);
+    write_private_file_atomic(&state_dir.join(VELOCITY_WINDOW_FILE), wire.as_slice())
+}
+
+/// Zero-wipes `<state_dir>/velocity-window.bin` and optionally removes its OS keystore key.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `delete_key` - Whether to also delete `(MOBILE_VELOCITY_KEY_SERVICE, PRIMARY_VELOCITY_KEY_ACCOUNT)`.
+///
+/// # Returns
+/// * `()`.
+pub fn wipe_velocity_window(state_dir: &Path, store: &dyn MobileSecureStore, delete_key: bool) {
+    let _ = zero_wipe_and_unlink(&state_dir.join(VELOCITY_WINDOW_FILE));
+    if delete_key {
+        let _ = store.delete_secret(
+            MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
+            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+        );
+    }
+}
+
+/// Records the `DEK`-authenticated `(identity_commitment, slot_id, kdf_salt, dek_salt, dek_nonce)`
+/// stamp of `vault`'s primary human unlock slot inside [`MobileSecureStore`].
+///
+/// # Arguments
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `vault` - Authenticated unlocked [`Vault`].
+///
+/// # Returns
+/// * `Ok(())` once sealed in `store`, or `Err(MobileVaultError)`.
+pub fn seal_authenticated_slot_stamp(
+    store: &dyn MobileSecureStore,
+    vault: &Vault,
+) -> Result<(), MobileVaultError> {
+    let slots = vault.list_slots()?;
+    let primary_slot_id = slots
+        .iter()
+        .find(|s| !s.label.starts_with("biometric:"))
+        .map(|s| s.slot_id)
+        .unwrap_or_else(|| vault.unlocked_via_slot_id());
+    let (commitment, (kdf_salt, dek_salt, dek_nonce)) =
+        vault.authenticated_slot_dek_stamp(&primary_slot_id)?;
+    let record = MobileAuthenticatedSlotStamp {
+        version: 1,
+        slot_id: primary_slot_id,
+        identity_commitment_base64: STANDARD_NO_PAD.encode(commitment),
+        kdf_salt_base64: STANDARD_NO_PAD.encode(kdf_salt),
+        dek_salt_base64: STANDARD_NO_PAD.encode(dek_salt),
+        dek_nonce_base64: STANDARD_NO_PAD.encode(dek_nonce),
+    };
+    let json =
+        Zeroizing::new(serde_json::to_string(&record).map_err(|_| VaultError::Serialization)?);
+    store.store_secret(
+        MOBILE_SLOT_STAMP_SERVICE.to_owned(),
+        PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+        json.as_str().to_owned(),
+        false,
+    )
+}
+
+/// Deletes any stored primary slot stamp from [`MobileSecureStore`].
+///
+/// # Arguments
+/// * `store` - Platform [`MobileSecureStore`].
+///
+/// # Returns
+/// * `true` if deleted or already absent; `false` on keystore error.
+pub fn wipe_authenticated_slot_stamp(store: &dyn MobileSecureStore) -> bool {
+    store
+        .delete_secret(
+            MOBILE_SLOT_STAMP_SERVICE.to_owned(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+        )
+        .is_ok()
+}
+
+/// Determines via pre-authentication SQLite header/slot inspection and [`MobileSecureStore`]
+/// verification whether `vault_path` on disk has been Distress-shredded or rendered unopenable.
+///
+/// Returns `Ok(false)` on every intact vault so `reset_shredded_local_vault` can never bypass
+/// `reset_local_vault(current_master_password)` on an openable install, and propagates transient
+/// [`MobileSecureStore`] errors (`Err(...)`) rather than mistaking a locked Keychain for absence.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `vault_path` - Path to `primary.vault` on disk (caller must verify existence first).
+///
+/// # Returns
+/// * `Ok(true)` strictly when `vault_path` is proven shredded/unopenable, `Ok(false)` when intact,
+///   or `Err(MobileVaultError)` on transient I/O or keystore errors.
+pub fn is_local_vault_shredded_or_unopenable(
+    state_dir: &Path,
+    store: &dyn MobileSecureStore,
+    vault_path: &Path,
+) -> Result<bool, MobileVaultError> {
+    let meta = fs::symlink_metadata(vault_path).map_err(|err| MobileVaultError::Storage {
+        reason: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MobileVaultError::InvalidInput {
+            reason: "Local vault path is not a regular file.".to_owned(),
+        });
+    }
+    if meta.len() == 0 {
+        return Ok(true);
+    }
+
+    // 1. Pre-auth SQLite header & slot table structural inspection.
+    let Ok(slots) = Vault::inspect_preauth_slots(vault_path) else {
+        return Ok(true);
+    };
+    if slots.is_empty() || slots.iter().any(|s| !s.requires_keyfile) {
+        return Ok(true);
+    }
+    let Ok(Some((on_disk_commitment, _, _))) =
+        Vault::inspect_preauth_first_slot_dek_stamp(vault_path)
+    else {
+        return Ok(true);
+    };
+
+    // 2. Compare on-disk pre-auth header & slot stamps against the authenticated creation/rotation
+    //    stamp in `MobileSecureStore` (detects both Stage-1 slot DEK shredding and Stage-2 header
+    //    shredding even if `PRIMARY_DEVICE_KEY_ACCOUNT` was not yet deleted!).
+    if let Some(raw_stamp) = store
+        .load_secret(
+            MOBILE_SLOT_STAMP_SERVICE.to_owned(),
+            PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+            String::new(),
+        )?
+        .map(Zeroizing::new)
+    {
+        let Ok(parsed) = serde_json::from_str::<MobileAuthenticatedSlotStamp>(&raw_stamp) else {
+            return Ok(true);
+        };
+        if parsed.version != 1 {
+            return Ok(true);
+        }
+        let Ok(exp_comm) = STANDARD_NO_PAD.decode(parsed.identity_commitment_base64.as_bytes())
+        else {
+            return Ok(true);
+        };
+        if !bool::from(on_disk_commitment.as_slice().ct_eq(exp_comm.as_slice())) {
+            return Ok(true);
+        }
+        let Ok(Some((disk_kdf_salt, disk_dek_salt, disk_dek_nonce))) =
+            Vault::inspect_preauth_slot_dek_stamp(vault_path, &parsed.slot_id)
+        else {
+            return Ok(true);
+        };
+        let Ok(exp_kdf) = STANDARD_NO_PAD.decode(parsed.kdf_salt_base64.as_bytes()) else {
+            return Ok(true);
+        };
+        let Ok(exp_dek_salt) = STANDARD_NO_PAD.decode(parsed.dek_salt_base64.as_bytes()) else {
+            return Ok(true);
+        };
+        let Ok(exp_dek_nonce) = STANDARD_NO_PAD.decode(parsed.dek_nonce_base64.as_bytes()) else {
+            return Ok(true);
+        };
+        let slot_matches = bool::from(disk_kdf_salt.as_slice().ct_eq(exp_kdf.as_slice()))
+            && bool::from(disk_dek_salt.as_slice().ct_eq(exp_dek_salt.as_slice()))
+            && bool::from(disk_dek_nonce.as_slice().ct_eq(exp_dek_nonce.as_slice()));
+        if !slot_matches {
+            return Ok(true);
+        }
+    }
+
+    // 3. Verify whether all mandatory 512-bit Device Key factors (`FACTOR_KEYFILE`) were destroyed
+    //    (e.g., full Stage-2 Distress completion where both Device Key and slot stamp were wiped).
+    let raw_device_key = store
+        .load_secret(
+            MOBILE_SLOT_KEY_SERVICE.to_owned(),
+            PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
+            String::new(),
+        )?
+        .map(Zeroizing::new);
+    let device_key_valid = raw_device_key.is_some_and(|raw| {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let canonical = Zeroizing::new(format!("{trimmed}\n"));
+        derive_keyfile_slices_factor(&[canonical.as_bytes()]).is_ok()
+    });
+    Ok(!device_key_valid && !has_enrolled_biometric_slot(state_dir))
+}
+
+/// Checks in `O(1)` whether an Emergency Distress PIN verifier and OS pepper are currently enrolled
+/// for `vault_path` (called strictly on unlocked sessions so locked `status()` remains opaque).
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `vault_path` - Path to `primary.vault`.
+///
+/// # Returns
+/// * `true` when both `<state_dir>/distress/<locator>.bin` and its OS pepper exist; `false` otherwise.
+pub fn has_enrolled_distress_pin(
+    state_dir: &Path,
+    store: &dyn MobileSecureStore,
+    vault_path: &Path,
+) -> bool {
+    let Ok(commitment) = Vault::inspect_preauth_identity_commitment(vault_path) else {
+        return false;
+    };
+    let Ok(locator) = compute_distress_locator(&commitment) else {
+        return false;
+    };
+    let enroll_path = state_dir.join("distress").join(format!("{locator}.bin"));
+    let file_ok = fs::symlink_metadata(&enroll_path)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0);
+    if !file_ok {
+        return false;
+    }
+    store
+        .load_secret(
+            MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
+            locator,
+            String::new(),
+        )
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 /// Wipes any persisted `<state_dir>/emergency-recovery/active.bin` ceremony state and its
@@ -744,11 +1175,14 @@ pub fn verify_mobile_distress_candidate(
 /// Executes verified local credential destruction and two-stage SQLite header shredding after the
 /// caller has dropped all in-memory `Vault` SQLite handles (`guard.unlocked = None`).
 ///
-/// Re-probes [`MobileSecureStore`] (`Ok(None)`) and `!state_dir.join("biometrics").exists()`, clears
-/// `harvest-lock.flag` and recovery ceremony artifacts, runs `shred_slot_keys_and_manifests_at_path`
-/// followed by `shred_unlock_headers_at_path` without touching `data_dir`, self-destructs the pepper
-/// and `<locator>.bin` **strictly** when `device_key_verified_gone && biometrics_verified_gone &&
-/// stage1_ok && stage2_ok`, and always returns [`MobileVaultError::AuthenticationFailed`].
+/// Re-probes [`MobileSecureStore`] (`Ok(None)`) and `!state_dir.join("biometrics").exists()`, keeps
+/// `PRIMARY_SLOT_STAMP_ACCOUNT` until `device_key_verified_gone && biometrics_verified_gone` so
+/// [`is_local_vault_shredded_or_unopenable`] detects Stage-1 slot shredding even if Device Key
+/// deletion transiently failed, clears `harvest-lock.flag` and recovery ceremony artifacts, runs
+/// `shred_slot_keys_and_manifests_at_path` followed by `shred_unlock_headers_at_path` without
+/// touching `data_dir`, self-destructs the pepper and `<locator>.bin` **strictly** when
+/// `device_key_verified_gone && biometrics_verified_gone && stage1_ok && stage2_ok`, and always
+/// returns [`MobileVaultError::AuthenticationFailed`].
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
@@ -780,6 +1214,10 @@ pub fn execute_verified_mobile_distress(
     );
     let device_key_verified_gone = delete_dk_ok && probe_dk_gone;
     let biometrics_verified_gone = wipe_biometric_directory_verified(state_dir, store);
+    if device_key_verified_gone && biometrics_verified_gone {
+        let _ = wipe_authenticated_slot_stamp(store);
+    }
+    wipe_velocity_window(state_dir, store, true);
     let _ = clear_harvest_lock_flag(state_dir);
     let _ = wipe_mobile_emergency_ceremony_artifacts(state_dir, store);
 

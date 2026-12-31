@@ -1186,11 +1186,13 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         r'DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm"',
         r'DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm"',
         r'DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.coyote.vault.nm"',
         r'DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm"',
+        r'DeleteRegKey HKCU "Software\LibreWolf\NativeMessagingHosts\com.coyote.vault.nm"',
     )
     if any(tok not in uninst_section for tok in required_uninst_tokens):
         errors.append(
-            r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyote.vault.nm.json`, and all 5 HKCU `NativeMessagingHosts\com.coyote.vault.nm` browser keys'
+            r'scripts/package-windows-installer.ps1: Section "Uninstall" must clean up `coyote-nm-host.exe`, `%LOCALAPPDATA%\Coyote\NativeMessaging\{chromium,firefox}.com.coyote.vault.nm.json`, and all 7 HKCU `NativeMessagingHosts\com.coyote.vault.nm` browser keys'
         )
     guardrails_txt = (root / "crates/vault-core/tests/architecture_guardrails.rs").read_text(
         encoding="utf-8"
@@ -1199,6 +1201,89 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             "crates/vault-core/tests/architecture_guardrails.rs: must route all text reads through `read_lf(...)` (`fs::read_to_string` count == 1) so Windows `core.autocrlf` CRLF checkouts never fail multi-line assertions"
         )
+
+    # Cross-platform Chrome/Firefox & iOS/Android 1:1 parity gate (ADR-038).
+    import json as _json
+
+    chrome_manifest = _json.loads(
+        (root / "apps/coyote-extension/manifest.json").read_text(encoding="utf-8")
+    )
+    firefox_manifest = _json.loads(
+        (root / "apps/coyote-extension/manifest.firefox.json").read_text(encoding="utf-8")
+    )
+    for key in (
+        "version",
+        "permissions",
+        "icons",
+        "commands",
+        "content_scripts",
+        "content_security_policy",
+    ):
+        if chrome_manifest.get(key) != firefox_manifest.get(key):
+            errors.append(
+                f"apps/coyote-extension/manifest.json vs manifest.firefox.json: mismatched `{key}` breaks Chrome/Firefox parity"
+            )
+    if chrome_manifest.get("action", {}).get("default_icon") != firefox_manifest.get(
+        "action", {}
+    ).get("default_icon"):
+        errors.append(
+            "apps/coyote-extension: `action.default_icon` mismatch between Chrome and Firefox manifests"
+        )
+    bg_js = (root / "apps/coyote-extension/background.js").read_text(encoding="utf-8")
+    if (
+        "Date.now() * 1000" in bg_js
+        or "pairing_revoked" not in bg_js
+        or '"copy_credential"' in bg_js
+    ):
+        errors.append(
+            "apps/coyote-extension/background.js: must use serialized `+1` persistent `nextSeq` (never `Date.now() * 1000`), gate auto-unpair on `pairing_revoked`, and carry zero dead `copy_credential` aliases"
+        )
+    popup_css = (root / "apps/coyote-extension/popup.css").read_text(encoding="utf-8")
+    content_js = (root / "apps/coyote-extension/content.js").read_text(encoding="utf-8")
+    if "[hidden]" not in popup_css or "[hidden]" not in content_js or "clampI32(" not in content_js:
+        errors.append(
+            "apps/coyote-extension/{popup.css,content.js}: must declare `[hidden] { display: none !important; }` and clamp DOM coordinates via `clampI32(...)`"
+        )
+    ipc_src = (root / "crates/vault-daemon/src/ipc.rs").read_text(encoding="utf-8")
+    if (
+        "live_inner.clipboard.scrub_active()" in ipc_src
+        or "run_command_stdin_null_io_with_timeout" not in ipc_src
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ipc.rs: `on_lock_hook` must use `request_scrub_nonblocking()` (never blocking `scrub_active()` under `Session` lock) and clipboard helpers must use `run_command_stdin_null_io_with_timeout`"
+        )
+    uniffi_ctrl = (root / "crates/vault-uniffi/src/controller.rs").read_text(encoding="utf-8")
+    if (
+        "struct PortableContactCard" in uniffi_ctrl
+        or ".list_summaries(" in uniffi_ctrl
+        or "let _ = seal_authenticated_slot_stamp(" in uniffi_ctrl
+    ):
+        errors.append(
+            "crates/vault-uniffi/src/controller.rs: must use canonical `RecipientKeyBundle`, Jetsam-safe `visit_summaries_streaming` (never `.list_summaries(`), and `sync_or_wipe_authenticated_slot_stamp` on Keystore stamp writes"
+        )
+    ios_vm = (
+        root / "apps/coyote-ios/CoyoteVault/ViewModel/CoyoteMobileViewModel.swift"
+    ).read_text(encoding="utf-8")
+    if "fatalError(" in ios_vm or "Data(contentsOf: fileURL)" in ios_vm:
+        errors.append(
+            "apps/coyote-ios/CoyoteVault/ViewModel/CoyoteMobileViewModel.swift: `fatalError(` and unbounded main-thread `Data(contentsOf: fileURL)` are forbidden"
+        )
+    android_ks = (
+        root
+        / "apps/coyote-android/app/src/main/java/security/coyote/vault/security/AndroidKeystoreStore.kt"
+    ).read_text(encoding="utf-8")
+    if "setUnlockedDeviceRequired(true)" not in android_ks:
+        errors.append(
+            "apps/coyote-android/.../AndroidKeystoreStore.kt: must enforce `setUnlockedDeviceRequired(true)`"
+        )
+    for kt_path in sorted(
+        (root / "apps/coyote-android/app/src/main/java/security/coyote/vault").rglob("*.kt")
+    ):
+        kt_txt = kt_path.read_text(encoding="utf-8")
+        if "PasswordVisualTransformation(" in kt_txt and "KeyboardType.Password" not in kt_txt:
+            errors.append(
+                f"{kt_path.relative_to(root).as_posix()}: uses `PasswordVisualTransformation` without `KeyboardType.Password` IME learning protection"
+            )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:

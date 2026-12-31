@@ -285,6 +285,8 @@ pub struct ItemSummary {
     pub tags: Vec<String>,
     /// Primary associated service URL, if set.
     pub url: Option<String>,
+    /// Additional service URLs stored in `CustomFieldKind::Url` fields for multi-domain autofill matching.
+    pub additional_urls: Vec<String>,
     /// Last modification timestamp in Unix epoch seconds.
     pub updated_at_unix: i64,
     /// Shared folder membership UUID (`None` for personal vault items).
@@ -4022,27 +4024,61 @@ impl Vault {
         config.generate_at(unix_seconds)
     }
 
-    /// Streams and decrypts `vault_items` via multi-core `scan_metadata`, cross-verifies every
-    /// structural count, chaff revision, folder/file link, and `BlocksManifest` partition against
-    /// `SlotsManifest.runtime_index`, and returns all `RecordKind::Real` [`ItemSummary`] projections.
+    /// Projects all `RecordKind::Real` items into a materialized `Vec<ItemSummary>` after
+    /// verifying pool watermarks, row AEAD tags, `InMemoryRuntimeIndex` structural parity, and the
+    /// complete `(live_file_blocks, chaff_ids)` disjoint partition of `vault_blocks`.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
     ///
     /// # Returns
     /// `Vec<ItemSummary>` ordered by canonical item UUID, or [`VaultError::AuthenticationFailed`]
-    /// if any record, chaff count, index entry, or block manifest fails verification.
+    /// if any record, chaff count, index entry, or block manifest partition fails verification.
     pub fn list_summaries(&self) -> Result<Vec<ItemSummary>, VaultError> {
         self.ensure_pool_verified()?;
         let current = sqlite_data_version(&self.conn)?;
-        let need_blocks = self.blocks_verified_version.get() != Some(current);
-        let scanned = scan_metadata(&self.conn, self.key_ring(), None, None, need_blocks)?;
+        let scanned = scan_metadata(&self.conn, self.key_ring(), None, None, false)?;
         verify_scan_matches_index(&scanned, &self.runtime_index.borrow())?;
+        self.verify_cached_block_pool_partition(&scanned.live_file_blocks)?;
         self.items_verified_version.set(Some(current));
-        if need_blocks {
-            self.blocks_verified_version.set(Some(current));
-        }
+        self.blocks_verified_version.set(Some(current));
         Ok(scanned.real)
+    }
+
+    /// Streams `RecordKind::Real` [`ItemSummary`] projections (both active and trashed) in bounded
+    /// `512`-row parallel-decrypted batches (`< 2 MB` peak summary RAM even at `100,000` items),
+    /// enforcing identical AEAD row-tag, AAD, chaff-watermark, folder/file/trash membership,
+    /// `BlocksManifest` partition, and manifest structural invariants as [`Self::list_summaries`]
+    /// without materializing a full `Vec<ItemSummary>` or `100k`-UUID `HashSet`.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `on_summary` - Visitor callback invoked immediately for each verified [`ItemSummary`]
+    ///   before its `512`-row batch is dropped and zeroized.
+    ///
+    /// # Returns
+    /// `Ok(())` once every `vault_items` row, structural `InMemoryRuntimeIndex` invariant, and
+    /// `vault_blocks` partition has been verified, or [`VaultError`] if authentication, structural
+    /// verification, or `on_summary` fails.
+    pub fn visit_summaries_streaming<F>(&self, mut on_summary: F) -> Result<(), VaultError>
+    where
+        F: FnMut(ItemSummary) -> Result<(), VaultError>,
+    {
+        self.ensure_pool_verified()?;
+        let current = sqlite_data_version(&self.conn)?;
+        let live_file_blocks = {
+            let index = self.runtime_index.borrow();
+            stream_verified_summaries_in_batches(
+                &self.conn,
+                self.key_ring(),
+                &index,
+                &mut on_summary,
+            )?
+        };
+        self.verify_cached_block_pool_partition(&live_file_blocks)?;
+        self.blocks_verified_version.set(Some(current));
+        self.items_verified_version.set(Some(current));
+        Ok(())
     }
 
     /// Returns the total count of `RecordKind::Real` items (active + trashed) in `O(1)` from
@@ -9747,6 +9783,7 @@ impl Vault {
             .copied()
             .collect::<Vec<_>>();
         if file_ids.is_empty() {
+            self.verify_cached_block_pool_partition(&std::collections::BTreeSet::new())?;
             return Ok(Vec::new());
         }
         let mut stmt = self
@@ -9804,9 +9841,9 @@ impl Vault {
             return self.list_files();
         }
         self.ensure_pool_verified()?;
-        let matching_ids = {
+        let (total_files, matching_ids) = {
             let index = self.runtime_index.borrow();
-            match (folder_id, attached_to) {
+            let ids = match (folder_id, attached_to) {
                 (_, Some(target_parent)) => index
                     .files_by_parent
                     .get(&target_parent)
@@ -9824,8 +9861,13 @@ impl Vault {
                     })
                     .unwrap_or_default(),
                 (None, None) => Vec::new(),
-            }
+            };
+            (index.file_parents.len(), ids)
         };
+        if total_files == 0 {
+            self.verify_cached_block_pool_partition(&std::collections::BTreeSet::new())?;
+            return Ok(Vec::new());
+        }
         if matching_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -9833,7 +9875,9 @@ impl Vault {
             .conn
             .prepare_cached("SELECT nonce, ciphertext FROM vault_items WHERE id = ?1")?;
         let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+        let mut live_file_blocks = std::collections::BTreeSet::new();
         let mut out = Vec::with_capacity(matching_ids.len());
+        let matched_count = matching_ids.len();
         for id in matching_ids {
             let row_key = canonical_record_row_id(&id);
             let (nonce_bytes, ciphertext) = stmt
@@ -9855,6 +9899,7 @@ impl Vault {
                 return Err(VaultError::AuthenticationFailed);
             }
             validate_wire_record(&id, &record)?;
+            collect_and_verify_live_file_blocks(&record, &mut live_file_blocks)?;
             let summary = file_summary(id, &record).ok_or(VaultError::AuthenticationFailed)?;
             if let Some(target_parent) = attached_to
                 && summary.parent_id != Some(target_parent)
@@ -9871,12 +9916,14 @@ impl Vault {
             }
             out.push(summary);
         }
+        self.verify_cached_block_pool_blocks(&live_file_blocks, matched_count == total_files)?;
         Ok(out)
     }
 
     /// Verifies that `live_file_blocks` and the manifest's `chaff_ids` form an exact disjoint
     /// partition of `vault_blocks`, reusing `self.blocks_cache` whenever its `(data_version, salt, nonce)`
-    /// stamp matches `vault_header` so `list_files` performs `0` redundant `vault_blocks` scans.
+    /// stamp matches `vault_header` so warm summary and file listings perform `0` redundant
+    /// `vault_blocks` or `vault_header` overflow-BLOB reads.
     ///
     /// # Arguments
     /// * `self` - Unlocked `Vault` session handle.
@@ -9887,6 +9934,26 @@ impl Vault {
     fn verify_cached_block_pool_partition(
         &self,
         live_file_blocks: &std::collections::BTreeSet<Uuid>,
+    ) -> Result<(), VaultError> {
+        self.verify_cached_block_pool_blocks(live_file_blocks, true)
+    }
+
+    /// Verifies `live_file_blocks` against `BlocksManifest.chaff_ids` and `vault_blocks` row tags
+    /// (enforcing exact disjoint partition cardinality when `exact_partition` is `true`, or live
+    /// non-chaff subset membership when `exact_partition` is `false`), reusing warm `self.blocks_cache`
+    /// whenever Page-1 inline `(data_version, salt, nonce)` header stamps match.
+    ///
+    /// # Arguments
+    /// * `self` - Unlocked `Vault` session handle.
+    /// * `live_file_blocks` - Complete or filtered set of `block_id` UUIDs from `RecordKind::File` rows.
+    /// * `exact_partition` - `true` when `live_file_blocks` covers every `RecordKind::File` in the vault.
+    ///
+    /// # Returns
+    /// `Ok(())` when all block invariants hold, or [`VaultError::AuthenticationFailed`] on tampering.
+    fn verify_cached_block_pool_blocks(
+        &self,
+        live_file_blocks: &std::collections::BTreeSet<Uuid>,
+        exact_partition: bool,
     ) -> Result<(), VaultError> {
         let current = sqlite_data_version(&self.conn)?;
         let stamps = read_verified_header_manifest_stamps(&self.conn, &self.identity_commitment)?;
@@ -9899,9 +9966,15 @@ impl Vault {
             let total = cached.row_tags.len();
             let unique_chaff: std::collections::BTreeSet<Uuid> =
                 cached.chaff_ids.iter().copied().collect();
+            let combined = live_file_blocks.len().saturating_add(unique_chaff.len());
+            let count_invalid = if exact_partition {
+                combined != total
+            } else {
+                combined > total
+            };
             if cached.chaff_ids.len() < MIN_BLOCK_CHAFF_RESERVE
                 || unique_chaff.len() != cached.chaff_ids.len()
-                || live_file_blocks.len().saturating_add(unique_chaff.len()) != total
+                || count_invalid
                 || unique_chaff.iter().any(|id| live_file_blocks.contains(id))
                 || !unique_chaff
                     .iter()
@@ -9914,7 +9987,7 @@ impl Vault {
             }
             return Ok(());
         }
-        verify_block_pool_partition(&self.conn, &self.dek, live_file_blocks)
+        verify_block_pool_blocks(&self.conn, &self.dek, live_file_blocks, exact_partition)
     }
 
     /// Reads a single file's non-content [`FileSummary`] in `O(1)` without scanning `vault_items`
@@ -11584,12 +11657,17 @@ impl Vault {
             });
         }
         meta.epoch_anchor.validate()?;
-        if meta.owner_fingerprint == member_fingerprint {
+        let normalized_fp: String = member_fingerprint
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-' && *ch != ':')
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        if meta.owner_fingerprint == normalized_fp {
             return Err(VaultError::Crypto("cannot revoke the folder owner"));
         }
         let before = meta.members.len();
         meta.members
-            .retain(|member| member.fingerprint != member_fingerprint);
+            .retain(|member| member.fingerprint != normalized_fp);
         if before == meta.members.len() {
             return Err(VaultError::Crypto("folder member not found"));
         }
@@ -12428,6 +12506,7 @@ struct MetadataScan {
     tombstones: Vec<(Uuid, i64, u64)>,
     index: Vec<(Uuid, RecordKind, Option<Uuid>, Option<Uuid>)>,
     chaff: Vec<(Uuid, u64)>,
+    live_file_blocks: std::collections::BTreeSet<Uuid>,
 }
 
 /// Converts a proleptic Gregorian UTC civil date `(year, month, day)` into days since
@@ -13209,6 +13288,28 @@ fn verify_block_pool_partition(
     dek: &LockedKey,
     live_file_blocks: &std::collections::BTreeSet<Uuid>,
 ) -> Result<(), VaultError> {
+    verify_block_pool_blocks(conn, dek, live_file_blocks, true)
+}
+
+/// Streams `vault_blocks`, unwraps `BlocksManifest` under `dek`, and verifies `live_file_blocks`
+/// against `chaff_ids` (enforcing exact disjoint partition cardinality when `exact_partition` is
+/// `true`, or non-chaff subset membership when `exact_partition` is `false`).
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection or active transaction.
+/// * `dek` - Page-locked 256-bit vault Data Encryption Key.
+/// * `live_file_blocks` - Complete or filtered set of `block_id` UUIDs from `RecordKind::File` rows.
+/// * `exact_partition` - `true` when `live_file_blocks` covers every `RecordKind::File` in the vault.
+///
+/// # Returns
+/// `Ok(())` when `vault_blocks` and `BlocksManifest` satisfy all block invariants, or
+/// `Err(VaultError::AuthenticationFailed)` on orphan, missing, or overlapping blocks.
+fn verify_block_pool_blocks(
+    conn: &Connection,
+    dek: &LockedKey,
+    live_file_blocks: &std::collections::BTreeSet<Uuid>,
+    exact_partition: bool,
+) -> Result<(), VaultError> {
     let header = read_header(conn)?;
     let (hash, row_tags) = stream_blocks_row_tags(conn)?;
     let total = row_tags.len();
@@ -13220,11 +13321,17 @@ fn verify_block_pool_partition(
     )?;
     let chaff_ids = decode_manifest_block_ids(&manifest.chaff_ids_base64)?;
     let unique_chaff: std::collections::BTreeSet<Uuid> = chaff_ids.iter().copied().collect();
+    let combined = live_file_blocks.len().saturating_add(unique_chaff.len());
+    let count_invalid = if exact_partition {
+        combined != total
+    } else {
+        combined > total
+    };
     if manifest.version != FORMAT_VERSION
         || manifest.total_blocks as usize != total
         || chaff_ids.len() < MIN_BLOCK_CHAFF_RESERVE
         || unique_chaff.len() != chaff_ids.len()
-        || live_file_blocks.len().saturating_add(unique_chaff.len()) != total
+        || count_invalid
         || unique_chaff.iter().any(|id| live_file_blocks.contains(id))
         || !unique_chaff.iter().all(|id| row_tags.contains_key(id))
         || !live_file_blocks.iter().all(|id| row_tags.contains_key(id))
@@ -13256,8 +13363,14 @@ fn build_item_summary(
     let record_bytes = record_logical_size_bytes(record);
     let mut linked_item_ids = Vec::new();
     let mut linked_item_labels = Vec::new();
+    let mut additional_urls = Vec::new();
     for field in &record.custom_fields {
-        if field.kind == CustomFieldKind::ItemLink
+        if field.kind == CustomFieldKind::Url {
+            let trimmed = field.value.trim();
+            if !trimmed.is_empty() {
+                additional_urls.push(trimmed.to_owned());
+            }
+        } else if field.kind == CustomFieldKind::ItemLink
             && let Ok(target_id) = Uuid::parse_str(&field.value)
         {
             linked_item_ids.push(target_id);
@@ -13282,6 +13395,7 @@ fn build_item_summary(
         personal_folder_id: effective_personal_folder_id,
         tags: record.tags.clone(),
         url: record.url.clone(),
+        additional_urls,
         updated_at_unix: record.updated_at_unix,
         trashed_at_unix: record.trashed_at_unix,
         linked_item_ids,
@@ -13302,6 +13416,9 @@ fn build_item_summary(
 
 /// Number of encrypted `vault_items` rows streamed per SQLite batch into `project_scan_batch`.
 const PARALLEL_SCAN_BATCH_ROWS: usize = 4096;
+/// Bounded `512`-row cursor batch size used by [`Vault::visit_summaries_streaming`] to keep peak
+/// summary memory `< 2 MB` inside `< 20 MB` mobile AutoFill Jetsam envelopes.
+const STREAMING_SUMMARY_BATCH_ROWS: usize = 512;
 /// Minimum batch size (`256` rows) required before spawning scoped parallel worker threads.
 const PARALLEL_SCAN_MIN_ROWS: usize = 256;
 /// Upper cap (`8`) on scoped worker threads used by `project_scan_batch`.
@@ -13573,14 +13690,14 @@ fn project_scan_batch(
 }
 
 /// Folds a batch of `ProjectedScanRow` items sequentially into `MetadataScan`, advancing optional
-/// HLC clocks, enforcing global `live_file_blocks` uniqueness, and accumulating active vs. trashed
-/// attachment counts and byte totals per parent item.
+/// HLC clocks, enforcing global `output.live_file_blocks` uniqueness, and accumulating active vs.
+/// trashed attachment counts and byte totals per parent item.
 ///
 /// # Arguments
 /// * `projected` - Ordered batch of decrypted row projections from `project_scan_batch`.
-/// * `output` - Mutable `MetadataScan` accumulator receiving summaries, index entries, tombstones, and chaff.
+/// * `output` - Mutable `MetadataScan` accumulator receiving summaries, index entries, tombstones,
+///   chaff, and `live_file_blocks`.
 /// * `clocks` - Optional mutable personal and per-shared-folder `HlcClock` references to observe row HLCs.
-/// * `live_file_blocks` - Global set of live `vault_blocks` UUIDs checked for duplicate block reuse.
 /// * `personal_folder_ids` - Set of discovered `RecordKind::PersonalFolder` UUIDs for post-scan link filtering.
 /// * `attachment_totals` - Map from `parent_id` to `(active_count, active_bytes, trashed_bytes)`.
 ///
@@ -13590,7 +13707,6 @@ fn fold_projected_scan_rows(
     projected: Vec<ProjectedScanRow>,
     output: &mut MetadataScan,
     clocks: &mut Option<ScopedClockRefs<'_>>,
-    live_file_blocks: &mut std::collections::BTreeSet<Uuid>,
     personal_folder_ids: &mut std::collections::HashSet<Uuid>,
     attachment_totals: &mut std::collections::HashMap<Uuid, (usize, u64, u64)>,
 ) -> Result<(), VaultError> {
@@ -13612,7 +13728,7 @@ fn fold_projected_scan_rows(
         }
         let file_blocks = std::mem::take(&mut row.file_blocks);
         for block_id in file_blocks {
-            if !live_file_blocks.insert(block_id) {
+            if !output.live_file_blocks.insert(block_id) {
                 return Err(VaultError::AuthenticationFailed);
             }
         }
@@ -13696,9 +13812,9 @@ fn scan_metadata(
         tombstones: Vec::new(),
         index: Vec::new(),
         chaff: Vec::new(),
+        live_file_blocks: std::collections::BTreeSet::new(),
     };
     let mut ids = std::collections::HashSet::with_capacity(CHAFF_BUCKET_QUANTUM);
-    let mut live_file_blocks = std::collections::BTreeSet::new();
     let mut personal_folder_ids = std::collections::HashSet::new();
     let mut attachment_totals = std::collections::HashMap::<Uuid, (usize, u64, u64)>::new();
     let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
@@ -13731,7 +13847,6 @@ fn scan_metadata(
                 projected,
                 &mut output,
                 &mut clocks,
-                &mut live_file_blocks,
                 &mut personal_folder_ids,
                 &mut attachment_totals,
             )?;
@@ -13745,7 +13860,6 @@ fn scan_metadata(
             projected,
             &mut output,
             &mut clocks,
-            &mut live_file_blocks,
             &mut personal_folder_ids,
             &mut attachment_totals,
         )?;
@@ -13789,9 +13903,427 @@ fn scan_metadata(
         return Err(VaultError::AuthenticationFailed);
     }
     if verify_blocks {
-        verify_block_pool_partition(conn, keys.dek, &live_file_blocks)?;
+        verify_block_pool_partition(conn, keys.dek, &output.live_file_blocks)?;
     }
     Ok(output)
+}
+
+/// Zeroize-on-drop sorted `(Uuid, revision)` chaff lookup table used by
+/// `stream_verified_summaries_in_batches`.
+struct SortedChaffLookup(Vec<(Uuid, u64)>);
+
+impl SortedChaffLookup {
+    /// Builds a UUID-sorted chaff revision table from `entries`, rejecting duplicate chaff UUIDs.
+    ///
+    /// # Arguments
+    /// * `entries` - Slice of `(chaff_id, revision)` pairs from `InMemoryRuntimeIndex`.
+    ///
+    /// # Returns
+    /// Sorted `SortedChaffLookup`, or `Err(VaultError::AuthenticationFailed)` on duplicate UUIDs.
+    fn from_entries(entries: &[(Uuid, u64)]) -> Result<Self, VaultError> {
+        let mut sorted = entries.to_vec();
+        sorted.sort_unstable_by_key(|&(id, _)| id);
+        for pair in sorted.windows(2) {
+            if let [left, right] = pair
+                && left.0 == right.0
+            {
+                for (_, rev) in &mut sorted {
+                    rev.zeroize();
+                }
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        Ok(Self(sorted))
+    }
+
+    /// Verifies that `(id, revision)` matches an expected chaff row in `O(log |chaff|)`.
+    ///
+    /// # Arguments
+    /// * `self` - Sorted chaff revision lookup table.
+    /// * `id` - Candidate `RecordKind::Chaff` row UUID.
+    /// * `revision` - Decrypted chaff revision counter.
+    ///
+    /// # Returns
+    /// `Ok(())` when `(id, revision)` matches `InMemoryRuntimeIndex`, or
+    /// `Err(VaultError::AuthenticationFailed)` otherwise.
+    fn verify_row(&self, id: &Uuid, revision: u64) -> Result<(), VaultError> {
+        let pos = self
+            .0
+            .binary_search_by_key(id, |&(cid, _)| cid)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if self.0.get(pos).map(|&(_, rev)| rev) != Some(revision) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Returns the number of expected chaff rows in `self`.
+    ///
+    /// # Arguments
+    /// * `self` - Sorted chaff revision lookup table.
+    ///
+    /// # Returns
+    /// Expected chaff row count.
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for SortedChaffLookup {
+    /// Zeroizes all cached chaff revision counters when `SortedChaffLookup` leaves scope.
+    ///
+    /// # Arguments
+    /// * `self` - Mutable `SortedChaffLookup` being dropped.
+    ///
+    /// # Returns
+    /// `()` after scrubbing every chaff revision counter.
+    fn drop(&mut self) {
+        for (_, rev) in &mut self.0 {
+            rev.zeroize();
+        }
+        self.0.clear();
+    }
+}
+
+/// Incremental structural parity counters and live block accumulator checked against
+/// `InMemoryRuntimeIndex` during `stream_verified_summaries_in_batches` so `100,000`-item scans
+/// require `O(1)` counter RAM.
+#[derive(Default)]
+struct StreamingIndexCounters {
+    non_chaff_rows: usize,
+    chaff_rows: usize,
+    real_rows: usize,
+    active_real_rows: usize,
+    file_rows: usize,
+    files_with_parent_rows: usize,
+    shared_folder_rows: usize,
+    personal_folder_rows: usize,
+    shared_member_rows: usize,
+    resolved_pf_member_rows: usize,
+    unresolved_pf_member_rows: usize,
+    trashed_rows: usize,
+    guardian_pass_rows: usize,
+    live_file_blocks: std::collections::BTreeSet<Uuid>,
+}
+
+/// Folds one `512`-row batch of decrypted `ProjectedScanRow` items against `index`, resolving
+/// `personal_folder_id` and `files_by_parent` attachment totals in `O(1)` / `O(|item_attachments|)`
+/// and emitting each verified [`ItemSummary`] immediately to `on_summary` before the batch drops.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection used only when an item has attached `files_by_parent` entries.
+/// * `record_key` - Page-locked `coyote.record.v2\0` `XChaCha20-Poly1305` subkey.
+/// * `index` - Authenticated `InMemoryRuntimeIndex` from `SlotsManifest`.
+/// * `expected_chaff` - Sorted `(Uuid, revision)` chaff lookup table from `index.chaff_entries`.
+/// * `projected` - Decrypted batch of up to `512` `ProjectedScanRow` items.
+/// * `counters` - Mutable structural parity counters and live file block set accumulated across batches.
+/// * `on_summary` - Caller visitor receiving each `RecordKind::Real` [`ItemSummary`].
+///
+/// # Returns
+/// `Ok(())` when all rows in `projected` pass structural verification and `on_summary`, or
+/// [`VaultError`] on tampering or callback error.
+fn fold_and_emit_streaming_batch<F>(
+    conn: &Connection,
+    record_key: &LockedKey,
+    index: &InMemoryRuntimeIndex,
+    expected_chaff: &SortedChaffLookup,
+    projected: Vec<ProjectedScanRow>,
+    counters: &mut StreamingIndexCounters,
+    on_summary: &mut F,
+) -> Result<(), VaultError>
+where
+    F: FnMut(ItemSummary) -> Result<(), VaultError>,
+{
+    for mut row in projected {
+        if row.kind == RecordKind::Chaff {
+            expected_chaff.verify_row(&row.id, row.chaff_revision)?;
+            counters.chaff_rows = counters.chaff_rows.saturating_add(1);
+            continue;
+        }
+        counters.non_chaff_rows = counters.non_chaff_rows.saturating_add(1);
+        for block_id in std::mem::take(&mut row.file_blocks) {
+            if !counters.live_file_blocks.insert(block_id) {
+                return Err(VaultError::AuthenticationFailed);
+            }
+        }
+        if row.kind != RecordKind::SharedFolder
+            && let Some(fid) = row.folder_id
+        {
+            if !index
+                .shared_folder_members
+                .get(&fid)
+                .is_some_and(|set| set.contains(&row.id))
+            {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            counters.shared_member_rows = counters.shared_member_rows.saturating_add(1);
+        }
+        match row.kind {
+            RecordKind::Real => {
+                let Some(mut summary) = row.real_summary.take() else {
+                    return Err(VaultError::AuthenticationFailed);
+                };
+                counters.real_rows = counters.real_rows.saturating_add(1);
+                if summary.trashed_at_unix.is_some() {
+                    if !index.trashed_record_ids.contains(&row.id) {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    counters.trashed_rows = counters.trashed_rows.saturating_add(1);
+                } else {
+                    if index.trashed_record_ids.contains(&row.id) {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    counters.active_real_rows = counters.active_real_rows.saturating_add(1);
+                }
+                if let Some(raw_pfid) = summary.personal_folder_id {
+                    if index.personal_folder_ids.contains(&raw_pfid) {
+                        if !index
+                            .personal_folder_members
+                            .get(&raw_pfid)
+                            .is_some_and(|set| set.contains(&row.id))
+                        {
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        counters.resolved_pf_member_rows =
+                            counters.resolved_pf_member_rows.saturating_add(1);
+                    } else {
+                        if !index
+                            .unresolved_personal_folder_members
+                            .get(&raw_pfid)
+                            .is_some_and(|set| set.contains(&row.id))
+                        {
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        counters.unresolved_pf_member_rows =
+                            counters.unresolved_pf_member_rows.saturating_add(1);
+                        summary.personal_folder_id = None;
+                    }
+                }
+                if let Some(child_ids) = index.files_by_parent.get(&summary.id) {
+                    let mut active_count = 0usize;
+                    let mut active_bytes = 0u64;
+                    let mut trashed_bytes = 0u64;
+                    for file_id in child_ids {
+                        let Some(mut file_record) =
+                            read_record_optional(conn, record_key, file_id)?
+                        else {
+                            return Err(VaultError::AuthenticationFailed);
+                        };
+                        if file_record.kind != RecordKind::File
+                            || file_record.file.as_ref().and_then(|m| m.parent_id)
+                                != Some(summary.id)
+                        {
+                            file_record.zeroize();
+                            return Err(VaultError::AuthenticationFailed);
+                        }
+                        let byte_len = file_record
+                            .file
+                            .as_ref()
+                            .map_or(0, |meta| u64::from(meta.byte_len));
+                        let file_trashed = file_record.trashed_at_unix.is_some();
+                        file_record.zeroize();
+                        if !file_trashed {
+                            active_count = active_count.saturating_add(1);
+                            active_bytes = active_bytes.saturating_add(byte_len);
+                        } else {
+                            trashed_bytes = trashed_bytes.saturating_add(byte_len);
+                        }
+                    }
+                    if summary.trashed_at_unix.is_none() {
+                        summary.attachment_count = active_count;
+                        summary.attachment_bytes = active_bytes;
+                        summary.total_size_bytes =
+                            summary.total_size_bytes.saturating_add(active_bytes);
+                    } else {
+                        let all_bytes = active_bytes.saturating_add(trashed_bytes);
+                        summary.attachment_count = 0;
+                        summary.attachment_bytes = all_bytes;
+                        summary.total_size_bytes =
+                            summary.total_size_bytes.saturating_add(all_bytes);
+                    }
+                }
+                on_summary(summary)?;
+            }
+            RecordKind::File => {
+                if row.file_summary.is_none()
+                    || index.file_parents.get(&row.id) != Some(&row.parent_id)
+                {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                counters.file_rows = counters.file_rows.saturating_add(1);
+                if let Some(pid) = row.parent_id {
+                    if !index
+                        .files_by_parent
+                        .get(&pid)
+                        .is_some_and(|set| set.contains(&row.id))
+                    {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    counters.files_with_parent_rows =
+                        counters.files_with_parent_rows.saturating_add(1);
+                }
+                if row.file_trashed {
+                    if !index.trashed_record_ids.contains(&row.id) {
+                        return Err(VaultError::AuthenticationFailed);
+                    }
+                    counters.trashed_rows = counters.trashed_rows.saturating_add(1);
+                } else if index.trashed_record_ids.contains(&row.id) {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+            RecordKind::PersonalFolder => {
+                if row.personal_folder.is_none() || !index.personal_folder_ids.contains(&row.id) {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                counters.personal_folder_rows = counters.personal_folder_rows.saturating_add(1);
+            }
+            RecordKind::SharedFolder => {
+                let Some(ref sf) = row.shared_folder else {
+                    return Err(VaultError::AuthenticationFailed);
+                };
+                if !index.shared_folder_ids.contains(&sf.folder_id) {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                counters.shared_folder_rows = counters.shared_folder_rows.saturating_add(1);
+            }
+            RecordKind::GuardianPass => {
+                if !index.guardian_pass_ids.contains(&row.id) {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+                counters.guardian_pass_rows = counters.guardian_pass_rows.saturating_add(1);
+            }
+            RecordKind::Tombstone
+            | RecordKind::IntegrationSettings
+            | RecordKind::EmergencyPolicy => {}
+            RecordKind::Chaff => return Err(VaultError::AuthenticationFailed),
+        }
+    }
+    Ok(())
+}
+
+/// Streams `vault_items ORDER BY id` in bounded `512`-row batches across scoped parallel decryption
+/// workers, verifying strict primary-key monotonicity (`O(1)` uniqueness without a `100k` `HashSet`),
+/// `64`-row chaff quantization, and exact structural equivalence with `index` while invoking
+/// `on_summary` immediately after each batch.
+///
+/// # Arguments
+/// * `conn` - Open SQLite connection.
+/// * `keys` - Borrowed `VaultKeyRing` providing `record_key`.
+/// * `index` - Authenticated `InMemoryRuntimeIndex` from `SlotsManifest`.
+/// * `on_summary` - Visitor callback invoked for each verified `RecordKind::Real` [`ItemSummary`].
+///
+/// # Returns
+/// `BTreeSet<Uuid>` of live `vault_blocks` chunk IDs discovered across `RecordKind::File` rows, or
+/// [`VaultError`] if any row, chaff reserve, index cardinality, or visitor callback fails.
+fn stream_verified_summaries_in_batches<F>(
+    conn: &Connection,
+    keys: VaultKeyRing<'_>,
+    index: &InMemoryRuntimeIndex,
+    on_summary: &mut F,
+) -> Result<std::collections::BTreeSet<Uuid>, VaultError>
+where
+    F: FnMut(ItemSummary) -> Result<(), VaultError>,
+{
+    let expected_chaff = SortedChaffLookup::from_entries(&index.chaff_entries)?;
+    let mut statement =
+        conn.prepare("SELECT id, nonce, ciphertext FROM vault_items ORDER BY id")?;
+    let mut rows = statement.query([])?;
+    let mut prev_raw_id: Option<String> = None;
+    let mut counters = StreamingIndexCounters::default();
+    let mut scratch = Zeroizing::new(Vec::with_capacity(2048));
+    let mut batch: Vec<RawScanRow> = Vec::with_capacity(STREAMING_SUMMARY_BATCH_ROWS);
+
+    while let Some(row) = rows.next()? {
+        let raw_id = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if prev_raw_id.as_deref().is_some_and(|prev| raw_id <= prev) {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        prev_raw_id = Some(raw_id.to_owned());
+        let nonce_slice = row
+            .get_ref(1)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let ciphertext_slice = row
+            .get_ref(2)?
+            .as_bytes()
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let id = parse_record_row_id(raw_id)?;
+        let nonce = bytes_to_array::<XCHACHA_NONCE_BYTES>(nonce_slice)?;
+        batch.push((id, nonce, ciphertext_slice.to_vec()));
+        if batch.len() >= STREAMING_SUMMARY_BATCH_ROWS {
+            crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
+            let projected = project_scan_batch(keys.record(), None, &batch, &mut scratch)?;
+            batch.clear();
+            fold_and_emit_streaming_batch(
+                conn,
+                keys.record(),
+                index,
+                &expected_chaff,
+                projected,
+                &mut counters,
+                on_summary,
+            )?;
+        }
+    }
+    if !batch.is_empty() {
+        crate::failpoints::record_db_decrypt_evaluations(conn.path(), batch.len());
+        let projected = project_scan_batch(keys.record(), None, &batch, &mut scratch)?;
+        batch.clear();
+        fold_and_emit_streaming_batch(
+            conn,
+            keys.record(),
+            index,
+            &expected_chaff,
+            projected,
+            &mut counters,
+            on_summary,
+        )?;
+    }
+
+    let total_rows = counters.non_chaff_rows.saturating_add(counters.chaff_rows);
+    let expected_shared_members: usize = index
+        .shared_folder_members
+        .values()
+        .map(std::collections::BTreeSet::len)
+        .sum();
+    let expected_resolved_pf_members: usize = index
+        .personal_folder_members
+        .values()
+        .map(std::collections::BTreeSet::len)
+        .sum();
+    let expected_unresolved_pf_members: usize = index
+        .unresolved_personal_folder_members
+        .values()
+        .map(std::collections::BTreeSet::len)
+        .sum();
+    let expected_files_with_parent: usize = index
+        .files_by_parent
+        .values()
+        .map(std::collections::BTreeSet::len)
+        .sum();
+    if total_rows == 0
+        || !total_rows.is_multiple_of(CHAFF_BUCKET_QUANTUM)
+        || counters.chaff_rows < MIN_CHAFF_RESERVE
+        || counters.non_chaff_rows != index.non_chaff_rows as usize
+        || counters.chaff_rows != expected_chaff.len()
+        || counters.real_rows != index.total_real_items as usize
+        || counters.active_real_rows != index.active_real_items as usize
+        || counters.file_rows != index.file_parents.len()
+        || counters.files_with_parent_rows != expected_files_with_parent
+        || counters.shared_folder_rows != index.shared_folder_ids.len()
+        || counters.personal_folder_rows != index.personal_folder_ids.len()
+        || counters.shared_member_rows != expected_shared_members
+        || counters.resolved_pf_member_rows != expected_resolved_pf_members
+        || counters.unresolved_pf_member_rows != expected_unresolved_pf_members
+        || counters.trashed_rows != index.trashed_record_ids.len()
+        || counters.guardian_pass_rows != index.guardian_pass_ids.len()
+    {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(counters.live_file_blocks)
 }
 
 /// Zeroize-capable wrapper around a vector of `(Uuid, VaultRecord)` pairs staged for sync export.
@@ -17986,6 +18518,291 @@ mod tests {
         drop(vault);
         let wal_len_after_drop = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
         assert_eq!(wal_len_after_drop, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn spliced_block_pool_partition_fails_closed_in_streaming_and_materialized_summaries_and_list_files()
+    -> Result<(), VaultError> {
+        use crate::failpoints::{
+            install_db_block_read_counter, install_db_header_blob_read_counter,
+        };
+
+        let directory = tempfile::TempDir::new().map_err(VaultError::Io)?;
+
+        // 1. Attack A: Splice an authentic `blocks_manifest` + `vault_blocks` snapshot containing
+        // an unreferenced non-chaff block into a 0-file vault (`total = 16`, `chaff = 15`, `live = 0`).
+        let orphan_path = directory.path().join("orphan_block_splice.vault");
+        let key_a = LockedKey::generate()?;
+        let pw_a = SecretString::from("orphan-block-splice-password");
+        let mut vault_a = Vault::init_with_enrollment(
+            &orphan_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &pw_a,
+                keyfile_factor: &key_a,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+        let item_a = vault_a.add_item(&VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Splice Guard Item".into(),
+            username: "guard@example.com".into(),
+            password: "super-secret-password".into(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://guard.example.com".into()),
+            notes: None,
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
+        })?;
+        let file_a = vault_a.add_file(NewFileInput {
+            filename: "spliced.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: b"authenticated-attachment-bytes",
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_a),
+            updated_at_unix: 1_700_000_010,
+        })?;
+
+        // Verify warm `visit_summaries_streaming`, `list_summaries`, `list_files`, and
+        // `list_files_filtered` perform 0 `vault_blocks` reads and 0 header overflow-BLOB reads.
+        {
+            let block_reads = install_db_block_read_counter(orphan_path.clone());
+            let header_blob_reads = install_db_header_blob_read_counter(orphan_path.clone());
+            let mut visited = 0usize;
+            vault_a.visit_summaries_streaming(|_| {
+                visited = visited.saturating_add(1);
+                Ok(())
+            })?;
+            assert_eq!(visited, 1);
+            assert_eq!(vault_a.list_summaries()?.len(), 1);
+            assert_eq!(vault_a.list_files()?.len(), 1);
+            assert_eq!(vault_a.list_files_filtered(None, Some(item_a))?.len(), 1);
+            assert_eq!(block_reads.reads(), 0);
+            assert_eq!(header_blob_reads.reads(), 0);
+        }
+
+        // Snapshot `(blocks_manifest_salt, blocks_manifest_nonce, wrapped_blocks_manifest)` and
+        // all `vault_blocks` rows while `file_a` is live (`1` file block + `15` chaff blocks).
+        drop(vault_a);
+        let (snap_salt, snap_nonce, snap_wrapped, snap_blocks) = {
+            let raw = Connection::open(&orphan_path)?;
+            let header_cols = raw.query_row(
+                "SELECT blocks_manifest_salt, blocks_manifest_nonce, wrapped_blocks_manifest
+                 FROM vault_header WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )?;
+            let mut stmt = raw.prepare(
+                "SELECT block_id, nonce, ciphertext FROM vault_blocks ORDER BY block_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut blocks = Vec::new();
+            while let Some(r) = rows.next()? {
+                blocks.push((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ));
+            }
+            (header_cols.0, header_cols.1, header_cols.2, blocks)
+        };
+
+        // Permanently delete `file_a` so `SlotsManifest` legitimately has 0 files, then splice back
+        // the 1-file `BlocksManifest` + `vault_blocks` snapshot.
+        let mut vault_a = Vault::open_with_factors(
+            &orphan_path,
+            UnlockFactors {
+                master_password: &pw_a,
+                keyfile_factor: &key_a,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )?;
+        let _ = vault_a.trash_file(&file_a)?;
+        let _ = vault_a.empty_trash()?;
+        assert!(vault_a.list_files()?.is_empty());
+        drop(vault_a);
+
+        {
+            let mut raw = Connection::open(&orphan_path)?;
+            let tx = raw.transaction()?;
+            tx.execute("DELETE FROM vault_blocks", [])?;
+            for (bid, nonce, ct) in &snap_blocks {
+                tx.execute(
+                    "INSERT INTO vault_blocks (block_id, nonce, ciphertext) VALUES (?1, ?2, ?3)",
+                    params![bid, nonce, ct],
+                )?;
+            }
+            tx.execute(
+                "UPDATE vault_header
+                 SET blocks_manifest_salt = ?1, blocks_manifest_nonce = ?2, wrapped_blocks_manifest = ?3
+                 WHERE id = 1",
+                params![snap_salt, snap_nonce, snap_wrapped],
+            )?;
+            tx.commit()?;
+        }
+
+        let reopened_orphan = Vault::open_with_factors(
+            &orphan_path,
+            UnlockFactors {
+                master_password: &pw_a,
+                keyfile_factor: &key_a,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )?;
+        assert!(matches!(
+            reopened_orphan.visit_summaries_streaming(|_| Ok(())),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_orphan.list_summaries(),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_orphan.list_files(),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_orphan.list_files_filtered(None, Some(item_a)),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        drop(reopened_orphan);
+
+        // 2. Attack B: Live `RecordKind::File` references a block ID that is simultaneously listed
+        // inside `BlocksManifest.chaff_ids`.
+        let overlap_path = directory.path().join("chaff_overlap_splice.vault");
+        let key_b = LockedKey::generate()?;
+        let pw_b = SecretString::from("chaff-overlap-splice-password");
+        let mut vault_b = Vault::init_with_enrollment(
+            &overlap_path,
+            NewSlotEnrollment {
+                label: "primary".into(),
+                master_password: &pw_b,
+                keyfile_factor: &key_b,
+                yubikey: None,
+                kdf_params: KdfParams::new_for_testing()?,
+            },
+        )?;
+        let item_b = vault_b.add_item(&VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Overlap Guard Item".into(),
+            username: "overlap@example.com".into(),
+            password: "another-secret-password".into(),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://overlap.example.com".into()),
+            notes: None,
+            updated_at_unix: 1_700_000_100,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
+        })?;
+        let _ = vault_b.add_file(NewFileInput {
+            filename: "overlap.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: b"live-file-chunk-marked-chaff",
+            notes: None,
+            folder_id: None,
+            parent_id: Some(item_b),
+            updated_at_unix: 1_700_000_110,
+        })?;
+
+        // Seal a forged-partition `BlocksManifest` under `vault_b.dek` marking ALL 16 blocks
+        // (including the file's live data block) as `chaff_ids`.
+        {
+            let header = read_header(&vault_b.conn)?;
+            let (table_hash, row_tags) = stream_blocks_row_tags(&vault_b.conn)?;
+            let all_ids_as_chaff: Vec<Uuid> = row_tags.keys().copied().collect();
+            let forged_manifest = wrap_blocks_manifest(
+                &vault_b.dek,
+                &BlocksManifest {
+                    version: FORMAT_VERSION,
+                    total_blocks: u32::try_from(row_tags.len())
+                        .map_err(|_| VaultError::AuthenticationFailed)?,
+                    chaff_ids_base64: encode_block_ids(&all_ids_as_chaff),
+                },
+                &header.identity_commitment(),
+                &table_hash,
+            )?;
+            vault_b.conn.execute(
+                "UPDATE vault_header
+                 SET blocks_manifest_salt = ?1, blocks_manifest_nonce = ?2, wrapped_blocks_manifest = ?3
+                 WHERE id = 1",
+                params![
+                    forged_manifest.salt.as_slice(),
+                    forged_manifest.nonce.as_slice(),
+                    forged_manifest.ciphertext
+                ],
+            )?;
+        }
+        drop(vault_b);
+
+        let reopened_overlap = Vault::open_with_factors(
+            &overlap_path,
+            UnlockFactors {
+                master_password: &pw_b,
+                keyfile_factor: &key_b,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )?;
+        assert!(matches!(
+            reopened_overlap.visit_summaries_streaming(|_| Ok(())),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_overlap.list_summaries(),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_overlap.list_files(),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            reopened_overlap.list_files_filtered(None, Some(item_b)),
+            Err(VaultError::AuthenticationFailed)
+        ));
         Ok(())
     }
 }

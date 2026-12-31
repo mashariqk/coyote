@@ -8483,8 +8483,8 @@ async fn revoke_browser_pairing(
 ///
 /// # Arguments
 /// * `state` - Managed [`DesktopState`] IPC handle.
-/// * `chrome_extension_id` - Optional 32-character Chrome extension ID.
-/// * `firefox_extension_id` - Optional Mozilla Gecko add-on ID.
+/// * `chrome_extension_id` - Optional comma- or whitespace-separated 32-character Chrome extension IDs.
+/// * `firefox_extension_id` - Optional comma- or whitespace-separated Mozilla Gecko add-on IDs.
 ///
 /// # Returns
 /// * `Ok(DaemonResponse)` (`DaemonResponse::BrowserNativeHostInstalled`), or `Err(String)`.
@@ -8494,15 +8494,21 @@ async fn install_browser_native_host(
     chrome_extension_id: Option<String>,
     firefox_extension_id: Option<String>,
 ) -> Result<DaemonResponse, String> {
-    let chrome_extension_ids = chrome_extension_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let chrome_extension_ids: Vec<String> = chrome_extension_id
+        .as_deref()
         .into_iter()
+        .flat_map(|raw| raw.split(|ch: char| ch == ',' || ch.is_whitespace()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect();
-    let firefox_extension_ids = firefox_extension_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let firefox_extension_ids: Vec<String> = firefox_extension_id
+        .as_deref()
         .into_iter()
+        .flat_map(|raw| raw.split(|ch: char| ch == ',' || ch.is_whitespace()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect();
     desktop_command!(state, {
         require_unlocked_session(&state)?;

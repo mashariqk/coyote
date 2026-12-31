@@ -31,10 +31,10 @@ if [[ ! -f "${LIB_PATH}" ]]; then
 fi
 
 mkdir -p "${IOS_GEN_DIR}" "${ANDROID_GEN_DIR}"
+rm -f "${IOS_GEN_DIR}/module.modulemap"
 
 CARGO_TARGET_DIR="${UNIFFI_TARGET}" cargo run --manifest-path "${UNIFFI_MANIFEST}" --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
   generate --library "${LIB_PATH}" --language swift --out-dir "${IOS_GEN_DIR}"
-cp "${IOS_GEN_DIR}/coyote_mobileFFI.modulemap" "${IOS_GEN_DIR}/module.modulemap"
 
 CARGO_TARGET_DIR="${UNIFFI_TARGET}" cargo run --manifest-path "${UNIFFI_MANIFEST}" --features bindgen-cli --bin coyote-uniffi-bindgen --locked -- \
   generate --library "${LIB_PATH}" --language kotlin --no-format --out-dir "${ANDROID_GEN_DIR}"

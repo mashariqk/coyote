@@ -2,42 +2,62 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Process-wide `CoyoteMobileVault` handle and Jetpack Compose `ViewModel` delegating 100% of
-// cryptographic, sync, autofill, Velocity Guard, Distress PIN, and recovery operations to Rust
-// (`crates/vault-uniffi`) on `Dispatchers.IO`.
+// cryptographic, SQLite, blind-pool sync, autofill, generator, Lookout audit, Velocity Guard,
+// Distress PIN, and Trusted Contact recovery operations to Rust (`crates/vault-uniffi`).
 
 package security.coyote.vault.ui
 
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import security.coyote.vault.security.AndroidKeystoreStore
 import security.coyote.vault.security.SensitiveClipboard
 import security.coyote.vault.sync.SafBlindPoolTransport
 import uniffi.coyote_mobile.CoyoteMobileVault
+import uniffi.coyote_mobile.MobileAliasKind
+import uniffi.coyote_mobile.MobileCustomField
 import uniffi.coyote_mobile.MobileEmergencyCeremonyStatus
 import uniffi.coyote_mobile.MobileEmergencyChallenge
 import uniffi.coyote_mobile.MobileEmergencyInvite
 import uniffi.coyote_mobile.MobileEmergencyRequestInspection
 import uniffi.coyote_mobile.MobileEmergencyStatus
+import uniffi.coyote_mobile.MobileFileSummary
 import uniffi.coyote_mobile.MobileGuardianInput
 import uniffi.coyote_mobile.MobileGuardianPassView
+import uniffi.coyote_mobile.MobileHarvestIncidentView
+import uniffi.coyote_mobile.MobileItemDetail
+import uniffi.coyote_mobile.MobileItemInput
 import uniffi.coyote_mobile.MobileItemSummary
-import uniffi.coyote_mobile.MobileLoginDetail
+import uniffi.coyote_mobile.MobileItemType
+import uniffi.coyote_mobile.MobileLookoutReport
+import uniffi.coyote_mobile.MobilePersonalFolderView
+import uniffi.coyote_mobile.MobileRecoveryKitView
 import uniffi.coyote_mobile.MobileSecretField
+import uniffi.coyote_mobile.MobileSharedFolderMemberView
+import uniffi.coyote_mobile.MobileSharedFolderView
+import uniffi.coyote_mobile.MobileSshKeyAlgorithm
+import uniffi.coyote_mobile.MobileSshKeypair
 import uniffi.coyote_mobile.MobileTotpCode
 import uniffi.coyote_mobile.MobileVaultCreated
 import uniffi.coyote_mobile.MobileVaultException
 import uniffi.coyote_mobile.MobileVaultStatus
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 object CoyoteVaultRuntime {
     @Volatile
@@ -69,11 +89,23 @@ data class CoyoteUiState(
         publicKeyFingerprint = null,
         simpleloginConfigured = false,
         emergencyRecoveryActive = false,
+        distressConfigured = false,
+        pendingHarvestIncidents = 0u,
     ),
     val items: List<MobileItemSummary> = emptyList(),
-    val selectedDetail: MobileLoginDetail? = null,
+    val hasMoreItems: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val selectedDetail: MobileItemDetail? = null,
+    val itemAttachments: List<MobileFileSummary> = emptyList(),
     val liveTotp: MobileTotpCode? = null,
     val createdKit: MobileVaultCreated? = null,
+    val viewedRecoveryKit: MobileRecoveryKitView? = null,
+    val personalFolders: List<MobilePersonalFolderView> = emptyList(),
+    val sharedFolders: List<MobileSharedFolderView> = emptyList(),
+    val sharedFolderMembers: Map<String, List<MobileSharedFolderMemberView>> = emptyMap(),
+    val exportedSharedInviteJson: String? = null,
+    val lookoutReport: MobileLookoutReport? = null,
+    val harvestIncidents: List<MobileHarvestIncidentView> = emptyList(),
     val emergencyStatus: MobileEmergencyStatus? = null,
     val ceremonyStatus: MobileEmergencyCeremonyStatus? = null,
     val ceremonyChallenges: List<MobileEmergencyChallenge> = emptyList(),
@@ -81,9 +113,15 @@ data class CoyoteUiState(
     val guardianPasses: List<MobileGuardianPassView> = emptyList(),
     val inspectedRequest: MobileEmergencyRequestInspection? = null,
     val exportedReplyToken: String? = null,
+    val generatedOutput: String = "",
     val searchQuery: String = "",
+    val selectedCategory: MobileItemType? = null,
+    val selectedPersonalFolderId: String? = null,
+    val selectedSharedFolderId: String? = null,
+    val favoritesOnly: Boolean = false,
     val showTrash: Boolean = false,
     val hasSyncFolder: Boolean = false,
+    val syncFolderLabel: String? = null,
     val isBusy: Boolean = false,
     val bannerMessage: String? = null,
     val errorMessage: String? = null,
@@ -94,28 +132,79 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(CoyoteUiState())
     val state: StateFlow<CoyoteUiState> = _state.asStateFlow()
 
+    private val querySequence = AtomicLong(0L)
+    private val activeDocumentPickerDepth = AtomicInteger(0)
+    private var searchDebounceJob: Job? = null
+    private var totpCountdownJob: Job? = null
+
     init {
         refresh()
     }
 
+    // --- SAF / Document Picker Auto-Lock Guard ---
+
+    fun beginExternalDocumentPicker() {
+        activeDocumentPickerDepth.incrementAndGet()
+    }
+
+    fun endExternalDocumentPicker() {
+        activeDocumentPickerDepth.updateAndGet { current ->
+            if (current > 0) current - 1 else 0
+        }
+    }
+
+    fun clearExternalDocumentPickerGuard() {
+        activeDocumentPickerDepth.set(0)
+    }
+
+    fun isExternalDocumentPickerActive(): Boolean = activeDocumentPickerDepth.get() > 0
+
+    // --- Core Refresh, Locking & Paginated Queries ---
+
     fun refresh() {
+        searchDebounceJob?.cancel()
+        val seq = querySequence.incrementAndGet()
         viewModelScope.launch {
             val appCtx = getApplication<Application>()
-            val hasSaf = SafBlindPoolTransport.loadSavedTransport(appCtx) != null
-            val query = _state.value.searchQuery.trim().ifEmpty { null }
-            val showTrash = _state.value.showTrash
+            val folderLabel = SafBlindPoolTransport.savedFolderDisplayName(appCtx)
+            val hasSaf = folderLabel != null
+            val current = _state.value
+            val queryOpt = current.searchQuery.trim().ifEmpty { null }
+            val cat = current.selectedCategory
+            val pfId = current.selectedPersonalFolderId
+            val sfId = current.selectedSharedFolderId
+            val favOnly = current.favoritesOnly
+            val showTrash = current.showTrash
+
             runCatching {
                 withContext(Dispatchers.IO) {
                     val st = vault.status()
-                    val list = if (st.unlocked) {
+                    val firstPage = if (st.unlocked) {
                         vault.queryItems(
-                            searchQuery = query,
-                            category = null,
-                            favoritesOnly = false,
+                            searchQuery = queryOpt,
+                            category = cat,
+                            personalFolderId = pfId,
+                            folderId = sfId,
+                            favoritesOnly = favOnly,
                             includeTrashed = showTrash,
                             offset = 0u,
-                            limit = 200u,
+                            limit = PAGE_SIZE,
                         )
+                    } else {
+                        emptyList()
+                    }
+                    val pFolders = if (st.unlocked) {
+                        runCatching { vault.listPersonalFolders() }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    val sFolders = if (st.unlocked) {
+                        runCatching { vault.listSharedFolders() }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    val incidents = if (st.unlocked) {
+                        runCatching { vault.listHarvestIncidents() }.getOrDefault(emptyList())
                     } else {
                         emptyList()
                     }
@@ -132,32 +221,83 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                     val ceremony = runCatching {
                         vault.emergencyRecoveryCeremonyStatus()
                     }.getOrNull()
-                    RefreshSnapshot(st, list, emg, passes, ceremony)
+                    val challenges = if (ceremony?.locatorApplied == true) {
+                        runCatching {
+                            vault.issueEmergencyShareChallenges()
+                        }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    RefreshSnapshot(
+                        status = st,
+                        items = firstPage,
+                        personalFolders = pFolders,
+                        sharedFolders = sFolders,
+                        harvestIncidents = incidents,
+                        emergencyStatus = emg,
+                        passes = passes,
+                        ceremony = ceremony,
+                        challenges = challenges,
+                    )
                 }
             }.onSuccess { snap ->
-                _state.update {
-                    it.copy(
+                if (seq != querySequence.get()) return@onSuccess
+                if (!snap.status.unlocked) {
+                    totpCountdownJob?.cancel()
+                    totpCountdownJob = null
+                }
+                _state.update { prev ->
+                    prev.copy(
                         status = snap.status,
                         items = snap.items,
+                        hasMoreItems = snap.status.unlocked && snap.items.size.toUInt() >= PAGE_SIZE,
+                        isLoadingMore = false,
+                        personalFolders = snap.personalFolders,
+                        sharedFolders = snap.sharedFolders,
+                        harvestIncidents = snap.harvestIncidents,
                         emergencyStatus = snap.emergencyStatus,
                         guardianPasses = snap.passes,
                         ceremonyStatus = snap.ceremony,
+                        ceremonyChallenges = snap.challenges,
                         hasSyncFolder = hasSaf,
-                        selectedDetail = if (snap.status.unlocked) it.selectedDetail else null,
-                        liveTotp = if (snap.status.unlocked) it.liveTotp else null,
+                        syncFolderLabel = folderLabel,
+                        selectedDetail = if (snap.status.unlocked) prev.selectedDetail else null,
+                        itemAttachments = if (snap.status.unlocked) prev.itemAttachments else emptyList(),
+                        liveTotp = if (snap.status.unlocked) prev.liveTotp else null,
+                        viewedRecoveryKit = if (snap.status.unlocked) prev.viewedRecoveryKit else null,
+                        lookoutReport = if (snap.status.unlocked) prev.lookoutReport else null,
                     )
                 }
             }.onFailure { presentError(it) }
         }
     }
 
+    /**
+     * Cold-locks `CoyoteMobileVault` without destroying an unacknowledged `createdKit` (which stays
+     * protected by `FLAG_SECURE` until the user explicitly confirms offline `CYQ1` storage).
+     */
     fun lockNow() {
+        searchDebounceJob?.cancel()
+        totpCountdownJob?.cancel()
+        totpCountdownJob = null
+        clearExternalDocumentPickerGuard()
+        querySequence.incrementAndGet()
         vault.lock()
         _state.update {
             it.copy(
+                items = emptyList(),
+                hasMoreItems = false,
+                isLoadingMore = false,
                 selectedDetail = null,
+                itemAttachments = emptyList(),
                 liveTotp = null,
-                createdKit = null,
+                viewedRecoveryKit = null,
+                lookoutReport = null,
+                harvestIncidents = emptyList(),
+                sharedFolderMembers = emptyMap(),
+                exportedSharedInviteJson = null,
+                exportedReplyToken = null,
+                generatedOutput = "",
             )
         }
         refresh()
@@ -168,23 +308,173 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
+    fun dismissViewedRecoveryKit() {
+        _state.update { it.copy(viewedRecoveryKit = null) }
+    }
+
+    fun clearBanner() {
+        _state.update { it.copy(bannerMessage = null, errorMessage = null) }
+    }
+
     fun setSearchQuery(next: String) {
         _state.update { it.copy(searchQuery = next) }
-        refresh()
+        searchDebounceJob?.cancel()
+        val seq = querySequence.incrementAndGet()
+        searchDebounceJob = viewModelScope.launch {
+            delay(150L)
+            executeQueryPage(reset = true, expectedSeq = seq)
+        }
+    }
+
+    fun setCategoryFilter(category: MobileItemType?) {
+        _state.update { it.copy(selectedCategory = category) }
+        triggerImmediateQueryReset()
+    }
+
+    fun setFolderFilter(personalFolderId: String?, sharedFolderId: String?) {
+        _state.update {
+            it.copy(
+                selectedPersonalFolderId = personalFolderId,
+                selectedSharedFolderId = sharedFolderId,
+            )
+        }
+        triggerImmediateQueryReset()
+    }
+
+    fun toggleFavoritesOnly() {
+        _state.update { prev ->
+            val nextFav = !prev.favoritesOnly
+            prev.copy(
+                favoritesOnly = nextFav,
+                showTrash = if (nextFav) false else prev.showTrash,
+            )
+        }
+        triggerImmediateQueryReset()
     }
 
     fun toggleTrash() {
-        _state.update { it.copy(showTrash = !it.showTrash) }
-        refresh()
+        _state.update { prev ->
+            val nextTrash = !prev.showTrash
+            prev.copy(
+                showTrash = nextTrash,
+                favoritesOnly = if (nextTrash) false else prev.favoritesOnly,
+            )
+        }
+        triggerImmediateQueryReset()
+    }
+
+    fun loadMoreItemsIfNeeded(lastVisibleIndex: Int) {
+        val current = _state.value
+        if (!current.status.unlocked || !current.hasMoreItems || current.isLoadingMore) {
+            return
+        }
+        val threshold = (current.items.size - 20).coerceAtLeast(0)
+        if (lastVisibleIndex < threshold) {
+            return
+        }
+        val seq = querySequence.get()
+        viewModelScope.launch {
+            executeQueryPage(reset = false, expectedSeq = seq)
+        }
+    }
+
+    private fun triggerImmediateQueryReset() {
+        searchDebounceJob?.cancel()
+        val seq = querySequence.incrementAndGet()
+        viewModelScope.launch {
+            executeQueryPage(reset = true, expectedSeq = seq)
+        }
+    }
+
+    private suspend fun executeQueryPage(reset: Boolean, expectedSeq: Long) {
+        val snapshot = _state.value
+        if (!snapshot.status.unlocked) return
+        val offset = if (reset) 0u else snapshot.items.size.toUInt()
+        if (!reset) {
+            _state.update { it.copy(isLoadingMore = true) }
+        }
+        val queryOpt = snapshot.searchQuery.trim().ifEmpty { null }
+        val cat = snapshot.selectedCategory
+        val pfId = snapshot.selectedPersonalFolderId
+        val sfId = snapshot.selectedSharedFolderId
+        val favOnly = snapshot.favoritesOnly
+        val showTrash = snapshot.showTrash
+
+        try {
+            val page = withContext(Dispatchers.IO) {
+                vault.queryItems(
+                    searchQuery = queryOpt,
+                    category = cat,
+                    personalFolderId = pfId,
+                    folderId = sfId,
+                    favoritesOnly = favOnly,
+                    includeTrashed = showTrash,
+                    offset = offset,
+                    limit = PAGE_SIZE,
+                )
+            }
+            if (expectedSeq != querySequence.get()) return
+            _state.update { prev ->
+                val merged = if (reset) {
+                    page
+                } else {
+                    val seen = prev.items.asSequence().map { it.itemId }.toHashSet()
+                    prev.items + page.filter { it.itemId !in seen }
+                }
+                prev.copy(
+                    items = merged,
+                    hasMoreItems = page.size.toUInt() >= PAGE_SIZE,
+                    isLoadingMore = false,
+                )
+            }
+        } catch (err: Throwable) {
+            if (expectedSeq == querySequence.get()) {
+                _state.update { it.copy(isLoadingMore = false) }
+                presentError(err)
+            }
+        }
     }
 
     fun dismissDetail() {
-        _state.update { it.copy(selectedDetail = null, liveTotp = null) }
+        totpCountdownJob?.cancel()
+        totpCountdownJob = null
+        _state.update {
+            it.copy(
+                selectedDetail = null,
+                itemAttachments = emptyList(),
+                liveTotp = null,
+            )
+        }
     }
 
-    fun createVault(masterPassword: String, deviceLabel: String, enrollBiometric: Boolean) {
+    // --- Onboarding, Unlock & Post-Distress Shredded Reset ---
+
+    fun clearSavedSyncFolder() {
+        SafBlindPoolTransport.clearSavedTransport(getApplication())
+        _state.update {
+            it.copy(
+                hasSyncFolder = false,
+                syncFolderLabel = null,
+            )
+        }
+    }
+
+    fun createVault(
+        masterPassword: String,
+        deviceLabel: String,
+        enrollBiometric: Boolean,
+        initialTreeUri: Uri?,
+    ) {
+        val appCtx = getApplication<Application>()
+        if (initialTreeUri != null) {
+            SafBlindPoolTransport.persistTreeUri(appCtx, initialTreeUri)
+        }
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val transport = if (initialTreeUri != null || _state.value.hasSyncFolder) {
+                SafBlindPoolTransport.loadSavedTransport(appCtx)
+            } else {
+                null
+            }
             val created = vault.createVault(
                 masterPassword = masterPassword,
                 deviceLabel = deviceLabel,
@@ -204,7 +494,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         val appCtx = getApplication<Application>()
         SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
         runIo {
-            val transport = SafBlindPoolTransport(appCtx, treeUri)
+            val transport = SafBlindPoolTransport.loadSavedTransport(appCtx)
+                ?: SafBlindPoolTransport(appCtx, treeUri)
             val report = vault.connectVaultWithCyq1(
                 transport = transport,
                 recoveryQrCode = cyq1Code,
@@ -214,28 +505,6 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(
                     bannerMessage = "Paired synced folder (${report.appliedItems} items).",
-                    errorMessage = null,
-                )
-            }
-        }
-    }
-
-    fun saveSyncFolderAndSync(treeUri: Uri) {
-        val appCtx = getApplication<Application>()
-        SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
-        syncNow()
-    }
-
-    fun syncNow() {
-        val transport = SafBlindPoolTransport.loadSavedTransport(getApplication()) ?: run {
-            _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
-            return
-        }
-        runIo {
-            val report = vault.syncWithTransport(transport)
-            _state.update {
-                it.copy(
-                    bannerMessage = "Synced (${report.appliedItems} merged, ${report.pushedObjects} pushed).",
                     errorMessage = null,
                 )
             }
@@ -261,34 +530,138 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Opens a single item detail view (`1` Velocity Guard slot) without eagerly calling `generateTotp`.
-     */
-    fun openItemDetail(itemId: String) {
+    fun resetShreddedVault() {
         runIo {
-            val detail = vault.getLoginDetail(itemId)
-            _state.update { it.copy(selectedDetail = detail, liveTotp = null) }
+            vault.resetShreddedLocalVault()
+            _state.update {
+                it.copy(
+                    bannerMessage = "Removed unopenable local cache. You can now pair or create a vault.",
+                    errorMessage = null,
+                )
+            }
         }
     }
 
-    /**
-     * Explicitly reveals the live 2FA verification code only when tapped by the user.
-     */
+    fun resetLocalVaultAuthenticated(masterPassword: String) {
+        runIo {
+            vault.resetLocalVault(masterPassword)
+            _state.update {
+                it.copy(
+                    createdKit = null,
+                    viewedRecoveryKit = null,
+                    bannerMessage = "Local vault cache reset.",
+                    errorMessage = null,
+                )
+            }
+        }
+    }
+
+    // --- Cloud Sync ---
+
+    fun saveSyncFolderAndSync(treeUri: Uri) {
+        val appCtx = getApplication<Application>()
+        SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
+        syncNow()
+    }
+
+    fun syncNow() {
+        val transport = SafBlindPoolTransport.loadSavedTransport(getApplication()) ?: run {
+            _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
+            return
+        }
+        runIo {
+            val report = vault.syncWithTransport(transport)
+            _state.update {
+                it.copy(
+                    bannerMessage = "Synced (${report.appliedItems} merged, ${report.pushedObjects} pushed).",
+                    errorMessage = null,
+                )
+            }
+        }
+    }
+
+    // --- All-6-Type Items, Rolling 1s TOTP, Concealed Copy, Trash & Encrypted Files ---
+
+    fun openItemDetail(itemId: String) {
+        totpCountdownJob?.cancel()
+        totpCountdownJob = null
+        runIo(refreshOnFailure = true) {
+            val detail = vault.getItemDetail(itemId)
+            val files = runCatching {
+                vault.listFiles(itemId, detail.trashedAtUnix != null)
+            }.getOrDefault(emptyList())
+            _state.update {
+                it.copy(
+                    selectedDetail = detail,
+                    itemAttachments = files,
+                    liveTotp = null,
+                )
+            }
+        }
+    }
+
     fun revealTotp(itemId: String) {
         runIo {
             val totp = vault.generateTotp(itemId)
             _state.update { it.copy(liveTotp = totp) }
+            startTotpCountdown(itemId)
         }
     }
 
-    fun copyPassword(itemId: String) {
-        runIo {
-            val secret = vault.getItemSecret(itemId, MobileSecretField.PasswordOrPrimary)
-            withContext(Dispatchers.Main) {
-                SensitiveClipboard.copySecret(getApplication(), "Password", secret)
+    private fun startTotpCountdown(itemId: String) {
+        totpCountdownJob?.cancel()
+        totpCountdownJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val current = _state.value
+                if (!current.status.unlocked || current.selectedDetail?.itemId != itemId) {
+                    return@launch
+                }
+                val live = current.liveTotp ?: return@launch
+                if (live.secondsRemaining > 1u) {
+                    _state.update {
+                        it.copy(
+                            liveTotp = live.copy(
+                                secondsRemaining = (live.secondsRemaining - 1u).toUShort(),
+                            )
+                        )
+                    }
+                } else {
+                    try {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            vault.generateTotp(itemId)
+                        }
+                        _state.update { it.copy(liveTotp = refreshed) }
+                    } catch (err: Throwable) {
+                        presentError(err)
+                        refresh()
+                        return@launch
+                    }
+                }
             }
-            _state.update { it.copy(bannerMessage = "Password copied (sensitive, clears in 30s).") }
         }
+    }
+
+    fun copySecretField(itemId: String, field: MobileSecretField, label: String) {
+        runIo {
+            val secret = vault.getItemSecret(itemId, field)
+            withContext(Dispatchers.Main) {
+                SensitiveClipboard.copySecret(getApplication(), label, secret)
+            }
+            _state.update { it.copy(bannerMessage = "$label copied (sensitive, clears in 30s).") }
+        }
+    }
+
+    fun copyDirectSecret(label: String, secret: String) {
+        if (secret.isEmpty()) return
+        SensitiveClipboard.copySecret(getApplication(), label, secret)
+        _state.update { it.copy(bannerMessage = "$label copied (sensitive, clears in 30s).") }
+    }
+
+    fun copyPublicField(label: String, value: String) {
+        if (value.isEmpty()) return
+        SensitiveClipboard.copyPublicText(getApplication(), label, value)
+        _state.update { it.copy(bannerMessage = "$label copied.") }
     }
 
     fun copyTotp(itemId: String) {
@@ -300,58 +673,439 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(liveTotp = totp, bannerMessage = "2FA code copied (clears in 30s).")
             }
+            startTotpCountdown(itemId)
         }
     }
 
-    fun saveLogin(
-        itemId: String?,
-        title: String,
-        username: String,
-        password: String,
-        url: String?,
-        totpUri: String?,
-        notes: String?,
-        favorite: Boolean,
-        tagsCsv: String,
-    ) {
-        val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    fun saveUnifiedItem(input: MobileItemInput, onSaved: () -> Unit = {}) {
+        val sanitizedUrl = sanitizeOptionalUrl(input.url)
+        val sanitizedFields = input.customFields.mapNotNull { field ->
+            val label = field.label.trim()
+            val cleanVal = if (field.kind == "url") {
+                sanitizeOptionalUrl(field.value).orEmpty()
+            } else {
+                field.value
+            }
+            if (label.isEmpty() && cleanVal.isEmpty()) {
+                null
+            } else {
+                MobileCustomField(
+                    label = label.ifEmpty { "Field" },
+                    kind = field.kind,
+                    value = cleanVal,
+                )
+            }
+        }
+        val cleanInput = input.copy(
+            url = sanitizedUrl,
+            customFields = sanitizedFields,
+        )
         runIo {
-            vault.saveLogin(
-                itemId = itemId,
-                title = title,
-                username = username,
-                password = password,
-                url = url,
-                totpUri = totpUri?.trim()?.ifEmpty { null },
-                preserveExistingTotp = totpUri.isNullOrBlank() && itemId != null,
-                notes = notes,
-                favorite = favorite,
-                tags = tags,
-            )
-            _state.update { it.copy(bannerMessage = "Saved encrypted item.") }
+            val savedId = vault.saveItem(cleanInput)
+            val reopenDetail = if (_state.value.selectedDetail?.itemId == savedId) {
+                runCatching { vault.getItemDetail(savedId) }.getOrNull()
+            } else {
+                null
+            }
+            _state.update {
+                it.copy(
+                    selectedDetail = reopenDetail ?: it.selectedDetail,
+                    bannerMessage = "Saved encrypted item.",
+                    errorMessage = null,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onSaved()
+            }
         }
     }
 
     fun setTrashed(itemId: String, trashed: Boolean) {
         runIo {
             vault.setItemTrashed(itemId, trashed)
-            _state.update { it.copy(selectedDetail = null, liveTotp = null) }
+            dismissDetail()
+            _state.update {
+                it.copy(
+                    bannerMessage = if (trashed) "Moved item to Trash." else "Restored item.",
+                )
+            }
         }
     }
 
-    fun generatePassword(): String =
-        runCatching { vault.generatePassword(28u, true, true, true) }.getOrDefault("")
+    fun deleteItemPermanently(itemId: String) {
+        runIo {
+            vault.deleteItem(itemId)
+            dismissDetail()
+            _state.update { it.copy(bannerMessage = "Permanently deleted item.") }
+        }
+    }
 
-    fun generatePassphrase(): String =
-        runCatching { vault.generatePassphrase(5u, true, true) }.getOrDefault("")
+    fun emptyTrashNow() {
+        runIo {
+            val purged = vault.emptyTrash()
+            dismissDetail()
+            _state.update { it.copy(bannerMessage = "Emptied Trash ($purged records purged).") }
+        }
+    }
+
+    fun unshareItemToPersonal(itemId: String, masterPassword: String) {
+        runIo {
+            vault.unshareItemToPersonal(masterPassword, itemId)
+            dismissDetail()
+            _state.update {
+                it.copy(bannerMessage = "Cloned item to Personal vault and tombstoned shared copy.")
+            }
+        }
+    }
+
+    fun attachFileFromUri(itemId: String, folderId: String?, sourceUri: Uri) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val resolver = appCtx.contentResolver
+            var displayName = "attachment.bin"
+            var declaredSize: Long? = null
+            resolver.query(sourceUri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)?.trim()?.ifEmpty { null }
+                            ?: displayName
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        declaredSize = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            if (declaredSize != null && declaredSize!! > MAX_ATTACHMENT_BYTES.toLong()) {
+                throw MobileVaultException.InvalidInput("Encrypted attachments must be 12 MiB or smaller.")
+            }
+            val mimeType = resolver.getType(sourceUri)?.trim()?.ifEmpty { null }
+                ?: "application/octet-stream"
+            val bytes = resolver.openInputStream(sourceUri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16_384)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ATTACHMENT_BYTES) {
+                        buf.fill(0)
+                        throw MobileVaultException.InvalidInput(
+                            "Encrypted attachments must be 12 MiB or smaller."
+                        )
+                    }
+                    out.write(buf, 0, read)
+                }
+                buf.fill(0)
+                out.toByteArray()
+            } ?: throw MobileVaultException.Storage("Unable to read selected attachment file.")
+
+            try {
+                vault.addFileBytes(
+                    filename = displayName,
+                    mimeType = mimeType,
+                    bytes = bytes,
+                    attachedToItemId = itemId,
+                    folderId = folderId,
+                )
+            } finally {
+                bytes.fill(0)
+            }
+
+            val includeTrashed = _state.value.selectedDetail?.trashedAtUnix != null
+            val updatedFiles = vault.listFiles(itemId, includeTrashed)
+            _state.update {
+                it.copy(
+                    itemAttachments = updatedFiles,
+                    bannerMessage = "Encrypted and attached $displayName.",
+                )
+            }
+        }
+    }
+
+    fun exportAttachmentToUri(fileId: String, destUri: Uri) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val plainBytes = vault.getFileBytes(fileId)
+            try {
+                val out = appCtx.contentResolver.openOutputStream(destUri, "wt")
+                    ?: throw MobileVaultException.Storage("Unable to open destination file.")
+                out.use { stream ->
+                    stream.write(plainBytes)
+                    stream.flush()
+                }
+            } finally {
+                plainBytes.fill(0)
+            }
+            _state.update { it.copy(bannerMessage = "Exported decrypted attachment.") }
+        }
+    }
+
+    fun deleteAttachment(fileId: String, parentItemId: String) {
+        runIo {
+            vault.deleteFile(fileId)
+            val includeTrashed = _state.value.selectedDetail?.trashedAtUnix != null
+            val updatedFiles = vault.listFiles(parentItemId, includeTrashed)
+            _state.update {
+                it.copy(
+                    itemAttachments = updatedFiles,
+                    bannerMessage = "Deleted encrypted attachment.",
+                )
+            }
+        }
+    }
+
+    // --- Generators, SSH Keygen & SimpleLogin Aliases ---
+
+    fun generateQuickPassword(): String =
+        runCatching { vault.generatePasswordFull(28u, true, true, true, true) }.getOrDefault("")
+
+    fun generateQuickPassphrase(): String =
+        runCatching { vault.generatePassphraseFull(5u, "-", true, true) }.getOrDefault("")
+
+    fun generateStandalonePassword(
+        length: Int,
+        lowercase: Boolean,
+        uppercase: Boolean,
+        digits: Boolean,
+        symbols: Boolean,
+    ) {
+        runCatching {
+            vault.generatePasswordFull(
+                length = length.coerceIn(12, 64).toUByte(),
+                lowercase = lowercase,
+                uppercase = uppercase,
+                digits = digits,
+                symbols = symbols,
+            )
+        }.onSuccess { generated ->
+            _state.update { it.copy(generatedOutput = generated, errorMessage = null) }
+        }.onFailure { presentError(it) }
+    }
+
+    fun generateStandalonePassphrase(
+        words: Int,
+        separator: String,
+        capitalize: Boolean,
+        includeNumber: Boolean,
+    ) {
+        runCatching {
+            vault.generatePassphraseFull(
+                words = words.coerceIn(4, 12).toUByte(),
+                separator = separator.ifEmpty { "-" },
+                capitalize = capitalize,
+                includeNumber = includeNumber,
+            )
+        }.onSuccess { generated ->
+            _state.update { it.copy(generatedOutput = generated, errorMessage = null) }
+        }.onFailure { presentError(it) }
+    }
+
+    fun generateStandaloneAlias(kind: MobileAliasKind, note: String?) {
+        runIo {
+            val alias = vault.createSimpleloginAliasWithKind(
+                kind = kind,
+                note = note?.trim()?.ifEmpty { null },
+            )
+            _state.update {
+                it.copy(
+                    generatedOutput = alias,
+                    bannerMessage = "Created SimpleLogin alias.",
+                )
+            }
+        }
+    }
+
+    fun createAliasForEditor(
+        kind: MobileAliasKind,
+        note: String?,
+        onCreated: (String) -> Unit,
+    ) {
+        runIo {
+            val alias = vault.createSimpleloginAliasWithKind(
+                kind = kind,
+                note = note?.trim()?.ifEmpty { null },
+            )
+            withContext(Dispatchers.Main) {
+                onCreated(alias)
+            }
+            _state.update { it.copy(bannerMessage = "Generated SimpleLogin alias.") }
+        }
+    }
+
+    fun generateSshKeypairForEditor(
+        algorithm: MobileSshKeyAlgorithm,
+        comment: String?,
+        onGenerated: (MobileSshKeypair) -> Unit,
+    ) {
+        runIo {
+            val pair = vault.generateSshKeypair(
+                algorithm = algorithm,
+                comment = comment?.trim()?.ifEmpty { null },
+            )
+            withContext(Dispatchers.Main) {
+                onGenerated(pair)
+            }
+            _state.update { it.copy(bannerMessage = "Generated ${pair.keyType} SSH keypair.") }
+        }
+    }
+
+    fun configureSimplelogin(apiKey: String?, customBaseUrl: String?) {
+        runIo {
+            vault.configureSimplelogin(
+                apiKey = apiKey?.trim()?.ifEmpty { null },
+                customBaseUrl = customBaseUrl?.trim()?.ifEmpty { null },
+            )
+            _state.update {
+                it.copy(
+                    bannerMessage = if (apiKey.isNullOrBlank()) {
+                        "Cleared SimpleLogin API key."
+                    } else {
+                        "Saved synced SimpleLogin API key."
+                    },
+                )
+            }
+        }
+    }
+
+    // --- Lookout Security Audit & Velocity Guard Forensics ---
+
+    fun runLookoutAudit(masterPassword: String) {
+        runIo {
+            val report = vault.runLookoutAudit(masterPassword)
+            _state.update {
+                it.copy(
+                    lookoutReport = report,
+                    bannerMessage = "Lookout audit complete (Score: ${report.healthScore}/100).",
+                )
+            }
+        }
+    }
+
+    fun acknowledgeHarvestIncidents(masterPassword: String) {
+        runIo {
+            vault.acknowledgeHarvestIncident(masterPassword)
+            _state.update {
+                it.copy(
+                    harvestIncidents = emptyList(),
+                    bannerMessage = "Acknowledged Velocity Guard forensic alert.",
+                )
+            }
+        }
+    }
+
+    // --- Personal & Shared Folders ---
+
+    fun createPersonalFolder(name: String) {
+        runIo {
+            vault.createPersonalFolder(name.trim())
+            _state.update { it.copy(bannerMessage = "Created Personal Folder.") }
+        }
+    }
+
+    fun renamePersonalFolder(folderId: String, newName: String) {
+        runIo {
+            vault.renamePersonalFolder(folderId, newName.trim())
+            _state.update { it.copy(bannerMessage = "Renamed Personal Folder.") }
+        }
+    }
+
+    fun deletePersonalFolder(folderId: String) {
+        runIo {
+            vault.deletePersonalFolder(folderId)
+            _state.update { prev ->
+                prev.copy(
+                    selectedPersonalFolderId = prev.selectedPersonalFolderId
+                        ?.takeIf { it != folderId },
+                    bannerMessage = "Deleted Personal Folder (items moved to Unfiled).",
+                )
+            }
+        }
+    }
+
+    fun createSharedFolder(name: String) {
+        runIo {
+            vault.createSharedFolder(name.trim())
+            _state.update { it.copy(bannerMessage = "Created post-quantum Shared Folder.") }
+        }
+    }
+
+    fun acceptSharedFolderInvite(inviteJson: String) {
+        runIo {
+            vault.acceptSharedFolderInviteJson(inviteJson.trim())
+            _state.update { it.copy(bannerMessage = "Accepted Shared Folder invite.") }
+        }
+    }
+
+    fun inviteSharedFolderMember(
+        folderId: String,
+        memberLabel: String,
+        contactCardJson: String,
+    ) {
+        runIo {
+            val inviteJson = vault.inviteSharedFolderMemberJson(
+                folderId = folderId,
+                memberLabel = memberLabel.trim(),
+                contactCardJson = contactCardJson.trim(),
+            )
+            val members = runCatching {
+                vault.listSharedFolderMembers(folderId)
+            }.getOrDefault(emptyList())
+            _state.update { prev ->
+                prev.copy(
+                    exportedSharedInviteJson = inviteJson,
+                    sharedFolderMembers = prev.sharedFolderMembers + (folderId to members),
+                    bannerMessage = "Minted Shared Folder invite for $memberLabel.",
+                )
+            }
+        }
+    }
+
+    fun loadSharedFolderMembers(folderId: String) {
+        runIo {
+            val members = vault.listSharedFolderMembers(folderId)
+            _state.update { prev ->
+                prev.copy(sharedFolderMembers = prev.sharedFolderMembers + (folderId to members))
+            }
+        }
+    }
+
+    fun revokeSharedFolderMember(
+        masterPassword: String,
+        folderId: String,
+        memberFingerprint: String,
+    ) {
+        runIo {
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            vault.revokeSharedFolderMember(
+                currentMasterPassword = masterPassword,
+                folderId = folderId,
+                memberFingerprint = memberFingerprint,
+                transport = transport,
+            )
+            val members = runCatching {
+                vault.listSharedFolderMembers(folderId)
+            }.getOrDefault(emptyList())
+            _state.update { prev ->
+                prev.copy(
+                    sharedFolderMembers = prev.sharedFolderMembers + (folderId to members),
+                    bannerMessage = "Revoked member and rotated Shared Folder key epoch.",
+                )
+            }
+        }
+    }
+
+    // --- Trusted Contact Emergency Recovery (ADR-036) ---
 
     fun copyContactCard() {
         runIo {
-            val card = vault.exportContactCardJson(null)
+            val card = vault.exportContactCardJson()
             withContext(Dispatchers.Main) {
                 SensitiveClipboard.copyPublicText(getApplication(), "Coyote Contact Card", card)
             }
-            _state.update { it.copy(bannerMessage = "Copied .coyote-contact JSON.") }
+            _state.update { it.copy(bannerMessage = "Copied canonical .coyote-contact JSON.") }
         }
     }
 
@@ -367,10 +1121,10 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
             val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
             val invites = vault.configureEmergencyRecovery(
                 currentMasterPassword = masterPassword,
-                ownerDisplayName = ownerDisplayName,
+                ownerDisplayName = ownerDisplayName.trim(),
                 threshold = threshold,
                 cooldownHours = cooldownHours,
-                verificationQuestion = verificationQuestion,
+                verificationQuestion = verificationQuestion?.trim()?.ifEmpty { null },
                 guardians = guardians,
                 transport = transport,
             )
@@ -383,9 +1137,22 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun disableTrustedContacts(masterPassword: String) {
+        runIo {
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            vault.disableEmergencyRecovery(masterPassword, transport)
+            _state.update {
+                it.copy(
+                    issuedInvites = emptyList(),
+                    bannerMessage = "Disabled Trusted Contact Emergency Recovery.",
+                )
+            }
+        }
+    }
+
     fun beginTrustedContactRecovery(note: String?) {
         runIo {
-            val ceremony = vault.beginEmergencyRecovery(note)
+            val ceremony = vault.beginEmergencyRecovery(note?.trim()?.ifEmpty { null })
             _state.update {
                 it.copy(
                     ceremonyStatus = ceremony,
@@ -406,7 +1173,7 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         runIo {
-            val ceremony = vault.applyEmergencyLocator(transport, locatorToken)
+            val ceremony = vault.applyEmergencyLocator(transport, locatorToken.trim())
             val challenges = vault.issueEmergencyShareChallenges()
             _state.update {
                 it.copy(
@@ -420,7 +1187,7 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun collectTrustedContactShare(shareReplyToken: String) {
         runIo {
-            val ceremony = vault.collectEmergencyShare(shareReplyToken)
+            val ceremony = vault.collectEmergencyShare(shareReplyToken.trim())
             val challenges = runCatching {
                 vault.issueEmergencyShareChallenges()
             }.getOrDefault(emptyList())
@@ -439,11 +1206,16 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun completeTrustedContactRecovery(
+        treeUri: Uri?,
         newMasterPassword: String,
         deviceLabel: String,
         enrollBiometric: Boolean,
     ) {
-        val transport = SafBlindPoolTransport.loadSavedTransport(getApplication()) ?: run {
+        val appCtx = getApplication<Application>()
+        if (treeUri != null) {
+            SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
+        }
+        val transport = SafBlindPoolTransport.loadSavedTransport(appCtx) ?: run {
             _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
             return
         }
@@ -458,7 +1230,21 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     createdKit = recoveredKit,
                     ceremonyChallenges = emptyList(),
+                    bannerMessage = "Emergency recovery cutover complete. Store your new CYQ1 kit!",
                     errorMessage = null,
+                )
+            }
+        }
+    }
+
+    fun cancelTrustedContactRecovery() {
+        runIo {
+            vault.cancelEmergencyRecovery()
+            _state.update {
+                it.copy(
+                    ceremonyStatus = null,
+                    ceremonyChallenges = emptyList(),
+                    bannerMessage = "Canceled Emergency Recovery ceremony.",
                 )
             }
         }
@@ -466,7 +1252,7 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun acceptGuardianInvite(token: String) {
         runIo {
-            val pass = vault.acceptGuardianInvite(token)
+            val pass = vault.acceptGuardianInvite(token.trim())
             _state.update {
                 it.copy(bannerMessage = "Accepted Contact Pass for ${pass.ownerDisplayName}.")
             }
@@ -474,13 +1260,22 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun inspectRequest(token: String) {
-        val info = runCatching { vault.inspectEmergencyRequest(token) }.getOrNull()
+        val trimmed = token.trim()
+        val info = if (trimmed.isEmpty()) {
+            null
+        } else {
+            runCatching { vault.inspectEmergencyRequest(trimmed) }.getOrNull()
+        }
         _state.update { it.copy(inspectedRequest = info) }
     }
 
     fun startOrExportLocator(passId: String, requestToken: String, masterPassword: String) {
         runIo {
-            val reply = vault.startOrApproveGuardianLocator(passId, requestToken, masterPassword)
+            val reply = vault.startOrApproveGuardianLocator(
+                passId = passId,
+                requestToken = requestToken.trim(),
+                currentMasterPassword = masterPassword,
+            )
             _state.update {
                 it.copy(
                     exportedReplyToken = reply,
@@ -494,9 +1289,19 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun approveShareChallenge(passId: String, challengeToken: String, masterPassword: String) {
+    fun approveShareChallenge(
+        passId: String,
+        challengeToken: String,
+        masterPassword: String,
+        requestToken: String?,
+    ) {
         runIo {
-            val reply = vault.approveGuardianShare(passId, challengeToken, masterPassword)
+            val reply = vault.approveGuardianShare(
+                passId = passId,
+                challengeToken = challengeToken.trim(),
+                currentMasterPassword = masterPassword,
+                requestToken = requestToken?.trim()?.ifEmpty { null },
+            )
             _state.update {
                 it.copy(
                     exportedReplyToken = reply,
@@ -506,11 +1311,111 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun cancelGuardianClaim(passId: String) {
+        runIo {
+            vault.cancelGuardianClaim(passId)
+            _state.update { it.copy(bannerMessage = "Canceled active recovery claim.") }
+        }
+    }
+
+    fun deleteGuardianPass(passId: String) {
+        runIo {
+            vault.deleteGuardianPass(passId)
+            _state.update { it.copy(bannerMessage = "Deleted Trusted Contact Pass.") }
+        }
+    }
+
+    // --- Biometrics, Distress PIN, Master Password & CYQ1 Kit Lifecycle ---
+
+    fun enrollBiometrics(masterPassword: String, deviceLabel: String) {
+        runIo {
+            vault.enrollBiometricAutofill(
+                currentMasterPassword = masterPassword,
+                deviceLabel = deviceLabel.trim().ifEmpty { "Android Biometrics" },
+            )
+            _state.update { it.copy(bannerMessage = "Enabled hardware Biometric AutoFill.") }
+        }
+    }
+
+    fun revokeBiometrics(masterPassword: String) {
+        runIo {
+            vault.revokeBiometricAutofill(masterPassword)
+            _state.update { it.copy(bannerMessage = "Disabled Biometric AutoFill.") }
+        }
+    }
+
     fun setDistressPin(masterPassword: String, distressPin: String) {
         runIo {
             vault.setDistressPin(masterPassword, distressPin)
             _state.update { it.copy(bannerMessage = "Emergency Distress PIN configured.") }
         }
+    }
+
+    fun verifyDistressPin(candidatePin: String) {
+        runIo {
+            val matched = vault.verifyDistressPin(candidatePin)
+            _state.update {
+                it.copy(
+                    bannerMessage = if (matched) {
+                        "Verified: candidate matches your enrolled Distress PIN (non-destructive check)."
+                    } else {
+                        "Candidate did NOT match any enrolled Distress PIN."
+                    },
+                )
+            }
+        }
+    }
+
+    fun clearDistressPin(masterPassword: String) {
+        runIo {
+            vault.clearDistressPin(masterPassword)
+            _state.update { it.copy(bannerMessage = "Cleared Emergency Distress PIN.") }
+        }
+    }
+
+    fun viewRecoveryKit(masterPassword: String) {
+        runIo {
+            val kit = vault.exportRecoveryKit(masterPassword)
+            _state.update { it.copy(viewedRecoveryKit = kit) }
+        }
+    }
+
+    fun rotateRecoveryKit(masterPassword: String) {
+        runIo {
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val rotated = vault.rotateRecoveryKit(masterPassword, transport)
+            _state.update {
+                it.copy(
+                    viewedRecoveryKit = rotated,
+                    bannerMessage = "Rotated CYQ1 Recovery Kit and blind channel.",
+                )
+            }
+        }
+    }
+
+    fun rotateMasterPassword(currentMasterPassword: String, newMasterPassword: String) {
+        runIo {
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            vault.rotateMasterPassword(currentMasterPassword, newMasterPassword, transport)
+            _state.update {
+                it.copy(
+                    bannerMessage = "Rotated Master Password (your printed CYQ1 kit remains valid).",
+                )
+            }
+        }
+    }
+
+    // --- Helpers ---
+
+    private fun sanitizeOptionalUrl(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() ||
+            trimmed.equals("https://", ignoreCase = true) ||
+            trimmed.equals("http://", ignoreCase = true)
+        ) {
+            return null
+        }
+        return trimmed
     }
 
     private fun runIo(refreshOnFailure: Boolean = true, block: suspend () -> Unit) {
@@ -534,7 +1439,16 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     private fun presentError(err: Throwable) {
         if (err is MobileVaultException.HarvestLocked) {
             SensitiveClipboard.clearNow(getApplication())
-            _state.update { it.copy(selectedDetail = null, liveTotp = null) }
+            totpCountdownJob?.cancel()
+            totpCountdownJob = null
+            _state.update {
+                it.copy(
+                    selectedDetail = null,
+                    itemAttachments = emptyList(),
+                    liveTotp = null,
+                    viewedRecoveryKit = null,
+                )
+            }
         }
         val msg = when (err) {
             is MobileVaultException.AuthenticationFailed ->
@@ -555,8 +1469,17 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     private data class RefreshSnapshot(
         val status: MobileVaultStatus,
         val items: List<MobileItemSummary>,
+        val personalFolders: List<MobilePersonalFolderView>,
+        val sharedFolders: List<MobileSharedFolderView>,
+        val harvestIncidents: List<MobileHarvestIncidentView>,
         val emergencyStatus: MobileEmergencyStatus?,
         val passes: List<MobileGuardianPassView>,
         val ceremony: MobileEmergencyCeremonyStatus?,
+        val challenges: List<MobileEmergencyChallenge>,
     )
+
+    companion object {
+        private val PAGE_SIZE: UInt = 200u
+        private const val MAX_ATTACHMENT_BYTES: Int = 12 * 1024 * 1024
+    }
 }

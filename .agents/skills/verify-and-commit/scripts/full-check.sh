@@ -126,10 +126,10 @@ if [ "x86_64-pc-windows-msvc" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLE
     cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-pc-windows-msvc --locked -- -D warnings
 fi
 
-echo "==> [5/10] Workspace release tests (default, all features, minimal CLI)"
+echo "==> [5/10] Workspace release tests (minimal CLI, default, all features)"
+cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 cargo test --workspace --locked --release
 cargo test --workspace --all-features --locked --release
-cargo test -p "${CLI_PACKAGE}" --no-default-features --locked --release
 
 echo "==> [6/10] Isolated Tauri desktop & UniFFI mobile release tests"
 cargo test --manifest-path "${TAURI_MANIFEST}" --locked --release

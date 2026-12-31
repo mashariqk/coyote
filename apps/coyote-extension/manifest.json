@@ -4,17 +4,18 @@
   "version": "0.2.7",
   "description": "Zero-knowledge companion autofill, password & passphrase generator, and SimpleLogin alias bridge for Coyote Vault.",
   "icons": {
-    "16": "icons/icon-32.png",
+    "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
-    "48": "icons/icon-128.png",
+    "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
   "action": {
     "default_title": "Coyote Vault",
     "default_popup": "popup.html",
     "default_icon": {
-      "16": "icons/icon-32.png",
+      "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
   },
@@ -22,7 +23,9 @@
     "nativeMessaging",
     "storage",
     "activeTab",
-    "tabs"
+    "tabs",
+    "clipboardWrite",
+    "scripting"
   ],
   "background": {
     "service_worker": "background.js",

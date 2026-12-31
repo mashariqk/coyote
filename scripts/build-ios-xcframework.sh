@@ -22,6 +22,7 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
 done
 
 CARGO_TARGET_DIR="${UNIFFI_TARGET}" bash "${REPO_ROOT}/scripts/generate-mobile-bindings.sh"
+rm -f "${GEN_DIR}/module.modulemap"
 
 HEADERS_STAGE="${UNIFFI_TARGET}/ios-headers"
 rm -rf "${HEADERS_STAGE}" "${SIM_FAT_DIR}" "${XCFRAMEWORK_OUT}"

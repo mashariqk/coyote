@@ -307,11 +307,147 @@ pub fn run_command_with_timeout_bounded(
     })
 }
 
+/// Spawns `command` with `stdout` and `stderr` redirected to [`Stdio::null`], optionally pipes
+/// `stdin_bytes` via a zeroizing writer before closing child `stdin`, and enforces `timeout`
+/// without spawning any `stdout`/`stderr` reader threads.
+///
+/// Use this helper for native clipboard utilities such as `xclip` and `wl-copy` that fork
+/// background selection-owner daemons inheriting `stdout`/`stderr` file descriptors.
+///
+/// # Arguments
+/// * `command` - Configured [`Command`] whose stdio handles will be overridden (`stdout`/`stderr` set to null).
+/// * `stdin_bytes` - Optional byte slice copied into a [`Zeroizing`] buffer, written to child `stdin`, and followed by immediate `stdin` EOF.
+/// * `timeout` - Maximum wall-clock duration to wait for the direct child process to exit before killing and reaping it.
+///
+/// # Returns
+/// * `Ok(ExitStatus)` once the direct child exits within `timeout`, or an [`io::Error`] (`TimedOut`, `BrokenPipe`, or spawn/write error).
+pub fn run_command_stdin_null_io_with_timeout(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<ExitStatus> {
+    command
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = command.spawn()?;
+
+    let stdin_writer = match stdin_bytes {
+        Some(input) => {
+            let Some(mut child_stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "helper command stdin pipe unavailable",
+                ));
+            };
+            if input.is_empty() {
+                drop(child_stdin);
+                None
+            } else {
+                let payload = Zeroizing::new(input.to_vec());
+                let handle = thread::Builder::new().name("coyote-cmd-in".into()).spawn(
+                    move || -> io::Result<()> {
+                        child_stdin.write_all(payload.as_slice())?;
+                        child_stdin.flush()
+                    },
+                );
+                match handle {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        None => None,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(writer) = stdin_writer {
+                        let _ = writer.join();
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "external helper command timed out",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
+                return Err(error);
+            }
+        }
+    };
+
+    if let Some(writer) = stdin_writer
+        && let Ok(Err(write_err)) = writer.join()
+        && status.success()
+    {
+        return Err(write_err);
+    }
+
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{io, process::Command, time::Duration, time::Instant};
 
-    use super::run_command_with_timeout_bounded;
+    use super::{run_command_stdin_null_io_with_timeout, run_command_with_timeout_bounded};
+
+    #[test]
+    fn subprocess_null_io_returns_immediately_when_helper_forks_background_daemon() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "cat >/dev/null; (/bin/sleep 5 &) ; exit 0"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args([
+                "/C",
+                "more >NUL & start /B ping -n 6 127.0.0.1 >NUL & exit /B 0",
+            ]);
+            c
+        };
+        let started = Instant::now();
+        let status = run_command_stdin_null_io_with_timeout(
+            &mut cmd,
+            Some(b"concealed-clipboard-secret"),
+            Duration::from_secs(5),
+        )
+        .expect("forking clipboard helper should succeed without stalling on inherited pipes");
+        assert!(status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "null-stdio helper should not wait for background selection-owner grandchild"
+        );
+    }
 
     #[test]
     fn subprocess_bounded_stdout_kills_runaway_helper_without_oom() {

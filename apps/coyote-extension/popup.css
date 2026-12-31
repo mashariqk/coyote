@@ -19,11 +19,16 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   width: 360px;
   min-height: 260px;
   max-height: 560px;
+  overflow-y: auto;
   background: var(--bg);
   color: var(--text);
   font: 400 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -43,6 +48,12 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .brand-icon {
@@ -94,6 +105,37 @@ h2 {
   font-size: 12px;
 }
 
+.ext-id-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #070b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin-bottom: 10px;
+}
+
+.ext-id-label {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.ext-id-code {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--gold-bright);
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 label {
   display: block;
   font-size: 12px;
@@ -102,7 +144,8 @@ label {
 }
 
 input[type="text"],
-input[type="search"] {
+input[type="search"],
+input[type="password"] {
   width: 100%;
   margin-top: 4px;
   padding: 8px 10px;
@@ -121,6 +164,11 @@ input:focus {
 button {
   font: inherit;
   cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .primary {
@@ -145,6 +193,10 @@ button {
   margin-top: 6px;
 }
 
+.back-btn {
+  margin: 0 0 10px;
+}
+
 .button-row .secondary {
   margin-top: 0;
 }
@@ -159,6 +211,16 @@ button {
   color: #fecaca;
   border-radius: 8px;
   padding: 8px 10px;
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+
+.notice-banner {
+  background: rgba(6, 78, 59, 0.35);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+  border-radius: 8px;
+  padding: 7px 10px;
   margin: 0 0 10px;
   font-size: 12px;
 }
@@ -193,6 +255,7 @@ button {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 6px 10px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -200,18 +263,36 @@ button {
   margin-bottom: 8px;
 }
 
+.origin-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .origin-label {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--muted);
 }
 
 .origin-host {
   font-size: 12px;
   color: var(--gold-bright);
-  max-width: 220px;
+  max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.save-drawer {
+  background: var(--surface);
+  border: 1px solid rgba(230, 193, 90, 0.35);
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 8px;
+}
+
+.save-drawer label {
+  margin-bottom: 8px;
 }
 
 .search-input {
@@ -222,7 +303,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 280px;
+  max-height: 260px;
   overflow-y: auto;
 }
 
@@ -265,6 +346,11 @@ button {
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 11px;
+  white-space: nowrap;
+}
+
+.mini-btn:hover:not(:disabled) {
+  border-color: rgba(230, 193, 90, 0.45);
 }
 
 .mini-btn.fill {
@@ -354,6 +440,12 @@ button {
 
 .footer-bar .muted {
   margin: 0;
+}
+
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .link-btn {

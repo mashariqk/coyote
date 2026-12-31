@@ -1,25 +1,27 @@
 // Copyright 2026 Mashariq Khan and Coyote Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Thin Jetpack Compose UI shell for Coyote Vault on Android. Applies `FLAG_SECURE` against
-// screenshots/Recents thumbnails, locks `CoyoteMobileVault` in `onStop()`, and delegates all vault
-// logic to Rust (`crates/vault-uniffi`).
+// Thin Jetpack Compose entry activity, `CoyotePasswordField` IME-hardened secret input, SAF
+// document-picker lifecycle guard, 3-flow pre-vault onboarding (`New Vault`, `Pair Folder`,
+// `Emergency Recovery`), post-vault `Unlock` screen, and `CYQ1` Recovery Kit QR renderers.
 
 package security.coyote.vault.ui
 
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,24 +29,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -61,10 +60,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import security.coyote.vault.security.AndroidKeystoreStore
 import security.coyote.vault.security.SensitiveClipboard
+import security.coyote.vault.sync.SafBlindPoolTransport
+import uniffi.coyote_mobile.MobileRecoveryKitView
 import uniffi.coyote_mobile.MobileVaultCreated
 
 class MainActivity : FragmentActivity() {
@@ -79,40 +83,56 @@ class MainActivity : FragmentActivity() {
         AndroidKeystoreStore.attachForegroundActivity(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                val uiState by viewModel.state.collectAsState()
-                when {
-                    uiState.createdKit != null -> RecoveryKitScreen(
-                        created = uiState.createdKit!!,
-                        onDone = viewModel::acknowledgeRecoveryKit,
-                    )
-                    uiState.status.unlocked -> UnlockedWorkspaceScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                    )
-                    else -> OnboardingAndUnlockScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                    )
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background,
+                ) {
+                    val uiState by viewModel.state.collectAsState()
+                    when {
+                        uiState.createdKit != null -> RecoveryKitScreen(
+                            created = uiState.createdKit!!,
+                            onDone = viewModel::acknowledgeRecoveryKit,
+                        )
+                        uiState.status.unlocked -> UnlockedWorkspaceScreen(
+                            uiState = uiState,
+                            viewModel = viewModel,
+                        )
+                        else -> OnboardingAndUnlockScreen(
+                            uiState = uiState,
+                            viewModel = viewModel,
+                        )
+                    }
+
+                    uiState.viewedRecoveryKit?.let { viewed ->
+                        RecoveryKitViewDialog(
+                            kit = viewed,
+                            onDismiss = viewModel::dismissViewedRecoveryKit,
+                        )
+                    }
                 }
             }
         }
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onStart() {
+        super.onStart()
         AndroidKeystoreStore.attachForegroundActivity(this)
     }
 
-    override fun onPause() {
-        AndroidKeystoreStore.detachForegroundActivity(this)
-        super.onPause()
+    override fun onResume() {
+        super.onResume()
+        AndroidKeystoreStore.attachForegroundActivity(this)
+        window.decorView.post {
+            viewModel.clearExternalDocumentPickerGuard()
+        }
     }
 
     override fun onStop() {
-        super.onStop()
-        if (!isChangingConfigurations) {
+        AndroidKeystoreStore.detachForegroundActivity(this)
+        if (!isChangingConfigurations && !viewModel.isExternalDocumentPickerActive()) {
             viewModel.lockNow()
         }
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -121,24 +141,118 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/**
+ * Shared password/PIN input enforcing `KeyboardType.Password` + `autoCorrectEnabled = false`
+ * (suppressing IME personalized dictionary learning) alongside an explicit Show/Hide toggle.
+ */
+@Composable
+internal fun CoyotePasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    var revealed by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        enabled = enabled,
+        singleLine = true,
+        visualTransformation = if (revealed) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrectEnabled = false,
+        ),
+        trailingIcon = {
+            TextButton(onClick = { revealed = !revealed }) {
+                Text(if (revealed) "Hide" else "Show")
+            }
+        },
+        modifier = modifier,
+    )
+}
+
+/**
+ * Wraps an `ActivityResultContract` launcher so opening an internal SAF/document picker suppresses
+ * `MainActivity.onStop()` auto-lock until the picker returns or cancels.
+ */
+@Composable
+internal fun <I, O> rememberVaultSafeLauncher(
+    viewModel: CoyoteMobileViewModel,
+    contract: ActivityResultContract<I, O>,
+    onResult: (O) -> Unit,
+): (I) -> Unit {
+    val launcher: ManagedActivityResultLauncher<I, O> = rememberLauncherForActivityResult(
+        contract = contract,
+    ) { output ->
+        viewModel.endExternalDocumentPicker()
+        onResult(output)
+    }
+    return remember(viewModel, launcher) {
+        { input: I ->
+            viewModel.beginExternalDocumentPicker()
+            try {
+                launcher.launch(input)
+            } catch (err: Throwable) {
+                viewModel.endExternalDocumentPicker()
+                throw err
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OnboardingAndUnlockScreen(
     uiState: CoyoteUiState,
     viewModel: CoyoteMobileViewModel,
 ) {
-    var tab by remember(uiState.status.vaultExists) {
-        mutableIntStateOf(if (uiState.status.vaultExists) 0 else 1)
-    }
+    // Pre-vault tabs: 0 = New Vault, 1 = Pair Folder, 2 = Emergency Recovery
+    var preVaultTab by remember { mutableIntStateOf(0) }
+    var showUnlockRecoveryOptions by remember { mutableStateOf(false) }
+    var showUnlockEmergencyDialog by remember { mutableStateOf(false) }
+    var confirmShreddedReset by remember { mutableStateOf(false) }
+
     var masterPassword by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var deviceLabel by remember { mutableStateOf("Android Device") }
     var cyq1Code by remember { mutableStateOf("") }
     var enrollBiometric by remember { mutableStateOf(true) }
-    var pickedTreeUri by remember { mutableStateOf<Uri?>(null) }
 
-    val folderPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { uri -> pickedTreeUri = uri }
+    var createFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var pairFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var recoveryFolderUri by remember { mutableStateOf<Uri?>(null) }
+
+    val launchCreateFolderPicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            createFolderUri = uri
+        }
+    }
+    val launchPairFolderPicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            pairFolderUri = uri
+        }
+    }
+    val launchRecoveryFolderPicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            recoveryFolderUri = uri
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -147,130 +261,650 @@ private fun OnboardingAndUnlockScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("Coyote Vault", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "Zero-knowledge, local-first vault backed by Android Keystore hardware device keys.",
+            text = "Coyote Vault",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFFFFD54F),
+        )
+        Text(
+            text = "Zero-knowledge, post-quantum vault backed by Android Keystore hardware-sealed 512-bit device keys.",
             style = MaterialTheme.typography.bodyMedium,
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (uiState.status.vaultExists) {
-                OutlinedButton(onClick = { tab = 0 }) { Text("Unlock") }
+        uiState.bannerMessage?.let { msg ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = msg,
+                    color = Color(0xFFFFD54F),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp),
+                )
             }
-            OutlinedButton(onClick = { tab = 1 }) { Text("New Vault") }
-            OutlinedButton(onClick = { tab = 2 }) { Text("Pair Folder") }
         }
-
         if (uiState.status.lockedByHarvestGuard) {
-            Text(
-                "Velocity Guard cold-locked this vault after rapid secret reads. Enter your Master Password to resume.",
-                color = Color(0xFFFFB74D),
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Velocity Guard cold-locked this vault after rapid secret reads. Enter your Master Password to resume.",
+                    color = Color(0xFFFFB74D),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
         }
         uiState.errorMessage?.let { err ->
-            Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = err,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
         }
 
-        when (tab) {
-            0 -> {
-                OutlinedTextField(
-                    value = masterPassword,
-                    onValueChange = { masterPassword = it },
-                    label = { Text("Master Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        val pw = masterPassword
-                        masterPassword = ""
-                        viewModel.unlockWithPassword(pw)
-                    },
-                    enabled = !uiState.isBusy && masterPassword.isNotEmpty(),
+        if (uiState.status.vaultExists) {
+            CoyotePasswordField(
+                value = masterPassword,
+                onValueChange = { masterPassword = it },
+                label = "Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val pw = masterPassword
+                    masterPassword = ""
+                    viewModel.unlockWithPassword(pw)
+                },
+                enabled = !uiState.isBusy && masterPassword.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (uiState.isBusy) "Unlocking..." else "Unlock with Master Password")
+            }
+            if (uiState.status.biometricEnrolled && !uiState.status.lockedByHarvestGuard) {
+                OutlinedButton(
+                    onClick = viewModel::unlockWithBiometric,
+                    enabled = !uiState.isBusy,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (uiState.isBusy) "Unlocking..." else "Unlock with Master Password")
+                    Text("Unlock with Biometrics")
                 }
-                if (uiState.status.biometricEnrolled && !uiState.status.lockedByHarvestGuard) {
-                    OutlinedButton(
-                        onClick = viewModel::unlockWithBiometric,
-                        enabled = !uiState.isBusy,
-                        modifier = Modifier.fillMaxWidth(),
+            }
+
+            TextButton(
+                onClick = { showUnlockRecoveryOptions = !showUnlockRecoveryOptions },
+            ) {
+                Text(
+                    if (showUnlockRecoveryOptions) {
+                        "Hide Recovery Options"
+                    } else {
+                        "Recovery Options"
+                    }
+                )
+            }
+
+            if (showUnlockRecoveryOptions) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text("Unlock with Biometrics")
+                        Text(
+                            text = "Recover via Trusted Contacts (ADR-036) or clear a post-Distress unopenable local cache without touching your synced Data Folder.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(
+                            onClick = { showUnlockEmergencyDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Trusted Contact Emergency Recovery...")
+                        }
+                        OutlinedButton(
+                            onClick = { confirmShreddedReset = true },
+                            enabled = !uiState.isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Reset Shredded Local Cache")
+                        }
                     }
                 }
             }
-            1 -> {
-                OutlinedTextField(
-                    value = deviceLabel,
-                    onValueChange = { deviceLabel = it },
-                    label = { Text("Device Label") },
-                    modifier = Modifier.fillMaxWidth(),
+        } else {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = preVaultTab == 0,
+                    onClick = { preVaultTab = 0 },
+                    label = { Text("New Vault") },
                 )
-                OutlinedTextField(
-                    value = masterPassword,
-                    onValueChange = { masterPassword = it },
-                    label = { Text("Choose Master Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
+                FilterChip(
+                    selected = preVaultTab == 1,
+                    onClick = { preVaultTab = 1 },
+                    label = { Text("Pair Folder") },
                 )
-                OutlinedTextField(
-                    value = confirmPassword,
-                    onValueChange = { confirmPassword = it },
-                    label = { Text("Confirm Master Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
+                FilterChip(
+                    selected = preVaultTab == 2,
+                    onClick = { preVaultTab = 2 },
+                    label = { Text("Emergency Recovery") },
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = enrollBiometric, onCheckedChange = { enrollBiometric = it })
-                    Text("Enable Biometric AutoFill", modifier = Modifier.padding(start = 10.dp))
+            }
+
+            when (preVaultTab) {
+                0 -> {
+                    OutlinedTextField(
+                        value = deviceLabel,
+                        onValueChange = { deviceLabel = it },
+                        label = { Text("Device Label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CoyotePasswordField(
+                        value = masterPassword,
+                        onValueChange = { masterPassword = it },
+                        label = "Choose Master Password",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CoyotePasswordField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it },
+                        label = "Confirm Master Password",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    val createFolderDisplay = createFolderUri?.let {
+                        SafBlindPoolTransport.formatTreeUriLabel(it)
+                    } ?: uiState.syncFolderLabel
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedButton(
+                            onClick = { launchCreateFolderPicker(null) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                createFolderDisplay?.let { "Synced Folder: $it" }
+                                    ?: "Optional: Select Synced Data Folder..."
+                            )
+                        }
+                        if (createFolderUri != null || uiState.hasSyncFolder) {
+                            TextButton(
+                                onClick = {
+                                    createFolderUri = null
+                                    viewModel.clearSavedSyncFolder()
+                                }
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(
+                            checked = enrollBiometric,
+                            onCheckedChange = { enrollBiometric = it },
+                        )
+                        Text(
+                            text = "Enable Biometric AutoFill (< 20 MB split-secret slot)",
+                            modifier = Modifier.padding(start = 10.dp),
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val pw = masterPassword
+                            val folder = createFolderUri
+                            masterPassword = ""
+                            confirmPassword = ""
+                            viewModel.createVault(pw, deviceLabel, enrollBiometric, folder)
+                        },
+                        enabled = !uiState.isBusy &&
+                            masterPassword.isNotEmpty() &&
+                            masterPassword == confirmPassword,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (uiState.isBusy) {
+                                "Sealing Device Key..."
+                            } else {
+                                "Create Encrypted Vault"
+                            }
+                        )
+                    }
                 }
-                Button(
-                    onClick = {
-                        val pw = masterPassword
-                        masterPassword = ""
-                        confirmPassword = ""
-                        viewModel.createVault(pw, deviceLabel, enrollBiometric)
-                    },
-                    enabled = !uiState.isBusy && masterPassword.isNotEmpty() && masterPassword == confirmPassword,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Create Encrypted Vault")
+                1 -> {
+                    OutlinedButton(
+                        onClick = { launchPairFolderPicker(null) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            pairFolderUri?.let {
+                                "Data Folder: ${SafBlindPoolTransport.formatTreeUriLabel(it)}"
+                            } ?: "Select Synced Vault Data Folder..."
+                        )
+                    }
+                    OutlinedTextField(
+                        value = cyq1Code,
+                        onValueChange = { cyq1Code = it },
+                        label = { Text("CYQ1 Recovery Kit Code") },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            autoCorrectEnabled = false,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CoyotePasswordField(
+                        value = masterPassword,
+                        onValueChange = { masterPassword = it },
+                        label = "Current Master Password",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(
+                            checked = enrollBiometric,
+                            onCheckedChange = { enrollBiometric = it },
+                        )
+                        Text(
+                            text = "Enable Biometric AutoFill",
+                            modifier = Modifier.padding(start = 10.dp),
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val uri = pairFolderUri ?: return@Button
+                            val pw = masterPassword
+                            val code = cyq1Code
+                            masterPassword = ""
+                            viewModel.connectVaultFolder(uri, code, pw, enrollBiometric)
+                        },
+                        enabled = !uiState.isBusy &&
+                            pairFolderUri != null &&
+                            cyq1Code.isNotBlank() &&
+                            masterPassword.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (uiState.isBusy) "Pairing & Syncing..." else "Connect Synced Vault")
+                    }
+                }
+                else -> {
+                    EmergencyRecoveryWizardSection(
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        pickedFolderUri = recoveryFolderUri,
+                        onPickFolder = { launchRecoveryFolderPicker(null) },
+                    )
                 }
             }
-            else -> {
-                OutlinedButton(
-                    onClick = { folderPicker.launch(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(pickedTreeUri?.lastPathSegment ?: "Select Synced Vault Data Folder...")
+        }
+    }
+
+    if (showUnlockEmergencyDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnlockEmergencyDialog = false },
+            title = { Text("Emergency Recovery") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    EmergencyRecoveryWizardSection(
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        pickedFolderUri = recoveryFolderUri,
+                        onPickFolder = { launchRecoveryFolderPicker(null) },
+                    )
                 }
-                OutlinedTextField(
-                    value = cyq1Code,
-                    onValueChange = { cyq1Code = it },
-                    label = { Text("CYQ1 Recovery Kit Code") },
-                    modifier = Modifier.fillMaxWidth(),
+            },
+            confirmButton = {
+                TextButton(onClick = { showUnlockEmergencyDialog = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+
+    if (confirmShreddedReset) {
+        AlertDialog(
+            onDismissRequest = { confirmShreddedReset = false },
+            title = { Text("Reset Shredded Local Cache?") },
+            text = {
+                Text(
+                    "This removes primary.vault ONLY when pre-auth header inspection proves its unlock headers were Distress-shredded or its local device key was destroyed. Intact vaults refuse unauthenticated reset."
                 )
-                OutlinedTextField(
-                    value = masterPassword,
-                    onValueChange = { masterPassword = it },
-                    label = { Text("Current Master Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            },
+            confirmButton = {
                 Button(
                     onClick = {
-                        val uri = pickedTreeUri ?: return@Button
-                        val pw = masterPassword
-                        masterPassword = ""
-                        viewModel.connectVaultFolder(uri, cyq1Code, pw, enrollBiometric)
+                        confirmShreddedReset = false
+                        viewModel.resetShreddedVault()
                     },
-                    enabled = !uiState.isBusy && pickedTreeUri != null && cyq1Code.isNotBlank() && masterPassword.isNotEmpty(),
-                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
                 ) {
-                    Text("Connect Synced Vault")
+                    Text("Reset Shredded Cache")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmShreddedReset = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+internal fun EmergencyRecoveryWizardSection(
+    uiState: CoyoteUiState,
+    viewModel: CoyoteMobileViewModel,
+    pickedFolderUri: Uri?,
+    onPickFolder: () -> Unit,
+) {
+    val context = LocalContext.current
+    var requesterNote by remember { mutableStateOf("") }
+    var locatorToken by remember { mutableStateOf("") }
+    var shareReplyToken by remember { mutableStateOf("") }
+    var newMasterPassword by remember { mutableStateOf("") }
+    var confirmNewPassword by remember { mutableStateOf("") }
+    var cutoverDeviceLabel by remember { mutableStateOf("Android Device") }
+    var enrollBiometric by remember { mutableStateOf(true) }
+
+    val ceremony = uiState.ceremonyStatus
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            text = "Trusted Contact Emergency Recovery (ADR-036)",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = "Recover your synced vault via M-of-N Trusted Contacts without knowing your previous Master Password or CYQ1 kit.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        if (ceremony != null && ceremony.active) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Step 1 — Share Request & Verify 4-Word Safety Phrase", fontWeight = FontWeight.SemiBold)
+                    ceremony.sasPhrase?.let { sas ->
+                        Text(
+                            text = "4-Word Safety Phrase: $sas",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFD54F),
+                        )
+                    }
+                    ceremony.requestToken?.let { req ->
+                        OutlinedButton(
+                            onClick = {
+                                SensitiveClipboard.copyPublicText(context, "CYER1 Request", req)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Copy CYER1 Request Token")
+                        }
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (ceremony.locatorApplied) {
+                            "Step 2 — Select Data Folder & Apply CYEL1 Locator ✓"
+                        } else {
+                            "Step 2 — Select Data Folder & Apply CYEL1 Locator"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val folderName = pickedFolderUri?.let {
+                        SafBlindPoolTransport.formatTreeUriLabel(it)
+                    } ?: uiState.syncFolderLabel
+                    OutlinedButton(
+                        onClick = onPickFolder,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (folderName != null) {
+                                "Data Folder: $folderName (Change)"
+                            } else {
+                                "Select Synced Vault Data Folder..."
+                            }
+                        )
+                    }
+                    OutlinedTextField(
+                        value = locatorToken,
+                        onValueChange = { locatorToken = it },
+                        label = {
+                            Text(
+                                if (ceremony.locatorApplied) {
+                                    "Re-apply or update CYEL1-... Locator Token"
+                                } else {
+                                    "Paste CYEL1-... Locator Token"
+                                }
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            val tok = locatorToken
+                            locatorToken = ""
+                            viewModel.applyTrustedContactLocator(pickedFolderUri, tok)
+                        },
+                        enabled = !uiState.isBusy &&
+                            (pickedFolderUri != null || uiState.hasSyncFolder) &&
+                            locatorToken.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (ceremony.locatorApplied) {
+                                "Re-Locate Emergency Capsule"
+                            } else {
+                                "Locate Emergency Capsule"
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (ceremony.locatorApplied) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Step 3 — Send CYEC1 Tickets & Collect CYRS1 Replies (${ceremony.collectedGuardianIndices.size}/${ceremony.threshold})",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        uiState.ceremonyChallenges.forEach { ch ->
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Contact #${ch.guardianIndex} (${ch.recipientFingerprint.take(8)})" +
+                                        if (ch.replyReceived) " ✓" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                TextButton(
+                                    onClick = {
+                                        SensitiveClipboard.copyPublicText(
+                                            context,
+                                            "CYEC1 Challenge #${ch.guardianIndex}",
+                                            ch.challengeToken,
+                                        )
+                                    }
+                                ) {
+                                    Text("Copy CYEC1")
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = shareReplyToken,
+                            onValueChange = { shareReplyToken = it },
+                            label = { Text("Paste CYRS1-... Share Reply") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val tok = shareReplyToken
+                                shareReplyToken = ""
+                                viewModel.collectTrustedContactShare(tok)
+                            },
+                            enabled = !uiState.isBusy && shareReplyToken.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Collect Share Reply")
+                        }
+                    }
+                }
+            }
+
+            if (ceremony.readyToComplete) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Step 4 — Choose New Master Password & Cut Over", fontWeight = FontWeight.SemiBold)
+                        val folderName = pickedFolderUri?.let {
+                            SafBlindPoolTransport.formatTreeUriLabel(it)
+                        } ?: uiState.syncFolderLabel
+                        OutlinedButton(
+                            onClick = onPickFolder,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (folderName != null) {
+                                    "Data Folder: $folderName (Change)"
+                                } else {
+                                    "Select Synced Vault Data Folder..."
+                                }
+                            )
+                        }
+                        OutlinedTextField(
+                            value = cutoverDeviceLabel,
+                            onValueChange = { cutoverDeviceLabel = it },
+                            label = { Text("Device Label") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        CoyotePasswordField(
+                            value = newMasterPassword,
+                            onValueChange = { newMasterPassword = it },
+                            label = "New Master Password",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        CoyotePasswordField(
+                            value = confirmNewPassword,
+                            onValueChange = { confirmNewPassword = it },
+                            label = "Confirm New Master Password",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = enrollBiometric,
+                                onCheckedChange = { enrollBiometric = it },
+                            )
+                            Text(
+                                text = "Enable Biometric AutoFill",
+                                modifier = Modifier.padding(start = 10.dp),
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val pw = newMasterPassword
+                                newMasterPassword = ""
+                                confirmNewPassword = ""
+                                viewModel.completeTrustedContactRecovery(
+                                    treeUri = pickedFolderUri,
+                                    newMasterPassword = pw,
+                                    deviceLabel = cutoverDeviceLabel,
+                                    enrollBiometric = enrollBiometric,
+                                )
+                            },
+                            enabled = !uiState.isBusy &&
+                                (pickedFolderUri != null || uiState.hasSyncFolder) &&
+                                newMasterPassword.isNotEmpty() &&
+                                newMasterPassword == confirmNewPassword,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Complete Vault Cutover")
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = viewModel::cancelTrustedContactRecovery,
+                enabled = !uiState.isBusy,
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Cancel Recovery Ceremony")
+            }
+        } else {
+            OutlinedTextField(
+                value = requesterNote,
+                onValueChange = { if (it.length <= 80) requesterNote = it },
+                label = { Text("Optional context note for contacts (<= 80 chars)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val note = requesterNote
+                    requesterNote = ""
+                    viewModel.beginTrustedContactRecovery(note)
+                },
+                enabled = !uiState.isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Start Emergency Recovery Ceremony")
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Cyq1QrCanvas(
+    qrSize: UInt,
+    qrModules: List<Boolean>,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier = modifier
+            .size(220.dp)
+            .background(Color.White)
+            .padding(12.dp)
+    ) {
+        val n = qrSize.toInt()
+        if (n > 0 && qrModules.size >= n * n) {
+            val cell = size.minDimension / n.toFloat()
+            for (r in 0 until n) {
+                for (c in 0 until n) {
+                    if (qrModules[r * n + c]) {
+                        drawRect(
+                            color = Color.Black,
+                            topLeft = Offset(c * cell, r * cell),
+                            size = Size(cell + 0.5f, cell + 0.5f),
+                        )
+                    }
                 }
             }
         }
@@ -293,37 +927,35 @@ private fun RecoveryKitScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("Save Your CYQ1 Recovery Kit", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Text(
-            "Store this recovery kit offline. It contains zero password-derived bytes and pairs new devices alongside your Master Password.",
+            text = "Save Your CYQ1 Recovery Kit",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = "Store this immutable 37-byte recovery kit offline. It contains zero password-derived bytes and pairs new devices alongside your Master Password.",
             style = MaterialTheme.typography.bodySmall,
         )
-        Canvas(
-            modifier = Modifier
-                .size(220.dp)
-                .background(Color.White)
-                .padding(12.dp)
-        ) {
-            val n = created.recoveryQrSize.toInt()
-            if (n > 0 && created.recoveryQrModules.size >= n * n) {
-                val cell = size.minDimension / n.toFloat()
-                for (r in 0 until n) {
-                    for (c in 0 until n) {
-                        if (created.recoveryQrModules[r * n + c]) {
-                            drawRect(
-                                color = Color.Black,
-                                topLeft = Offset(c * cell, r * cell),
-                                size = Size(cell + 0.5f, cell + 0.5f),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        Text(created.recoveryGroupedCode, fontFamily = FontFamily.Monospace)
+        Cyq1QrCanvas(
+            qrSize = created.recoveryQrSize,
+            qrModules = created.recoveryQrModules,
+        )
+        Text(
+            text = created.recoveryGroupedCode,
+            fontFamily = FontFamily.Monospace,
+        )
+        Text(
+            text = "Fingerprint: ${created.publicKeyFingerprint}",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+        )
         OutlinedButton(
             onClick = {
-                SensitiveClipboard.copySecret(context, "CYQ1 Recovery Code", created.recoveryGroupedCode)
+                SensitiveClipboard.copySecret(
+                    context,
+                    "CYQ1 Recovery Code",
+                    created.recoveryGroupedCode,
+                )
             }
         ) {
             Text("Copy Recovery Code (clears in 30s)")
@@ -338,351 +970,50 @@ private fun RecoveryKitScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun UnlockedWorkspaceScreen(
-    uiState: CoyoteUiState,
-    viewModel: CoyoteMobileViewModel,
-) {
-    val context = LocalContext.current
-    var navTab by remember { mutableIntStateOf(0) }
-    var showNewEditor by remember { mutableStateOf(false) }
-
-    val syncFolderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.saveSyncFolderAndSync(uri)
-        }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        if (navTab == 0) {
-                            if (uiState.showTrash) "Trash" else "Vault (${uiState.status.activeItemCount})"
-                        } else {
-                            "Security & Trusted Contacts"
-                        }
-                    )
-                },
-                actions = {
-                    if (navTab == 0) {
-                        TextButton(onClick = { showNewEditor = true }) { Text("+ New") }
-                        TextButton(onClick = viewModel::toggleTrash) {
-                            Text(if (uiState.showTrash) "Active" else "Trash")
-                        }
-                    }
-                    TextButton(onClick = viewModel::lockNow) { Text("Lock") }
-                }
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = navTab == 0,
-                    onClick = { navTab = 0 },
-                    icon = {},
-                    label = { Text("Vault") },
-                )
-                NavigationBarItem(
-                    selected = navTab == 1,
-                    onClick = { navTab = 1 },
-                    icon = {},
-                    label = { Text("Security & Sync") },
-                )
-            }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-        ) {
-            uiState.bannerMessage?.let { msg ->
-                Text(msg, color = Color(0xFFFFD54F), style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(6.dp))
-            }
-            uiState.errorMessage?.let { err ->
-                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(6.dp))
-            }
-
-            if (navTab == 0) {
-                OutlinedTextField(
-                    value = uiState.searchQuery,
-                    onValueChange = viewModel::setSearchQuery,
-                    label = { Text("Search titles, usernames, domains") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(uiState.items, key = { it.itemId }) { item ->
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { viewModel.openItemDetail(item.itemId) }
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Text(item.title, fontWeight = FontWeight.SemiBold)
-                                if (item.subtitle.isNotEmpty()) {
-                                    Text(item.subtitle, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                TrustedContactsAndSyncSection(
-                    uiState = uiState,
-                    viewModel = viewModel,
-                    onPickSyncFolder = { syncFolderLauncher.launch(null) },
-                )
-            }
-        }
-    }
-
-    uiState.selectedDetail?.let { detail ->
-        AlertDialog(
-            onDismissRequest = viewModel::dismissDetail,
-            title = { Text(detail.title) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Username: ${detail.username}")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                SensitiveClipboard.copyPublicText(context, "Username", detail.username)
-                            }
-                        ) { Text("Copy User") }
-                        Button(onClick = { viewModel.copyPassword(detail.itemId) }) {
-                            Text("Copy Password")
-                        }
-                    }
-                    if (detail.hasTotp) {
-                        val totp = uiState.liveTotp
-                        if (totp != null) {
-                            Text(
-                                "2FA (${totp.secondsRemaining}s): ${totp.code}",
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        } else {
-                            Text("2FA: ••• •••", fontFamily = FontFamily.Monospace)
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (totp == null) {
-                                OutlinedButton(onClick = { viewModel.revealTotp(detail.itemId) }) {
-                                    Text("Reveal 2FA")
-                                }
-                            }
-                            OutlinedButton(onClick = { viewModel.copyTotp(detail.itemId) }) {
-                                Text("Copy 2FA")
-                            }
-                        }
-                    }
-                    detail.url?.let { Text("URL: $it", style = MaterialTheme.typography.bodySmall) }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = viewModel::dismissDetail) { Text("Close") }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.setTrashed(detail.itemId, !uiState.showTrash) }) {
-                    Text(if (uiState.showTrash) "Restore" else "Move to Trash")
-                }
-            }
-        )
-    }
-
-    if (showNewEditor) {
-        NewLoginDialog(
-            viewModel = viewModel,
-            onDismiss = { showNewEditor = false },
-        )
-    }
-}
-
-@Composable
-private fun NewLoginDialog(
-    viewModel: CoyoteMobileViewModel,
+internal fun RecoveryKitViewDialog(
+    kit: MobileRecoveryKitView,
     onDismiss: () -> Unit,
 ) {
-    var title by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("https://") }
-    var totp by remember { mutableStateOf("") }
-
+    val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("New Login") },
+        title = { Text("CYQ1 Recovery Kit") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") })
-                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") })
-                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") })
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { password = viewModel.generatePassword() }) { Text("Random") }
-                    OutlinedButton(onClick = { password = viewModel.generatePassphrase() }) { Text("Passphrase") }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Cyq1QrCanvas(
+                    qrSize = kit.recoveryQrSize,
+                    qrModules = kit.recoveryQrModules,
+                )
+                Text(kit.recoveryGroupedCode, fontFamily = FontFamily.Monospace)
+                Text(
+                    text = "Channel: ${kit.blindChannelId.take(16)}…",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                OutlinedButton(
+                    onClick = {
+                        SensitiveClipboard.copySecret(
+                            context,
+                            "CYQ1 Recovery Code",
+                            kit.recoveryGroupedCode,
+                        )
+                    }
+                ) {
+                    Text("Copy CYQ1 Code (clears in 30s)")
                 }
-                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("URL or android://") })
-                OutlinedTextField(value = totp, onValueChange = { totp = it }, label = { Text("2FA Secret (optional)") })
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    viewModel.saveLogin(
-                        itemId = null,
-                        title = title,
-                        username = username,
-                        password = password,
-                        url = url,
-                        totpUri = totp,
-                        notes = null,
-                        favorite = false,
-                        tagsCsv = "",
-                    )
-                    onDismiss()
-                },
-                enabled = title.isNotBlank(),
-            ) { Text("Save") }
+            TextButton(onClick = onDismiss) {
+                Text("Done")
+            }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
     )
-}
-
-@Composable
-private fun TrustedContactsAndSyncSection(
-    uiState: CoyoteUiState,
-    viewModel: CoyoteMobileViewModel,
-    onPickSyncFolder: () -> Unit,
-) {
-    val context = LocalContext.current
-    var stepUpPassword by remember { mutableStateOf("") }
-    var distressPin by remember { mutableStateOf("") }
-    var inviteToken by remember { mutableStateOf("") }
-    var requestToken by remember { mutableStateOf("") }
-    var challengeToken by remember { mutableStateOf("") }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("512 KiB Blind-Pool Cloud Sync", fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onPickSyncFolder) { Text("Select SAF Folder") }
-            if (uiState.hasSyncFolder) {
-                Button(onClick = viewModel::syncNow) { Text("Sync Now") }
-            }
-        }
-
-        Text("Trusted Contact Emergency Recovery", fontWeight = FontWeight.SemiBold)
-        OutlinedButton(onClick = viewModel::copyContactCard) {
-            Text("Copy My .coyote-contact Public Card")
-        }
-        OutlinedTextField(
-            value = inviteToken,
-            onValueChange = { inviteToken = it },
-            label = { Text("Paste CYGI1-... Contact Invite") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(
-            onClick = {
-                viewModel.acceptGuardianInvite(inviteToken)
-                inviteToken = ""
-            },
-            enabled = inviteToken.isNotBlank(),
-        ) { Text("Accept Trusted Contact Pass") }
-
-        if (uiState.guardianPasses.isNotEmpty()) {
-            OutlinedTextField(
-                value = stepUpPassword,
-                onValueChange = { stepUpPassword = it },
-                label = { Text("Your Master Password (Required to Approve)") },
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = requestToken,
-                onValueChange = {
-                    requestToken = it
-                    viewModel.inspectRequest(it)
-                },
-                label = { Text("Step 1: Paste CYER1-... Request Token") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            uiState.inspectedRequest?.let { info ->
-                Text("4-Word Safety Phrase: ${info.sasPhrase}", fontFamily = FontFamily.Monospace)
-            }
-            OutlinedTextField(
-                value = challengeToken,
-                onValueChange = { challengeToken = it },
-                label = { Text("Step 2: Paste CYEC1-... Challenge Ticket") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            uiState.guardianPasses.forEach { pass ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("${pass.ownerDisplayName} (Contact #${pass.guardianIndex}, ${pass.cooldownHours}h timer)")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.startOrExportLocator(pass.passId, requestToken, stepUpPassword)
-                                },
-                                enabled = requestToken.isNotBlank() && stepUpPassword.isNotEmpty(),
-                            ) { Text("Step 1: CYEL1") }
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.approveShareChallenge(pass.passId, challengeToken, stepUpPassword)
-                                },
-                                enabled = challengeToken.isNotBlank() && stepUpPassword.isNotEmpty(),
-                            ) { Text("Step 2: CYRS1") }
-                        }
-                    }
-                }
-            }
-            uiState.exportedReplyToken?.let { reply ->
-                Button(onClick = { SensitiveClipboard.copyPublicText(context, "Recovery Reply", reply) }) {
-                    Text("Copy Reply Token (${reply.take(10)}...)")
-                }
-            }
-        }
-
-        Text("Emergency Distress PIN", fontWeight = FontWeight.SemiBold)
-        OutlinedTextField(
-            value = stepUpPassword,
-            onValueChange = { stepUpPassword = it },
-            label = { Text("Current Master Password") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = distressPin,
-            onValueChange = { distressPin = it },
-            label = { Text("New Emergency Distress PIN") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(
-            onClick = {
-                val pw = stepUpPassword
-                val pin = distressPin
-                stepUpPassword = ""
-                distressPin = ""
-                viewModel.setDistressPin(pw, pin)
-            },
-            enabled = stepUpPassword.isNotEmpty() && distressPin.length >= 8,
-        ) {
-            Text("Enroll Distress PIN")
-        }
-        Spacer(Modifier.height(24.dp))
-    }
 }

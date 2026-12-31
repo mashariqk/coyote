@@ -5,16 +5,21 @@
  * Coyote Vault Toolbar Popup UI Controller (Chrome & Firefox Manifest V3).
  *
  * Built exclusively with `document.createElement` and `textContent` (`connect-src 'self'`),
- * scrubbing transient generated secrets, aliases, candidate lists, and copied values whenever
- * locked, unpaired, offline, or closed.
+ * routing password/2FA copies through `coyoted`'s 30-second auto-clearing concealed OS clipboard
+ * and scrubbing transient generated values, aliases, form fields, and candidate lists on lock/close.
  */
 
 const api = globalThis.browser || globalThis.chrome;
 let generatorMode = "password";
 let currentGeneratedValue = "";
 let activeBridgeState = null;
+let activeTabId = null;
+let activeTabTitle = "";
+let lockedGeneratorOpen = false;
 let candidateQuerySeq = 0;
+let searchDebounceTimer = null;
 let clipboardClearTimer = null;
+let noticeTimer = null;
 
 /**
  * Looks up an element by DOM ID.
@@ -34,6 +39,47 @@ function clearChildren(container) {
   while (container.firstChild) {
     container.removeChild(container.firstChild);
   }
+}
+
+/**
+ * Queries the active tab inside the popup's own browser window (`currentWindow: true`) so
+ * multi-window setups never accidentally target a background window.
+ * @returns {Promise<{ tabId: number | null, title: string }>} Active tab ID and title.
+ */
+async function resolvePopupWindowActiveTab() {
+  if (globalThis.browser?.tabs?.query) {
+    try {
+      const tabs = await globalThis.browser.tabs.query({ active: true, currentWindow: true });
+      const first = Array.isArray(tabs) ? tabs[0] : null;
+      return {
+        tabId: typeof first?.id === "number" ? first.id : null,
+        title: first?.title || "",
+      };
+    } catch (_err) {
+      return { tabId: null, title: "" };
+    }
+  }
+  if (!api?.tabs?.query) {
+    return { tabId: null, title: "" };
+  }
+  return new Promise((resolve) => {
+    try {
+      const finish = (tabs) => {
+        void globalThis.chrome?.runtime?.lastError;
+        const first = Array.isArray(tabs) ? tabs[0] : null;
+        resolve({
+          tabId: typeof first?.id === "number" ? first.id : null,
+          title: first?.title || "",
+        });
+      };
+      const maybe = api.tabs.query({ active: true, currentWindow: true }, finish);
+      if (maybe && typeof maybe.then === "function") {
+        maybe.then(finish).catch(() => resolve({ tabId: null, title: "" }));
+      }
+    } catch (_err) {
+      resolve({ tabId: null, title: "" });
+    }
+  });
 }
 
 /**
@@ -78,17 +124,51 @@ function showError(message) {
     banner.textContent = "";
     return;
   }
+  showNotice("");
   banner.textContent = message;
   banner.hidden = false;
 }
 
 /**
- * Scrubs all transient secret previews, profile titles, aliases, pairing inputs, and candidate
- * cards from popup memory and DOM.
+ * Displays a transient non-error status banner (`#notice-banner`).
+ * @param {string} message - Status text (empty string hides the banner).
+ * @returns {void}
+ */
+function showNotice(message) {
+  const banner = byId("notice-banner");
+  clearTimeout(noticeTimer);
+  if (!message) {
+    banner.hidden = true;
+    banner.textContent = "";
+    return;
+  }
+  banner.textContent = message;
+  banner.hidden = false;
+  noticeTimer = setTimeout(() => {
+    banner.hidden = true;
+    banner.textContent = "";
+  }, 4000);
+}
+
+/**
+ * Resets and hides the manual `"+ Save Login"` drawer form.
+ * @returns {void}
+ */
+function closeSaveLoginDrawer() {
+  byId("save-login-title").value = "";
+  byId("save-login-username").value = "";
+  byId("save-login-password").value = "";
+  byId("manual-save-login-form").hidden = true;
+}
+
+/**
+ * Scrubs all transient secret previews, profile titles, aliases, pairing inputs, save-login
+ * fields, and candidate cards from popup memory and DOM.
  * @returns {void}
  */
 function scrubPopupSecrets() {
   candidateQuerySeq += 1;
+  clearTimeout(searchDebounceTimer);
   currentGeneratedValue = "";
   byId("status-subtitle").textContent = "Zero-Knowledge Bridge";
   byId("generated-output").textContent = "Click Generate to sample from Rust CSPRNG";
@@ -98,29 +178,33 @@ function scrubPopupSecrets() {
   aliasBox.textContent = "";
   aliasBox.hidden = true;
   byId("pairing-code-input").value = "";
+  closeSaveLoginDrawer();
   clearChildren(byId("candidate-list"));
 }
 
 /**
- * Copies `value` into the clipboard with `try/catch` error handling and arms a 30-second
- * best-effort clear timer while the popup remains open.
+ * Copies non-vault UI text (usernames, generated passwords, aliases, or Extension ID) to the
+ * browser clipboard with a best-effort 30s clear timer when `autoClear` is enabled.
  * @param {string} value - Text to copy.
+ * @param {boolean} [autoClear] - Whether to schedule a 30s clear while popup stays open.
  * @returns {Promise<boolean>} `true` if copied; `false` if blocked.
  */
-async function copyToClipboard(value) {
+async function copyTextToBrowserClipboard(value, autoClear = true) {
   try {
     await navigator.clipboard.writeText(value);
-    clearTimeout(clipboardClearTimer);
-    clipboardClearTimer = setTimeout(() => {
-      try {
-        const maybe = navigator.clipboard.writeText("");
-        if (maybe && typeof maybe.catch === "function") {
-          maybe.catch(() => {});
+    if (autoClear) {
+      clearTimeout(clipboardClearTimer);
+      clipboardClearTimer = setTimeout(() => {
+        try {
+          const maybe = navigator.clipboard.writeText("");
+          if (maybe && typeof maybe.catch === "function") {
+            maybe.catch(() => {});
+          }
+        } catch (_err) {
+          // Popup may have closed before timer fired.
         }
-      } catch (_err) {
-        // Popup may have lost document focus before the timer fired.
-      }
-    }, 30000);
+      }, 30000);
+    }
     return true;
   } catch (_err) {
     showError("Clipboard write was blocked by the browser.");
@@ -142,6 +226,19 @@ function selectTab(tabName) {
     tabBtn.setAttribute("aria-selected", active ? "true" : "false");
     panel.hidden = !active;
   }
+}
+
+/**
+ * Populates the Extension ID labels in `#offline-view` and `#pairing-view`.
+ * @returns {void}
+ */
+function hydrateExtensionIdDisplays() {
+  const runtimeId = String(api?.runtime?.id || "").trim();
+  const displayId = runtimeId || "Unavailable";
+  byId("offline-ext-id-value").textContent = displayId;
+  byId("pairing-ext-id-value").textContent = displayId;
+  byId("copy-offline-ext-id-btn").disabled = !runtimeId;
+  byId("copy-pairing-ext-id-btn").disabled = !runtimeId;
 }
 
 /**
@@ -192,9 +289,17 @@ function renderCandidates(candidates, ineligibleReason = null) {
     fillBtn.textContent = "Fill in Tab";
     fillBtn.addEventListener("click", async () => {
       showError("");
-      const resp = await sendMessage({ type: "fill_credential", itemId: item.item_id });
+      fillBtn.disabled = true;
+      const resp = await sendMessage({
+        type: "fill_credential",
+        itemId: item.item_id,
+        tabId: activeTabId,
+      });
+      fillBtn.disabled = false;
       if (resp?.status === "filled") {
         window.close();
+      } else if (resp?.status === "no_fields") {
+        showError(resp.message);
       } else if (resp?.message) {
         showError(resp.message);
         await refreshBridgeState();
@@ -208,7 +313,7 @@ function renderCandidates(candidates, ineligibleReason = null) {
       userBtn.className = "mini-btn";
       userBtn.textContent = "Copy User";
       userBtn.addEventListener("click", async () => {
-        if (await copyToClipboard(item.username)) {
+        if (await copyTextToBrowserClipboard(item.username, true)) {
           userBtn.textContent = "Copied";
         }
       });
@@ -222,17 +327,17 @@ function renderCandidates(candidates, ineligibleReason = null) {
       pwBtn.textContent = "Copy Pass";
       pwBtn.addEventListener("click", async () => {
         showError("");
+        pwBtn.disabled = true;
         const resp = await sendMessage({
-          type: "fill_credential",
+          type: "copy_secret",
           itemId: item.item_id,
           copyField: "password",
+          tabId: activeTabId,
         });
-        if (resp?.status === "copied_value" && resp.value) {
-          const copied = await copyToClipboard(resp.value);
-          resp.value = "";
-          if (copied) {
-            pwBtn.textContent = "Copied";
-          }
+        pwBtn.disabled = false;
+        if (resp?.status === "secret_copied") {
+          pwBtn.textContent = "Copied (30s)";
+          showNotice("Password copied to concealed OS clipboard (auto-clears in 30s).");
         } else if (resp?.message) {
           showError(resp.message);
           await refreshBridgeState();
@@ -248,17 +353,17 @@ function renderCandidates(candidates, ineligibleReason = null) {
       totpBtn.textContent = "Copy 2FA";
       totpBtn.addEventListener("click", async () => {
         showError("");
+        totpBtn.disabled = true;
         const resp = await sendMessage({
-          type: "fill_credential",
+          type: "copy_secret",
           itemId: item.item_id,
           copyField: "totp",
+          tabId: activeTabId,
         });
-        if (resp?.status === "copied_value" && resp.value) {
-          const copied = await copyToClipboard(resp.value);
-          resp.value = "";
-          if (copied) {
-            totpBtn.textContent = "Copied";
-          }
+        totpBtn.disabled = false;
+        if (resp?.status === "secret_copied") {
+          totpBtn.textContent = "Copied (30s)";
+          showNotice("2FA code copied to concealed OS clipboard (auto-clears in 30s).");
         } else if (resp?.message) {
           showError(resp.message);
           await refreshBridgeState();
@@ -273,14 +378,18 @@ function renderCandidates(candidates, ineligibleReason = null) {
 }
 
 /**
- * Fetches origin-matched candidates for the active browser tab, discarding stale out-of-order replies
- * via `candidateQuerySeq`.
+ * Fetches origin-matched candidates for the popup's active tab, discarding stale out-of-order
+ * replies via `candidateQuerySeq`.
  * @returns {Promise<void>}
  */
 async function loadCandidatesForActiveTab() {
   const seq = ++candidateQuerySeq;
   const searchQuery = byId("candidate-search").value.trim();
-  const resp = await sendMessage({ type: "list_candidates", searchQuery });
+  const resp = await sendMessage({
+    type: "list_candidates",
+    searchQuery,
+    tabId: activeTabId,
+  });
   if (seq !== candidateQuerySeq || activeBridgeState?.state !== "unlocked") {
     return;
   }
@@ -292,22 +401,54 @@ async function loadCandidatesForActiveTab() {
 }
 
 /**
+ * Renders the standalone Generator view while the vault remains locked.
+ * @returns {void}
+ */
+function enterLockedGeneratorView() {
+  lockedGeneratorOpen = true;
+  byId("locked-view").hidden = true;
+  byId("unlocked-view").hidden = false;
+  byId("back-to-locked-btn").hidden = false;
+  byId("unlocked-tabs").hidden = true;
+  byId("panel-autofill").hidden = true;
+  byId("panel-alias").hidden = true;
+  byId("panel-generator").hidden = false;
+  byId("lock-vault-btn").hidden = true;
+  byId("footer-lock-btn").hidden = true;
+}
+
+/**
  * Queries `coyote-nm-host` bridge posture and switches between Offline, Pairing, Locked, and Unlocked views.
  * @returns {Promise<void>}
  */
 async function refreshBridgeState() {
-  const state = await sendMessage({ type: "bridge_status" });
+  const winTab = await resolvePopupWindowActiveTab();
+  activeTabId = winTab.tabId;
+  activeTabTitle = winTab.title;
+
+  const state = await sendMessage({ type: "bridge_status", tabId: activeTabId });
   activeBridgeState = state;
+  if (typeof state?.active_tab_id === "number") {
+    activeTabId = state.active_tab_id;
+  }
+  if (typeof state?.active_tab_title === "string" && state.active_tab_title) {
+    activeTabTitle = state.active_tab_title;
+  }
 
   byId("offline-view").hidden = true;
   byId("pairing-view").hidden = true;
   byId("locked-view").hidden = true;
   byId("unlocked-view").hidden = true;
+  byId("lock-vault-btn").hidden = true;
+  byId("footer-lock-btn").hidden = true;
+  byId("back-to-locked-btn").hidden = true;
+  byId("unlocked-tabs").hidden = false;
 
   const pill = byId("status-pill");
   pill.classList.remove("unlocked");
 
   if (state?.status === "error" || !state?.daemon_running) {
+    lockedGeneratorOpen = false;
     scrubPopupSecrets();
     pill.textContent = "Offline";
     byId("offline-view").hidden = false;
@@ -318,27 +459,44 @@ async function refreshBridgeState() {
   }
 
   if (!state.paired) {
+    lockedGeneratorOpen = false;
     scrubPopupSecrets();
     pill.textContent = "Unpaired";
     byId("pairing-view").hidden = false;
     return;
   }
 
+  byId("paired-label-footer").textContent = state.pairing_label
+    ? `Paired as ${state.pairing_label}`
+    : "Paired";
+
   if (state.state !== "unlocked") {
-    scrubPopupSecrets();
     pill.textContent = "Locked";
-    byId("locked-view").hidden = false;
     byId("biometric-unlock-btn").hidden = !state.biometric_unlock_available;
+    if (lockedGeneratorOpen) {
+      enterLockedGeneratorView();
+    } else {
+      scrubPopupSecrets();
+      byId("locked-view").hidden = false;
+    }
     return;
+  }
+
+  if (lockedGeneratorOpen) {
+    lockedGeneratorOpen = false;
+    selectTab("autofill");
   }
 
   pill.textContent = "Unlocked";
   pill.classList.add("unlocked");
+  byId("lock-vault-btn").hidden = false;
+  byId("footer-lock-btn").hidden = false;
   byId("status-subtitle").textContent = state.active_profile_name || "Zero-Knowledge Bridge";
-  byId("paired-label-footer").textContent = state.pairing_label
-    ? `Paired as ${state.pairing_label}`
-    : "Paired";
   byId("active-origin-host").textContent = state.active_tab_origin || "Non-TLS / Browser Tab";
+  byId("toggle-save-login-btn").disabled = !state.active_tab_origin;
+  if (!state.active_tab_origin) {
+    closeSaveLoginDrawer();
+  }
   byId("create-word-alias-btn").disabled = !state.simplelogin_configured || !state.active_tab_origin;
   byId("create-uuid-alias-btn").disabled = !state.simplelogin_configured || !state.active_tab_origin;
   byId("alias-status-note").textContent = state.simplelogin_configured
@@ -348,6 +506,39 @@ async function refreshBridgeState() {
   byId("unlocked-view").hidden = false;
   await loadCandidatesForActiveTab();
 }
+
+/**
+ * Locks the vault immediately via `coyoted` and scrubs transient popup secrets.
+ * @returns {Promise<void>}
+ */
+async function handleLockVaultClick() {
+  showError("");
+  lockedGeneratorOpen = false;
+  const resp = await sendMessage({ type: "lock_vault" });
+  scrubPopupSecrets();
+  if (resp?.status === "error" && resp.message) {
+    showError(resp.message);
+  }
+  await refreshBridgeState();
+}
+
+hydrateExtensionIdDisplays();
+
+byId("copy-offline-ext-id-btn").addEventListener("click", async () => {
+  const id = String(api?.runtime?.id || "").trim();
+  if (!id) return;
+  if (await copyTextToBrowserClipboard(id, false)) {
+    byId("copy-offline-ext-id-btn").textContent = "Copied!";
+  }
+});
+
+byId("copy-pairing-ext-id-btn").addEventListener("click", async () => {
+  const id = String(api?.runtime?.id || "").trim();
+  if (!id) return;
+  if (await copyTextToBrowserClipboard(id, false)) {
+    byId("copy-pairing-ext-id-btn").textContent = "Copied!";
+  }
+});
 
 byId("retry-connection-btn").addEventListener("click", () => {
   showError("");
@@ -374,11 +565,29 @@ byId("pairing-form").addEventListener("submit", async (ev) => {
 
 byId("biometric-unlock-btn").addEventListener("click", async () => {
   showError("");
+  byId("biometric-unlock-btn").disabled = true;
   const resp = await sendMessage({ type: "unlock_biometric" });
+  byId("biometric-unlock-btn").disabled = false;
   if (resp?.status === "error") {
     showError(resp.message || "Biometric unlock failed.");
   }
   await refreshBridgeState();
+});
+
+byId("open-locked-generator-btn").addEventListener("click", () => {
+  showError("");
+  enterLockedGeneratorView();
+});
+
+byId("back-to-locked-btn").addEventListener("click", () => {
+  showError("");
+  lockedGeneratorOpen = false;
+  scrubPopupSecrets();
+  byId("unlocked-view").hidden = true;
+  byId("back-to-locked-btn").hidden = true;
+  byId("unlocked-tabs").hidden = false;
+  selectTab("autofill");
+  byId("locked-view").hidden = false;
 });
 
 byId("refresh-locked-btn").addEventListener("click", () => {
@@ -386,12 +595,72 @@ byId("refresh-locked-btn").addEventListener("click", () => {
   refreshBridgeState();
 });
 
+byId("lock-vault-btn").addEventListener("click", handleLockVaultClick);
+byId("footer-lock-btn").addEventListener("click", handleLockVaultClick);
+
 byId("tab-autofill").addEventListener("click", () => selectTab("autofill"));
 byId("tab-generator").addEventListener("click", () => selectTab("generator"));
 byId("tab-alias").addEventListener("click", () => selectTab("alias"));
 
+byId("toggle-save-login-btn").addEventListener("click", () => {
+  const form = byId("manual-save-login-form");
+  if (!form.hidden) {
+    closeSaveLoginDrawer();
+    return;
+  }
+  let defaultTitle = activeTabTitle || "";
+  if (!defaultTitle && activeBridgeState?.active_tab_origin) {
+    try {
+      defaultTitle = new URL(activeBridgeState.active_tab_origin).hostname;
+    } catch (_err) {
+      defaultTitle = activeBridgeState.active_tab_origin;
+    }
+  }
+  byId("save-login-title").value = defaultTitle.slice(0, 256);
+  form.hidden = false;
+  byId("save-login-username").focus();
+});
+
+byId("cancel-save-login-btn").addEventListener("click", () => {
+  closeSaveLoginDrawer();
+});
+
+byId("manual-save-login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  showError("");
+  const title = byId("save-login-title").value.trim();
+  const username = byId("save-login-username").value.trim();
+  const password = byId("save-login-password").value;
+  if (!password) {
+    showError("Enter a password to save this login.");
+    return;
+  }
+  const submitBtn = byId("submit-save-login-btn");
+  submitBtn.disabled = true;
+  const resp = await sendMessage({
+    type: "save_login",
+    tabId: activeTabId,
+    title: title || activeBridgeState?.active_tab_origin || "Saved Login",
+    username,
+    password,
+  });
+  submitBtn.disabled = false;
+  byId("save-login-password").value = "";
+  if (resp?.status === "login_saved") {
+    closeSaveLoginDrawer();
+    showNotice("Login saved to Coyote Vault.");
+    await loadCandidatesForActiveTab();
+  } else {
+    showError(resp?.message || "Unable to save login.");
+    await refreshBridgeState();
+  }
+});
+
 byId("candidate-search").addEventListener("input", () => {
-  loadCandidatesForActiveTab();
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    loadCandidatesForActiveTab();
+  }, 100);
 });
 
 byId("gen-mode-password").addEventListener("click", () => {
@@ -420,23 +689,36 @@ byId("gen-words").addEventListener("input", () => {
 
 byId("generate-secret-btn").addEventListener("click", async () => {
   showError("");
-  const kind =
-    generatorMode === "password"
-      ? {
-          mode: "password",
-          length: Number(byId("gen-length").value) || 24,
-          uppercase: byId("gen-upper").checked,
-          lowercase: true,
-          digits: byId("gen-digits").checked,
-          symbols: byId("gen-symbols").checked,
-        }
-      : {
-          mode: "passphrase",
-          word_count: Number(byId("gen-words").value) || 5,
-          capitalize: byId("gen-capitalize").checked,
-          include_digit: byId("gen-number").checked,
-        };
+  let kind;
+  if (generatorMode === "password") {
+    const lowercase = byId("gen-lower").checked;
+    const uppercase = byId("gen-upper").checked;
+    const digits = byId("gen-digits").checked;
+    const symbols = byId("gen-symbols").checked;
+    if (!lowercase && !uppercase && !digits && !symbols) {
+      showError("Enable at least one character class (a–z, A–Z, 0–9, or Symbols).");
+      return;
+    }
+    kind = {
+      mode: "password",
+      length: Number(byId("gen-length").value) || 24,
+      uppercase,
+      lowercase,
+      digits,
+      symbols,
+    };
+  } else {
+    kind = {
+      mode: "passphrase",
+      word_count: Number(byId("gen-words").value) || 5,
+      capitalize: byId("gen-capitalize").checked,
+      include_digit: byId("gen-number").checked,
+    };
+  }
+  const genBtn = byId("generate-secret-btn");
+  genBtn.disabled = true;
   const resp = await sendMessage({ type: "generate_secret", kind });
+  genBtn.disabled = false;
   if (resp?.status === "generated_secret" && resp.value) {
     currentGeneratedValue = resp.value;
     byId("generated-output").textContent = currentGeneratedValue;
@@ -449,20 +731,42 @@ byId("generate-secret-btn").addEventListener("click", async () => {
 
 byId("copy-generated-btn").addEventListener("click", async () => {
   if (!currentGeneratedValue) return;
-  if (await copyToClipboard(currentGeneratedValue)) {
+  if (await copyTextToBrowserClipboard(currentGeneratedValue, true)) {
     byId("copy-generated-btn").textContent = "Copied";
   }
 });
 
+/**
+ * Mints a domain-scoped SimpleLogin forwarding alias (`word` or `uuid`), disabling both alias
+ * buttons while the network request is in flight in `coyoted`.
+ * @param {"word" | "uuid"} aliasKind - Requested SimpleLogin alias format.
+ * @returns {Promise<void>}
+ */
 async function handleCreateAliasClick(aliasKind) {
   showError("");
   if (!activeBridgeState?.simplelogin_configured) return;
-  const resp = await sendMessage({ type: "create_alias", aliasKind });
+  const wordBtn = byId("create-word-alias-btn");
+  const uuidBtn = byId("create-uuid-alias-btn");
+  wordBtn.disabled = true;
+  uuidBtn.disabled = true;
+  const resp = await sendMessage({
+    type: "create_alias",
+    aliasKind,
+    tabId: activeTabId,
+  });
+  const canCreate = Boolean(
+    activeBridgeState?.simplelogin_configured && activeBridgeState?.active_tab_origin
+  );
+  wordBtn.disabled = !canCreate;
+  uuidBtn.disabled = !canCreate;
+
   if (resp?.status === "alias_created" && resp.alias) {
     const box = byId("created-alias-box");
     box.textContent = resp.alias;
     box.hidden = false;
-    await copyToClipboard(resp.alias);
+    if (await copyTextToBrowserClipboard(resp.alias, false)) {
+      showNotice("SimpleLogin alias minted and copied to clipboard.");
+    }
   } else {
     showError(resp?.message || "Unable to create email alias.");
   }
@@ -472,13 +776,16 @@ byId("create-word-alias-btn").addEventListener("click", () => handleCreateAliasC
 byId("create-uuid-alias-btn").addEventListener("click", () => handleCreateAliasClick("uuid"));
 
 byId("disconnect-pairing-btn").addEventListener("click", async () => {
-  await sendMessage({ type: "unpair_local" });
+  lockedGeneratorOpen = false;
+  await sendMessage({ type: "disconnect_pairing" });
   scrubPopupSecrets();
   await refreshBridgeState();
 });
 
 window.addEventListener("pagehide", () => {
   clearTimeout(clipboardClearTimer);
+  clearTimeout(searchDebounceTimer);
+  clearTimeout(noticeTimer);
   scrubPopupSecrets();
 });
 

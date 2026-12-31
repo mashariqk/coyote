@@ -1384,6 +1384,7 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     let skills_directory = root.join(".agents/skills");
     for skill_name in [
         "adversarial-implementation",
+        "cross-platform-parity",
         "pre-commit-self-audit",
         "verify-and-commit",
         "update-architecture-state",
@@ -2123,6 +2124,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
     let skills_dir = root.join(".agents/skills");
     for skill_name in [
         "adversarial-implementation",
+        "cross-platform-parity",
         "pre-commit-self-audit",
         "verify-and-commit",
         "update-architecture-state",

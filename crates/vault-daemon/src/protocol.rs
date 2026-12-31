@@ -286,6 +286,16 @@ pub enum BrowserSecretGeneratorKind {
     },
 }
 
+/// Secret field selector requested by a paired browser extension for daemon-managed concealed clipboard copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserCopyField {
+    /// Copy the origin-matched login item's primary password (`operation = "copy_password"`).
+    Password,
+    /// Generate and copy the origin-matched login item's current TOTP code (`operation = "copy_totp"`).
+    Totp,
+}
+
 /// Enrolled trusted contact entry submitted when configuring `ADR-036` Emergency Recovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -856,6 +866,8 @@ pub struct ItemSummaryView {
     pub personal_folder_id: Option<Uuid>,
     pub tags: Vec<String>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub additional_urls: Vec<String>,
     pub updated_at_unix: i64,
     #[zeroize(skip)]
     pub folder_id: Option<Uuid>,
@@ -1286,6 +1298,8 @@ pub struct KeySlotView {
     pub requires_keyfile: bool,
     pub keychain_backed: bool,
     pub has_yubikey: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yubikey_factor_label: Option<String>,
     pub created_at_unix: i64,
     pub active: bool,
 }
@@ -1298,6 +1312,16 @@ pub struct SharedFolderView {
     pub name: String,
     pub key_epoch: u64,
     pub member_count: usize,
+    pub is_owner: bool,
+}
+
+/// Unlocked-only non-secret roster entry for a post-quantum shared folder member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SharedFolderMemberView {
+    pub label: String,
+    pub fingerprint: String,
+    #[zeroize(skip)]
     pub is_owner: bool,
 }
 
@@ -1402,6 +1426,7 @@ pub enum DaemonRequest {
         current: FactorCredentials,
         distress_pin: SensitiveString,
     },
+    GetDistressStatus,
     VerifyDistressPin {
         candidate_pin: SensitiveString,
     },
@@ -1486,6 +1511,9 @@ pub enum DaemonRequest {
         folder_id: Option<Uuid>,
         attached_to: Option<Uuid>,
     },
+    GetFileInfo {
+        file_id: Uuid,
+    },
     AddFileFromPath {
         input_path: PathBuf,
         filename: String,
@@ -1556,6 +1584,12 @@ pub enum DaemonRequest {
     },
     ExportPubkey,
     ListSharedFolders,
+    ListFolderMembers {
+        folder_id: Uuid,
+    },
+    UnshareFolderItem {
+        id: Uuid,
+    },
     CreateSharedFolder {
         name: String,
     },
@@ -1849,6 +1883,21 @@ pub enum DaemonRequest {
         tab_origin: String,
         item_id: Uuid,
     },
+    BrowserCopyAutofillSecret {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        item_id: Uuid,
+        copy_field: BrowserCopyField,
+    },
+    BrowserLockVault {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+    },
+    BrowserRevokeSelf {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+    },
     BrowserGenerateSecret {
         extension_origin: String,
         auth: BrowserRequestAuth,
@@ -1961,6 +2010,9 @@ pub enum DaemonResponse {
     Files {
         files: Vec<FileSummaryView>,
     },
+    FileInfo {
+        file: FileSummaryView,
+    },
     FileAdded {
         id: Uuid,
     },
@@ -1989,6 +2041,12 @@ pub enum DaemonResponse {
     },
     Folders {
         folders: Vec<SharedFolderView>,
+    },
+    FolderMembers {
+        folder_id: Uuid,
+        name: String,
+        key_epoch: u64,
+        members: Vec<SharedFolderMemberView>,
     },
     FolderCreated {
         folder_id: Uuid,
@@ -2031,6 +2089,7 @@ pub enum DaemonResponse {
     SecretValue {
         value: SensitiveString,
     },
+    SecretCopied,
     TrashEmptied {
         purged: usize,
     },
@@ -2050,6 +2109,9 @@ pub enum DaemonResponse {
     DataDirectoryCompacted {
         compacted_groups: usize,
         reclaimed_blobs: usize,
+    },
+    DistressStatus {
+        configured: bool,
     },
     DistressPinVerified {
         matches: bool,
@@ -2124,6 +2186,8 @@ pub enum DaemonResponse {
     BrowserBridgeState {
         state: SessionState,
         paired: bool,
+        #[serde(default)]
+        pairing_revoked: bool,
         pairing_label: Option<String>,
         biometric_unlock_available: bool,
         active_profile_name: Option<String>,
@@ -2134,6 +2198,7 @@ pub enum DaemonResponse {
         pairing: BrowserPairingView,
         pairing_secret_base64: SensitiveString,
     },
+    BrowserPairingRevoked,
     BrowserAutofillCandidates {
         origin: String,
         candidates: Vec<BrowserAutofillCandidateView>,
@@ -2550,9 +2615,29 @@ impl Drop for DaemonRequest {
             Self::BrowserUnlockWithBiometric {
                 extension_origin,
                 auth,
+            }
+            | Self::BrowserLockVault {
+                extension_origin,
+                auth,
+            }
+            | Self::BrowserRevokeSelf {
+                extension_origin,
+                auth,
             } => {
                 extension_origin.zeroize();
                 auth.zeroize();
+            }
+            Self::BrowserCopyAutofillSecret {
+                extension_origin,
+                auth,
+                tab_origin,
+                copy_field,
+                ..
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                copy_field.zeroize();
             }
             Self::BrowserListAutofillCandidates {
                 extension_origin,
@@ -2624,13 +2709,17 @@ impl Drop for DaemonRequest {
             | Self::GenerateTotp { .. }
             | Self::GetPasswordHistory { .. }
             | Self::ClearPasswordHistory { .. }
+            | Self::GetDistressStatus
             | Self::ListFiles { .. }
+            | Self::GetFileInfo { .. }
             | Self::SaveFileToPath { .. }
             | Self::GetFileBytes { .. }
             | Self::DeleteFile { .. }
             | Self::ListSlots
             | Self::ExportPubkey
             | Self::ListSharedFolders
+            | Self::ListFolderMembers { .. }
+            | Self::UnshareFolderItem { .. }
             | Self::AcceptFolderInviteFromPath { .. }
             | Self::SyncDataDirectory { .. }
             | Self::ClearRelayToken
@@ -2727,6 +2816,7 @@ impl Drop for DaemonResponse {
             Self::ItemSummary { item } => item.zeroize(),
             Self::Item { item } => item.zeroize(),
             Self::Files { files } => files.zeroize(),
+            Self::FileInfo { file } => file.zeroize(),
             Self::FileBytes {
                 summary,
                 data_base64,
@@ -2737,12 +2827,17 @@ impl Drop for DaemonResponse {
             Self::Slots { slots } => {
                 for slot in slots {
                     slot.label.zeroize();
+                    slot.yubikey_factor_label.zeroize();
                 }
             }
             Self::Folders { folders } => {
                 for folder in folders {
                     folder.name.zeroize();
                 }
+            }
+            Self::FolderMembers { name, members, .. } => {
+                name.zeroize();
+                members.zeroize();
             }
             Self::TotpCode {
                 code,
@@ -2891,10 +2986,13 @@ impl Drop for DaemonResponse {
             | Self::KdbxImported { .. }
             | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
+            | Self::DistressStatus { .. }
             | Self::DistressPinVerified { .. }
             | Self::VaultActivity { .. }
             | Self::IntegrationCapabilities { .. }
             | Self::BrowserNativeHostInstalled { .. }
+            | Self::BrowserPairingRevoked
+            | Self::SecretCopied
             | Self::Ack
             | Self::Shutdown => {}
         }

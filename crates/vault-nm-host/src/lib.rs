@@ -30,6 +30,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use coyote_vault_daemon::protocol::BrowserCopyField;
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonErrorKind, DaemonRequest, DaemonResponse,
     RandomAliasKind, SessionState, VaultError,
@@ -79,6 +80,19 @@ pub enum NmRequest {
         tab_origin: String,
         item_id: Uuid,
     },
+    /// Copies an origin-verified login secret (`password` or `totp`) directly into `coyoted`'s
+    /// concealed 30s auto-clearing OS clipboard without transmitting the secret over `stdio`.
+    CopySecret {
+        auth: NmAuthHeader,
+        tab_origin: String,
+        item_id: Uuid,
+        copy_field: BrowserCopyField,
+    },
+    /// Locks the paired vault profile (`SoftLocked` when soft-lock policy is active, else `ColdLocked`)
+    /// and immediately scrubs any active Coyote secret from the OS clipboard.
+    Lock { auth: NmAuthHeader },
+    /// Self-revokes this browser extension's pairing (`auth.pairing_id`) from `coyoted`'s `registry.bin`.
+    RevokeSelf { auth: NmAuthHeader },
     /// Generates an unbiased CSPRNG random password or EFF passphrase in Rust.
     GenerateSecret {
         auth: NmAuthHeader,
@@ -120,7 +134,10 @@ impl Drop for NmRequest {
                 pairing_code.zeroize();
                 browser_label.zeroize();
             }
-            Self::UnlockBiometric { auth } | Self::GenerateSecret { auth, .. } => {
+            Self::UnlockBiometric { auth }
+            | Self::Lock { auth }
+            | Self::RevokeSelf { auth }
+            | Self::GenerateSecret { auth, .. } => {
                 auth.zeroize();
             }
             Self::ListCandidates {
@@ -140,6 +157,16 @@ impl Drop for NmRequest {
             } => {
                 auth.zeroize();
                 tab_origin.zeroize();
+            }
+            Self::CopySecret {
+                auth,
+                tab_origin,
+                copy_field,
+                ..
+            } => {
+                auth.zeroize();
+                tab_origin.zeroize();
+                copy_field.zeroize();
             }
             Self::SaveLogin {
                 auth,
@@ -213,6 +240,8 @@ pub enum NmResponse {
         daemon_running: bool,
         state: SessionState,
         paired: bool,
+        #[serde(default)]
+        pairing_revoked: bool,
         pairing_label: Option<String>,
         biometric_unlock_available: bool,
         active_profile_name: Option<String>,
@@ -241,8 +270,14 @@ pub enum NmResponse {
     GeneratedSecret { value: String },
     /// Newly minted SimpleLogin email alias.
     AliasCreated { alias: String },
-    /// Newly saved login item UUID.
+    /// Newly saved or updated login item UUID.
     LoginSaved { item_id: Uuid },
+    /// Confirmation that the requested secret was copied directly to the concealed OS clipboard.
+    SecretCopied,
+    /// Confirmation that the paired vault profile is now locked.
+    Locked,
+    /// Confirmation that this browser extension pairing was removed from `registry.bin`.
+    Unpaired,
     /// Structured non-secret error returned when locked, unpaired, offline, or harvest-locked.
     Error { code: String, message: String },
 }
@@ -295,7 +330,7 @@ impl Drop for NmResponse {
                 code.zeroize();
                 message.zeroize();
             }
-            Self::LoginSaved { .. } => {}
+            Self::LoginSaved { .. } | Self::SecretCopied | Self::Locked | Self::Unpaired => {}
         }
     }
 }
@@ -499,6 +534,7 @@ pub fn dispatch_nm_request(
                     daemon_running: false,
                     state: SessionState::ColdLocked,
                     paired: false,
+                    pairing_revoked: false,
                     pairing_label: None,
                     biometric_unlock_available: false,
                     active_profile_name: None,
@@ -550,6 +586,26 @@ pub fn dispatch_nm_request(
             tab_origin: tab_origin.clone(),
             item_id: *item_id,
         },
+        NmRequest::CopySecret {
+            auth,
+            tab_origin,
+            item_id,
+            copy_field,
+        } => DaemonRequest::BrowserCopyAutofillSecret {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+            tab_origin: tab_origin.clone(),
+            item_id: *item_id,
+            copy_field: *copy_field,
+        },
+        NmRequest::Lock { auth } => DaemonRequest::BrowserLockVault {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+        },
+        NmRequest::RevokeSelf { auth } => DaemonRequest::BrowserRevokeSelf {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+        },
         NmRequest::GenerateSecret { auth, kind } => DaemonRequest::BrowserGenerateSecret {
             extension_origin: caller_origin.to_owned(),
             auth: auth.to_daemon_auth(caller_origin),
@@ -599,6 +655,7 @@ fn map_daemon_response(response: DaemonResponse) -> NmResponse {
         DaemonResponse::BrowserBridgeState {
             ref state,
             paired,
+            pairing_revoked,
             ref pairing_label,
             biometric_unlock_available,
             ref active_profile_name,
@@ -607,6 +664,7 @@ fn map_daemon_response(response: DaemonResponse) -> NmResponse {
             daemon_running: true,
             state: *state,
             paired,
+            pairing_revoked,
             pairing_label: pairing_label.clone(),
             biometric_unlock_available,
             active_profile_name: active_profile_name.clone(),
@@ -648,6 +706,9 @@ fn map_daemon_response(response: DaemonResponse) -> NmResponse {
             alias: created.alias.clone(),
         },
         DaemonResponse::ItemAdded { id } => NmResponse::LoginSaved { item_id: id },
+        DaemonResponse::SecretCopied => NmResponse::SecretCopied,
+        DaemonResponse::Locked { .. } => NmResponse::Locked,
+        DaemonResponse::BrowserPairingRevoked => NmResponse::Unpaired,
         DaemonResponse::Error {
             ref kind,
             ref message,

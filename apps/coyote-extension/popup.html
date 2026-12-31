@@ -15,20 +15,38 @@
         <span id="status-subtitle" class="brand-sub">Zero-Knowledge Bridge</span>
       </div>
     </div>
-    <span id="status-pill" class="pill">Checking…</span>
+    <div class="topbar-actions">
+      <button id="lock-vault-btn" type="button" class="mini-btn" hidden title="Lock Coyote Vault">Lock</button>
+      <span id="status-pill" class="pill">Checking…</span>
+    </div>
   </header>
 
   <p id="error-banner" class="error-banner" hidden role="alert"></p>
+  <p id="notice-banner" class="notice-banner" hidden role="status"></p>
 
   <section id="offline-view" class="card" hidden>
     <h2>Open Coyote Vault</h2>
-    <p class="muted">This extension holds zero vault files or encryption keys. Start Coyote Vault Desktop (or <code>coyoted</code>) on your computer to connect.</p>
+    <p class="muted">This extension holds zero vault files or encryption keys. Start Coyote Vault Desktop (or <code>coyoted</code>) and register Native Messaging manifests in <strong>Preferences → Integrations</strong>.</p>
+    <div class="ext-id-box">
+      <div>
+        <span class="ext-id-label">Extension ID</span>
+        <code id="offline-ext-id-value" class="ext-id-code">—</code>
+      </div>
+      <button id="copy-offline-ext-id-btn" type="button" class="mini-btn">Copy Extension ID</button>
+    </div>
     <button id="retry-connection-btn" type="button" class="primary full-width">Retry Connection</button>
   </section>
 
   <section id="pairing-view" class="card" hidden>
     <h2>Pair Browser Extension</h2>
     <p class="muted">In Coyote Vault Desktop, open <strong>Preferences → Integrations → Browser Extensions</strong> and generate a 4-word pairing code.</p>
+    <div class="ext-id-box">
+      <div>
+        <span class="ext-id-label">Extension ID</span>
+        <code id="pairing-ext-id-value" class="ext-id-code">—</code>
+      </div>
+      <button id="copy-pairing-ext-id-btn" type="button" class="mini-btn">Copy Extension ID</button>
+    </div>
     <form id="pairing-form">
       <label for="pairing-label-input">Browser nickname
         <input id="pairing-label-input" type="text" maxlength="64" value="Browser Extension" autocomplete="off">
@@ -42,13 +60,16 @@
 
   <section id="locked-view" class="card" hidden>
     <h2>Vault is Locked</h2>
-    <p class="muted">Unlock Coyote Vault to view matching logins, generate passwords, or create email aliases.</p>
+    <p class="muted">Unlock Coyote Vault to autofill matching logins, save credentials, or create email aliases.</p>
     <button id="biometric-unlock-btn" type="button" class="primary full-width" hidden>Unlock with Biometrics</button>
+    <button id="open-locked-generator-btn" type="button" class="secondary full-width">Open Password Generator</button>
     <button id="refresh-locked-btn" type="button" class="secondary full-width">Check Status</button>
   </section>
 
   <main id="unlocked-view" hidden>
-    <nav class="tabs" role="tablist">
+    <button id="back-to-locked-btn" type="button" class="secondary full-width back-btn" hidden>← Back to Lock Screen</button>
+
+    <nav id="unlocked-tabs" class="tabs" role="tablist">
       <button id="tab-autofill" type="button" role="tab" class="tab active" aria-selected="true">Logins</button>
       <button id="tab-generator" type="button" role="tab" class="tab" aria-selected="false">Generator</button>
       <button id="tab-alias" type="button" role="tab" class="tab" aria-selected="false">Email Alias</button>
@@ -56,9 +77,29 @@
 
     <section id="panel-autofill" class="tab-panel">
       <div class="origin-bar">
-        <span class="origin-label">Active site</span>
-        <strong id="active-origin-host" class="origin-host">—</strong>
+        <div class="origin-meta">
+          <span class="origin-label">Active site</span>
+          <strong id="active-origin-host" class="origin-host">—</strong>
+        </div>
+        <button id="toggle-save-login-btn" type="button" class="mini-btn">+ Save Login</button>
       </div>
+
+      <form id="manual-save-login-form" class="save-drawer" hidden>
+        <label for="save-login-title">Title
+          <input id="save-login-title" type="text" maxlength="256" placeholder="Website name" autocomplete="off">
+        </label>
+        <label for="save-login-username">Username or Email
+          <input id="save-login-username" type="text" maxlength="512" placeholder="alice@example.com" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        </label>
+        <label for="save-login-password">Password
+          <input id="save-login-password" type="password" placeholder="Required" required autocomplete="off">
+        </label>
+        <div class="button-row">
+          <button id="submit-save-login-btn" type="submit" class="primary">Save Login</button>
+          <button id="cancel-save-login-btn" type="button" class="secondary">Cancel</button>
+        </div>
+      </form>
+
       <input id="candidate-search" type="search" class="search-input" placeholder="Filter matching logins…" autocomplete="off" spellcheck="false">
       <div id="candidate-list" class="candidate-list"></div>
     </section>
@@ -71,13 +112,14 @@
       <div id="gen-password-controls" class="control-stack">
         <label class="range-row" for="gen-length"><span>Length: <strong id="gen-length-val">24</strong></span><input id="gen-length" type="range" min="12" max="64" value="24"></label>
         <div class="toggle-grid">
+          <label class="check"><input id="gen-lower" type="checkbox" checked> a–z</label>
           <label class="check"><input id="gen-upper" type="checkbox" checked> A–Z</label>
           <label class="check"><input id="gen-digits" type="checkbox" checked> 0–9</label>
           <label class="check"><input id="gen-symbols" type="checkbox" checked> Symbols</label>
         </div>
       </div>
       <div id="gen-passphrase-controls" class="control-stack" hidden>
-        <label class="range-row" for="gen-words"><span>Words: <strong id="gen-words-val">5</strong></span><input id="gen-words" type="range" min="4" max="10" value="5"></label>
+        <label class="range-row" for="gen-words"><span>Words: <strong id="gen-words-val">5</strong></span><input id="gen-words" type="range" min="4" max="12" value="5"></label>
         <div class="toggle-grid">
           <label class="check"><input id="gen-capitalize" type="checkbox" checked> Capitalize</label>
           <label class="check"><input id="gen-number" type="checkbox" checked> Add digit</label>
@@ -101,7 +143,10 @@
 
     <footer class="footer-bar">
       <span id="paired-label-footer" class="muted">Paired</span>
-      <button id="disconnect-pairing-btn" type="button" class="link-btn">Disconnect</button>
+      <div class="footer-actions">
+        <button id="footer-lock-btn" type="button" class="link-btn" hidden>Lock</button>
+        <button id="disconnect-pairing-btn" type="button" class="link-btn">Disconnect</button>
+      </div>
     </footer>
   </main>
 

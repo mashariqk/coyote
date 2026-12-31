@@ -276,6 +276,7 @@ class AndroidKeystoreStore(private val appContext: Context) : MobileSecureStore 
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setRandomizedEncryptionRequired(true)
+            .setUnlockedDeviceRequired(true)
             .setKeySize(256)
 
         if (useStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

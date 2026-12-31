@@ -7,8 +7,8 @@
 //! Architectural & trust boundaries:
 //! - Keeps 100% of vault cryptography (`XChaCha20-Poly1305`, `BLAKE3`, `Argon2id`, `HKDF-SHA384`,
 //!   `AES-256-GCM`, hybrid `X25519 + ML-KEM-1024`, Shamir `GF(256)`), SQLite storage, `CYQ1` QR
-//!   framing, `512 KiB` blind-pool synchronization, origin/APK autofill matching, `10-in-10s`
-//!   Velocity Guard enforcement, and Distress PIN shredding inside Rust.
+//!   framing, `512 KiB` blind-pool synchronization, origin/APK autofill matching, cross-process
+//!   `10-in-10s` Velocity Guard enforcement, and Distress PIN shredding inside Rust.
 //! - Swift and Kotlin UI layers hold zero `DEK`s, zero SQLite connections, and zero cipher logic;
 //!   they interact exclusively through opaque [`CoyoteMobileVault`] handles and provide hardware
 //!   Keychain/Keystore callbacks via [`MobileSecureStore`].
@@ -34,12 +34,16 @@ pub mod models;
 
 pub use controller::CoyoteMobileVault;
 pub use models::{
-    MobileAutofillCandidate, MobileAutofillCredential, MobileBlindPoolTransport, MobileCustomField,
+    MobileAliasKind, MobileApiCredentialDetails, MobileAutofillCandidate, MobileAutofillCredential,
+    MobileBlindPoolTransport, MobileCardDetails, MobileCompromisedItemView, MobileCustomField,
     MobileEmergencyCeremonyStatus, MobileEmergencyChallenge, MobileEmergencyInvite,
-    MobileEmergencyRequestInspection, MobileEmergencyStatus, MobileGuardianInput,
-    MobileGuardianPassView, MobileItemSummary, MobileItemType, MobileLoginDetail,
-    MobileSecretField, MobileSecureStore, MobileSshKeyAlgorithm, MobileSshKeypair,
-    MobileSyncReport, MobileTotpCode, MobileVaultCreated, MobileVaultError, MobileVaultStatus,
+    MobileEmergencyRequestInspection, MobileEmergencyStatus, MobileFileSummary,
+    MobileGuardianInput, MobileGuardianPassView, MobileHarvestIncidentView, MobileIdentityDetails,
+    MobileItemDetail, MobileItemInput, MobileItemSummary, MobileItemType, MobileLoginDetail,
+    MobileLookoutFinding, MobileLookoutReport, MobilePersonalFolderView, MobileRecoveryKitView,
+    MobileSecretField, MobileSecureStore, MobileSharedFolderMemberView, MobileSharedFolderView,
+    MobileSshKeyAlgorithm, MobileSshKeyDetails, MobileSshKeypair, MobileSyncReport, MobileTotpCode,
+    MobileVaultCreated, MobileVaultError, MobileVaultStatus,
 };
 
 uniffi::setup_scaffolding!("coyote_mobile");

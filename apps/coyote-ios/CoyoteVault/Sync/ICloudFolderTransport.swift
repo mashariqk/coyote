@@ -3,6 +3,8 @@
 //
 // Security-scoped iCloud Drive / Files folder bookmark manager and `NSFileCoordinator`-backed
 // `MobileBlindPoolTransport` for Coyote's uniform 512 KiB blind sync pool on iOS.
+// Parses evicted `.<32-hex>.bin.icloud` placeholders in `listChannelObjects` without eager cloud
+// downloads, hydrating lazily on demand strictly inside `readChannelObject`.
 
 import Foundation
 
@@ -20,6 +22,26 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return defaults.data(forKey: Self.bookmarkDefaultsKey) != nil
+    }
+
+    public func savedFolderDisplayName() -> String? {
+        guard let bookmark: Data = {
+            lock.lock()
+            defer { lock.unlock() }
+            return defaults.data(forKey: Self.bookmarkDefaultsKey)
+        }() else {
+            return nil
+        }
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return nil
+        }
+        return url.lastPathComponent
     }
 
     public func saveSecurityScopedFolder(_ url: URL) throws {
@@ -101,10 +123,11 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
 }
 
 /// `NSFileCoordinator`-synchronized `MobileBlindPoolTransport` hydrating evicted `.icloud`
-/// placeholders and writing `524,288`-byte `.bin` objects atomically inside a security-scoped folder.
+/// placeholders lazily inside `readChannelObject` and writing `524,288`-byte `.bin` objects
+/// atomically inside a security-scoped folder.
 public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecked Sendable {
     private static let syncObjectBytes = 524_288
-    private static let maxHydrationPolls = 20
+    private static let maxHydrationPolls = 40
     private static let hydrationSleepSeconds: TimeInterval = 0.15
 
     private let rootURL: URL
@@ -139,6 +162,9 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         }
     }
 
+    /// Lists 32-hex object stems inside `<channelHex>` in one directory pass **without** triggering
+    /// eager iCloud downloads on evicted `.<32-hex>.bin.icloud` placeholders so known/ignored/chaff
+    /// objects stay unhydrated at `100k` scale.
     public func listChannelObjects(channelHex: String) throws -> [String] {
         try Self.validateHex(channelHex, length: 64)
         let channelURL = rootURL.appendingPathComponent(channelHex, isDirectory: true)
@@ -166,19 +192,6 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
                 if lower.hasPrefix(".tmp-") || lower.hasSuffix(".part") {
                     continue
                 }
-                if let evictedStem = Self.parseEvictedICloudStem(lower) {
-                    let targetURL = coordinatedDir.appendingPathComponent("\(evictedStem).bin")
-                    try hydrateUbiquitousFile(placeholderOrTarget: entry, targetURL: targetURL)
-                    objectIds.insert(evictedStem)
-                    continue
-                }
-                guard lower.hasSuffix(".bin") else {
-                    continue
-                }
-                let stem = String(lower.dropLast(4))
-                guard Self.isLowerHex(stem, length: 32) else {
-                    continue
-                }
                 let values = try? entry.resourceValues(forKeys: [
                     .isRegularFileKey,
                     .isSymbolicLinkKey,
@@ -189,12 +202,22 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
                 if values?.isSymbolicLink == true {
                     continue
                 }
-                if values?.isUbiquitousItem == true,
-                   values?.ubiquitousItemDownloadingStatus != .current {
-                    try hydrateUbiquitousFile(placeholderOrTarget: entry, targetURL: entry)
+                if let evictedStem = Self.parseEvictedICloudStem(lower) {
+                    objectIds.insert(evictedStem)
+                    continue
                 }
-                let refreshed = try? entry.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                if refreshed?.isRegularFile == true && refreshed?.fileSize == Self.syncObjectBytes {
+                guard lower.hasSuffix(".bin") else {
+                    continue
+                }
+                let stem = String(lower.dropLast(4))
+                guard Self.isLowerHex(stem, length: 32) else {
+                    continue
+                }
+                let isUnfetchedUbiquitous = values?.isUbiquitousItem == true
+                    && values?.ubiquitousItemDownloadingStatus != .current
+                if isUnfetchedUbiquitous {
+                    objectIds.insert(stem)
+                } else if values?.isRegularFile == true && values?.fileSize == Self.syncObjectBytes {
                     objectIds.insert(stem)
                 }
             }
@@ -209,12 +232,9 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
         let targetURL = channelURL.appendingPathComponent("\(objectIdHex).bin", isDirectory: false)
         let evictedURL = channelURL.appendingPathComponent(".\(objectIdHex).bin.icloud", isDirectory: false)
 
-        if FileManager.default.fileExists(atPath: evictedURL.path)
-            || !FileManager.default.fileExists(atPath: targetURL.path) {
-            if FileManager.default.fileExists(atPath: evictedURL.path) {
-                try hydrateUbiquitousFile(placeholderOrTarget: evictedURL, targetURL: targetURL)
-            }
-        } else {
+        if FileManager.default.fileExists(atPath: evictedURL.path) {
+            try hydrateUbiquitousFile(placeholderOrTarget: evictedURL, targetURL: targetURL)
+        } else if FileManager.default.fileExists(atPath: targetURL.path) {
             let values = try? targetURL.resourceValues(forKeys: [
                 .isUbiquitousItemKey,
                 .ubiquitousItemDownloadingStatusKey,
@@ -301,16 +321,21 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
     public func deleteChannelObject(channelHex: String, objectIdHex: String) throws {
         try Self.validateHex(channelHex, length: 64)
         try Self.validateHex(objectIdHex, length: 32)
-        let targetURL = rootURL
-            .appendingPathComponent(channelHex, isDirectory: true)
-            .appendingPathComponent("\(objectIdHex).bin", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: targetURL.path) else {
-            return
-        }
-        try coordinateWrite(at: targetURL, options: .forDeleting) { coordinatedTarget in
-            let fm = FileManager.default
-            if fm.fileExists(atPath: coordinatedTarget.path) {
-                try fm.removeItem(at: coordinatedTarget)
+        let channelURL = rootURL.appendingPathComponent(channelHex, isDirectory: true)
+        let targetURL = channelURL.appendingPathComponent("\(objectIdHex).bin", isDirectory: false)
+        let evictedURL = channelURL.appendingPathComponent(".\(objectIdHex).bin.icloud", isDirectory: false)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: targetURL.path) {
+            try coordinateWrite(at: targetURL, options: .forDeleting) { coordinatedTarget in
+                if fm.fileExists(atPath: coordinatedTarget.path) {
+                    try fm.removeItem(at: coordinatedTarget)
+                }
+            }
+        } else if fm.fileExists(atPath: evictedURL.path) {
+            try coordinateWrite(at: evictedURL, options: .forDeleting) { coordinatedEvicted in
+                if fm.fileExists(atPath: coordinatedEvicted.path) {
+                    try fm.removeItem(at: coordinatedEvicted)
+                }
             }
         }
     }

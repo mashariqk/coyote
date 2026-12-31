@@ -116,7 +116,8 @@ impl BrowserExtensionFamily {
 #[derive(Clone, Copy, Default)]
 pub struct BrowserHmacFields<'a> {
     /// Canonical operation tag (`"status"`, `"unlock_biometric"`, `"list_candidates"`,
-    /// `"fill_credential"`, `"generate_secret"`, `"create_alias"`, or `"save_login"`).
+    /// `"fill_credential"`, `"copy_password"`, `"copy_totp"`, `"lock"`, `"revoke_self"`,
+    /// `"generate_secret"`, `"create_alias"`, or `"save_login"`).
     pub operation: &'a str,
     /// Requesting tab origin (or `""` when `None`).
     pub tab_origin: &'a str,
@@ -175,6 +176,9 @@ pub struct StoredBrowserPairing {
     pub replay_window_bitmap: u64,
     #[zeroize(skip)]
     pub min_timestamp_ms: i64,
+    #[serde(skip)]
+    #[zeroize(skip)]
+    pub last_flushed_seq: u64,
 }
 
 impl StoredBrowserPairing {
@@ -232,6 +236,7 @@ impl RegistryFileStamp {
 struct BrowserRegistryCache {
     master_key: Option<LockedKey>,
     snapshot: Option<(PathBuf, RegistryFileStamp, StoredPairingRegistry)>,
+    dirty: bool,
 }
 
 impl BrowserRegistryCache {
@@ -241,10 +246,11 @@ impl BrowserRegistryCache {
     /// * `&mut self` - Mutable registry cache guard.
     ///
     /// # Returns
-    /// * `()`.
+    /// * `()`
     fn clear(&mut self) {
         self.master_key = None;
         self.snapshot = None;
+        self.dirty = false;
     }
 }
 
@@ -348,6 +354,99 @@ impl BrowserBridgeCoordinator {
     /// * `()`.
     pub fn rearm_distress_wiped(&self) {
         self.distress_wiped.store(true, Ordering::SeqCst);
+    }
+
+    /// Reports whether Emergency Distress PIN destruction is currently active on this coordinator.
+    ///
+    /// # Arguments
+    /// * `&self` - Browser bridge coordinator.
+    ///
+    /// # Returns
+    /// * `true` when browser pairings were wiped by Distress execution and not yet reset by a clean unlock; `false` otherwise.
+    pub fn is_distress_wiped(&self) -> bool {
+        self.distress_wiped.load(Ordering::SeqCst)
+    }
+
+    /// Non-destructively checks whether `pairing_id` bound to `raw_extension_origin` still exists
+    /// in `<state_dir>/browser-pairings/registry.bin` without advancing sequence counters or
+    /// modifying disk state.
+    ///
+    /// # Arguments
+    /// * `&self` - Browser bridge coordinator.
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `keychain` - Active [`KeychainProvider`].
+    /// * `pairing_id` - Paired browser UUID to check.
+    /// * `raw_extension_origin` - Browser-enforced caller origin (`chrome-extension://...`, `moz-extension://...`, or `moz-addon://...`).
+    ///
+    /// # Returns
+    /// * `Ok(true)` if `pairing_id` is stored for `raw_extension_origin`, `Ok(false)` if absent or
+    ///   revoked, or `Err(VaultError)` if Distress is active or registry decryption/I/O fails.
+    pub fn has_stored_pairing(
+        &self,
+        state_dir: &Path,
+        keychain: &dyn KeychainProvider,
+        pairing_id: Uuid,
+        raw_extension_origin: &str,
+    ) -> Result<bool, VaultError> {
+        let start_wipe_gen = self.wipe_generation.load(Ordering::SeqCst);
+        self.ensure_not_distress_wiped(state_dir, keychain, start_wipe_gen)?;
+        let (canonical_caller, _) = validate_extension_origin(raw_extension_origin)?;
+        let _reg_guard = self
+            .registry_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_not_distress_wiped(state_dir, keychain, start_wipe_gen)?;
+        let registry = self.load_registry_locked(state_dir, keychain, start_wipe_gen)?;
+        Ok(registry.entries.iter().any(|entry| {
+            entry.pairing_id == pairing_id
+                && bool::from(
+                    entry
+                        .extension_origin
+                        .as_bytes()
+                        .ct_eq(canonical_caller.as_bytes()),
+                )
+        }))
+    }
+
+    /// Flushes any coalesced in-memory replay-window advances to `<state_dir>/browser-pairings/registry.bin`
+    /// during clean daemon shutdown or `DaemonServer::stop()`.
+    ///
+    /// # Arguments
+    /// * `&self` - Browser bridge coordinator.
+    /// * `state_dir` - Daemon private state root directory.
+    /// * `keychain` - Active [`KeychainProvider`].
+    ///
+    /// # Returns
+    /// * `()` after best-effort persistence when `cache.dirty` is `true` and Distress is inactive.
+    pub fn flush_dirty_cache(&self, state_dir: &Path, keychain: &dyn KeychainProvider) {
+        let start_wipe_gen = self.wipe_generation.load(Ordering::SeqCst);
+        if self.distress_wiped.load(Ordering::SeqCst) {
+            return;
+        }
+        let _reg_guard = self
+            .registry_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .ensure_not_distress_wiped(state_dir, keychain, start_wipe_gen)
+            .is_err()
+        {
+            return;
+        }
+        let pending = {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.dirty {
+                cache.snapshot.as_ref().map(|(_, _, reg)| reg.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(reg) = pending {
+            let _ = self.save_registry_locked(state_dir, keychain, &reg, start_wipe_gen);
+        }
     }
 
     /// Non-blockingly flags Distress destruction, zeroizes in-memory tickets, cached [`LockedKey`],
@@ -630,6 +729,7 @@ impl BrowserBridgeCoordinator {
             highest_seq: 0,
             replay_window_bitmap: 0,
             min_timestamp_ms,
+            last_flushed_seq: 0,
         };
         let view = entry.to_view();
         registry.entries.push(entry);
@@ -851,9 +951,32 @@ impl BrowserBridgeCoordinator {
             .max(auth.timestamp_ms.saturating_sub(MAX_BROWSER_AUTH_SKEW_MS));
         entry.last_used_at_unix = Some(now_unix_ms.div_euclid(1000));
         let view = entry.to_view();
+        let read_only_op = matches!(fields.operation, "status" | "list_candidates");
+        let should_flush =
+            !read_only_op || entry.highest_seq.saturating_sub(entry.last_flushed_seq) >= 16;
 
-        self.save_registry_locked(state_dir, keychain, &registry, start_wipe_gen)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if should_flush {
+            self.save_registry_locked(state_dir, keychain, &registry, start_wipe_gen)
+                .map_err(|_| VaultError::AuthenticationFailed)?;
+        } else {
+            let updated_in_cache = {
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((_, _, ref mut cached_reg)) = cache.snapshot {
+                    *cached_reg = registry.clone();
+                    cache.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !updated_in_cache {
+                self.save_registry_locked(state_dir, keychain, &registry, start_wipe_gen)
+                    .map_err(|_| VaultError::AuthenticationFailed)?;
+            }
+        }
         Ok(view)
     }
 
@@ -957,6 +1080,7 @@ impl BrowserBridgeCoordinator {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.snapshot = None;
+                cache.dirty = false;
                 return Ok(StoredPairingRegistry::default());
             }
             Err(err) => return Err(VaultError::Io(err)),
@@ -1035,10 +1159,13 @@ impl BrowserBridgeCoordinator {
                 PAIRING_REGISTRY_AAD,
             )?
         };
-        let decoded: StoredPairingRegistry =
+        let mut decoded: StoredPairingRegistry =
             serde_json::from_slice(&plaintext).map_err(|_| VaultError::AuthenticationFailed)?;
         if decoded.entries.len() > MAX_BROWSER_PAIRINGS {
             return Err(VaultError::AuthenticationFailed);
+        }
+        for item in &mut decoded.entries {
+            item.last_flushed_seq = item.highest_seq;
         }
         self.ensure_not_distress_wiped(state_dir, keychain, start_wipe_gen)?;
         {
@@ -1047,6 +1174,7 @@ impl BrowserBridgeCoordinator {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.snapshot = Some((path, stamp, decoded.clone()));
+            cache.dirty = false;
         }
         Ok(decoded)
     }
@@ -1145,11 +1273,16 @@ impl BrowserBridgeCoordinator {
         self.ensure_not_distress_wiped_after_write(state_dir, keychain, start_wipe_gen)?;
         if let Ok(meta) = fs::symlink_metadata(&path) {
             let stamp = RegistryFileStamp::from_metadata(&meta);
+            let mut persisted = registry.clone();
+            for item in &mut persisted.entries {
+                item.last_flushed_seq = item.highest_seq;
+            }
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.snapshot = Some((path, stamp, registry.clone()));
+            cache.snapshot = Some((path, stamp, persisted));
+            cache.dirty = false;
         }
         Ok(())
     }
@@ -1396,13 +1529,14 @@ fn strip_windows_verbatim_prefix(raw_path: &str) -> String {
     raw_path.to_owned()
 }
 
-/// Installs per-user Chrome/Chromium/Brave/Edge and Firefox Native Messaging host JSON manifests
-/// pointing at `coyote-nm-host` (and writes `HKCU\Software\...\NativeMessagingHosts` keys on Windows),
-/// serializing concurrent callers under `NM_MANIFEST_INSTALL_LOCK`.
+/// Installs per-user Chrome, Chromium, Brave, Edge, Vivaldi, Arc (macOS), Firefox, and LibreWolf
+/// Native Messaging host JSON manifests pointing at `coyote-nm-host` (and writes
+/// `HKCU\Software\...\NativeMessagingHosts` keys on Windows), serializing concurrent callers under
+/// `NM_MANIFEST_INSTALL_LOCK`.
 ///
 /// # Arguments
-/// * `chrome_extension_ids` - Validated or raw 32-char Chrome extension IDs to allowlist.
-/// * `firefox_extension_ids` - Validated or raw Firefox add-on IDs (defaults to [`DEFAULT_FIREFOX_EXTENSION_ID`] when both lists are empty).
+/// * `chrome_extension_ids` - Validated or raw (optionally comma/whitespace-separated) 32-char Chrome extension IDs to allowlist and merge with any valid existing origins.
+/// * `firefox_extension_ids` - Validated or raw Firefox add-on IDs (always defaults to [`DEFAULT_FIREFOX_EXTENSION_ID`] when empty).
 /// * `explicit_host_binary` - Optional explicit path to `coyote-nm-host` (`None` resolves sibling of `current_exe()`).
 /// * `override_user_home` - Optional test-only home directory override (`None` uses current user's OS profile directories).
 ///
@@ -1427,65 +1561,51 @@ pub fn install_native_messaging_manifests(
 
     let mut clean_chrome = Vec::new();
     for raw in chrome_extension_ids {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let id = validate_chrome_extension_id(raw).map_err(|_| {
-            VaultError::Crypto("invalid Chrome extension ID (expected 32 a-p characters)")
-        })?;
-        let origin = format!("chrome-extension://{id}/");
-        if !clean_chrome.contains(&origin) {
-            clean_chrome.push(origin);
+        for token in raw.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
+            if token.is_empty() {
+                continue;
+            }
+            let id = validate_chrome_extension_id(token).map_err(|_| {
+                VaultError::Crypto("invalid Chrome extension ID (expected 32 a-p characters)")
+            })?;
+            let origin = format!("chrome-extension://{id}/");
+            if !clean_chrome.contains(&origin) {
+                clean_chrome.push(origin);
+            }
         }
     }
 
     let mut clean_firefox = Vec::new();
     for raw in firefox_extension_ids {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let id = validate_firefox_extension_id(raw)
-            .map_err(|_| VaultError::Crypto("invalid Firefox extension add-on ID"))?;
-        if !clean_firefox.contains(&id) {
-            clean_firefox.push(id);
+        for token in raw.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
+            if token.is_empty() {
+                continue;
+            }
+            let id = validate_firefox_extension_id(token)
+                .map_err(|_| VaultError::Crypto("invalid Firefox extension add-on ID"))?;
+            if !clean_firefox.contains(&id) {
+                clean_firefox.push(id);
+            }
         }
     }
-    if clean_chrome.is_empty() && clean_firefox.is_empty() {
+    if clean_firefox.is_empty() {
         clean_firefox.push(DEFAULT_FIREFOX_EXTENSION_ID.to_owned());
     }
 
-    let chrome_json = if clean_chrome.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "name": NATIVE_MESSAGING_HOST_NAME,
-                "description": "Coyote Vault Zero-Knowledge Native Messaging Bridge",
-                "path": host_path_str,
-                "type": "stdio",
-                "allowed_origins": clean_chrome,
-            }))
-            .map_err(|_| VaultError::Serialization)?,
-        )
-    };
-
-    let firefox_json = if clean_firefox.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "name": NATIVE_MESSAGING_HOST_NAME,
-                "description": "Coyote Vault Zero-Knowledge Native Messaging Bridge",
-                "path": host_path_str,
-                "type": "stdio",
-                "allowed_extensions": clean_firefox,
-            }))
-            .map_err(|_| VaultError::Serialization)?,
-        )
-    };
+    let firefox_json = Some(
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "name": NATIVE_MESSAGING_HOST_NAME,
+            "description": "Coyote Vault Zero-Knowledge Native Messaging Bridge",
+            "path": host_path_str,
+            "type": "stdio",
+            "allowed_extensions": clean_firefox,
+        }))
+        .map_err(|_| VaultError::Serialization)?,
+    );
 
     let written = write_platform_nm_manifests(
-        chrome_json.as_deref(),
+        &host_path_str,
+        &clean_chrome,
         firefox_json.as_deref(),
         override_user_home,
     )?;
@@ -1546,115 +1666,299 @@ pub fn resolve_nm_host_binary(explicit_path: Option<&Path>) -> Result<PathBuf, V
     Ok(canonical)
 }
 
+/// Canonicalizes a user home or config root directory once at entry by resolving its deepest
+/// existing ancestor (so Nix `home-manager` or Fedora Silverblue `/home -> /var/home` base symlinks
+/// resolve to their real target directory without failing root symlink checks).
+///
+/// # Arguments
+/// * `raw` - Candidate base directory path (`HOME`, `XDG_CONFIG_HOME`, or `LOCALAPPDATA`).
+///
+/// # Returns
+/// * `Ok(PathBuf)` canonicalized base directory path, or `Err(VaultError)` if no existing directory
+///   ancestor can be resolved.
+fn canonicalize_base_directory(raw: &Path) -> Result<PathBuf, VaultError> {
+    let mut probe = raw;
+    loop {
+        match fs::metadata(probe) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(VaultError::Crypto(
+                        "native messaging base path is not a directory",
+                    ));
+                }
+                let canonical_ancestor = fs::canonicalize(probe)?;
+                return match raw.strip_prefix(probe) {
+                    Ok(suffix) if !suffix.as_os_str().is_empty() => {
+                        Ok(canonical_ancestor.join(suffix))
+                    }
+                    _ => Ok(canonical_ancestor),
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    return Err(VaultError::Io(err));
+                };
+                if parent == probe || parent.as_os_str().is_empty() {
+                    return Err(VaultError::Io(err));
+                }
+                probe = parent;
+            }
+            Err(err) => return Err(VaultError::Io(err)),
+        }
+    }
+}
+
+/// Serializes a Chromium-family Native Messaging host JSON manifest for `target_manifest`, merging
+/// `requested_origins` with any valid `chrome-extension://<32-a..p>/` entries already present in an
+/// existing regular `target_manifest` file so registering Chrome never clobbers Brave/Vivaldi/Arc.
+///
+/// # Arguments
+/// * `host_path_str` - Normalized UTF-8 executable path to `coyote-nm-host`.
+/// * `requested_origins` - Canonical `chrome-extension://<id>/` origins requested by this invocation.
+/// * `target_manifest` - Destination `.json` manifest file path to inspect for existing origins.
+///
+/// # Returns
+/// * `Ok(Vec<u8>)` pretty-printed JSON manifest bytes, or `Err(VaultError)` if `target_manifest` is
+///   a symlink/directory or serialization fails.
+fn build_merged_chromium_manifest_bytes(
+    host_path_str: &str,
+    requested_origins: &[String],
+    target_manifest: &Path,
+) -> Result<Vec<u8>, VaultError> {
+    let mut merged: Vec<String> = Vec::with_capacity(requested_origins.len().saturating_add(4));
+    for origin in requested_origins {
+        if !merged.contains(origin) {
+            merged.push(origin.clone());
+        }
+    }
+    match fs::symlink_metadata(target_manifest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(VaultError::Crypto(
+                    "native messaging manifest target must not be a symlink or directory",
+                ));
+            }
+            if meta.len() > 0
+                && meta.len() <= 65_536
+                && let Ok(existing_bytes) = fs::read(target_manifest)
+                && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&existing_bytes)
+                && let Some(arr) = parsed
+                    .get("allowed_origins")
+                    .and_then(serde_json::Value::as_array)
+            {
+                for item in arr.iter().take(64) {
+                    if let Some(raw_str) = item.as_str()
+                        && let Ok(valid_id) = validate_chrome_extension_id(raw_str)
+                    {
+                        let canonical = format!("chrome-extension://{valid_id}/");
+                        if !merged.contains(&canonical) {
+                            merged.push(canonical);
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(VaultError::Io(err)),
+    }
+
+    serde_json::to_vec_pretty(&serde_json::json!({
+        "name": NATIVE_MESSAGING_HOST_NAME,
+        "description": "Coyote Vault Zero-Knowledge Native Messaging Bridge",
+        "path": host_path_str,
+        "type": "stdio",
+        "allowed_origins": merged,
+    }))
+    .map_err(|_| VaultError::Serialization)
+}
+
+/// Checks whether any existing directory component strictly beneath `canonical_anchor` along
+/// `target_dir` is an unexpected symlink or non-directory file so individual symlinked optional
+/// browser subfolders can be skipped without aborting installation for other browsers.
+///
+/// # Arguments
+/// * `canonical_anchor` - Canonicalized user profile/config base directory.
+/// * `target_dir` - Descendant browser `NativeMessagingHosts` directory to inspect.
+///
+/// # Returns
+/// * `Ok(true)` if an existing descendant component under `canonical_anchor` is a symlink or
+///   non-directory, `Ok(false)` when all existing components are real directories, or `Err(VaultError)`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_unexpected_symlink_or_nondir_under(
+    canonical_anchor: &Path,
+    target_dir: &Path,
+) -> Result<bool, VaultError> {
+    if let Ok(anchor_meta) = fs::symlink_metadata(canonical_anchor)
+        && (anchor_meta.file_type().is_symlink() || !anchor_meta.is_dir())
+    {
+        return Err(VaultError::Crypto(
+            "native messaging base directory must not be a symlink",
+        ));
+    }
+    if let Ok(rel) = target_dir.strip_prefix(canonical_anchor) {
+        let mut cursor = canonical_anchor.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Ok(true);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        }
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
 /// Writes Native Messaging host manifest files into per-user browser directories on macOS/Linux
 /// (or `%LOCALAPPDATA%\Coyote\NativeMessaging` + `HKCU` registry entries on Windows).
 ///
 /// # Arguments
-/// * `chrome_json` - Optional serialized Chromium Native Messaging JSON manifest bytes.
-/// * `firefox_json` - Optional serialized Firefox Native Messaging JSON manifest bytes.
+/// * `host_path_str` - Normalized UTF-8 path to `coyote-nm-host`.
+/// * `chrome_origins` - Canonical `chrome-extension://<id>/` origins to write/merge (skipped when empty).
+/// * `firefox_json` - Optional serialized Firefox/LibreWolf Native Messaging JSON manifest bytes.
 /// * `override_user_home` - Optional test home directory override (skips `reg.exe` when `Some` on Windows).
 ///
 /// # Returns
 /// * `Ok(Vec<PathBuf>)` listing every manifest file written atomically, or `Err(VaultError)`.
 fn write_platform_nm_manifests(
-    chrome_json: Option<&[u8]>,
+    host_path_str: &str,
+    chrome_origins: &[String],
     firefox_json: Option<&[u8]>,
     override_user_home: Option<&Path>,
 ) -> Result<Vec<PathBuf>, VaultError> {
     let mut written = Vec::new();
+    let expected_any = !chrome_origins.is_empty() || firefox_json.is_some();
 
     #[cfg(target_os = "macos")]
     {
-        let home = match override_user_home {
+        let raw_home = match override_user_home {
             Some(path) => path.to_path_buf(),
             None => std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or(VaultError::Crypto("HOME environment variable is not set"))?,
         };
+        let home = canonicalize_base_directory(&raw_home)?;
         let app_support = home.join("Library").join("Application Support");
-        if let Some(payload) = chrome_json {
+        if !chrome_origins.is_empty() {
             for browser_rel in [
                 "Google/Chrome/NativeMessagingHosts",
                 "Chromium/NativeMessagingHosts",
                 "BraveSoftware/Brave-Browser/NativeMessagingHosts",
                 "Microsoft Edge/NativeMessagingHosts",
+                "Vivaldi/NativeMessagingHosts",
+                "Arc/User Data/NativeMessagingHosts",
             ] {
-                let target = app_support
-                    .join(browser_rel)
-                    .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
-                write_manifest_file_atomic(&home, &target, payload)?;
+                let parent_dir = app_support.join(browser_rel);
+                if has_unexpected_symlink_or_nondir_under(&home, &parent_dir)? {
+                    continue;
+                }
+                let target = parent_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+                let payload =
+                    build_merged_chromium_manifest_bytes(host_path_str, chrome_origins, &target)?;
+                write_manifest_file_atomic(&home, &target, &payload)?;
                 written.push(target);
             }
         }
         if let Some(payload) = firefox_json {
-            let target = app_support
-                .join("Mozilla/NativeMessagingHosts")
-                .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
-            write_manifest_file_atomic(&home, &target, payload)?;
-            written.push(target);
+            for firefox_rel in [
+                "Mozilla/NativeMessagingHosts",
+                "LibreWolf/NativeMessagingHosts",
+            ] {
+                let parent_dir = app_support.join(firefox_rel);
+                if has_unexpected_symlink_or_nondir_under(&home, &parent_dir)? {
+                    continue;
+                }
+                let target = parent_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+                write_manifest_file_atomic(&home, &target, payload)?;
+                written.push(target);
+            }
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let home = match override_user_home {
+        let raw_home = match override_user_home {
             Some(path) => path.to_path_buf(),
             None => std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or(VaultError::Crypto("HOME environment variable is not set"))?,
         };
-        let config_root = if override_user_home.is_some() {
+        let home = canonicalize_base_directory(&raw_home)?;
+        let raw_config_root = if override_user_home.is_some() {
             home.join(".config")
         } else {
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".config"))
         };
-        if let Some(payload) = chrome_json {
+        let config_root = canonicalize_base_directory(&raw_config_root)?;
+        if !chrome_origins.is_empty() {
             for browser_rel in [
                 "google-chrome/NativeMessagingHosts",
                 "chromium/NativeMessagingHosts",
                 "BraveSoftware/Brave-Browser/NativeMessagingHosts",
                 "microsoft-edge/NativeMessagingHosts",
+                "vivaldi/NativeMessagingHosts",
             ] {
-                let target = config_root
-                    .join(browser_rel)
-                    .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
-                write_manifest_file_atomic(&config_root, &target, payload)?;
+                let parent_dir = config_root.join(browser_rel);
+                if has_unexpected_symlink_or_nondir_under(&config_root, &parent_dir)? {
+                    continue;
+                }
+                let target = parent_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+                let payload =
+                    build_merged_chromium_manifest_bytes(host_path_str, chrome_origins, &target)?;
+                write_manifest_file_atomic(&config_root, &target, &payload)?;
                 written.push(target);
             }
         }
         if let Some(payload) = firefox_json {
-            let target = home
-                .join(".mozilla/native-messaging-hosts")
-                .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
-            write_manifest_file_atomic(&home, &target, payload)?;
-            written.push(target);
+            for firefox_rel in [
+                ".mozilla/native-messaging-hosts",
+                ".librewolf/native-messaging-hosts",
+            ] {
+                let parent_dir = home.join(firefox_rel);
+                if has_unexpected_symlink_or_nondir_under(&home, &parent_dir)? {
+                    continue;
+                }
+                let target = parent_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+                write_manifest_file_atomic(&home, &target, payload)?;
+                written.push(target);
+            }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let local_root =
+        let raw_local_root =
             match override_user_home {
                 Some(path) => path.join("AppData").join("Local"),
                 None => std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or(
                     VaultError::Crypto("LOCALAPPDATA environment variable is not set"),
                 )?,
             };
+        let local_root = canonicalize_base_directory(&raw_local_root)?;
         let base_dir = local_root.join("Coyote").join("NativeMessaging");
         verify_no_symlink_ancestors_under(&local_root, &base_dir)?;
         create_private_directory(&base_dir)?;
 
-        if let Some(payload) = chrome_json {
+        if !chrome_origins.is_empty() {
             let target = base_dir.join(format!("chromium.{NATIVE_MESSAGING_HOST_NAME}.json"));
-            write_manifest_file_atomic(&local_root, &target, payload)?;
+            let payload =
+                build_merged_chromium_manifest_bytes(host_path_str, chrome_origins, &target)?;
+            write_manifest_file_atomic(&local_root, &target, &payload)?;
             if override_user_home.is_none() {
                 for reg_key in [
                     r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.coyote.vault.nm",
                     r"HKCU\Software\Chromium\NativeMessagingHosts\com.coyote.vault.nm",
                     r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.coyote.vault.nm",
                     r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.coyote.vault.nm",
+                    r"HKCU\Software\Vivaldi\NativeMessagingHosts\com.coyote.vault.nm",
                 ] {
                     register_windows_nm_registry_key(reg_key, &target)?;
                 }
@@ -1665,13 +1969,21 @@ fn write_platform_nm_manifests(
             let target = base_dir.join(format!("firefox.{NATIVE_MESSAGING_HOST_NAME}.json"));
             write_manifest_file_atomic(&local_root, &target, payload)?;
             if override_user_home.is_none() {
-                register_windows_nm_registry_key(
+                for reg_key in [
                     r"HKCU\Software\Mozilla\NativeMessagingHosts\com.coyote.vault.nm",
-                    &target,
-                )?;
+                    r"HKCU\Software\LibreWolf\NativeMessagingHosts\com.coyote.vault.nm",
+                ] {
+                    register_windows_nm_registry_key(reg_key, &target)?;
+                }
             }
             written.push(target);
         }
+    }
+
+    if expected_any && written.is_empty() {
+        return Err(VaultError::Crypto(
+            "no valid non-symlink browser NativeMessagingHosts directory available",
+        ));
     }
 
     Ok(written)
@@ -2472,5 +2784,232 @@ mod tests {
         assert!(
             !crate::keychain::provider_distress::browser_pairing_fallback_path(&state_dir).exists()
         );
+    }
+
+    #[test]
+    fn coalesced_read_only_flushes_has_stored_pairing_and_full_browser_manifest_install() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let keychain = CountingKeychain::new(true);
+        let coord = BrowserBridgeCoordinator::new();
+        let profile_id = Uuid::new_v4();
+        let now = Instant::now();
+        let (chrome_origin, _) =
+            validate_extension_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+                .unwrap();
+
+        let (code, _, _) = coord
+            .begin_pairing("Chrome Test", profile_id, 1, now, 1_700_000_000)
+            .unwrap();
+        let (view, secret_b64) = coord
+            .complete_pairing(
+                &state_dir,
+                &keychain,
+                &chrome_origin,
+                code.as_str(),
+                None,
+                Some((profile_id, 1)),
+                now,
+                1_700_000_002,
+            )
+            .unwrap();
+        assert!(
+            coord
+                .has_stored_pairing(&state_dir, &keychain, view.pairing_id, &chrome_origin)
+                .unwrap()
+        );
+        assert!(
+            !coord
+                .has_stored_pairing(&state_dir, &keychain, Uuid::new_v4(), &chrome_origin)
+                .unwrap()
+        );
+
+        let secret_vec = STANDARD_NO_PAD
+            .decode(secret_b64.as_str().as_bytes())
+            .unwrap();
+        let secret: [u8; 32] = secret_vec.try_into().unwrap();
+        let ts_ms = 1_700_000_010_000i64;
+        let nonce_hex = "0102030405060708090a0b0c0d0e0f10";
+        let status_fields = BrowserHmacFields {
+            operation: "status",
+            ..BrowserHmacFields::default()
+        };
+
+        let reg_path = registry_file_path(&state_dir);
+        let bytes_initial = fs::read(&reg_path).unwrap();
+
+        // 15 consecutive read-only `status` requests coalesce in RAM without rewriting `registry.bin`!
+        for seq in 1..=15u64 {
+            let auth = sign_test_auth(
+                &secret,
+                view.pairing_id,
+                profile_id,
+                &chrome_origin,
+                seq,
+                ts_ms,
+                nonce_hex,
+                &status_fields,
+            );
+            coord
+                .verify_authenticated_request(
+                    &state_dir,
+                    &keychain,
+                    &chrome_origin,
+                    &auth,
+                    &status_fields,
+                    ts_ms,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            fs::read(&reg_path).unwrap(),
+            bytes_initial,
+            "seqs 1..=15 on read-only status must coalesce in memory without rewriting registry.bin"
+        );
+
+        // 16th read-only sequence advance triggers checkpoint flush to disk!
+        let auth_16 = sign_test_auth(
+            &secret,
+            view.pairing_id,
+            profile_id,
+            &chrome_origin,
+            16,
+            ts_ms,
+            nonce_hex,
+            &status_fields,
+        );
+        coord
+            .verify_authenticated_request(
+                &state_dir,
+                &keychain,
+                &chrome_origin,
+                &auth_16,
+                &status_fields,
+                ts_ms,
+            )
+            .unwrap();
+        let bytes_after_16 = fs::read(&reg_path).unwrap();
+        assert_ne!(bytes_after_16, bytes_initial);
+
+        // Advance seq=17 in RAM, then flush via `flush_dirty_cache` (shutdown hook) and verify
+        // a restarted coordinator rejects replaying seq=17!
+        let auth_17 = sign_test_auth(
+            &secret,
+            view.pairing_id,
+            profile_id,
+            &chrome_origin,
+            17,
+            ts_ms,
+            nonce_hex,
+            &status_fields,
+        );
+        coord
+            .verify_authenticated_request(
+                &state_dir,
+                &keychain,
+                &chrome_origin,
+                &auth_17,
+                &status_fields,
+                ts_ms,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&reg_path).unwrap(), bytes_after_16);
+        coord.flush_dirty_cache(&state_dir, &keychain);
+        assert_ne!(fs::read(&reg_path).unwrap(), bytes_after_16);
+        let restarted = BrowserBridgeCoordinator::new();
+        assert!(
+            restarted
+                .verify_authenticated_request(
+                    &state_dir,
+                    &keychain,
+                    &chrome_origin,
+                    &auth_17,
+                    &status_fields,
+                    ts_ms,
+                )
+                .is_err()
+        );
+
+        // Verify `install_native_messaging_manifests`:
+        // 1) Defaults Firefox + LibreWolf even when `--chrome-extension-id` is supplied,
+        // 2) Splits comma/whitespace Chrome IDs and merges existing Chromium origins without clobbering,
+        // 3) Accepts symlinked root `HOME` while skipping an individual symlinked optional browser subfolder.
+        let fake_bin = tmp.path().join(if cfg!(windows) {
+            "coyote-nm-host.exe"
+        } else {
+            "coyote-nm-host"
+        });
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let real_home = tmp.path().join("real-home");
+        fs::create_dir_all(&real_home).unwrap();
+        #[cfg(unix)]
+        let home_for_install = {
+            let symlink_home = tmp.path().join("symlink-home");
+            std::os::unix::fs::symlink(&real_home, &symlink_home).unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let arc_parent = real_home.join("Library/Application Support");
+                fs::create_dir_all(&arc_parent).unwrap();
+                let outside = tmp.path().join("outside-arc");
+                fs::create_dir_all(&outside).unwrap();
+                std::os::unix::fs::symlink(&outside, arc_parent.join("Arc")).unwrap();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let cfg_parent = real_home.join(".config");
+                fs::create_dir_all(&cfg_parent).unwrap();
+                let outside = tmp.path().join("outside-vivaldi");
+                fs::create_dir_all(&outside).unwrap();
+                std::os::unix::fs::symlink(&outside, cfg_parent.join("vivaldi")).unwrap();
+            }
+            symlink_home
+        };
+        #[cfg(not(unix))]
+        let home_for_install = real_home.clone();
+
+        let id_brave = "abcdefghijklmnopabcdefghijklmnop";
+        let id_chrome = "ponmlkjihgfedcbaponmlkjihgfedcba";
+        let id_vivaldi = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let (_, written_first) = install_native_messaging_manifests(
+            &[id_brave.to_owned()],
+            &[],
+            Some(&fake_bin),
+            Some(&home_for_install),
+        )
+        .unwrap();
+        // Firefox + LibreWolf manifests MUST be written even though `chrome_extension_ids` was non-empty!
+        assert!(
+            written_first.iter().any(|p| {
+                let s = p.to_string_lossy();
+                s.contains("Mozilla") || s.contains(".mozilla") || s.contains("firefox.")
+            }),
+            "Firefox manifest must always be written when firefox_extension_ids is empty"
+        );
+
+        let (_, written_second) = install_native_messaging_manifests(
+            &[format!("{id_chrome}, {id_vivaldi}")],
+            &[],
+            Some(&fake_bin),
+            Some(&home_for_install),
+        )
+        .unwrap();
+        let chrome_manifest_path = written_second
+            .iter()
+            .find(|p| {
+                let s = p.to_string_lossy();
+                s.contains("Chrome") || s.contains("google-chrome") || s.contains("chromium.")
+            })
+            .expect("expected Chromium manifest");
+        let chrome_manifest_txt = fs::read_to_string(chrome_manifest_path).unwrap();
+        assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_brave}/")));
+        assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_chrome}/")));
+        assert!(chrome_manifest_txt.contains(&format!("chrome-extension://{id_vivaldi}/")));
     }
 }

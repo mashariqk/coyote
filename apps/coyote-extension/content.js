@@ -10,11 +10,16 @@
  * - Renders inline field badges, autofill popovers, and save-login prompts inside a `closed`
  *   Shadow Root (`attachShadow({ mode: "closed" })`) built exclusively via `createElement` +
  *   `textContent` so host page scripts cannot inspect or synthesize clicks against Coyote UI.
- * - Walks ancestors up to `document.documentElement` to compute cumulative opacity, hidden/inert
- *   states, and overflow clipping before passing descriptors to Rust WASM (`vault-browser-wasm`).
+ * - Walks ancestors (including across open Web Component Shadow Roots) up to
+ *   `document.documentElement` to compute cumulative opacity, hidden/inert states, `<label>` text,
+ *   and viewport-relative overflow clipping before passing `<= 48 KiB` UTF-8 JSON descriptors
+ *   to Rust WASM (`vault-browser-wasm`).
  */
 
 (() => {
+  if (globalThis.__coyoteVaultContentActive) {
+    return;
+  }
   const api = globalThis.browser || globalThis.chrome;
   if (
     window.top !== window ||
@@ -23,13 +28,41 @@
   ) {
     return;
   }
+  globalThis.__coyoteVaultContentActive = true;
 
-  let trackedInputs = [];
+  const MAX_DESCRIPTOR_UTF8_BYTES = 48 * 1024;
+  const MAX_SHADOW_WALK_DEPTH = 6;
+  const MAX_DOM_SCAN_ELEMENTS = 2500;
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "hidden",
+    "file",
+    "checkbox",
+    "radio",
+    "submit",
+    "button",
+    "image",
+    "reset",
+    "range",
+    "color",
+    "date",
+    "time",
+    "month",
+    "week",
+    "datetime-local",
+  ]);
+  const utf8Encoder = new TextEncoder();
+
   let latestClassification = null;
+  let latestClassifiedNodes = [];
   let activeAnchorInput = null;
   let popoverOpen = false;
+  let popoverRenderSeq = 0;
+  let classifySeq = 0;
+  let popoverItems = [];
+  let highlightedItemIndex = -1;
   let classifyDebounceTimer = null;
   let pendingSavePromptTimer = null;
+  let mutationCheckScheduled = false;
 
   const hostEl = document.createElement("div");
   hostEl.setAttribute("data-coyote-vault-overlay", "1");
@@ -45,6 +78,7 @@
   const styleEl = document.createElement("style");
   styleEl.textContent = `
     :host { all: initial; }
+    [hidden] { display: none !important; }
     .coyote-badge {
       position: fixed;
       width: 24px;
@@ -101,6 +135,15 @@
       font-size: 15px;
       padding: 2px 6px;
     }
+    .coyote-error {
+      background: rgba(127, 29, 29, 0.42);
+      border: 1px solid rgba(248, 113, 113, 0.5);
+      border-radius: 8px;
+      color: #fecaca;
+      font-size: 12px;
+      padding: 7px 9px;
+      margin: 0 0 8px;
+    }
     .coyote-item-btn, .coyote-action-btn {
       width: 100%;
       text-align: left;
@@ -115,18 +158,25 @@
       flex-direction: column;
       gap: 2px;
     }
-    .coyote-item-btn:hover, .coyote-action-btn:hover {
-      background: rgba(51, 65, 85, 0.78);
-      border-color: rgba(230, 193, 90, 0.45);
+    .coyote-item-btn:hover:not(:disabled),
+    .coyote-action-btn:hover:not(:disabled),
+    .coyote-btn-focused {
+      background: rgba(51, 65, 85, 0.85);
+      border-color: #e6c15a;
+      outline: 1px solid rgba(230, 193, 90, 0.55);
+    }
+    .coyote-item-btn:disabled, .coyote-action-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
     }
     .coyote-item-title { font-weight: 600; font-size: 13px; color: #f8fafc; }
     .coyote-item-sub { font-size: 11px; color: #94a3b8; }
-    .coyote-muted { font-size: 12px; color: #94a3b8; padding: 6px 2px; }
+    .coyote-muted { font-size: 12px; color: #94a3b8; padding: 6px 2px; margin: 0; }
     .coyote-save-toast {
       position: fixed;
       top: 16px;
       right: 16px;
-      width: 310px;
+      width: 316px;
       border-radius: 12px;
       border: 1px solid rgba(230, 193, 90, 0.42);
       background: #0b101d;
@@ -175,7 +225,32 @@
   saveToastEl.hidden = true;
 
   shadow.append(styleEl, badgeBtn, popoverEl, saveToastEl);
-  (document.body || document.documentElement).appendChild(hostEl);
+
+  /**
+   * Re-mounts `hostEl` onto the current document root if a SPA router (e.g., Turbo Drive or HTMX)
+   * swapped `document.body` and detached the overlay container.
+   * @returns {void}
+   */
+  function ensureOverlayMounted() {
+    if (!hostEl.isConnected) {
+      (document.body || document.documentElement)?.appendChild(hostEl);
+    }
+  }
+
+  ensureOverlayMounted();
+
+  /**
+   * Clamps a viewport coordinate or pixel dimension into a safe finite `i32` range
+   * (`[-100_000_000, 100_000_000]`) so extreme CSS transforms never fail Rust `i32` JSON parsing
+   * while preserving `BlockedHoneypot` detection (`< -4096`).
+   * @param {number} val - Raw numeric coordinate or dimension.
+   * @returns {number} Clamped finite integer within `[-100_000_000, 100_000_000]`.
+   */
+  function clampI32(val) {
+    return !Number.isFinite(val)
+      ? 0
+      : Math.max(-100_000_000, Math.min(100_000_000, Math.round(val)));
+  }
 
   /**
    * Removes all child nodes from an element safely.
@@ -219,13 +294,127 @@
   }
 
   /**
-   * Walks `input` and every ancestor up to `document.documentElement` checking cumulative opacity,
-   * `display: none`, `visibility: hidden|collapse`, `[hidden]`, `[inert]`, `[aria-hidden="true"]`,
-   * and `overflow !== "visible"` ancestor clipping (`< 24x10 px`).
+   * Extracts the underlying `<input>` from an event, traversing open Shadow DOM via `composedPath()`.
+   * @param {Event} ev - DOM event.
+   * @returns {HTMLInputElement | null} Target `<input>` or `null`.
+   */
+  function resolveEventInput(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    const candidate = path.length > 0 ? path[0] : ev.target;
+    return candidate instanceof HTMLInputElement ? candidate : null;
+  }
+
+  /**
+   * Resolves the currently focused `<input>`, descending into open `shadowRoot.activeElement` chains.
+   * @returns {HTMLInputElement | null} Deeply focused `<input>` or `null`.
+   */
+  function resolveDeepActiveInput() {
+    let cursor = document.activeElement;
+    let depth = 0;
+    while (cursor && cursor.shadowRoot && cursor.shadowRoot.activeElement && depth < MAX_SHADOW_WALK_DEPTH) {
+      cursor = cursor.shadowRoot.activeElement;
+      depth += 1;
+    }
+    return cursor instanceof HTMLInputElement ? cursor : null;
+  }
+
+  /**
+   * Collects non-hidden `<input>` elements across `document` and open Web Component `shadowRoot`
+   * trees up to `MAX_SHADOW_WALK_DEPTH`.
+   * @param {Document | ShadowRoot} root - Root node to scan.
+   * @param {number} depth - Current shadow depth.
+   * @param {Array<HTMLInputElement>} out - Collected non-hidden inputs.
+   * @param {{ scanned: number }} budget - Shared element scan budget.
+   * @returns {void}
+   */
+  function scanInputsAcrossOpenShadows(root, depth, out, budget) {
+    if (!root || depth > MAX_SHADOW_WALK_DEPTH || budget.scanned >= MAX_DOM_SCAN_ELEMENTS) {
+      return;
+    }
+    const elements = root.querySelectorAll("*");
+    for (let i = 0; i < elements.length; i += 1) {
+      budget.scanned += 1;
+      if (budget.scanned > MAX_DOM_SCAN_ELEMENTS) break;
+      const el = elements[i];
+      if (el === hostEl) continue;
+      if (el instanceof HTMLInputElement) {
+        const attrType = (el.getAttribute("type") || "").trim().toLowerCase();
+        const propType = (el.type || "text").trim().toLowerCase();
+        if (!NON_TEXT_INPUT_TYPES.has(attrType) && !NON_TEXT_INPUT_TYPES.has(propType)) {
+          out.push(el);
+        }
+      } else if (el.shadowRoot) {
+        scanInputsAcrossOpenShadows(el.shadowRoot, depth + 1, out, budget);
+      }
+    }
+  }
+
+  /**
+   * Resolves the parent element or enclosing Shadow DOM host for ancestor visibility traversal.
+   * @param {Element} el - Current DOM element.
+   * @returns {Element | null} Parent element or ShadowRoot host.
+   */
+  function nextAncestorOrShadowHost(el) {
+    if (el.parentElement) {
+      return el.parentElement;
+    }
+    const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    if (rootNode && rootNode instanceof ShadowRoot && rootNode.host instanceof Element) {
+      return rootNode.host;
+    }
+    return null;
+  }
+
+  /**
+   * Extracts human-readable `<label>` or `aria-labelledby` text associated with `input`.
+   * @param {HTMLInputElement} input - Target input element.
+   * @returns {string} Normalized label string (`<= 128` chars).
+   */
+  function extractInputLabelText(input) {
+    const parts = [];
+    if (input.labels && input.labels.length > 0) {
+      for (let i = 0; i < input.labels.length; i += 1) {
+        const txt = (input.labels[i].textContent || "").replace(/\s+/g, " ").trim();
+        if (txt) parts.push(txt);
+      }
+    }
+    if (parts.length === 0) {
+      const labelledBy = (input.getAttribute("aria-labelledby") || "").trim();
+      if (labelledBy) {
+        const root = typeof input.getRootNode === "function" ? input.getRootNode() : document;
+        for (const idTok of labelledBy.split(/\s+/)) {
+          if (!idTok) continue;
+          const refEl =
+            typeof root?.getElementById === "function"
+              ? root.getElementById(idTok)
+              : document.getElementById(idTok);
+          const txt = (refEl?.textContent || "").replace(/\s+/g, " ").trim();
+          if (txt) parts.push(txt);
+        }
+      }
+    }
+    return parts.join(" ").slice(0, 128);
+  }
+
+  /**
+   * Walks `input` and every ancestor (crossing open ShadowRoot boundaries) up to
+   * `document.documentElement` checking cumulative opacity, `display: none`,
+   * `visibility: hidden|collapse`, `[hidden]`, `[inert]`, `[aria-hidden="true"]`, and
+   * `overflow !== "visible"` ancestor clipping (`< 24x10 px`), returning viewport-relative coordinates.
    * @param {HTMLInputElement} input - Candidate input element.
    * @returns {{ visible: boolean, opacityMilli: number, widthPx: number, heightPx: number, leftPx: number, topPx: number }} Visibility metrics.
    */
   function inspectInputVisibility(input) {
+    if (!input.isConnected) {
+      return {
+        visible: false,
+        opacityMilli: 0,
+        widthPx: 0,
+        heightPx: 0,
+        leftPx: 0,
+        topPx: 0,
+      };
+    }
     const rect = input.getBoundingClientRect();
     let visLeft = rect.left;
     let visTop = rect.top;
@@ -282,27 +471,30 @@
       if (cursor === document.documentElement) {
         break;
       }
-      cursor = cursor.parentElement;
+      cursor = nextAncestorOrShadowHost(cursor);
     }
 
-    const effectiveWidth = Math.max(0, Math.round(visRight - visLeft));
-    const effectiveHeight = Math.max(0, Math.round(visBottom - visTop));
+    const effectiveWidth = Math.max(0, clampI32(visRight - visLeft));
+    const effectiveHeight = Math.max(0, clampI32(visBottom - visTop));
     if (effectiveWidth < 24 || effectiveHeight < 10) {
       visible = false;
     }
-    const opacityMilli = Math.max(0, Math.min(1000, Math.round(cumulativeOpacity * 1000)));
+    const rawOpacityMilli = cumulativeOpacity * 1000;
+    const opacityMilli = !Number.isFinite(rawOpacityMilli)
+      ? 0
+      : Math.max(0, Math.min(1000, Math.round(rawOpacityMilli)));
     return {
       visible,
       opacityMilli,
       widthPx: effectiveWidth,
       heightPx: effectiveHeight,
-      leftPx: Math.round(rect.left + window.scrollX),
-      topPx: Math.round(rect.top + window.scrollY),
+      leftPx: clampI32(rect.left),
+      topPx: clampI32(rect.top),
     };
   }
 
   /**
-   * Checks whether `input` is a visible, user-editable control suitable for submit-time save capture.
+   * Checks whether `input` is a visible, user-editable text control suitable for fill or submit capture.
    * @param {HTMLInputElement} input - Form input element.
    * @returns {boolean} `true` when visually interactive and non-honeypot.
    */
@@ -310,8 +502,9 @@
     if (!(input instanceof HTMLInputElement) || input.disabled || input.readOnly) {
       return false;
     }
-    const rawType = (input.getAttribute("type") || input.type || "text").trim().toLowerCase();
-    if (rawType === "hidden") {
+    const attrType = (input.getAttribute("type") || "").trim().toLowerCase();
+    const propType = (input.type || "text").trim().toLowerCase();
+    if (NON_TEXT_INPUT_TYPES.has(attrType) || NON_TEXT_INPUT_TYPES.has(propType)) {
       return false;
     }
     const metrics = inspectInputVisibility(input);
@@ -321,77 +514,116 @@
       metrics.widthPx >= 24 &&
       metrics.heightPx >= 10 &&
       metrics.leftPx + metrics.widthPx > 0 &&
-      metrics.topPx + metrics.heightPx > 0
+      metrics.leftPx >= -4096 &&
+      metrics.topPx >= -4096
     );
   }
 
   /**
-   * Extracts detached `DomInputDescriptor` metadata for up to 128 non-hidden `<input>` elements,
-   * excluding `input[type="hidden"]` before slicing and preserving `focusedEl`.
+   * Builds a single detached `DomInputDescriptor` for `input` at `index`.
+   * @param {HTMLInputElement} input - DOM input element.
+   * @param {number} index - Assigned descriptor index.
+   * @param {Map<object, string>} groupMap - Form/ShadowRoot group key map.
+   * @param {{ nextSeq: number }} seqRef - Group key sequence counter.
+   * @returns {object} `DomInputDescriptor` object.
+   */
+  function buildSingleDescriptor(input, index, groupMap, seqRef) {
+    let formKey = null;
+    const ownerGroup =
+      input.form ||
+      (typeof input.getRootNode === "function" && input.getRootNode() instanceof ShadowRoot
+        ? input.getRootNode()
+        : null);
+    if (ownerGroup) {
+      if (!groupMap.has(ownerGroup)) {
+        groupMap.set(ownerGroup, `form-${seqRef.nextSeq}`);
+        seqRef.nextSeq += 1;
+      }
+      formKey = groupMap.get(ownerGroup);
+    }
+    const vis = inspectInputVisibility(input);
+    const maxLenRaw = input.getAttribute("maxlength");
+    const maxParsed = maxLenRaw ? Number.parseInt(maxLenRaw, 10) : NaN;
+
+    return {
+      index,
+      form_key: formKey,
+      input_type: (input.getAttribute("type") || input.type || "text").slice(0, 32),
+      autocomplete: (input.getAttribute("autocomplete") || "").slice(0, 64),
+      name: (input.getAttribute("name") || "").slice(0, 96),
+      id_attr: (input.getAttribute("id") || "").slice(0, 96),
+      placeholder: (input.getAttribute("placeholder") || "").slice(0, 128),
+      aria_label: (input.getAttribute("aria-label") || "").slice(0, 128),
+      label_text: extractInputLabelText(input),
+      max_length:
+        Number.isFinite(maxParsed) && maxParsed > 0 ? Math.min(maxParsed, 1_000_000) : null,
+      visible: vis.visible,
+      opacity_milli: vis.opacityMilli,
+      width_px: clampI32(vis.widthPx),
+      height_px: clampI32(vis.heightPx),
+      left_px: clampI32(vis.leftPx),
+      top_px: clampI32(vis.topPx),
+      readonly_or_disabled: Boolean(input.disabled || input.readOnly),
+    };
+  }
+
+  /**
+   * Extracts detached `DomInputDescriptor` metadata for up to 128 non-hidden `<input>` elements
+   * (including open Shadow DOM) alongside an immutable `nodes` snapshot, enforcing a strict
+   * `<= 48 KiB` UTF-8 JSON ceiling so CJK pages never overflow the 64 KiB WASM scratch buffer.
    * @param {HTMLInputElement | null} focusedEl - Currently focused input element.
-   * @returns {{ descriptors: Array<object>, focusedIndex: number | null }} Extracted descriptors.
+   * @returns {{ nodes: Array<HTMLInputElement>, descriptors: Array<object>, focusedIndex: number | null }} Extracted snapshot.
    */
   function collectInputDescriptors(focusedEl) {
-    const nonHiddenNodes = Array.from(document.querySelectorAll("input")).filter((inp) => {
-      const rawType = (inp.getAttribute("type") || inp.type || "text").trim().toLowerCase();
-      return rawType !== "hidden";
-    });
-    const rawNodes = nonHiddenNodes.slice(0, 128);
+    const discovered = [];
+    scanInputsAcrossOpenShadows(document, 0, discovered, { scanned: 0 });
+
+    const candidateNodes = discovered.slice(0, 128);
     if (
       focusedEl instanceof HTMLInputElement &&
-      (focusedEl.getAttribute("type") || focusedEl.type || "text").trim().toLowerCase() !==
-        "hidden" &&
-      !rawNodes.includes(focusedEl)
+      !NON_TEXT_INPUT_TYPES.has((focusedEl.getAttribute("type") || "").trim().toLowerCase()) &&
+      !NON_TEXT_INPUT_TYPES.has((focusedEl.type || "text").trim().toLowerCase()) &&
+      !candidateNodes.includes(focusedEl)
     ) {
-      if (rawNodes.length >= 128) {
-        rawNodes[127] = focusedEl;
+      if (candidateNodes.length >= 128) {
+        candidateNodes[127] = focusedEl;
       } else {
-        rawNodes.push(focusedEl);
+        candidateNodes.push(focusedEl);
       }
     }
 
-    trackedInputs = rawNodes;
-    const formMap = new Map();
-    let nextFormSeq = 1;
+    const groupMap = new Map();
+    const seqRef = { nextSeq: 1 };
+    const acceptedNodes = [];
+    const descriptors = [];
     let focusedIndex = null;
+    let totalUtf8Bytes = 256;
 
-    const descriptors = rawNodes.map((input, index) => {
-      if (input === focusedEl) {
-        focusedIndex = index;
+    // Reserve space for `focusedEl` if it sits near the end of a CJK-heavy form.
+    const focusedReserveBytes = 1400;
+
+    for (let i = 0; i < candidateNodes.length; i += 1) {
+      const node = candidateNodes[i];
+      const isFocused = node === focusedEl;
+      const nextIndex = descriptors.length;
+      const desc = buildSingleDescriptor(node, nextIndex, groupMap, seqRef);
+      const itemBytes = utf8Encoder.encode(JSON.stringify(desc)).byteLength + 2;
+      const effectiveCap =
+        !isFocused && focusedEl && !acceptedNodes.includes(focusedEl)
+          ? MAX_DESCRIPTOR_UTF8_BYTES - focusedReserveBytes
+          : MAX_DESCRIPTOR_UTF8_BYTES;
+      if (totalUtf8Bytes + itemBytes > effectiveCap) {
+        continue;
       }
-      let formKey = null;
-      if (input.form) {
-        if (!formMap.has(input.form)) {
-          formMap.set(input.form, `form-${nextFormSeq}`);
-          nextFormSeq += 1;
-        }
-        formKey = formMap.get(input.form);
+      totalUtf8Bytes += itemBytes;
+      acceptedNodes.push(node);
+      descriptors.push(desc);
+      if (isFocused) {
+        focusedIndex = nextIndex;
       }
-      const vis = inspectInputVisibility(input);
-      const maxLenRaw = input.getAttribute("maxlength");
-      const maxParsed = maxLenRaw ? Number.parseInt(maxLenRaw, 10) : NaN;
+    }
 
-      return {
-        index,
-        form_key: formKey,
-        input_type: (input.getAttribute("type") || input.type || "text").slice(0, 32),
-        autocomplete: (input.getAttribute("autocomplete") || "").slice(0, 64),
-        name: (input.getAttribute("name") || "").slice(0, 96),
-        id_attr: (input.getAttribute("id") || "").slice(0, 96),
-        placeholder: (input.getAttribute("placeholder") || "").slice(0, 128),
-        aria_label: (input.getAttribute("aria-label") || "").slice(0, 128),
-        max_length: Number.isFinite(maxParsed) && maxParsed > 0 ? maxParsed : null,
-        visible: vis.visible,
-        opacity_milli: vis.opacityMilli,
-        width_px: vis.widthPx,
-        height_px: vis.heightPx,
-        left_px: vis.leftPx,
-        top_px: vis.topPx,
-        readonly_or_disabled: Boolean(input.disabled || input.readOnly),
-      };
-    });
-
-    return { descriptors, focusedIndex };
+    return { nodes: acceptedNodes, descriptors, focusedIndex };
   }
 
   /**
@@ -400,11 +632,23 @@
    * @returns {void}
    */
   function positionBadgeForInput(input) {
-    const rect = input.getBoundingClientRect();
-    if (rect.width < 40 || rect.height < 16) {
+    if (!input.isConnected) {
       badgeBtn.hidden = true;
       return;
     }
+    const rect = input.getBoundingClientRect();
+    if (
+      rect.width < 40 ||
+      rect.height < 16 ||
+      rect.bottom <= 0 ||
+      rect.top >= window.innerHeight ||
+      rect.right <= 0 ||
+      rect.left >= window.innerWidth
+    ) {
+      badgeBtn.hidden = true;
+      return;
+    }
+    ensureOverlayMounted();
     const top = Math.max(4, Math.round(rect.top + (rect.height - 24) / 2));
     const left = Math.max(4, Math.round(rect.right - 30));
     badgeBtn.style.top = `${top}px`;
@@ -413,40 +657,95 @@
   }
 
   /**
-   * Sets an `<input>` value using the native `HTMLInputElement.prototype.value` setter so React,
-   * Vue, and Angular controlled inputs observe `input` and `change` events cleanly.
-   * @param {HTMLInputElement | undefined} input - Target DOM input element.
-   * @param {string} value - String value to populate.
+   * Positions `popoverEl` anchored to `anchorInput`, automatically flipping above the input when
+   * near the bottom of the viewport so candidates and errors are never clipped off-screen.
+   * @param {HTMLInputElement} anchorInput - Anchor input element.
    * @returns {void}
    */
-  function setControlledInputValue(input, value) {
-    if (!(input instanceof HTMLInputElement)) return;
-    const protoSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    input.focus();
-    if (protoSetter) {
-      protoSetter.call(input, value);
-    } else {
-      input.value = value;
+  function positionPopoverForInput(anchorInput) {
+    if (!anchorInput.isConnected) {
+      closePopover();
+      return;
     }
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.dispatchEvent(new Event("change", { bubbles: true }));
+    const rect = anchorInput.getBoundingClientRect();
+    const measuredHeight = Math.min(360, Math.max(150, popoverEl.offsetHeight || 220));
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const spaceAbove = rect.top - 10;
+    let top;
+    if (spaceBelow < measuredHeight && spaceAbove > spaceBelow) {
+      top = Math.max(8, Math.round(rect.top - measuredHeight - 6));
+    } else {
+      top = Math.max(8, Math.min(window.innerHeight - measuredHeight - 8, Math.round(rect.bottom + 6)));
+    }
+    const left = Math.max(8, Math.min(window.innerWidth - 332, Math.round(rect.left)));
+    popoverEl.style.top = `${top}px`;
+    popoverEl.style.left = `${left}px`;
   }
 
   /**
-   * Applies a decrypted login credential across the Rust-classified `FormFillPlan`, re-verifying
-   * `window.location.origin === expectedOrigin` after async WASM classification completes.
+   * Sets an `<input>` value using the native `HTMLInputElement.prototype.value` setter and
+   * dispatches `composed: true` `InputEvent` + `change` events so React, Vue, Angular, and Shadow
+   * DOM custom elements observe updates cleanly.
+   * @param {HTMLInputElement | undefined} input - Target DOM input element.
+   * @param {string} value - String value to populate.
+   * @returns {boolean} `true` if `input` was visually interactive and populated.
+   */
+  function setControlledInputValue(input, value) {
+    if (!(input instanceof HTMLInputElement) || !isVisuallyInteractiveInput(input)) {
+      return false;
+    }
+    try {
+      const protoSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      input.focus();
+      if (!isVisuallyInteractiveInput(input)) {
+        return false;
+      }
+      if (protoSetter) {
+        protoSetter.call(input, value);
+      } else {
+        input.value = value;
+      }
+    } catch (_err) {
+      return false;
+    }
+    try {
+      if (typeof InputEvent === "function") {
+        input.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            composed: true,
+            data: value,
+            inputType: "insertReplacementText",
+          })
+        );
+      } else {
+        input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      }
+      input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    } catch (_err) {
+      // Ignore host page event-listener exceptions after value assignment succeeded.
+    }
+    return true;
+  }
+
+  /**
+   * Applies a decrypted login credential across the Rust-classified `FormFillPlan`, supporting
+   * 6-box split OTP inputs (`plan.totp_indices`) and returning `{ ok, filledCount }`.
    * @param {string} username - Login username or email.
    * @param {string} password - Login password.
-   * @param {string | null} totpCode - Optional 6-digit TOTP code.
+   * @param {string | null} totpCode - Optional 6–8 digit TOTP code.
    * @param {string} expectedOrigin - Origin verified before credential release.
-   * @returns {Promise<void>}
+   * @returns {Promise<{ ok: boolean, filledCount: number }>} Fill summary.
    */
   async function applyFillToClassifiedPlan(username, password, totpCode, expectedOrigin) {
     if (!expectedOrigin || window.location.origin !== expectedOrigin) {
-      return;
+      return { ok: false, filledCount: 0 };
     }
-    const anchor = activeAnchorInput instanceof HTMLInputElement ? activeAnchorInput : null;
-    const { descriptors, focusedIndex } = collectInputDescriptors(anchor);
+    const anchor =
+      activeAnchorInput instanceof HTMLInputElement && activeAnchorInput.isConnected
+        ? activeAnchorInput
+        : resolveDeepActiveInput();
+    const { nodes, descriptors, focusedIndex } = collectInputDescriptors(anchor);
     const resp = await sendBackgroundMessage({
       type: "classify_page_fields",
       focusedIndex,
@@ -457,23 +756,132 @@
       !resp?.classification?.origin_eligible ||
       resp.classification.canonical_origin !== expectedOrigin
     ) {
-      return;
+      return { ok: false, filledCount: 0 };
     }
     const plan = resp.classification.active_plan;
-    if (!plan) return;
-    if (typeof plan.username_index === "number" && username) {
-      setControlledInputValue(trackedInputs[plan.username_index], username);
+    if (!plan) {
+      return { ok: true, filledCount: 0 };
     }
-    if (typeof plan.current_password_index === "number" && password) {
-      setControlledInputValue(trackedInputs[plan.current_password_index], password);
-    } else if (typeof plan.new_password_index === "number" && password) {
-      setControlledInputValue(trackedInputs[plan.new_password_index], password);
-      if (typeof plan.confirm_password_index === "number") {
-        setControlledInputValue(trackedInputs[plan.confirm_password_index], password);
+
+    let filledCount = 0;
+    if (typeof plan.username_index === "number" && username) {
+      if (setControlledInputValue(nodes[plan.username_index], username)) {
+        filledCount += 1;
       }
     }
-    if (typeof plan.totp_index === "number" && totpCode) {
-      setControlledInputValue(trackedInputs[plan.totp_index], totpCode);
+    if (typeof plan.current_password_index === "number" && password) {
+      if (setControlledInputValue(nodes[plan.current_password_index], password)) {
+        filledCount += 1;
+      }
+    } else if (typeof plan.new_password_index === "number" && password) {
+      if (setControlledInputValue(nodes[plan.new_password_index], password)) {
+        filledCount += 1;
+      }
+      if (typeof plan.confirm_password_index === "number") {
+        if (setControlledInputValue(nodes[plan.confirm_password_index], password)) {
+          filledCount += 1;
+        }
+      }
+    }
+    if (totpCode) {
+      if (
+        Array.isArray(plan.totp_indices) &&
+        plan.totp_indices.length === totpCode.length &&
+        plan.totp_indices.length > 0
+      ) {
+        for (let i = 0; i < plan.totp_indices.length; i += 1) {
+          if (setControlledInputValue(nodes[plan.totp_indices[i]], totpCode[i])) {
+            filledCount += 1;
+          }
+        }
+      } else if (
+        typeof plan.totp_index === "number" &&
+        (!Array.isArray(plan.totp_indices) || plan.totp_indices.length === 0)
+      ) {
+        if (setControlledInputValue(nodes[plan.totp_index], totpCode)) {
+          filledCount += 1;
+        }
+      }
+    }
+    return { ok: true, filledCount };
+  }
+
+  /**
+   * Populates a newly generated strong password strictly into `new_password_index` (+ optional
+   * `confirm_password_index`) first so 3-field Change-Password forms NEVER clobber
+   * `current_password_index`, and copies the generated password to the clipboard as a signup safety net.
+   * @param {string} generatedPassword - CSPRNG password sampled from Rust core.
+   * @param {string} expectedOrigin - Origin verified at popover open time.
+   * @returns {Promise<number>} Number of password fields populated.
+   */
+  async function applyGeneratedPasswordFill(generatedPassword, expectedOrigin) {
+    if (!generatedPassword || !expectedOrigin || window.location.origin !== expectedOrigin) {
+      return 0;
+    }
+    try {
+      const clip = navigator.clipboard?.writeText?.(generatedPassword);
+      if (clip && typeof clip.catch === "function") {
+        clip.catch(() => {});
+      }
+    } catch (_err) {
+      // Clipboard write is best-effort alongside direct input population.
+    }
+
+    const anchor =
+      activeAnchorInput instanceof HTMLInputElement && activeAnchorInput.isConnected
+        ? activeAnchorInput
+        : resolveDeepActiveInput();
+    const { nodes, descriptors, focusedIndex } = collectInputDescriptors(anchor);
+    const resp = await sendBackgroundMessage({
+      type: "classify_page_fields",
+      focusedIndex,
+      inputs: descriptors,
+    });
+    if (
+      window.location.origin !== expectedOrigin ||
+      !resp?.classification?.origin_eligible ||
+      resp.classification.canonical_origin !== expectedOrigin
+    ) {
+      return 0;
+    }
+    const plan = resp.classification.active_plan;
+    let filledCount = 0;
+    if (plan && typeof plan.new_password_index === "number") {
+      if (setControlledInputValue(nodes[plan.new_password_index], generatedPassword)) {
+        filledCount += 1;
+      }
+      if (typeof plan.confirm_password_index === "number") {
+        if (setControlledInputValue(nodes[plan.confirm_password_index], generatedPassword)) {
+          filledCount += 1;
+        }
+      }
+      return filledCount;
+    }
+    if (plan && typeof plan.current_password_index === "number") {
+      if (setControlledInputValue(nodes[plan.current_password_index], generatedPassword)) {
+        filledCount += 1;
+      }
+      return filledCount;
+    }
+    if (anchor && setControlledInputValue(anchor, generatedPassword)) {
+      filledCount += 1;
+    }
+    return filledCount;
+  }
+
+  /**
+   * Updates visual keyboard focus highlight across `popoverItems`.
+   * @param {number} nextIndex - Selected item index (`-1` clears highlight).
+   * @returns {void}
+   */
+  function setPopoverHighlight(nextIndex) {
+    highlightedItemIndex = nextIndex;
+    for (let i = 0; i < popoverItems.length; i += 1) {
+      const btn = popoverItems[i].button;
+      btn.classList.toggle("coyote-btn-focused", i === highlightedItemIndex);
+      if (i === highlightedItemIndex && typeof btn.scrollIntoView === "function") {
+        btn.scrollIntoView({ block: "nearest" });
+      }
     }
   }
 
@@ -482,27 +890,31 @@
    * @returns {void}
    */
   function closePopover() {
+    popoverRenderSeq += 1;
     popoverOpen = false;
+    popoverItems = [];
+    highlightedItemIndex = -1;
     popoverEl.hidden = true;
     clearChildren(popoverEl);
   }
 
   /**
-   * Opens and populates the closed-Shadow-DOM Coyote autofill popover below `anchorInput`.
+   * Opens and populates the closed-Shadow-DOM Coyote autofill popover anchored to `anchorInput`.
    * @param {HTMLInputElement} anchorInput - Focused credential input element.
    * @param {object | null} fieldMeta - Rust `ClassifiedField` metadata for `anchorInput`.
    * @returns {Promise<void>}
    */
   async function openInlinePopover(anchorInput, fieldMeta) {
+    const seq = ++popoverRenderSeq;
     const anchorOrigin = window.location.origin;
+    ensureOverlayMounted();
     activeAnchorInput = anchorInput;
     popoverOpen = true;
+    popoverItems = [];
+    highlightedItemIndex = -1;
     clearChildren(popoverEl);
-
-    const rect = anchorInput.getBoundingClientRect();
-    popoverEl.style.top = `${Math.min(window.innerHeight - 220, Math.round(rect.bottom + 6))}px`;
-    popoverEl.style.left = `${Math.max(8, Math.min(window.innerWidth - 332, Math.round(rect.left)))}px`;
     popoverEl.hidden = false;
+    positionPopoverForInput(anchorInput);
 
     const header = document.createElement("div");
     header.className = "coyote-header";
@@ -518,16 +930,55 @@
       closePopover();
     });
     header.append(brand, closeBtn);
-    popoverEl.appendChild(header);
+
+    const errorBox = document.createElement("p");
+    errorBox.className = "coyote-error";
+    errorBox.hidden = true;
+    const showPopoverError = (msg) => {
+      if (!popoverOpen || seq !== popoverRenderSeq) return;
+      if (!msg) {
+        errorBox.hidden = true;
+        errorBox.textContent = "";
+      } else {
+        errorBox.textContent = msg;
+        errorBox.hidden = false;
+        positionPopoverForInput(anchorInput);
+      }
+    };
+
+    popoverEl.append(header, errorBox);
+
+    const registerPopoverAction = (button, handler) => {
+      const idx = popoverItems.length;
+      const activate = async (triggerEv) => {
+        if (
+          !triggerEv?.isTrusted ||
+          button.disabled ||
+          !popoverOpen ||
+          seq !== popoverRenderSeq ||
+          window.location.origin !== anchorOrigin
+        ) {
+          return;
+        }
+        await handler(triggerEv);
+      };
+      button.addEventListener("mouseenter", () => setPopoverHighlight(idx));
+      button.addEventListener("click", (ev) => {
+        activate(ev);
+      });
+      popoverItems.push({ button, activate });
+    };
 
     const statusResp = await sendBackgroundMessage({ type: "bridge_status" });
-    if (!popoverOpen || window.location.origin !== anchorOrigin) return;
+    if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) return;
 
     if (!statusResp?.daemon_running) {
       const msg = document.createElement("p");
       msg.className = "coyote-muted";
-      msg.textContent = "Open Coyote Vault Desktop (or start coyoted) to autofill.";
+      msg.textContent =
+        statusResp?.message || "Open Coyote Vault Desktop (or start coyoted) to autofill.";
       popoverEl.appendChild(msg);
+      positionPopoverForInput(anchorInput);
       return;
     }
 
@@ -536,6 +987,7 @@
       msg.className = "coyote-muted";
       msg.textContent = "Click the Coyote toolbar icon to enter your 4-word pairing code.";
       popoverEl.appendChild(msg);
+      positionPopoverForInput(anchorInput);
       return;
     }
 
@@ -549,27 +1001,40 @@
         strong.textContent = "Unlock with Biometrics";
         const sub = document.createElement("span");
         sub.className = "coyote-item-sub";
-        sub.textContent = "Vault is locked · tap to verify Touch ID / Windows Hello";
+        sub.textContent = "Vault is locked · verify Touch ID / Windows Hello";
         unlockBtn.append(strong, sub);
-        unlockBtn.addEventListener("click", async (ev) => {
-          if (!ev.isTrusted || window.location.origin !== anchorOrigin) return;
+        registerPopoverAction(unlockBtn, async () => {
+          showPopoverError("");
+          unlockBtn.disabled = true;
           const res = await sendBackgroundMessage({ type: "unlock_biometric" });
-          if (res?.state === "unlocked" && window.location.origin === anchorOrigin) {
+          if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) {
+            return;
+          }
+          unlockBtn.disabled = false;
+          if (res?.state === "unlocked") {
             await openInlinePopover(anchorInput, fieldMeta);
+          } else {
+            showPopoverError(res?.message || "Biometric unlock was cancelled or failed.");
           }
         });
         popoverEl.appendChild(unlockBtn);
+        setPopoverHighlight(0);
       } else {
         const msg = document.createElement("p");
         msg.className = "coyote-muted";
         msg.textContent = "Coyote Vault is locked. Unlock in Coyote Desktop to fill.";
         popoverEl.appendChild(msg);
       }
+      positionPopoverForInput(anchorInput);
       return;
     }
 
     const candResp = await sendBackgroundMessage({ type: "list_candidates" });
-    if (!popoverOpen || window.location.origin !== anchorOrigin) return;
+    if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) return;
+    if (candResp?.status === "error") {
+      showPopoverError(candResp.message || "Unable to load matching logins.");
+      return;
+    }
     const candidates = Array.isArray(candResp?.candidates) ? candResp.candidates : [];
 
     if (candidates.length === 0) {
@@ -589,20 +1054,36 @@
         subEl.className = "coyote-item-sub";
         subEl.textContent = item.username || item.subtitle || "Saved login";
         btn.append(titleEl, subEl);
-        btn.addEventListener("click", async (ev) => {
-          if (!ev.isTrusted || window.location.origin !== anchorOrigin) return;
+        registerPopoverAction(btn, async () => {
+          showPopoverError("");
+          btn.disabled = true;
           const fillResp = await sendBackgroundMessage({
             type: "fill_credential",
             itemId: item.item_id,
           });
+          if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) {
+            if (fillResp?.password) fillResp.password = "";
+            return;
+          }
+          btn.disabled = false;
           if (fillResp?.status === "credential") {
-            await applyFillToClassifiedPlan(
+            const applied = await applyFillToClassifiedPlan(
               fillResp.username,
               fillResp.password,
               fillResp.totp_code || null,
               anchorOrigin
             );
-            closePopover();
+            fillResp.password = "";
+            if (!popoverOpen || seq !== popoverRenderSeq) return;
+            if (applied.filledCount > 0) {
+              closePopover();
+            } else {
+              showPopoverError("No visible login or 2FA fields could be filled here.");
+            }
+          } else {
+            showPopoverError(
+              fillResp?.message || "Vault locked or Velocity Guard tripped. Unlock Coyote Vault."
+            );
           }
         });
         popoverEl.appendChild(btn);
@@ -618,10 +1099,11 @@
       t.textContent = "Generate Strong Password";
       const s = document.createElement("span");
       s.className = "coyote-item-sub";
-      s.textContent = "24-character CSPRNG password from Rust core";
+      s.textContent = "24-char Rust CSPRNG password (copied to clipboard)";
       genBtn.append(t, s);
-      genBtn.addEventListener("click", async (ev) => {
-        if (!ev.isTrusted || window.location.origin !== anchorOrigin) return;
+      registerPopoverAction(genBtn, async () => {
+        showPopoverError("");
+        genBtn.disabled = true;
         const genResp = await sendBackgroundMessage({
           type: "generate_secret",
           kind: {
@@ -633,9 +1115,22 @@
             symbols: true,
           },
         });
+        if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) {
+          if (genResp?.value) genResp.value = "";
+          return;
+        }
+        genBtn.disabled = false;
         if (genResp?.status === "generated_secret" && genResp.value) {
-          await applyFillToClassifiedPlan("", genResp.value, null, anchorOrigin);
-          closePopover();
+          const count = await applyGeneratedPasswordFill(genResp.value, anchorOrigin);
+          genResp.value = "";
+          if (!popoverOpen || seq !== popoverRenderSeq) return;
+          if (count > 0) {
+            closePopover();
+          } else {
+            showPopoverError("Password copied to clipboard (no editable password box found).");
+          }
+        } else {
+          showPopoverError(genResp?.message || "Unable to generate password.");
         }
       });
       popoverEl.appendChild(genBtn);
@@ -650,26 +1145,120 @@
       t.textContent = "Create SimpleLogin Email Alias";
       const s = document.createElement("span");
       s.className = "coyote-item-sub";
-      s.textContent = "Mint and fill a private forwarding alias";
+      const defaultSubText = "Mint and fill a private forwarding alias";
+      s.textContent = defaultSubText;
       aliasBtn.append(t, s);
-      aliasBtn.addEventListener("click", async (ev) => {
-        if (!ev.isTrusted || window.location.origin !== anchorOrigin) return;
+      registerPopoverAction(aliasBtn, async () => {
+        showPopoverError("");
+        aliasBtn.disabled = true;
+        s.textContent = "Minting alias via SimpleLogin…";
         const aliasResp = await sendBackgroundMessage({
           type: "create_alias",
           aliasKind: "word",
         });
+        if (!popoverOpen || seq !== popoverRenderSeq || window.location.origin !== anchorOrigin) {
+          return;
+        }
         if (
           aliasResp?.status === "alias_created" &&
           aliasResp.alias &&
-          window.location.origin === anchorOrigin &&
-          isVisuallyInteractiveInput(anchorInput)
+          setControlledInputValue(anchorInput, aliasResp.alias)
         ) {
-          setControlledInputValue(anchorInput, aliasResp.alias);
           closePopover();
+          return;
         }
+        aliasBtn.disabled = false;
+        s.textContent = defaultSubText;
+        showPopoverError(aliasResp?.message || "Unable to mint SimpleLogin email alias.");
       });
       popoverEl.appendChild(aliasBtn);
     }
+
+    if (popoverItems.length > 0) {
+      setPopoverHighlight(0);
+    }
+    positionPopoverForInput(anchorInput);
+  }
+
+  /**
+   * Queries `background.js` for any redirect-staged login submission in this tab and renders the
+   * closed-Shadow-DOM `"Save / Update in Coyote Vault?"` toast without transferring the password
+   * back into page memory.
+   * @returns {Promise<void>}
+   */
+  async function checkAndRenderPendingSaveLogin() {
+    const pending = await sendBackgroundMessage({ type: "pending_save_login" });
+    if (!pending?.hasPending) {
+      return;
+    }
+
+    clearChildren(saveToastEl);
+    clearTimeout(pendingSavePromptTimer);
+
+    const heading = document.createElement("div");
+    heading.className = "coyote-brand";
+    heading.textContent = pending.isUpdate
+      ? "UPDATE IN COYOTE VAULT?"
+      : "SAVE TO COYOTE VAULT?";
+
+    const detail = document.createElement("p");
+    detail.className = "coyote-muted";
+    const siteLabel = pending.hostname || window.location.hostname;
+    if (pending.isUpdate) {
+      detail.textContent = `Update saved password for ${pending.username} on ${siteLabel}?`;
+    } else if (pending.username) {
+      detail.textContent = `Save login for ${pending.username} on ${siteLabel}?`;
+    } else {
+      detail.textContent = `Save password for ${siteLabel}?`;
+    }
+
+    const errorLine = document.createElement("p");
+    errorLine.className = "coyote-error";
+    errorLine.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.className = "coyote-toast-actions";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "coyote-primary";
+    saveBtn.textContent = pending.isUpdate ? "Update Login" : "Save Login";
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "coyote-secondary";
+    dismissBtn.textContent = "Not Now";
+
+    const hideToastUi = () => {
+      saveToastEl.hidden = true;
+      clearChildren(saveToastEl);
+      clearTimeout(pendingSavePromptTimer);
+    };
+
+    saveBtn.addEventListener("click", async (clickEv) => {
+      if (!clickEv.isTrusted || saveBtn.disabled) return;
+      saveBtn.disabled = true;
+      const res = await sendBackgroundMessage({ type: "confirm_pending_save_login" });
+      if (res?.status === "login_saved") {
+        hideToastUi();
+      } else {
+        saveBtn.disabled = false;
+        errorLine.textContent = res?.message || "Unable to save login to Coyote Vault.";
+        errorLine.hidden = false;
+      }
+    });
+
+    dismissBtn.addEventListener("click", (clickEv) => {
+      if (!clickEv.isTrusted) return;
+      hideToastUi();
+      sendBackgroundMessage({ type: "dismiss_pending_save_login" });
+    });
+
+    actions.append(saveBtn, dismissBtn);
+    saveToastEl.append(heading, detail, errorLine, actions);
+    ensureOverlayMounted();
+    saveToastEl.hidden = false;
+    pendingSavePromptTimer = setTimeout(() => {
+      hideToastUi();
+    }, 30000);
   }
 
   /**
@@ -679,9 +1268,26 @@
    * @returns {Promise<void>}
    */
   async function refreshClassificationForFocus(focusedEl) {
-    const { descriptors, focusedIndex } = collectInputDescriptors(focusedEl);
-    if (descriptors.length === 0) {
+    const seq = ++classifySeq;
+    if (
+      !(focusedEl instanceof HTMLInputElement) ||
+      NON_TEXT_INPUT_TYPES.has((focusedEl.getAttribute("type") || "").trim().toLowerCase()) ||
+      NON_TEXT_INPUT_TYPES.has((focusedEl.type || "text").trim().toLowerCase())
+    ) {
       badgeBtn.hidden = true;
+      if (!popoverOpen) {
+        activeAnchorInput = null;
+      }
+      return;
+    }
+    const { nodes, descriptors, focusedIndex } = collectInputDescriptors(focusedEl);
+    if (descriptors.length === 0) {
+      latestClassification = null;
+      latestClassifiedNodes = [];
+      badgeBtn.hidden = true;
+      if (!popoverOpen) {
+        activeAnchorInput = null;
+      }
       return;
     }
     const resp = await sendBackgroundMessage({
@@ -689,14 +1295,29 @@
       focusedIndex,
       inputs: descriptors,
     });
-    latestClassification = resp?.classification || null;
-    if (!latestClassification?.origin_eligible || focusedIndex === null) {
-      badgeBtn.hidden = true;
+    if (seq !== classifySeq) {
       return;
     }
-    const matched = latestClassification.fields?.find((f) => f.index === focusedIndex);
-    if (!matched?.show_badge || !(focusedEl instanceof HTMLInputElement)) {
+    const classification = resp?.classification || null;
+    latestClassification = classification;
+    latestClassifiedNodes = classification ? nodes : [];
+    if (!classification?.origin_eligible || focusedIndex === null) {
       badgeBtn.hidden = true;
+      if (!popoverOpen) {
+        activeAnchorInput = null;
+      }
+      return;
+    }
+    const matched = classification.fields?.find((f) => f.index === focusedIndex);
+    if (
+      !matched?.show_badge ||
+      !(focusedEl instanceof HTMLInputElement) ||
+      nodes[focusedIndex] !== focusedEl
+    ) {
+      badgeBtn.hidden = true;
+      if (!popoverOpen) {
+        activeAnchorInput = null;
+      }
       return;
     }
     activeAnchorInput = focusedEl;
@@ -717,9 +1338,9 @@
     if (!expectedOrigin || window.location.origin !== expectedOrigin) {
       return;
     }
-    const focusedCandidate =
-      document.activeElement instanceof HTMLInputElement ? document.activeElement : null;
-    const { descriptors, focusedIndex } = collectInputDescriptors(focusedCandidate);
+    const seq = ++classifySeq;
+    const focusedCandidate = resolveDeepActiveInput();
+    const { nodes, descriptors, focusedIndex } = collectInputDescriptors(focusedCandidate);
     if (descriptors.length === 0) {
       return;
     }
@@ -728,11 +1349,12 @@
       focusedIndex,
       inputs: descriptors,
     });
-    if (window.location.origin !== expectedOrigin) {
+    if (seq !== classifySeq || window.location.origin !== expectedOrigin) {
       return;
     }
     const classification = resp?.classification || null;
     latestClassification = classification;
+    latestClassifiedNodes = classification ? nodes : [];
     if (!classification?.origin_eligible || !Array.isArray(classification.fields)) {
       return;
     }
@@ -746,7 +1368,7 @@
     if (!matchedField) {
       return;
     }
-    const targetInput = trackedInputs[matchedField.index];
+    const targetInput = nodes[matchedField.index];
     if (!(targetInput instanceof HTMLInputElement)) {
       return;
     }
@@ -761,8 +1383,9 @@
       closePopover();
       return;
     }
-    const idx = trackedInputs.indexOf(activeAnchorInput);
-    const meta = latestClassification?.fields?.find((f) => f.index === idx) || null;
+    const idx = latestClassifiedNodes.indexOf(activeAnchorInput);
+    const meta =
+      idx >= 0 ? latestClassification?.fields?.find((f) => f.index === idx) || null : null;
     if (!meta?.show_badge) return;
     openInlinePopover(activeAnchorInput, meta);
   });
@@ -770,11 +1393,61 @@
   document.addEventListener(
     "focusin",
     (ev) => {
-      if (!(ev.target instanceof HTMLInputElement)) return;
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+      if (ev.target === hostEl || path.includes(hostEl)) return;
       clearTimeout(classifyDebounceTimer);
+      classifySeq += 1;
+      const targetInput = resolveEventInput(ev);
+      if (!targetInput) {
+        if (!popoverOpen) {
+          badgeBtn.hidden = true;
+          activeAnchorInput = null;
+        }
+        return;
+      }
       classifyDebounceTimer = setTimeout(() => {
-        refreshClassificationForFocus(ev.target);
+        refreshClassificationForFocus(targetInput);
       }, 40);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "keydown",
+    (ev) => {
+      if (!popoverOpen) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closePopover();
+        if (activeAnchorInput instanceof HTMLInputElement && activeAnchorInput.isConnected) {
+          activeAnchorInput.focus();
+        }
+        return;
+      }
+      if (popoverItems.length === 0) return;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const next =
+          highlightedItemIndex < 0 ? 0 : (highlightedItemIndex + 1) % popoverItems.length;
+        setPopoverHighlight(next);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const prev =
+          highlightedItemIndex <= 0
+            ? popoverItems.length - 1
+            : (highlightedItemIndex - 1) % popoverItems.length;
+        setPopoverHighlight(prev);
+      } else if (ev.key === "Enter" && ev.isTrusted && highlightedItemIndex >= 0) {
+        const chosen = popoverItems[highlightedItemIndex];
+        if (chosen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          chosen.activate(ev);
+        }
+      }
     },
     true
   );
@@ -782,11 +1455,28 @@
   document.addEventListener(
     "mousedown",
     (ev) => {
-      if (ev.target === hostEl) return;
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+      if (ev.target === hostEl || path.includes(hostEl)) return;
       if (popoverOpen) closePopover();
     },
     true
   );
+
+  const syncAnchorOverlayGeometry = () => {
+    if (!(activeAnchorInput instanceof HTMLInputElement)) return;
+    if (!activeAnchorInput.isConnected || !inspectInputVisibility(activeAnchorInput).visible) {
+      activeAnchorInput = null;
+      badgeBtn.hidden = true;
+      if (popoverOpen) closePopover();
+      return;
+    }
+    if (!badgeBtn.hidden) {
+      positionBadgeForInput(activeAnchorInput);
+    }
+    if (popoverOpen) {
+      positionPopoverForInput(activeAnchorInput);
+    }
+  };
 
   window.addEventListener(
     "scroll",
@@ -799,93 +1489,74 @@
     { passive: true }
   );
 
-  // Offer an unobtrusive Save-to-Coyote prompt after form submission with visible username + password.
+  window.addEventListener("resize", syncAnchorOverlayGeometry, { passive: true });
+
+  const domObserver = new MutationObserver(() => {
+    if (!activeAnchorInput || mutationCheckScheduled) return;
+    mutationCheckScheduled = true;
+    queueMicrotask(() => {
+      mutationCheckScheduled = false;
+      syncAnchorOverlayGeometry();
+    });
+  });
+  domObserver.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["hidden", "style", "class", "inert"],
+  });
+
+  // Stage submitted login forms & Step-1 usernames immediately in volatile background RAM so
+  // both SPA transitions and full-page HTTP POST redirects prompt Save/Update reliably.
   document.addEventListener(
     "submit",
-    async (ev) => {
-      if (!ev.isTrusted || !(ev.target instanceof HTMLFormElement)) return;
-      const submitOrigin = window.location.origin;
-      const visibleFormInputs = Array.from(ev.target.querySelectorAll("input")).filter(
-        isVisuallyInteractiveInput
+    (ev) => {
+      if (!ev.isTrusted) return;
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+      const formTarget =
+        (path.find((node) => node instanceof HTMLFormElement) ||
+          (ev.target instanceof HTMLFormElement ? ev.target : null));
+      if (!formTarget) return;
+
+      const candidateInputSet = new Set(
+        Array.from(formTarget.elements || []).filter((el) => el instanceof HTMLInputElement)
       );
-      const pwInput = visibleFormInputs.find(
+      const shadowInputs = [];
+      scanInputsAcrossOpenShadows(formTarget, 0, shadowInputs, { scanned: 0 });
+      for (const el of shadowInputs) {
+        candidateInputSet.add(el);
+      }
+      const visibleFormInputs = Array.from(candidateInputSet).filter(isVisuallyInteractiveInput);
+      const pwInputs = visibleFormInputs.filter(
         (inp) => inp.type === "password" && inp.value && inp.value.length > 0
       );
-      if (!pwInput) return;
+      // On 3-field Change-Password forms (`[current, new, confirm]`) or 2-field Signup forms,
+      // prefer the new password (`pwInputs[1]` on 3-field, `pwInputs[0]` on 1-or-2-field).
+      const chosenPwInput =
+        pwInputs.length >= 3 ? pwInputs[1] : pwInputs.length >= 1 ? pwInputs[0] : null;
       const userInput = visibleFormInputs.find(
         (inp) =>
-          inp !== pwInput &&
+          inp.type !== "password" &&
           (inp.type === "email" || inp.type === "text" || inp.type === "tel") &&
           inp.value &&
           inp.value.trim().length > 0
       );
-      let capturedPassword = pwInput.value;
+      const capturedPassword = chosenPwInput ? chosenPwInput.value : "";
       const capturedUsername = userInput ? userInput.value.trim() : "";
       if (!capturedUsername && !capturedPassword) return;
 
-      const statusResp = await sendBackgroundMessage({ type: "bridge_status" });
-      if (
-        !statusResp?.paired ||
-        statusResp.state !== "unlocked" ||
-        window.location.origin !== submitOrigin
-      ) {
-        capturedPassword = "";
-        return;
-      }
-
-      clearChildren(saveToastEl);
-      clearTimeout(pendingSavePromptTimer);
-
-      const heading = document.createElement("div");
-      heading.className = "coyote-brand";
-      heading.textContent = "SAVE TO COYOTE VAULT?";
-      const detail = document.createElement("p");
-      detail.className = "coyote-muted";
-      detail.textContent = capturedUsername
-        ? `Save login for ${capturedUsername} on ${window.location.hostname}?`
-        : `Save password for ${window.location.hostname}?`;
-
-      const actions = document.createElement("div");
-      actions.className = "coyote-toast-actions";
-      const saveBtn = document.createElement("button");
-      saveBtn.type = "button";
-      saveBtn.className = "coyote-primary";
-      saveBtn.textContent = "Save Login";
-      const dismissBtn = document.createElement("button");
-      dismissBtn.type = "button";
-      dismissBtn.className = "coyote-secondary";
-      dismissBtn.textContent = "Not Now";
-
-      const hideAndScrubToast = () => {
-        capturedPassword = "";
-        saveToastEl.hidden = true;
-        clearChildren(saveToastEl);
-        clearTimeout(pendingSavePromptTimer);
-      };
-
-      saveBtn.addEventListener("click", async (clickEv) => {
-        if (!clickEv.isTrusted || !capturedPassword || window.location.origin !== submitOrigin) {
-          hideAndScrubToast();
-          return;
+      sendBackgroundMessage({
+        type: "stage_submitted_login",
+        title: document.title || window.location.hostname,
+        username: capturedUsername,
+        password: capturedPassword,
+      }).then((res) => {
+        if (capturedPassword && res?.status === "staged") {
+          setTimeout(() => {
+            checkAndRenderPendingSaveLogin();
+          }, 350);
         }
-        const pwToSend = capturedPassword;
-        hideAndScrubToast();
-        await sendBackgroundMessage({
-          type: "save_login",
-          title: document.title || window.location.hostname,
-          username: capturedUsername,
-          password: pwToSend,
-        });
       });
-      dismissBtn.addEventListener("click", (clickEv) => {
-        if (!clickEv.isTrusted) return;
-        hideAndScrubToast();
-      });
-
-      actions.append(saveBtn, dismissBtn);
-      saveToastEl.append(heading, detail, actions);
-      saveToastEl.hidden = false;
-      pendingSavePromptTimer = setTimeout(hideAndScrubToast, 25000);
     },
     true
   );
@@ -895,9 +1566,13 @@
       return false;
     }
     if (!msg || typeof msg.type !== "string") return false;
+    if (msg.type === "coyote_ping") {
+      sendResponse({ ok: true, origin: window.location.origin });
+      return false;
+    }
     if (msg.type === "apply_credential_fill") {
       if (!msg.expectedOrigin || window.location.origin !== msg.expectedOrigin) {
-        sendResponse({ ok: false });
+        sendResponse({ ok: false, filledCount: 0 });
         return false;
       }
       applyFillToClassifiedPlan(
@@ -905,16 +1580,24 @@
         msg.password || "",
         msg.totpCode || null,
         msg.expectedOrigin
-      ).then(() => sendResponse({ ok: true }));
+      )
+        .then((outcome) => sendResponse(outcome))
+        .catch(() => sendResponse({ ok: false, filledCount: 0 }));
       return true;
     }
     if (msg.type === "toggle_inline_popover") {
       if (!msg.expectedOrigin || window.location.origin !== msg.expectedOrigin) {
+        sendResponse({ ok: false });
         return false;
       }
-      handleShortcutTogglePopover(msg.expectedOrigin).then(() => sendResponse({ ok: true }));
+      handleShortcutTogglePopover(msg.expectedOrigin)
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
       return true;
     }
     return false;
   });
+
+  // Check whether an HTTP POST form submission just landed on this page with a staged credential.
+  checkAndRenderPendingSaveLogin();
 })();

@@ -10,7 +10,7 @@ use std::{io::Cursor, sync::Arc};
 use coyote_vault_core::{
     VaultError,
     crypto::KdfParams,
-    envelope::ItemType,
+    envelope::{CustomFieldKind, ItemType},
     hardware::{HardwareKeyProvider, HardwareResponse, YubiKeyConfig},
 };
 use coyote_vault_daemon::{
@@ -19,7 +19,10 @@ use coyote_vault_daemon::{
     browser_bridge::{BrowserHmacFields, canonical_generator_spec, compute_browser_request_hmac},
     hardware::HardwareProviderFactory,
     keychain::SimulatedKeychainProvider,
-    protocol::{BrowserSecretGeneratorKind, FactorCredentials, SensitiveString},
+    protocol::{
+        BrowserCopyField, BrowserSecretGeneratorKind, CustomFieldInput, FactorCredentials,
+        SensitiveString,
+    },
 };
 use coyote_vault_nm_host::{
     NmAuthHeader, NmHostConfig, NmRequest, NmResponse, read_nm_frame, run_nm_stdio_loop,
@@ -135,6 +138,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
     let keychain = Arc::new(SimulatedKeychainProvider::new());
     let mut server =
         DaemonServer::start_with_all_providers(config, biometric, keychain, hardware).unwrap();
+    let sim_clipboard = server.install_simulated_clipboard_for_testing();
 
     let client = DaemonClient::connect(&runtime_dir).unwrap();
 
@@ -199,13 +203,26 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
                 item_type: ItemType::Login,
                 totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
                 details: None,
-                custom_fields: Vec::new(),
+                custom_fields: if idx == 0 {
+                    vec![CustomFieldInput {
+                        label: "Enterprise URL".into(),
+                        kind: CustomFieldKind::Url,
+                        value: Some(SensitiveString::new("https://ghe.corp.example/login")),
+                        existing_index: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
                 url: Some(host),
                 notes: None,
                 folder_id: None,
                 favorite: idx == 0,
                 personal_folder_id: None,
-                tags: Vec::new(),
+                tags: if idx == 0 {
+                    vec!["engineering".into()]
+                } else {
+                    Vec::new()
+                },
             })
             .unwrap();
         if let DaemonResponse::ItemAdded { id } = resp {
@@ -264,7 +281,28 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
         serde_json::from_slice(&frame).unwrap()
     };
 
-    // 1. Complete pairing via `coyote-nm-host` and verify bound `profile_id == profile_a_id`.
+    // 0. Unauthenticated `Status { auth: None }` MUST report `paired: false, pairing_revoked: false`.
+    match run_nm(&NmRequest::Status { auth: None }) {
+        NmResponse::BridgeState {
+            daemon_running,
+            paired,
+            pairing_revoked,
+            ..
+        } => {
+            assert!(daemon_running);
+            assert!(!paired);
+            assert!(!pairing_revoked);
+        }
+        _ => panic!("expected unpaired BridgeState with pairing_revoked=false"),
+    }
+
+    let gen_before_pair = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.vault_generation,
+        _ => panic!("expected Status"),
+    };
+
+    // 1. Complete pairing via `coyote-nm-host` and verify bound `profile_id == profile_a_id`
+    //    AND `vault_generation` advanced immediately!
     let (pairing_id, bound_profile_id, secret) = match run_nm(&NmRequest::CompletePairing {
         pairing_code,
         browser_label: Some("Firefox".into()),
@@ -284,10 +322,99 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
         }
         _ => panic!("expected PairingCompleted"),
     };
+    let gen_after_pair = match client.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => status.vault_generation,
+        _ => panic!("expected Status"),
+    };
+    assert!(
+        gen_after_pair > gen_before_pair,
+        "CompleteBrowserPairing must advance vault_generation for live Desktop UI refresh"
+    );
 
     let mut seq = 1u64;
 
-    // 2. List candidates for `https://gist.github.com` (`0` decrypts, search_query bound in HMAC).
+    // 1b. Transient clock skew or `watcher_paused` on `Status` MUST NEVER report `pairing_revoked: true`!
+    let skewed_ts_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 180_000;
+    let skewed_nonce = format!("{:032x}", 999u64);
+    let skewed_tag = compute_browser_request_hmac(
+        &secret,
+        pairing_id,
+        bound_profile_id,
+        &caller_origin,
+        999,
+        skewed_ts_ms,
+        &skewed_nonce,
+        &BrowserHmacFields {
+            operation: "status",
+            ..BrowserHmacFields::default()
+        },
+    )
+    .unwrap();
+    match run_nm(&NmRequest::Status {
+        auth: Some(NmAuthHeader {
+            pairing_id,
+            seq: 999,
+            timestamp_ms: skewed_ts_ms,
+            nonce_hex: skewed_nonce,
+            signature_base64: STANDARD_NO_PAD.encode(skewed_tag),
+        }),
+    }) {
+        NmResponse::BridgeState {
+            paired,
+            pairing_revoked,
+            state,
+            ..
+        } => {
+            assert!(
+                paired,
+                "stored pairing must remain paired=true on clock skew"
+            );
+            assert!(
+                !pairing_revoked,
+                "transient clock skew must never trigger pairing_revoked=true"
+            );
+            assert_eq!(state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected BridgeState on clock-skewed status"),
+    }
+
+    server.set_watcher_paused_for_testing(true);
+    match run_nm(&NmRequest::Status {
+        auth: Some(sign_nm_header(
+            &secret,
+            pairing_id,
+            bound_profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "status",
+                ..BrowserHmacFields::default()
+            },
+        )),
+    }) {
+        NmResponse::BridgeState {
+            paired,
+            pairing_revoked,
+            state,
+            ..
+        } => {
+            assert!(paired);
+            assert!(!pairing_revoked);
+            assert_eq!(state, SessionState::ColdLocked);
+        }
+        _ => panic!("expected non-revoked BridgeState while watcher_paused"),
+    }
+    server.set_watcher_paused_for_testing(false);
+
+    // 2. List candidates for `https://gist.github.com` AND secondary `CustomFieldKind::Url`
+    //    `https://ghe.corp.example` with conjunctive multi-token `search_query` (`0` decrypts).
     let list_resp = run_nm(&NmRequest::ListCandidates {
         auth: sign_nm_header(
             &secret,
@@ -297,21 +424,22 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
             seq,
             &BrowserHmacFields {
                 operation: "list_candidates",
-                tab_origin: "https://gist.github.com",
-                search_query: "user0",
+                tab_origin: "https://ghe.corp.example",
+                search_query: "site user0 engineering",
                 ..BrowserHmacFields::default()
             },
         ),
-        tab_origin: "https://gist.github.com".into(),
-        search_query: Some("user0".into()),
+        tab_origin: "https://ghe.corp.example".into(),
+        search_query: Some("site user0 engineering".into()),
     });
     match list_resp {
         NmResponse::Candidates { ref candidates, .. } => {
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].item_id, seeded_ids[0]);
+            assert_eq!(candidates[0].match_rank, "exact_origin");
             assert!(candidates[0].has_totp);
         }
-        _ => panic!("expected Candidates"),
+        _ => panic!("expected Candidates via secondary URL + conjunctive tokens"),
     }
 
     // Tampering with `search_query` while keeping the signed header MUST fail HMAC verification!
@@ -538,7 +666,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
     }
 
     seq += 1;
-    match run_nm(&NmRequest::SaveLogin {
+    let saved_gitlab_id = match run_nm(&NmRequest::SaveLogin {
         auth: sign_nm_header(
             &secret,
             pairing_id,
@@ -559,9 +687,318 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
         username: "dev@gitlab.example".into(),
         password: "NewBrowserSavedPassword!99".into(),
     }) {
-        NmResponse::LoginSaved { .. } => {}
+        NmResponse::LoginSaved { item_id } => item_id,
         _ => panic!("expected LoginSaved"),
+    };
+
+    // 5b. Upsert matching `(tab_origin, case-insensitive username)` on `SaveLogin`:
+    //     Re-saving `DEV@GitLab.example` on `https://gitlab.com` updates `saved_gitlab_id` in-place
+    //     and records `"NewBrowserSavedPassword!99"` in `password_history`!
+    seq += 1;
+    match run_nm(&NmRequest::SaveLogin {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            bound_profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "save_login",
+                tab_origin: "https://gitlab.com/profile/password",
+                title: "",
+                username: "  DEV@GitLab.example  ",
+                password: "RotatedBrowserPassword!100",
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://gitlab.com/profile/password".into(),
+        title: String::new(),
+        username: "  DEV@GitLab.example  ".into(),
+        password: "RotatedBrowserPassword!100".into(),
+    }) {
+        NmResponse::LoginSaved { item_id } => assert_eq!(
+            item_id, saved_gitlab_id,
+            "SaveLogin must upsert existing exact-origin login instead of creating duplicates"
+        ),
+        _ => panic!("expected LoginSaved upsert"),
     }
+    match client
+        .request(&DaemonRequest::GetPasswordHistory {
+            id: saved_gitlab_id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::PasswordHistory { ref entries } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].password.as_str(), "NewBrowserSavedPassword!99");
+        }
+        _ => panic!("expected PasswordHistory with replaced password"),
+    }
+
+    // 5c. Concealed `CopySecret` (`Password` & `Totp`), `Lock` (scrubbing clipboard + zero-subprocess
+    //     locked biometric status), and `RevokeSelf`:
+    seq += 1;
+    let copy_pw_input = encode_nm_frame(&NmRequest::CopySecret {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            bound_profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "copy_password",
+                tab_origin: "https://ghe.corp.example",
+                target_id: &seeded_ids[0].to_string(),
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://ghe.corp.example".into(),
+        item_id: seeded_ids[0],
+        copy_field: BrowserCopyField::Password,
+    });
+    let mut copy_out = Vec::new();
+    run_nm_stdio_loop(&nm_config, &mut Cursor::new(copy_pw_input), &mut copy_out).unwrap();
+    // Verify the secret password NEVER appears anywhere in the `stdout` Native Messaging wire bytes!
+    assert!(
+        !String::from_utf8_lossy(&copy_out).contains("SecretPass#0"),
+        "CopySecret must never transmit plaintext secrets over Native Messaging stdio"
+    );
+    let copy_frame = read_nm_frame(&mut Cursor::new(copy_out)).unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<NmResponse>(&copy_frame).unwrap(),
+        NmResponse::SecretCopied
+    ));
+    assert_eq!(
+        sim_clipboard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
+            .as_deref(),
+        Some("SecretPass#0")
+    );
+
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::CopySecret {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                bound_profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "copy_totp",
+                    tab_origin: "https://github.com",
+                    target_id: &seeded_ids[0].to_string(),
+                    ..BrowserHmacFields::default()
+                },
+            ),
+            tab_origin: "https://github.com".into(),
+            item_id: seeded_ids[0],
+            copy_field: BrowserCopyField::Totp,
+        }),
+        NmResponse::SecretCopied
+    ));
+    assert_eq!(
+        sim_clipboard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.as_str().len()),
+        Some(6)
+    );
+
+    // Pair a second Chromium extension and verify `RevokeSelf` removes it and flags `pairing_revoked: true`!
+    let chrome_code = match client
+        .request(&DaemonRequest::BeginBrowserPairing {
+            label: "Chrome Temp".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingTicketIssued {
+            ref pairing_code, ..
+        } => pairing_code.as_str().to_owned(),
+        _ => panic!("expected Chrome pairing ticket"),
+    };
+    let chrome_caller = "chrome-extension://abcdefghijklmnopabcdefghijklmnop".to_owned();
+    let chrome_nm_cfg = NmHostConfig {
+        extension_origin: chrome_caller.clone(),
+        runtime_dir_override: Some(runtime_dir.clone()),
+    };
+    let run_chrome_nm = |req: &NmRequest| -> NmResponse {
+        let input = encode_nm_frame(req);
+        let mut out = Vec::new();
+        run_nm_stdio_loop(&chrome_nm_cfg, &mut Cursor::new(input), &mut out).unwrap();
+        let frame = read_nm_frame(&mut Cursor::new(out)).unwrap().unwrap();
+        serde_json::from_slice(&frame).unwrap()
+    };
+    let (chrome_pid, _, chrome_secret) = match run_chrome_nm(&NmRequest::CompletePairing {
+        pairing_code: chrome_code,
+        browser_label: Some("Chrome".into()),
+    }) {
+        NmResponse::PairingCompleted {
+            profile_id,
+            ref pairing,
+            ref pairing_secret_base64,
+        } => {
+            let raw = STANDARD_NO_PAD
+                .decode(pairing_secret_base64.as_bytes())
+                .unwrap();
+            let arr: [u8; 32] = raw.try_into().unwrap();
+            (pairing.pairing_id, profile_id, arr)
+        }
+        _ => panic!("expected Chrome PairingCompleted"),
+    };
+
+    // Lock the vault via `NmRequest::Lock` on Firefox -> scrubs clipboard immediately, and locked
+    // `Status` reports `biometric_unlock_available: true, pairing_revoked: false`, AND `RevokeSelf`
+    // works even while the vault is locked!
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::Lock {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                bound_profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "lock",
+                    ..BrowserHmacFields::default()
+                },
+            ),
+        }),
+        NmResponse::Locked
+    ));
+    assert!(
+        sim_clipboard.lock().unwrap().is_none(),
+        "BrowserLockVault must immediately scrub any active concealed clipboard secret"
+    );
+
+    seq += 1;
+    match run_nm(&NmRequest::Status {
+        auth: Some(sign_nm_header(
+            &secret,
+            pairing_id,
+            bound_profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "status",
+                ..BrowserHmacFields::default()
+            },
+        )),
+    }) {
+        NmResponse::BridgeState {
+            paired,
+            pairing_revoked,
+            biometric_unlock_available,
+            state,
+            ..
+        } => {
+            assert!(paired);
+            assert!(!pairing_revoked);
+            assert!(biometric_unlock_available);
+            assert_ne!(state, SessionState::Unlocked);
+        }
+        _ => panic!("expected locked BridgeState with biometric_unlock_available=true"),
+    }
+
+    assert!(matches!(
+        run_chrome_nm(&NmRequest::RevokeSelf {
+            auth: sign_nm_header(
+                &chrome_secret,
+                chrome_pid,
+                profile_a_id,
+                &chrome_caller,
+                1,
+                &BrowserHmacFields {
+                    operation: "revoke_self",
+                    ..BrowserHmacFields::default()
+                },
+            ),
+        }),
+        NmResponse::Unpaired
+    ));
+    match run_chrome_nm(&NmRequest::Status {
+        auth: Some(sign_nm_header(
+            &chrome_secret,
+            chrome_pid,
+            profile_a_id,
+            &chrome_caller,
+            2,
+            &BrowserHmacFields {
+                operation: "status",
+                ..BrowserHmacFields::default()
+            },
+        )),
+    }) {
+        NmResponse::BridgeState {
+            paired,
+            pairing_revoked,
+            ..
+        } => {
+            assert!(!paired);
+            assert!(
+                pairing_revoked,
+                "genuinely revoked pairing must report pairing_revoked=true"
+            );
+        }
+        _ => panic!("expected revoked BridgeState for Chrome"),
+    }
+
+    // Re-unlock Profile A with Master Password so Velocity Guard starts fresh on this cold-unlocked session,
+    // then access `seeded_ids[0]` once (`1/10`) before running step 6 (`2..=10/10`)!
+    client
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(profile_a_id),
+            target_slot_id: None,
+            credentials: FactorCredentials {
+                master_password: SensitiveString::new(master_pw),
+                keyfile_paths: Vec::new(),
+                default_keyfile_path: None,
+                use_yubikey: false,
+                yubikey_serial: None,
+                fido2_pin: None,
+            },
+        })
+        .unwrap();
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::CopySecret {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                bound_profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "copy_password",
+                    tab_origin: "https://github.com",
+                    target_id: &seeded_ids[0].to_string(),
+                    ..BrowserHmacFields::default()
+                },
+            ),
+            tab_origin: "https://github.com".into(),
+            item_id: seeded_ids[0],
+            copy_field: BrowserCopyField::Password,
+        }),
+        NmResponse::SecretCopied
+    ));
+    // Verify `coyoted-clipboard`'s timed auto-clear worker clears active secrets automatically!
+    server.set_clipboard_clear_delay_ms_for_testing(40);
+    let clear_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < clear_deadline {
+        if sim_clipboard.lock().unwrap().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(
+        sim_clipboard.lock().unwrap().is_none(),
+        "coyoted-clipboard worker must automatically scrub active secrets after timeout"
+    );
 
     // 6. Velocity Guard Re-Unlock Protection:
     //    Decrypt 4 more distinct items (bringing `HarvestMonitor` to 5/10), call `UnlockBiometric`
@@ -694,11 +1131,16 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
             daemon_running,
             state,
             paired,
+            pairing_revoked,
             ..
         } => {
             assert!(daemon_running);
             assert_eq!(state, SessionState::ColdLocked);
             assert!(!paired);
+            assert!(
+                pairing_revoked,
+                "Distress wipe must report pairing_revoked=true so extensions purge local keys"
+            );
         }
         _ => panic!("expected BridgeState with paired=false after Distress wipe"),
     }
