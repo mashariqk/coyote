@@ -1340,12 +1340,15 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             "apps/coyote-android/.../CoyoteAutofillService.kt: must verify browser APK SHA-256 signing certificates via `VERIFIED_BROWSER_SIGNERS` (never package-name-only `VERIFIED_BROWSER_PACKAGES`)"
         )
     gradle_props_path = root / "apps/coyote-android/gradle.properties"
+    gradle_props_txt = (
+        gradle_props_path.read_text(encoding="utf-8") if gradle_props_path.is_file() else ""
+    )
     if (
-        not gradle_props_path.is_file()
-        or "android.useAndroidX=true" not in gradle_props_path.read_text(encoding="utf-8")
+        "android.useAndroidX=true" not in gradle_props_txt
+        or "kotlin.daemon.jvmargs=-Xmx" not in gradle_props_txt
     ):
         errors.append(
-            "apps/coyote-android/gradle.properties: must exist and enable `android.useAndroidX=true` for AGP 8.7+"
+            "apps/coyote-android/gradle.properties: must exist, enable `android.useAndroidX=true`, and size `kotlin.daemon.jvmargs=-Xmx...` for K2 + Compose + UniFFI compilation"
         )
     ci_yml = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     if "android-actions/setup-android" in ci_yml or "sdkmanager tools" in ci_yml:
