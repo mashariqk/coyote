@@ -1347,6 +1347,11 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             "apps/coyote-android/gradle.properties: must exist and enable `android.useAndroidX=true` for AGP 8.7+"
         )
+    ci_yml = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if "android-actions/setup-android" in ci_yml or "sdkmanager tools" in ci_yml:
+        errors.append(
+            ".github/workflows/ci.yml: android-app must provision API 35 packages directly via preinstalled sdkmanager (never android-actions/setup-android requesting removed `tools`)"
+        )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:
