@@ -15,8 +15,8 @@ android {
         applicationId = "security.coyote.vault"
         minSdk = 28
         targetSdk = 35
-        versionCode = 207
-        versionName = "0.2.7"
+        versionCode = 208
+        versionName = "0.2.8"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

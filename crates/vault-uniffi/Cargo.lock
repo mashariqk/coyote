@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-integrations"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "coyote-vault-core",
  "getrandom 0.4.4",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-uniffi"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "argon2",
  "base64",

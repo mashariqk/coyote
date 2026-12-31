@@ -164,6 +164,7 @@ cargo test --doc --workspace --locked
 
 echo "==> [8/10] Crate packaging verification"
 cargo package --workspace --list --allow-dirty --locked >/dev/null
+cargo package --manifest-path "${UNIFFI_MANIFEST}" --list --allow-dirty --locked >/dev/null
 
 echo "==> [9/10] Supply-chain and advisory audits"
 cargo deny check

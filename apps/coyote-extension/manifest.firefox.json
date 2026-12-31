@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Coyote Vault",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Zero-knowledge companion autofill, password & passphrase generator, and SimpleLogin alias bridge for Coyote Vault.",
   "browser_specific_settings": {
     "gecko": {

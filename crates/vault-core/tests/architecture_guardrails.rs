@@ -1040,7 +1040,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.2.7");
+    assert_eq!(workspace_version, "0.2.8");
     let ver_parts: Vec<u32> = workspace_version
         .split('.')
         .map(|part| part.parse::<u32>().unwrap())

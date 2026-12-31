@@ -752,22 +752,77 @@ jobs:
             exit 1
           fi
           version="${TAG_NAME#v}"
-          packages=(coyote-vault-core coyote-vault-integrations coyote-vault-daemon coyote-vault-cli)
+
+          wait_for_crates_index() {
+            local pkg="$1"
+            local ver="$2"
+            local attempt
+            for attempt in $(seq 1 30); do
+              if curl -fsSL "https://index.crates.io/co/yo/${pkg}" 2>/dev/null | jq -e --arg v "$ver" 'select(.vers == $v)' >/dev/null; then
+                return 0
+              fi
+              sleep 3
+            done
+            printf 'Error: timed out waiting for %s v%s to appear in index.crates.io.\n' "$pkg" "$ver" >&2
+            return 1
+          }
+
+          packages=(
+            coyote-vault-core
+            coyote-vault-integrations
+            coyote-vault-daemon
+            coyote-vault-cli
+            coyote-vault-browser-wasm
+            coyote-vault-nm-host
+          )
           missing=()
           for pkg in "${packages[@]}"; do
-            if curl -fsSL "https://index.crates.io/co/yo/${pkg}" 2>/dev/null | jq -e --arg v "$version" 'select(.vers == $v)' >/dev/null; then
-              printf 'Crate %s v%s is already in crates.io index; skipping.\n' "$pkg" "$version"
+            index_file="$(mktemp)"
+            http_code="$(curl -sSL -o "$index_file" -w '%{http_code}' "https://index.crates.io/co/yo/${pkg}" || echo "000")"
+            if [[ "$http_code" == "404" ]]; then
+              printf 'Notice: Crate %s is not registered on crates.io yet (initial creation requires one-time manual cargo publish); skipping OIDC publish.\n' "$pkg"
+            elif [[ "$http_code" == "200" ]]; then
+              if jq -e --arg v "$version" 'select(.vers == $v)' "$index_file" >/dev/null; then
+                printf 'Crate %s v%s is already in crates.io index; skipping.\n' "$pkg" "$version"
+              else
+                missing+=("$pkg")
+              fi
             else
-              missing+=("$pkg")
+              rm -f "$index_file"
+              printf 'Error: unexpected HTTP %s querying index.crates.io for %s.\n' "$http_code" "$pkg" >&2
+              exit 1
             fi
+            rm -f "$index_file"
           done
+
           if [[ "${#missing[@]}" -eq "${#packages[@]}" ]]; then
             cargo publish --workspace --locked
           elif [[ "${#missing[@]}" -gt 0 ]]; then
             for pkg in "${missing[@]}"; do
               cargo publish -p "$pkg" --locked
+              wait_for_crates_index "$pkg" "$version"
             done
           fi
+
+          uniffi_pkg="coyote-vault-uniffi"
+          uniffi_index="$(mktemp)"
+          uniffi_http="$(curl -sSL -o "$uniffi_index" -w '%{http_code}' "https://index.crates.io/co/yo/${uniffi_pkg}" || echo "000")"
+          if [[ "$uniffi_http" == "404" ]]; then
+            printf 'Notice: Crate %s is not registered on crates.io yet (initial creation requires one-time manual cargo publish); skipping OIDC publish.\n' "$uniffi_pkg"
+          elif [[ "$uniffi_http" == "200" ]]; then
+            if jq -e --arg v "$version" 'select(.vers == $v)' "$uniffi_index" >/dev/null; then
+              printf 'Crate %s v%s is already in crates.io index; skipping.\n' "$uniffi_pkg" "$version"
+            else
+              wait_for_crates_index "coyote-vault-core" "$version"
+              wait_for_crates_index "coyote-vault-integrations" "$version"
+              cargo publish --manifest-path crates/vault-uniffi/Cargo.toml --locked
+            fi
+          else
+            rm -f "$uniffi_index"
+            printf 'Error: unexpected HTTP %s querying index.crates.io for %s.\n' "$uniffi_http" "$uniffi_pkg" >&2
+            exit 1
+          fi
+          rm -f "$uniffi_index"
 
       - name: Create GitHub Release
         shell: bash

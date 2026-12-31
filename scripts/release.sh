@@ -185,13 +185,18 @@ if [[ "$PREPARE_ONLY" -eq 0 ]]; then
     exit 1
   fi
 
-  WORKSPACE_CRATES=(
+  ESTABLISHED_CRATES=(
     "coyote-vault-core"
     "coyote-vault-integrations"
     "coyote-vault-daemon"
     "coyote-vault-cli"
   )
-  for pkg in "${WORKSPACE_CRATES[@]}"; do
+  BOOTSTRAP_CRATES=(
+    "coyote-vault-browser-wasm"
+    "coyote-vault-nm-host"
+    "coyote-vault-uniffi"
+  )
+  for pkg in "${ESTABLISHED_CRATES[@]}"; do
     index_url="https://index.crates.io/co/yo/${pkg}"
     http_code="$(curl -s -o /dev/null -w '%{http_code}' "$index_url" || echo "000")"
     if [[ "$http_code" == "404" ]]; then
@@ -199,6 +204,18 @@ if [[ "$PREPARE_ONLY" -eq 0 ]]; then
       printf '       crates.io OIDC Trusted Publishing cannot create a brand-new crate on its first publish.\n' >&2
       printf '       Publish its initial version manually once and configure release.yml Trusted Publishing first.\n' >&2
       exit 1
+    elif [[ "$http_code" == "200" ]]; then
+      if curl -fsSL "$index_url" | python3 -c 'import json, sys; v = sys.argv[1]; sys.exit(0 if any(json.loads(line).get("vers") == v for line in sys.stdin if line.strip()) else 1)' "$VERSION"; then
+        printf 'Error: %s v%s is already published on crates.io (crates.io versions are immutable).\n' "$pkg" "$VERSION" >&2
+        exit 1
+      fi
+    fi
+  done
+  for pkg in "${BOOTSTRAP_CRATES[@]}"; do
+    index_url="https://index.crates.io/co/yo/${pkg}"
+    http_code="$(curl -s -o /dev/null -w '%{http_code}' "$index_url" || echo "000")"
+    if [[ "$http_code" == "404" ]]; then
+      printf '    Notice: "%s" is not on crates.io yet (HTTP 404); publish it manually once after %s OIDC completes.\n' "$pkg" "$TAG"
     elif [[ "$http_code" == "200" ]]; then
       if curl -fsSL "$index_url" | python3 -c 'import json, sys; v = sys.argv[1]; sys.exit(0 if any(json.loads(line).get("vers") == v for line in sys.stdin if line.strip()) else 1)' "$VERSION"; then
         printf 'Error: %s v%s is already published on crates.io (crates.io versions are immutable).\n' "$pkg" "$VERSION" >&2

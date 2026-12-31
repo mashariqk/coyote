@@ -2,12 +2,20 @@
 
 [package]
 name = "coyote-vault-uniffi"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/mashariqk/coyote"
+documentation = "https://docs.rs/coyote-vault-uniffi"
 rust-version = "1.89"
+readme = "../../README.md"
 description = "Zero-knowledge UniFFI Rust mobile controller for Coyote Vault on iOS and Android"
+keywords = ["password-manager", "post-quantum", "uniffi", "ios", "android"]
+categories = ["cryptography", "authentication"]
+
+[package.metadata.docs.rs]
+all-features = false
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 name = "coyote_vault_uniffi"
@@ -24,8 +32,8 @@ default = []
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
-coyote-vault-core = { path = "../vault-core", version = "0.2.7" }
-coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.7" }
+coyote-vault-core = { path = "../vault-core", version = "0.2.8" }
+coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.8" }
 uniffi = { version = "0.29" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.23"

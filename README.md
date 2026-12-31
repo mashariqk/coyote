@@ -63,16 +63,16 @@ Even if you lose every enrolled device, forget your Master Password, **and** los
 
 ---
 
-## Install Coyote Desktop & CLI
+## Install Coyote Desktop, Browser Extensions & Mobile Apps
 
-### Single-File Installers for macOS (`.dmg`), Windows (`-setup.exe`), and Linux (`.deb`)
+### Single-File Desktop Installers for macOS (`.dmg`), Windows (`-setup.exe`), and Linux (`.deb`)
 
 Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), the Native Messaging browser bridge (`coyote-nm-host`), and the full-hardware `coyote` CLI together with zero binary juggling:
 
-- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.7-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **macOS (Intel):** `coyote-v0.2.7-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **Windows (x86_64):** `coyote-v0.2.7-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
-- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.7-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.7-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
+- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.8-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **macOS (Intel):** `coyote-v0.2.8-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **Windows (x86_64):** `coyote-v0.2.8-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
+- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.8-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.8-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
 
 On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`:
 
@@ -119,10 +119,79 @@ pwsh -NoProfile -File scripts/package-windows-installer.ps1 -Build
 
 # Linux single-file .deb package (requires dpkg-deb)
 bash scripts/package-linux-deb.sh --build
-
-# Chrome (.zip) & Firefox (.xpi) Manifest V3 browser extensions + pure-Rust WASM classifier
-bash scripts/package-browser-extensions.sh
 ```
+
+</details>
+
+### Browser Extensions (Chrome / Brave / Edge / Arc / Vivaldi & Firefox / LibreWolf)
+
+Pre-built extension archives (`coyote-v0.2.8-chrome-extension.zip` and `coyote-v0.2.8-firefox-extension.xpi`) are attached to every [GitHub Release](https://github.com/mashariqk/coyote/releases), or you can generate ready-to-load unpacked bundles and archives locally from source:
+
+```bash
+rustup target add wasm32-unknown-unknown
+bash scripts/package-browser-extensions.sh
+# Outputs:
+#   target/extensions/coyote-chrome-extension/   (+ coyote-chrome-extension.zip)
+#   target/extensions/coyote-firefox-extension/  (+ coyote-firefox-extension.xpi)
+```
+
+1. **Load & Register in Chrome / Chromium / Brave / Edge / Arc / Vivaldi:**
+   - Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `target/extensions/coyote-chrome-extension` (or an extracted `coyote-v0.2.8-chrome-extension.zip` folder).
+   - Copy the 32-character **Extension ID** shown on the extension card (or click **Copy Extension ID** inside the Coyote toolbar popup).
+   - Register the Native Messaging host either in **Coyote Desktop** (`⌘,` / `Ctrl+,` -> **Browser Extension** -> paste the Extension ID -> **Install Native Host**) or via CLI:
+     ```bash
+     coyote browser install-host --chrome-extension-id <YOUR_32_CHAR_EXTENSION_ID>
+     # If running from a local source build, also pass: --host-binary "$PWD/target/release/coyote-nm-host"
+     ```
+2. **Load & Register in Firefox / LibreWolf:**
+   - Register the Native Messaging host once (automatically allowing Firefox's fixed add-on ID `coyote-vault@coyote.security`):
+     ```bash
+     coyote browser install-host
+     # If running from a local source build, also pass: --host-binary "$PWD/target/release/coyote-nm-host"
+     ```
+   - Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and select `target/extensions/coyote-firefox-extension/manifest.json` or `coyote-firefox-extension.xpi` *(for permanent unsigned local installs, use Firefox Developer Edition / Nightly / LibreWolf with `xpinstall.signatures.required = false` in `about:config`)*.
+3. **Pair with Your Unlocked Vault:**
+   - Generate a 120-second 4-word pairing phrase in **Coyote Desktop** (`Preferences -> Browser Extension -> Pair New Browser`) or via `coyote browser pair`, paste the 4 words into the browser extension popup, and click **Pair Extension**.
+
+<details>
+<summary><strong>Build &amp; Run Mobile Apps from Source (iOS &amp; Android via Rust <code>UniFFI</code>)</strong></summary>
+
+Both mobile apps keep **100% of vault cryptography, SQLite caching, `512 KiB` blind-pool sync, Velocity Guard, Distress PIN, and Trusted Contact recovery in Rust** (`crates/vault-uniffi`), exposing thin native SwiftUI and Jetpack Compose UIs with identical 4-tab workspaces and OS AutoFill extensions.
+
+#### iOS (`CoyoteVault` + Embedded `CoyoteAutoFill` Extension)
+
+- **Prerequisites:** macOS with **Xcode 16+** (`iphoneos` & `iphonesimulator` SDKs active via `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`) and `xcodegen` (`brew install xcodegen`).
+- **1. Build `CoyoteMobileCore.xcframework` & Refresh Swift `UniFFI` Bindings:**
+  ```bash
+  bash scripts/build-ios-xcframework.sh
+  ```
+  Compiles `crates/vault-uniffi` for physical iPhones (`aarch64-apple-ios`) and universal iOS Simulators (`aarch64-apple-ios-sim` + `x86_64-apple-ios`), regenerates `apps/coyote-ios/Generated/coyote_mobile.swift`, and outputs `apps/coyote-ios/Frameworks/CoyoteMobileCore.xcframework`.
+- **2. Generate `CoyoteVault.xcodeproj` & Run:**
+  ```bash
+  cd apps/coyote-ios
+  xcodegen generate
+  open CoyoteVault.xcodeproj
+  ```
+  In Xcode's **Signing & Capabilities**, select your Apple **Team** on both the `CoyoteVault` and `CoyoteAutoFill` targets (`CoyoteAutoFill` is an iOS App Extension embedded inside the single **Coyote Vault** app bundle and shares the `group.com.coyote.vault` App Group + Keychain group). Select an iOS 17+ Simulator or connected iPhone, press **`⌘R`**, and enable system-wide AutoFill under **Settings -> General -> AutoFill & Passwords -> Coyote AutoFill**.
+
+#### Android (`Coyote Vault` `.apk` + `CoyoteAutofillService`)
+
+- **Prerequisites:** **Android Studio** (Android SDK Platform 35, Android NDK installed under *SDK Manager -> SDK Tools -> NDK (Side by side)*, and JDK 17) plus `cargo-ndk` (`cargo install cargo-ndk`).
+- **1. Cross-Compile Rust JNI `.so` Libraries & Refresh Kotlin `UniFFI` Bindings:**
+  ```bash
+  export ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/$(ls "$HOME/Library/Android/sdk/ndk" | sort -V | tail -n1)"
+  bash scripts/build-android-jni.sh
+  ```
+  Compiles `libcoyote_vault_uniffi.so` for `arm64-v8a` (physical phones) and `x86_64` (Android Emulator) into `apps/coyote-android/app/src/main/jniLibs/` and regenerates `apps/coyote-android/app/src/main/java/uniffi/coyote_mobile/coyote_mobile.kt`.
+- **2. Build & Install:**
+  - **Android Studio:** Open `apps/coyote-android`, choose an API 28+ (Android 9–15) device or emulator, and click **Run (`▶`)**.
+  - **CLI (`gradle` + `adb`):**
+    ```bash
+    cd apps/coyote-android
+    gradle assembleDebug
+    adb install -r app/build/outputs/apk/debug/app-debug.apk
+    ```
+  - Enable system-wide AutoFill under **Settings -> Passwords, passkeys & accounts -> Coyote Vault** (or tap **Enable Coyote System AutoFill** inside the app's **Security & Sync** tab).
 
 </details>
 
@@ -219,15 +288,16 @@ Pre-built CLI + daemon archives are published on GitHub Releases (`Standard` sta
 ```bash
 cargo install coyote-vault-cli --locked
 cargo install coyote-vault-daemon --locked
-# Add --features fido2-hid on both commands if using direct USB HID --yubikey-fido2
+cargo install coyote-vault-nm-host --locked
+# Add --features fido2-hid on coyote-vault-cli and coyote-vault-daemon if using direct USB HID --yubikey-fido2
 ```
 
 Verify downloaded release installers and archives before running:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.7-aarch64-apple-darwin.dmg -R mashariqk/coyote
-gh attestation verify coyote-v0.2.7-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.8-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.8-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 <details>
@@ -278,6 +348,8 @@ coyote export-pubkey --out alice.pub.json
 coyote folder create --name "Engineering"
 coyote folder invite <FOLDER_UUID> --pubkey bob.pub.json --label "Bob" --out bob.invite.json
 coyote folder accept bob.invite.json
+coyote folder members <FOLDER_UUID>
+coyote folder unshare-item <ITEM_UUID>
 coyote folder revoke-member <FOLDER_UUID> --fingerprint <FINGERPRINT> --out rotated.folder.json
 coyote folder sync-dir <FOLDER_UUID> [--dir /path/to/shared-data-folder]
 coyote file add ./document.pdf [--name "Runbook.pdf"] [--attach <ITEM_UUID>]
@@ -309,6 +381,7 @@ coyote emergency status | disable
 coyote emergency accept-invite ./invites/contact-1-alice.coyote-guardian
 coyote emergency passes | delete-pass <PASS_UUID> | cancel-claim <PASS_UUID>
 coyote emergency inspect-request --request-file recovery.cyer1 [--pass-id <PASS_UUID>]
+coyote emergency start-claim <PASS_UUID> --request-file recovery.cyer1
 coyote emergency approve-locator <PASS_UUID> --request-file recovery.cyer1 --out locator.cyel1
 coyote emergency approve-share <PASS_UUID> --challenge-file contact-1.cyec1 --out reply-1.cyrs1
 coyote emergency recover --data-dir /path/to/vault-data-folder --request-out recovery.cyer1

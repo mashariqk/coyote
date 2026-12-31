@@ -2,7 +2,6 @@
 name = "coyote-vault-nm-host"
 version.workspace = true
 edition.workspace = true
-publish = false
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/coyote-vault-nm-host"
@@ -11,6 +10,10 @@ readme = "../../README.md"
 description = "Zero-knowledge WebExtension Native Messaging stdio proxy for Coyote Vault"
 keywords = ["password-manager", "browser-extension", "native-messaging", "autofill"]
 categories = ["authentication", "command-line-utilities"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 name = "coyote_vault_nm_host"
@@ -21,8 +24,8 @@ name = "coyote-nm-host"
 path = "src/main.rs"
 
 [dependencies]
-coyote-vault-core = { path = "../vault-core", version = "0.2.7" }
-coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.7", default-features = false }
+coyote-vault-core = { path = "../vault-core", version = "0.2.8" }
+coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.8", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

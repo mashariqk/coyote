@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-browser-wasm"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-daemon"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-integrations"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "coyote-vault-core",
  "getrandom 0.4.4",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-nm-host"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "coyote-vault-core",
  "coyote-vault-daemon",
