@@ -758,7 +758,46 @@ private fun LookoutTabContent(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private class SecurityTabDraft {
+    var incidentStepUpPw by mutableStateOf("")
+    var newPersonalFolderName by mutableStateOf("")
+    var renameTargetFolderId by mutableStateOf<String?>(null)
+    var renameFolderInput by mutableStateOf("")
+    var newSharedFolderName by mutableStateOf("")
+    var sharedInviteInputJson by mutableStateOf("")
+    var inviteTargetSharedFolderId by mutableStateOf<String?>(null)
+    var inviteMemberLabel by mutableStateOf("")
+    var inviteMemberCardJson by mutableStateOf("")
+    var revokeSharedStepUpPw by mutableStateOf("")
+    var simpleloginApiKey by mutableStateOf("")
+    var simpleloginBaseUrl by mutableStateOf("")
+    var showOwnerConfigForm by mutableStateOf(false)
+    var ownerDisplayName by mutableStateOf("")
+    var ownerThreshold by mutableIntStateOf(2)
+    var ownerCooldownHours by mutableIntStateOf(48)
+    var ownerVerificationQuestion by mutableStateOf("")
+    val guardianDraftLabels = mutableStateListOf("Contact 1", "Contact 2")
+    val guardianDraftCards = mutableStateListOf("", "")
+    var ownerStepUpPw by mutableStateOf("")
+    var guardianInviteToken by mutableStateOf("")
+    var guardianStepUpPw by mutableStateOf("")
+    var requestToken by mutableStateOf("")
+    var challengeToken by mutableStateOf("")
+    var biometricStepUpPw by mutableStateOf("")
+    var biometricLabel by mutableStateOf("Android Biometrics")
+    var distressMasterPw by mutableStateOf("")
+    var distressNewPin by mutableStateOf("")
+    var distressConfirmPin by mutableStateOf("")
+    var distressCandidateVerify by mutableStateOf("")
+    var kitStepUpPw by mutableStateOf("")
+    var confirmKitRotation by mutableStateOf(false)
+    var currentMasterForRotate by mutableStateOf("")
+    var newMasterForRotate by mutableStateOf("")
+    var confirmMasterForRotate by mutableStateOf("")
+    var resetMasterPw by mutableStateOf("")
+    var resetConfirmedSwitch by mutableStateOf(false)
+}
+
 @Composable
 private fun SecurityAndSyncTabContent(
     uiState: CoyoteUiState,
@@ -766,6 +805,7 @@ private fun SecurityAndSyncTabContent(
     onPickSyncFolder: () -> Unit,
 ) {
     var nowUnix by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+    val draft = remember { SecurityTabDraft() }
     LaunchedEffect(uiState.guardianPasses) {
         while (uiState.guardianPasses.any { it.activeClaimUnlockAtUnix != null }) {
             delay(1_000L)
@@ -773,1013 +813,1088 @@ private fun SecurityAndSyncTabContent(
         }
     }
 
-    // Velocity Guard acknowledgment
-    var incidentStepUpPw by remember { mutableStateOf("") }
-
-    // Personal & Shared folders
-    var newPersonalFolderName by remember { mutableStateOf("") }
-    var renameTargetFolderId by remember { mutableStateOf<String?>(null) }
-    var renameFolderInput by remember { mutableStateOf("") }
-    var newSharedFolderName by remember { mutableStateOf("") }
-    var sharedInviteInputJson by remember { mutableStateOf("") }
-    var inviteTargetSharedFolderId by remember { mutableStateOf<String?>(null) }
-    var inviteMemberLabel by remember { mutableStateOf("") }
-    var inviteMemberCardJson by remember { mutableStateOf("") }
-    var revokeSharedStepUpPw by remember { mutableStateOf("") }
-
-    // SimpleLogin BYOK
-    var simpleloginApiKey by remember { mutableStateOf("") }
-    var simpleloginBaseUrl by remember { mutableStateOf("") }
-
-    // Trusted Contacts Owner Enrollment
-    var showOwnerConfigForm by remember { mutableStateOf(false) }
-    var ownerDisplayName by remember { mutableStateOf("") }
-    var ownerThreshold by remember { mutableIntStateOf(2) }
-    var ownerCooldownHours by remember { mutableIntStateOf(48) }
-    var ownerVerificationQuestion by remember { mutableStateOf("") }
-    val guardianDraftLabels = remember { mutableStateListOf("Contact 1", "Contact 2") }
-    val guardianDraftCards = remember { mutableStateListOf("", "") }
-    var ownerStepUpPw by remember { mutableStateOf("") }
-
-    // Trusted Contacts Guardian Helper
-    var guardianInviteToken by remember { mutableStateOf("") }
-    var guardianStepUpPw by remember { mutableStateOf("") }
-    var requestToken by remember { mutableStateOf("") }
-    var challengeToken by remember { mutableStateOf("") }
-
-    // Biometrics
-    var biometricStepUpPw by remember { mutableStateOf("") }
-    var biometricLabel by remember { mutableStateOf("Android Biometrics") }
-
-    // Distress PIN
-    var distressMasterPw by remember { mutableStateOf("") }
-    var distressNewPin by remember { mutableStateOf("") }
-    var distressConfirmPin by remember { mutableStateOf("") }
-    var distressCandidateVerify by remember { mutableStateOf("") }
-
-    // Master Password & CYQ1 Kit
-    var kitStepUpPw by remember { mutableStateOf("") }
-    var confirmKitRotation by remember { mutableStateOf(false) }
-    var currentMasterForRotate by remember { mutableStateOf("") }
-    var newMasterForRotate by remember { mutableStateOf("") }
-    var confirmMasterForRotate by remember { mutableStateOf("") }
-
-    // Authenticated Reset Local Vault
-    var resetMasterPw by remember { mutableStateOf("") }
-    var resetConfirmedSwitch by remember { mutableStateOf(false) }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // 1. Velocity Guard Forensics Banner
-        if (uiState.harvestIncidents.isNotEmpty() || uiState.status.pendingHarvestIncidents > 0u) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "Velocity Guard Burst Alert (${uiState.harvestIncidents.size})",
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFFFFB74D),
-                    )
-                    uiState.harvestIncidents.forEach { inc ->
-                        Text(
-                            text = "Blocked #10: ${inc.blockedTargetTitle ?: inc.blockedTargetId.take(8)} • Exposed in ${inc.windowSeconds}s window: ${inc.exposedItems.size}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        inc.exposedItems.forEach { exp ->
-                            val statusTag = if (exp.rotatedSinceIncident) "rotated" else "rotate recommended"
-                            Text(
-                                text = "  - ${exp.title} (${exp.accessKind}, $statusTag)",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                    CoyotePasswordField(
-                        value = incidentStepUpPw,
-                        onValueChange = { incidentStepUpPw = it },
-                        label = "Master Password to Acknowledge",
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = {
-                            val pw = incidentStepUpPw
-                            incidentStepUpPw = ""
-                            viewModel.acknowledgeHarvestIncidents(pw)
-                        },
-                        enabled = !uiState.isBusy && incidentStepUpPw.isNotEmpty(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Acknowledge & Clear Alert")
-                    }
-                }
-            }
-        }
+        SecurityVelocityGuardCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityBlindPoolSyncCard(
+            uiState = uiState,
+            viewModel = viewModel,
+            onPickSyncFolder = onPickSyncFolder,
+        )
+        SecurityFoldersCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecuritySimpleLoginCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityTrustedContactsCard(
+            uiState = uiState,
+            draft = draft,
+            nowUnix = nowUnix,
+            viewModel = viewModel,
+        )
+        SecurityBiometricsCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityDistressPinCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityMasterPasswordAndKitCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityResetLocalVaultCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        Spacer(Modifier.height(28.dp))
+    }
 
-        // 2. 512 KiB Blind-Pool Cloud Sync
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("512 KiB Blind-Pool Cloud Sync", fontWeight = FontWeight.SemiBold)
-                uiState.status.blindChannelId?.let { ch ->
-                    Text(
-                        text = "Channel: ${ch.take(16)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
+    SecurityTabDialogs(draft = draft, viewModel = viewModel)
+}
+
+@Composable
+private fun SecurityVelocityGuardCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    if (uiState.harvestIncidents.isEmpty() && uiState.status.pendingHarvestIncidents == 0u) {
+        return
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Velocity Guard Burst Alert (${uiState.harvestIncidents.size})",
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFFFFB74D),
+            )
+            uiState.harvestIncidents.forEach { inc ->
+                val blockedTitle = inc.blockedTargetTitle ?: inc.blockedTargetId.take(8)
                 Text(
-                    text = uiState.syncFolderLabel?.let { "SAF Folder: $it" }
-                        ?: "No Synced SAF Folder configured.",
+                    text = "Blocked #10: $blockedTitle • Exposed in ${inc.windowSeconds}s window: ${inc.exposedItems.size}",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onPickSyncFolder) {
-                        Text(if (uiState.hasSyncFolder) "Change SAF Folder" else "Select SAF Folder")
-                    }
-                    if (uiState.hasSyncFolder) {
-                        Button(
-                            onClick = viewModel::syncNow,
-                            enabled = !uiState.isBusy,
-                        ) {
-                            Text("Sync Now")
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Personal & Post-Quantum Shared Folders
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("Personal Folders", fontWeight = FontWeight.SemiBold)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = newPersonalFolderName,
-                        onValueChange = { newPersonalFolderName = it },
-                        label = { Text("New folder name") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            val name = newPersonalFolderName
-                            newPersonalFolderName = ""
-                            viewModel.createPersonalFolder(name)
-                        },
-                        enabled = !uiState.isBusy && newPersonalFolderName.isNotBlank(),
-                    ) {
-                        Text("Add")
-                    }
-                }
-                uiState.personalFolders.forEach { pf ->
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(pf.name, modifier = Modifier.weight(1f))
-                        TextButton(
-                            onClick = {
-                                renameTargetFolderId = pf.folderId
-                                renameFolderInput = pf.name
-                            }
-                        ) { Text("Rename") }
-                        TextButton(
-                            onClick = { viewModel.deletePersonalFolder(pf.folderId) }
-                        ) {
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-
-                HorizontalDivider()
-                Text("Post-Quantum Shared Folders", fontWeight = FontWeight.SemiBold)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = newSharedFolderName,
-                        onValueChange = { newSharedFolderName = it },
-                        label = { Text("New shared folder") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            val name = newSharedFolderName
-                            newSharedFolderName = ""
-                            viewModel.createSharedFolder(name)
-                        },
-                        enabled = !uiState.isBusy && newSharedFolderName.isNotBlank(),
-                    ) {
-                        Text("Create")
-                    }
-                }
-                OutlinedTextField(
-                    value = sharedInviteInputJson,
-                    onValueChange = { sharedInviteInputJson = it },
-                    label = { Text("Paste Shared Folder Invite JSON") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedButton(
-                    onClick = {
-                        val inv = sharedInviteInputJson
-                        sharedInviteInputJson = ""
-                        viewModel.acceptSharedFolderInvite(inv)
-                    },
-                    enabled = !uiState.isBusy && sharedInviteInputJson.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Accept Shared Folder Invite")
-                }
-
-                uiState.sharedFolders.forEach { sf ->
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "${sf.name} (epoch ${sf.keyEpoch}, ${sf.memberCount} members" +
-                                    (if (sf.isOwner) ", owner)" else ")"),
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { viewModel.loadSharedFolderMembers(sf.folderId) }
-                                ) {
-                                    Text("Members")
-                                }
-                                if (sf.isOwner) {
-                                    OutlinedButton(
-                                        onClick = { inviteTargetSharedFolderId = sf.folderId }
-                                    ) {
-                                        Text("Invite Member")
-                                    }
-                                }
-                            }
-                            val roster = uiState.sharedFolderMembers[sf.folderId]
-                            if (roster != null) {
-                                if (sf.isOwner && roster.any { !it.isOwner }) {
-                                    CoyotePasswordField(
-                                        value = revokeSharedStepUpPw,
-                                        onValueChange = { revokeSharedStepUpPw = it },
-                                        label = "Master Password to Revoke Member",
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                                roster.forEach { member ->
-                                    Row(
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            text = "${member.label} (${member.fingerprint.take(12)}…)" +
-                                                if (member.isOwner) " [Owner]" else "",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (sf.isOwner && !member.isOwner) {
-                                            TextButton(
-                                                onClick = {
-                                                    val pw = revokeSharedStepUpPw
-                                                    revokeSharedStepUpPw = ""
-                                                    viewModel.revokeSharedFolderMember(
-                                                        masterPassword = pw,
-                                                        folderId = sf.folderId,
-                                                        memberFingerprint = member.fingerprint,
-                                                    )
-                                                },
-                                                enabled = revokeSharedStepUpPw.isNotEmpty(),
-                                            ) {
-                                                Text("Revoke", color = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                uiState.exportedSharedInviteJson?.let { invJson ->
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.copyPublicField("Shared Folder Invite JSON", invJson)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Copy Minted Shared Invite JSON")
-                    }
-                }
-            }
-        }
-
-        // 4. SimpleLogin BYOK Email Aliases
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "SimpleLogin BYOK Email Aliases (" +
-                        (if (uiState.status.simpleloginConfigured) "Configured" else "Not Set") + ")",
-                    fontWeight = FontWeight.SemiBold,
-                )
-                CoyotePasswordField(
-                    value = simpleloginApiKey,
-                    onValueChange = { simpleloginApiKey = it },
-                    label = "SimpleLogin API Key",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = simpleloginBaseUrl,
-                    onValueChange = { simpleloginBaseUrl = it },
-                    label = { Text("Optional Custom HTTPS Base URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            val key = simpleloginApiKey
-                            val base = simpleloginBaseUrl
-                            simpleloginApiKey = ""
-                            viewModel.configureSimplelogin(key, base)
-                        },
-                        enabled = !uiState.isBusy && simpleloginApiKey.isNotBlank(),
-                    ) {
-                        Text("Save Key")
-                    }
-                    if (uiState.status.simpleloginConfigured) {
-                        OutlinedButton(
-                            onClick = { viewModel.configureSimplelogin(null, null) },
-                            enabled = !uiState.isBusy,
-                        ) {
-                            Text("Clear Key")
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5. Trusted Contact Emergency Recovery (ADR-036)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("Trusted Contact Emergency Recovery", fontWeight = FontWeight.SemiBold)
-                OutlinedButton(
-                    onClick = viewModel::copyContactCard,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Copy My .coyote-contact Public Card")
-                }
-
-                uiState.emergencyStatus?.let { emg ->
-                    if (emg.active) {
-                        Text(
-                            text = "Active Policy: ${emg.threshold}-of-${emg.totalGuardians} contacts, ${emg.cooldownHours}h waiting timer (epoch ${emg.policyEpoch})",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFFD54F),
-                        )
-                        if (emg.guardianLabels.isNotEmpty()) {
-                            Text(
-                                text = "Contacts: ${emg.guardianLabels.joinToString(", ")}",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = { showOwnerConfigForm = !showOwnerConfigForm },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                inc.exposedItems.forEach { exp ->
+                    val statusTag = if (exp.rotatedSinceIncident) "rotated" else "rotate recommended"
                     Text(
-                        if (showOwnerConfigForm) {
-                            "Hide Owner Enrollment"
-                        } else {
-                            "Configure My Trusted Contacts"
-                        }
+                        text = "  - ${exp.title} (${exp.accessKind}, $statusTag)",
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
+            }
+            CoyotePasswordField(
+                value = draft.incidentStepUpPw,
+                onValueChange = { draft.incidentStepUpPw = it },
+                label = "Master Password to Acknowledge",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val pw = draft.incidentStepUpPw
+                    draft.incidentStepUpPw = ""
+                    viewModel.acknowledgeHarvestIncidents(pw)
+                },
+                enabled = !uiState.isBusy && draft.incidentStepUpPw.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Acknowledge & Clear Alert")
+            }
+        }
+    }
+}
 
-                if (showOwnerConfigForm) {
-                    OutlinedTextField(
-                        value = ownerDisplayName,
-                        onValueChange = { ownerDisplayName = it },
-                        label = { Text("Your Display Name (shown on Contact Passes)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = ownerVerificationQuestion,
-                        onValueChange = { ownerVerificationQuestion = it },
-                        label = { Text("Optional live-call verification question") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text("Waiting Timer:")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(0, 24, 48, 72).forEach { hrs ->
-                            FilterChip(
-                                selected = ownerCooldownHours == hrs,
-                                onClick = { ownerCooldownHours = hrs },
-                                label = { Text("${hrs}h") },
-                            )
-                        }
+@Composable
+private fun SecurityBlindPoolSyncCard(
+    uiState: CoyoteUiState,
+    viewModel: CoyoteMobileViewModel,
+    onPickSyncFolder: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("512 KiB Blind-Pool Cloud Sync", fontWeight = FontWeight.SemiBold)
+            val blindChannelId = uiState.status.blindChannelId
+            if (blindChannelId != null) {
+                Text(
+                    text = "Channel: ${blindChannelId.take(16)}…",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            val folderLabel = uiState.syncFolderLabel
+            Text(
+                text = if (folderLabel != null) {
+                    "SAF Folder: $folderLabel"
+                } else {
+                    "No Synced SAF Folder configured."
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onPickSyncFolder) {
+                    Text(if (uiState.hasSyncFolder) "Change SAF Folder" else "Select SAF Folder")
+                }
+                if (uiState.hasSyncFolder) {
+                    Button(
+                        onClick = viewModel::syncNow,
+                        enabled = !uiState.isBusy,
+                    ) {
+                        Text("Sync Now")
                     }
-                    Text("Quorum Threshold (${ownerThreshold} of ${guardianDraftLabels.size}):")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                if (ownerThreshold > 1) ownerThreshold -= 1
-                            }
-                        ) { Text("-") }
-                        OutlinedButton(
-                            onClick = {
-                                if (ownerThreshold < guardianDraftLabels.size) ownerThreshold += 1
-                            }
-                        ) { Text("+") }
-                        if (guardianDraftLabels.size < 8) {
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityFoldersCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Personal Folders", fontWeight = FontWeight.SemiBold)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = draft.newPersonalFolderName,
+                    onValueChange = { draft.newPersonalFolderName = it },
+                    label = { Text("New folder name") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = {
+                        val name = draft.newPersonalFolderName
+                        draft.newPersonalFolderName = ""
+                        viewModel.createPersonalFolder(name)
+                    },
+                    enabled = !uiState.isBusy && draft.newPersonalFolderName.isNotBlank(),
+                ) {
+                    Text("Add")
+                }
+            }
+            uiState.personalFolders.forEach { pf ->
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(pf.name, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = {
+                            draft.renameTargetFolderId = pf.folderId
+                            draft.renameFolderInput = pf.name
+                        }
+                    ) { Text("Rename") }
+                    TextButton(
+                        onClick = { viewModel.deletePersonalFolder(pf.folderId) }
+                    ) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            Text("Post-Quantum Shared Folders", fontWeight = FontWeight.SemiBold)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = draft.newSharedFolderName,
+                    onValueChange = { draft.newSharedFolderName = it },
+                    label = { Text("New shared folder") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = {
+                        val name = draft.newSharedFolderName
+                        draft.newSharedFolderName = ""
+                        viewModel.createSharedFolder(name)
+                    },
+                    enabled = !uiState.isBusy && draft.newSharedFolderName.isNotBlank(),
+                ) {
+                    Text("Create")
+                }
+            }
+            OutlinedTextField(
+                value = draft.sharedInviteInputJson,
+                onValueChange = { draft.sharedInviteInputJson = it },
+                label = { Text("Paste Shared Folder Invite JSON") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                onClick = {
+                    val inv = draft.sharedInviteInputJson
+                    draft.sharedInviteInputJson = ""
+                    viewModel.acceptSharedFolderInvite(inv)
+                },
+                enabled = !uiState.isBusy && draft.sharedInviteInputJson.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Accept Shared Folder Invite")
+            }
+
+            uiState.sharedFolders.forEach { sf ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "${sf.name} (epoch ${sf.keyEpoch}, ${sf.memberCount} members" +
+                                (if (sf.isOwner) ", owner)" else ")"),
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
-                                onClick = {
-                                    val next = guardianDraftLabels.size + 1
-                                    guardianDraftLabels.add("Contact $next")
-                                    guardianDraftCards.add("")
-                                }
-                            ) { Text("+ Add Contact") }
-                        }
-                    }
-
-                    for (idx in guardianDraftLabels.indices) {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                onClick = { viewModel.loadSharedFolderMembers(sf.folderId) }
                             ) {
+                                Text("Members")
+                            }
+                            if (sf.isOwner) {
+                                OutlinedButton(
+                                    onClick = { draft.inviteTargetSharedFolderId = sf.folderId }
+                                ) {
+                                    Text("Invite Member")
+                                }
+                            }
+                        }
+                        val roster = uiState.sharedFolderMembers[sf.folderId]
+                        if (roster != null) {
+                            if (sf.isOwner && roster.any { !it.isOwner }) {
+                                CoyotePasswordField(
+                                    value = draft.revokeSharedStepUpPw,
+                                    onValueChange = { draft.revokeSharedStepUpPw = it },
+                                    label = "Master Password to Revoke Member",
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            roster.forEach { member ->
                                 Row(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("Contact #${idx + 1}", fontWeight = FontWeight.Medium)
-                                    if (guardianDraftLabels.size > 1) {
+                                    Text(
+                                        text = "${member.label} (${member.fingerprint.take(12)}…)" +
+                                            if (member.isOwner) " [Owner]" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (sf.isOwner && !member.isOwner) {
                                         TextButton(
                                             onClick = {
-                                                guardianDraftLabels.removeAt(idx)
-                                                guardianDraftCards.removeAt(idx)
-                                                if (ownerThreshold > guardianDraftLabels.size) {
-                                                    ownerThreshold = guardianDraftLabels.size
-                                                }
-                                            }
+                                                val pw = draft.revokeSharedStepUpPw
+                                                draft.revokeSharedStepUpPw = ""
+                                                viewModel.revokeSharedFolderMember(
+                                                    masterPassword = pw,
+                                                    folderId = sf.folderId,
+                                                    memberFingerprint = member.fingerprint,
+                                                )
+                                            },
+                                            enabled = draft.revokeSharedStepUpPw.isNotEmpty(),
                                         ) {
-                                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                                            Text("Revoke", color = MaterialTheme.colorScheme.error)
                                         }
                                     }
                                 }
-                                OutlinedTextField(
-                                    value = guardianDraftLabels[idx],
-                                    onValueChange = { guardianDraftLabels[idx] = it },
-                                    label = { Text("Contact Label") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                OutlinedTextField(
-                                    value = guardianDraftCards[idx],
-                                    onValueChange = { guardianDraftCards[idx] = it },
-                                    label = { Text("Paste .coyote-contact JSON") },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
                             }
-                        }
-                    }
-
-                    CoyotePasswordField(
-                        value = ownerStepUpPw,
-                        onValueChange = { ownerStepUpPw = it },
-                        label = "Master Password",
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val pw = ownerStepUpPw
-                                ownerStepUpPw = ""
-                                val inputs = guardianDraftLabels.indices.map { i ->
-                                    MobileGuardianInput(
-                                        label = guardianDraftLabels[i].trim(),
-                                        contactCardJson = guardianDraftCards[i].trim(),
-                                    )
-                                }
-                                viewModel.configureTrustedContacts(
-                                    masterPassword = pw,
-                                    ownerDisplayName = ownerDisplayName,
-                                    threshold = ownerThreshold.toUByte(),
-                                    cooldownHours = ownerCooldownHours.toUShort(),
-                                    verificationQuestion = ownerVerificationQuestion,
-                                    guardians = inputs,
-                                )
-                            },
-                            enabled = !uiState.isBusy &&
-                                ownerStepUpPw.isNotEmpty() &&
-                                ownerDisplayName.isNotBlank() &&
-                                guardianDraftCards.all { it.isNotBlank() },
-                        ) {
-                            Text("Save Policy & Mint Invites")
-                        }
-                        if (uiState.status.emergencyRecoveryActive) {
-                            OutlinedButton(
-                                onClick = {
-                                    val pw = ownerStepUpPw
-                                    ownerStepUpPw = ""
-                                    viewModel.disableTrustedContacts(pw)
-                                },
-                                enabled = !uiState.isBusy && ownerStepUpPw.isNotEmpty(),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error,
-                                ),
-                            ) {
-                                Text("Disable")
-                            }
-                        }
-                    }
-                }
-
-                uiState.issuedInvites.forEach { inv ->
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.copyPublicField(
-                                "CYGI1 Invite for ${inv.label}",
-                                inv.inviteToken,
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Copy CYGI1 Invite for ${inv.label} (#${inv.guardianIndex})")
-                    }
-                }
-
-                HorizontalDivider()
-                Text("Help a Friend Recover (Guardian Passes)", fontWeight = FontWeight.SemiBold)
-                OutlinedTextField(
-                    value = guardianInviteToken,
-                    onValueChange = { guardianInviteToken = it },
-                    label = { Text("Paste CYGI1-... Contact Invite") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        val tok = guardianInviteToken
-                        guardianInviteToken = ""
-                        viewModel.acceptGuardianInvite(tok)
-                    },
-                    enabled = !uiState.isBusy && guardianInviteToken.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Accept Trusted Contact Pass")
-                }
-
-                if (uiState.guardianPasses.isNotEmpty()) {
-                    CoyotePasswordField(
-                        value = guardianStepUpPw,
-                        onValueChange = { guardianStepUpPw = it },
-                        label = "Your Master Password (Required to Approve)",
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = requestToken,
-                        onValueChange = {
-                            requestToken = it
-                            viewModel.inspectRequest(it)
-                        },
-                        label = { Text("Step 1: Paste CYER1-... Request Token") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    uiState.inspectedRequest?.let { info ->
-                        Text(
-                            text = "4-Word Safety Phrase: ${info.sasPhrase}",
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFFFD54F),
-                        )
-                        info.requesterNote?.let { note ->
-                            Text("Requester Note: $note", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                    OutlinedTextField(
-                        value = challengeToken,
-                        onValueChange = { challengeToken = it },
-                        label = { Text("Step 2: Paste CYEC1-... Challenge Ticket") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    uiState.guardianPasses.forEach { pass ->
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = "${pass.ownerDisplayName} (Contact #${pass.guardianIndex}, ${pass.threshold}/${pass.totalGuardians}, ${pass.cooldownHours}h timer)",
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                pass.verificationQuestion?.let { question ->
-                                    Text(
-                                        text = "Live-Call Prompt: $question",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFFFFD54F),
-                                    )
-                                }
-                                pass.activeClaimSasPhrase?.let { claimSas ->
-                                    Text(
-                                        text = "Active Claim Safety Phrase: $claimSas",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                                pass.activeClaimRequesterNote?.let { note ->
-                                    Text(
-                                        text = "Claim Note: $note",
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                }
-                                pass.activeClaimUnlockAtUnix?.let { unlockUnix ->
-                                    val remaining = unlockUnix - nowUnix
-                                    Text(
-                                        text = if (remaining > 0L) {
-                                            "Cooldown Remaining: ${formatRemainingDuration(remaining)}"
-                                        } else {
-                                            "Cooldown Satisfied — Ready to Approve"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (remaining > 0L) Color(0xFFFFB74D) else Color(0xFF81C784),
-                                    )
-                                }
-
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val pw = guardianStepUpPw
-                                            guardianStepUpPw = ""
-                                            viewModel.startOrExportLocator(
-                                                passId = pass.passId,
-                                                requestToken = requestToken,
-                                                masterPassword = pw,
-                                            )
-                                        },
-                                        enabled = !uiState.isBusy &&
-                                            requestToken.isNotBlank() &&
-                                            guardianStepUpPw.isNotEmpty(),
-                                    ) {
-                                        Text("Step 1: CYEL1")
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            val pw = guardianStepUpPw
-                                            guardianStepUpPw = ""
-                                            viewModel.approveShareChallenge(
-                                                passId = pass.passId,
-                                                challengeToken = challengeToken,
-                                                masterPassword = pw,
-                                                requestToken = requestToken.ifBlank { null },
-                                            )
-                                        },
-                                        enabled = !uiState.isBusy &&
-                                            challengeToken.isNotBlank() &&
-                                            guardianStepUpPw.isNotEmpty(),
-                                    ) {
-                                        Text("Step 2: CYRS1")
-                                    }
-                                    if (pass.activeClaimUnlockAtUnix != null) {
-                                        TextButton(
-                                            onClick = { viewModel.cancelGuardianClaim(pass.passId) }
-                                        ) {
-                                            Text("Cancel Claim")
-                                        }
-                                    }
-                                    TextButton(
-                                        onClick = { viewModel.deleteGuardianPass(pass.passId) }
-                                    ) {
-                                        Text("Delete Pass", color = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    uiState.exportedReplyToken?.let { reply ->
-                        Button(
-                            onClick = {
-                                viewModel.copyPublicField("Recovery Reply Token", reply)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Copy Reply Token (${reply.take(12)}…)")
                         }
                     }
                 }
             }
-        }
 
-        // 6. Biometric AutoFill Enable & Disable
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Biometric AutoFill (" +
-                        (if (uiState.status.biometricEnrolled) "Enabled" else "Disabled") + ")",
-                    fontWeight = FontWeight.SemiBold,
-                )
-                CoyotePasswordField(
-                    value = biometricStepUpPw,
-                    onValueChange = { biometricStepUpPw = it },
-                    label = "Current Master Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (!uiState.status.biometricEnrolled) {
-                    OutlinedTextField(
-                        value = biometricLabel,
-                        onValueChange = { biometricLabel = it },
-                        label = { Text("Biometric Slot Label") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = {
-                            val pw = biometricStepUpPw
-                            biometricStepUpPw = ""
-                            viewModel.enrollBiometrics(pw, biometricLabel)
-                        },
-                        enabled = !uiState.isBusy && biometricStepUpPw.isNotEmpty(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Enable Biometric AutoFill")
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = {
-                            val pw = biometricStepUpPw
-                            biometricStepUpPw = ""
-                            viewModel.revokeBiometrics(pw)
-                        },
-                        enabled = !uiState.isBusy && biometricStepUpPw.isNotEmpty(),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Disable Biometric AutoFill")
-                    }
-                }
-            }
-        }
-
-        // 7. Emergency Distress PIN (Enroll + Confirm, Verify, Clear)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Emergency Distress PIN (" +
-                        (if (uiState.status.distressConfigured) "Configured" else "Not Set") + ")",
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Entering your Distress PIN at any Coyote password unlock screen shreds local SQLite unlock headers and destroys local device keys without touching your synced cloud Data Folder.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                CoyotePasswordField(
-                    value = distressMasterPw,
-                    onValueChange = { distressMasterPw = it },
-                    label = "Current Master Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                CoyotePasswordField(
-                    value = distressNewPin,
-                    onValueChange = { distressNewPin = it },
-                    label = "New Emergency Distress PIN (>= 8 chars)",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                CoyotePasswordField(
-                    value = distressConfirmPin,
-                    onValueChange = { distressConfirmPin = it },
-                    label = "Confirm Emergency Distress PIN",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            val pw = distressMasterPw
-                            val pin = distressNewPin
-                            distressMasterPw = ""
-                            distressNewPin = ""
-                            distressConfirmPin = ""
-                            viewModel.setDistressPin(pw, pin)
-                        },
-                        enabled = !uiState.isBusy &&
-                            distressMasterPw.isNotEmpty() &&
-                            distressNewPin.length >= 8 &&
-                            distressNewPin == distressConfirmPin,
-                    ) {
-                        Text("Enroll PIN")
-                    }
-                    if (uiState.status.distressConfigured) {
-                        OutlinedButton(
-                            onClick = {
-                                val pw = distressMasterPw
-                                distressMasterPw = ""
-                                viewModel.clearDistressPin(pw)
-                            },
-                            enabled = !uiState.isBusy && distressMasterPw.isNotEmpty(),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error,
-                            ),
-                        ) {
-                            Text("Clear PIN")
-                        }
-                    }
-                }
-
-                HorizontalDivider()
-                Text("Non-Destructive Distress PIN Check", style = MaterialTheme.typography.labelLarge)
-                CoyotePasswordField(
-                    value = distressCandidateVerify,
-                    onValueChange = { distressCandidateVerify = it },
-                    label = "Test Candidate Distress PIN",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            val exportedInvite = uiState.exportedSharedInviteJson
+            if (exportedInvite != null) {
                 OutlinedButton(
                     onClick = {
-                        val candidate = distressCandidateVerify
-                        distressCandidateVerify = ""
-                        viewModel.verifyDistressPin(candidate)
+                        viewModel.copyPublicField("Shared Folder Invite JSON", exportedInvite)
                     },
-                    enabled = !uiState.isBusy && distressCandidateVerify.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Verify Distress PIN (Non-Destructive)")
+                    Text("Copy Minted Shared Invite JSON")
                 }
             }
         }
+    }
+}
 
-        // 8. Master Password & CYQ1 Recovery Kit View / Rotation
+@Composable
+private fun SecuritySimpleLoginCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "SimpleLogin BYOK Email Aliases (" +
+                    (if (uiState.status.simpleloginConfigured) "Configured" else "Not Set") + ")",
+                fontWeight = FontWeight.SemiBold,
+            )
+            CoyotePasswordField(
+                value = draft.simpleloginApiKey,
+                onValueChange = { draft.simpleloginApiKey = it },
+                label = "SimpleLogin API Key",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = draft.simpleloginBaseUrl,
+                onValueChange = { draft.simpleloginBaseUrl = it },
+                label = { Text("Optional Custom HTTPS Base URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val key = draft.simpleloginApiKey
+                        val base = draft.simpleloginBaseUrl
+                        draft.simpleloginApiKey = ""
+                        viewModel.configureSimplelogin(key, base)
+                    },
+                    enabled = !uiState.isBusy && draft.simpleloginApiKey.isNotBlank(),
+                ) {
+                    Text("Save Key")
+                }
+                if (uiState.status.simpleloginConfigured) {
+                    OutlinedButton(
+                        onClick = { viewModel.configureSimplelogin(null, null) },
+                        enabled = !uiState.isBusy,
+                    ) {
+                        Text("Clear Key")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SecurityTrustedContactsCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    nowUnix: Long,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Trusted Contact Emergency Recovery", fontWeight = FontWeight.SemiBold)
+            OutlinedButton(
+                onClick = viewModel::copyContactCard,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Copy My .coyote-contact Public Card")
+            }
+
+            val emg = uiState.emergencyStatus
+            if (emg != null && emg.active) {
+                Text(
+                    text = "Active Policy: ${emg.threshold}-of-${emg.totalGuardians} contacts, ${emg.cooldownHours}h waiting timer (epoch ${emg.policyEpoch})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFFD54F),
+                )
+                if (emg.guardianLabels.isNotEmpty()) {
+                    Text(
+                        text = "Contacts: ${emg.guardianLabels.joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = { draft.showOwnerConfigForm = !draft.showOwnerConfigForm },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    if (draft.showOwnerConfigForm) {
+                        "Hide Owner Enrollment"
+                    } else {
+                        "Configure My Trusted Contacts"
+                    }
+                )
+            }
+
+            if (draft.showOwnerConfigForm) {
+                SecurityOwnerTrustedContactsForm(
+                    uiState = uiState,
+                    draft = draft,
+                    viewModel = viewModel,
+                )
+            }
+
+            uiState.issuedInvites.forEach { inv ->
+                OutlinedButton(
+                    onClick = {
+                        viewModel.copyPublicField(
+                            "CYGI1 Invite for ${inv.label}",
+                            inv.inviteToken,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Copy CYGI1 Invite for ${inv.label} (#${inv.guardianIndex})")
+                }
+            }
+
+            HorizontalDivider()
+            SecurityGuardianHelperSection(
+                uiState = uiState,
+                draft = draft,
+                nowUnix = nowUnix,
+                viewModel = viewModel,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SecurityOwnerTrustedContactsForm(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    OutlinedTextField(
+        value = draft.ownerDisplayName,
+        onValueChange = { draft.ownerDisplayName = it },
+        label = { Text("Your Display Name (shown on Contact Passes)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.ownerVerificationQuestion,
+        onValueChange = { draft.ownerVerificationQuestion = it },
+        label = { Text("Optional live-call verification question") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Text("Waiting Timer:")
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(0, 24, 48, 72).forEach { hrs ->
+            FilterChip(
+                selected = draft.ownerCooldownHours == hrs,
+                onClick = { draft.ownerCooldownHours = hrs },
+                label = { Text("${hrs}h") },
+            )
+        }
+    }
+    Text("Quorum Threshold (${draft.ownerThreshold} of ${draft.guardianDraftLabels.size}):")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = {
+                if (draft.ownerThreshold > 1) draft.ownerThreshold -= 1
+            }
+        ) { Text("-") }
+        OutlinedButton(
+            onClick = {
+                if (draft.ownerThreshold < draft.guardianDraftLabels.size) {
+                    draft.ownerThreshold += 1
+                }
+            }
+        ) { Text("+") }
+        if (draft.guardianDraftLabels.size < 8) {
+            OutlinedButton(
+                onClick = {
+                    val next = draft.guardianDraftLabels.size + 1
+                    draft.guardianDraftLabels.add("Contact $next")
+                    draft.guardianDraftCards.add("")
+                }
+            ) { Text("+ Add Contact") }
+        }
+    }
+
+    for (idx in draft.guardianDraftLabels.indices) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text("Master Password & CYQ1 Recovery Kit", fontWeight = FontWeight.SemiBold)
-                CoyotePasswordField(
-                    value = kitStepUpPw,
-                    onValueChange = { kitStepUpPw = it },
-                    label = "Current Master Password",
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Contact #${idx + 1}", fontWeight = FontWeight.Medium)
+                    if (draft.guardianDraftLabels.size > 1) {
+                        TextButton(
+                            onClick = {
+                                draft.guardianDraftLabels.removeAt(idx)
+                                draft.guardianDraftCards.removeAt(idx)
+                                if (draft.ownerThreshold > draft.guardianDraftLabels.size) {
+                                    draft.ownerThreshold = draft.guardianDraftLabels.size
+                                }
+                            }
+                        ) {
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = draft.guardianDraftLabels[idx],
+                    onValueChange = { draft.guardianDraftLabels[idx] = it },
+                    label = { Text("Contact Label") },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft.guardianDraftCards[idx],
+                    onValueChange = { draft.guardianDraftCards[idx] = it },
+                    label = { Text("Paste .coyote-contact JSON") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    CoyotePasswordField(
+        value = draft.ownerStepUpPw,
+        onValueChange = { draft.ownerStepUpPw = it },
+        label = "Master Password",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = {
+                val pw = draft.ownerStepUpPw
+                draft.ownerStepUpPw = ""
+                val inputs = draft.guardianDraftLabels.indices.map { i ->
+                    MobileGuardianInput(
+                        label = draft.guardianDraftLabels[i].trim(),
+                        contactCardJson = draft.guardianDraftCards[i].trim(),
+                    )
+                }
+                viewModel.configureTrustedContacts(
+                    masterPassword = pw,
+                    ownerDisplayName = draft.ownerDisplayName,
+                    threshold = draft.ownerThreshold.toUByte(),
+                    cooldownHours = draft.ownerCooldownHours.toUShort(),
+                    verificationQuestion = draft.ownerVerificationQuestion,
+                    guardians = inputs,
+                )
+            },
+            enabled = !uiState.isBusy &&
+                draft.ownerStepUpPw.isNotEmpty() &&
+                draft.ownerDisplayName.isNotBlank() &&
+                draft.guardianDraftCards.all { it.isNotBlank() },
+        ) {
+            Text("Save Policy & Mint Invites")
+        }
+        if (uiState.status.emergencyRecoveryActive) {
+            OutlinedButton(
+                onClick = {
+                    val pw = draft.ownerStepUpPw
+                    draft.ownerStepUpPw = ""
+                    viewModel.disableTrustedContacts(pw)
+                },
+                enabled = !uiState.isBusy && draft.ownerStepUpPw.isNotEmpty(),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                Text("Disable")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SecurityGuardianHelperSection(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    nowUnix: Long,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Text("Help a Friend Recover (Guardian Passes)", fontWeight = FontWeight.SemiBold)
+    OutlinedTextField(
+        value = draft.guardianInviteToken,
+        onValueChange = { draft.guardianInviteToken = it },
+        label = { Text("Paste CYGI1-... Contact Invite") },
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Button(
+        onClick = {
+            val tok = draft.guardianInviteToken
+            draft.guardianInviteToken = ""
+            viewModel.acceptGuardianInvite(tok)
+        },
+        enabled = !uiState.isBusy && draft.guardianInviteToken.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("Accept Trusted Contact Pass")
+    }
+
+    if (uiState.guardianPasses.isEmpty()) {
+        return
+    }
+    CoyotePasswordField(
+        value = draft.guardianStepUpPw,
+        onValueChange = { draft.guardianStepUpPw = it },
+        label = "Your Master Password (Required to Approve)",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.requestToken,
+        onValueChange = {
+            draft.requestToken = it
+            viewModel.inspectRequest(it)
+        },
+        label = { Text("Step 1: Paste CYER1-... Request Token") },
+        modifier = Modifier.fillMaxWidth(),
+    )
+    val inspected = uiState.inspectedRequest
+    if (inspected != null) {
+        Text(
+            text = "4-Word Safety Phrase: ${inspected.sasPhrase}",
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFFFFD54F),
+        )
+        val note = inspected.requesterNote
+        if (note != null) {
+            Text("Requester Note: $note", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    OutlinedTextField(
+        value = draft.challengeToken,
+        onValueChange = { draft.challengeToken = it },
+        label = { Text("Step 2: Paste CYEC1-... Challenge Ticket") },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    uiState.guardianPasses.forEach { pass ->
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "${pass.ownerDisplayName} (Contact #${pass.guardianIndex}, ${pass.threshold}/${pass.totalGuardians}, ${pass.cooldownHours}h timer)",
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val question = pass.verificationQuestion
+                if (question != null) {
+                    Text(
+                        text = "Live-Call Prompt: $question",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFFD54F),
+                    )
+                }
+                val claimSas = pass.activeClaimSasPhrase
+                if (claimSas != null) {
+                    Text(
+                        text = "Active Claim Safety Phrase: $claimSas",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                val claimNote = pass.activeClaimRequesterNote
+                if (claimNote != null) {
+                    Text(
+                        text = "Claim Note: $claimNote",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                val unlockUnix = pass.activeClaimUnlockAtUnix
+                if (unlockUnix != null) {
+                    val remaining = unlockUnix - nowUnix
+                    Text(
+                        text = if (remaining > 0L) {
+                            "Cooldown Remaining: ${formatRemainingDuration(remaining)}"
+                        } else {
+                            "Cooldown Satisfied — Ready to Approve"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (remaining > 0L) Color(0xFFFFB74D) else Color(0xFF81C784),
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     OutlinedButton(
                         onClick = {
-                            val pw = kitStepUpPw
-                            kitStepUpPw = ""
-                            viewModel.viewRecoveryKit(pw)
+                            val pw = draft.guardianStepUpPw
+                            draft.guardianStepUpPw = ""
+                            viewModel.startOrExportLocator(
+                                passId = pass.passId,
+                                requestToken = draft.requestToken,
+                                masterPassword = pw,
+                            )
                         },
-                        enabled = !uiState.isBusy && kitStepUpPw.isNotEmpty(),
-                        modifier = Modifier.weight(1f),
+                        enabled = !uiState.isBusy &&
+                            draft.requestToken.isNotBlank() &&
+                            draft.guardianStepUpPw.isNotEmpty(),
                     ) {
-                        Text("View CYQ1 Kit")
+                        Text("Step 1: CYEL1")
                     }
                     OutlinedButton(
-                        onClick = { confirmKitRotation = true },
-                        enabled = !uiState.isBusy && kitStepUpPw.isNotEmpty(),
-                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val pw = draft.guardianStepUpPw
+                            draft.guardianStepUpPw = ""
+                            viewModel.approveShareChallenge(
+                                passId = pass.passId,
+                                challengeToken = draft.challengeToken,
+                                masterPassword = pw,
+                                requestToken = draft.requestToken.ifBlank { null },
+                            )
+                        },
+                        enabled = !uiState.isBusy &&
+                            draft.challengeToken.isNotBlank() &&
+                            draft.guardianStepUpPw.isNotEmpty(),
                     ) {
-                        Text("Rotate CYQ1 Kit")
+                        Text("Step 2: CYRS1")
                     }
-                }
-
-                HorizontalDivider()
-                Text("Rotate Master Password", style = MaterialTheme.typography.labelLarge)
-                CoyotePasswordField(
-                    value = currentMasterForRotate,
-                    onValueChange = { currentMasterForRotate = it },
-                    label = "Current Master Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                CoyotePasswordField(
-                    value = newMasterForRotate,
-                    onValueChange = { newMasterForRotate = it },
-                    label = "New Master Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                CoyotePasswordField(
-                    value = confirmMasterForRotate,
-                    onValueChange = { confirmMasterForRotate = it },
-                    label = "Confirm New Master Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        val cur = currentMasterForRotate
-                        val nxt = newMasterForRotate
-                        currentMasterForRotate = ""
-                        newMasterForRotate = ""
-                        confirmMasterForRotate = ""
-                        viewModel.rotateMasterPassword(cur, nxt)
-                    },
-                    enabled = !uiState.isBusy &&
-                        currentMasterForRotate.isNotEmpty() &&
-                        newMasterForRotate.isNotEmpty() &&
-                        newMasterForRotate == confirmMasterForRotate,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Rotate Master Password")
+                    if (pass.activeClaimUnlockAtUnix != null) {
+                        TextButton(
+                            onClick = { viewModel.cancelGuardianClaim(pass.passId) }
+                        ) {
+                            Text("Cancel Claim")
+                        }
+                    }
+                    TextButton(
+                        onClick = { viewModel.deleteGuardianPass(pass.passId) }
+                    ) {
+                        Text("Delete Pass", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
+    }
 
-        // 9. Danger Zone — Authenticated Reset Local Vault
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Reset Local Vault Cache",
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                Text(
-                    text = "Destroys local SQLite cache and Android Keystore device keys on this phone without deleting your synced cloud Data Folder.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                CoyotePasswordField(
-                    value = resetMasterPw,
-                    onValueChange = { resetMasterPw = it },
-                    label = "Current Master Password",
+    val reply = uiState.exportedReplyToken
+    if (reply != null) {
+        Button(
+            onClick = {
+                viewModel.copyPublicField("Recovery Reply Token", reply)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Copy Reply Token (${reply.take(12)}…)")
+        }
+    }
+}
+
+@Composable
+private fun SecurityBiometricsCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Biometric AutoFill (" +
+                    (if (uiState.status.biometricEnrolled) "Enabled" else "Disabled") + ")",
+                fontWeight = FontWeight.SemiBold,
+            )
+            CoyotePasswordField(
+                value = draft.biometricStepUpPw,
+                onValueChange = { draft.biometricStepUpPw = it },
+                label = "Current Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (!uiState.status.biometricEnrolled) {
+                OutlinedTextField(
+                    value = draft.biometricLabel,
+                    onValueChange = { draft.biometricLabel = it },
+                    label = { Text("Biometric Slot Label") },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(
-                        checked = resetConfirmedSwitch,
-                        onCheckedChange = { resetConfirmedSwitch = it },
-                    )
-                    Text(
-                        text = "I have my CYQ1 kit & Master Password",
-                        modifier = Modifier.padding(start = 10.dp),
-                    )
-                }
                 Button(
                     onClick = {
-                        val pw = resetMasterPw
-                        resetMasterPw = ""
-                        resetConfirmedSwitch = false
-                        viewModel.resetLocalVaultAuthenticated(pw)
+                        val pw = draft.biometricStepUpPw
+                        draft.biometricStepUpPw = ""
+                        viewModel.enrollBiometrics(pw, draft.biometricLabel)
                     },
-                    enabled = !uiState.isBusy && resetMasterPw.isNotEmpty() && resetConfirmedSwitch,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
+                    enabled = !uiState.isBusy && draft.biometricStepUpPw.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Enable Biometric AutoFill")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = {
+                        val pw = draft.biometricStepUpPw
+                        draft.biometricStepUpPw = ""
+                        viewModel.revokeBiometrics(pw)
+                    },
+                    enabled = !uiState.isBusy && draft.biometricStepUpPw.isNotEmpty(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Reset Local Vault")
+                    Text("Disable Biometric AutoFill")
                 }
             }
         }
-
-        Spacer(Modifier.height(28.dp))
     }
+}
 
-    if (renameTargetFolderId != null) {
+@Composable
+private fun SecurityDistressPinCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Emergency Distress PIN (" +
+                    (if (uiState.status.distressConfigured) "Configured" else "Not Set") + ")",
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Entering your Distress PIN at any Coyote password unlock screen shreds local SQLite unlock headers and destroys local device keys without touching your synced cloud Data Folder.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            CoyotePasswordField(
+                value = draft.distressMasterPw,
+                onValueChange = { draft.distressMasterPw = it },
+                label = "Current Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            CoyotePasswordField(
+                value = draft.distressNewPin,
+                onValueChange = { draft.distressNewPin = it },
+                label = "New Emergency Distress PIN (>= 8 chars)",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            CoyotePasswordField(
+                value = draft.distressConfirmPin,
+                onValueChange = { draft.distressConfirmPin = it },
+                label = "Confirm Emergency Distress PIN",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val pw = draft.distressMasterPw
+                        val pin = draft.distressNewPin
+                        draft.distressMasterPw = ""
+                        draft.distressNewPin = ""
+                        draft.distressConfirmPin = ""
+                        viewModel.setDistressPin(pw, pin)
+                    },
+                    enabled = !uiState.isBusy &&
+                        draft.distressMasterPw.isNotEmpty() &&
+                        draft.distressNewPin.length >= 8 &&
+                        draft.distressNewPin == draft.distressConfirmPin,
+                ) {
+                    Text("Enroll PIN")
+                }
+                if (uiState.status.distressConfigured) {
+                    OutlinedButton(
+                        onClick = {
+                            val pw = draft.distressMasterPw
+                            draft.distressMasterPw = ""
+                            viewModel.clearDistressPin(pw)
+                        },
+                        enabled = !uiState.isBusy && draft.distressMasterPw.isNotEmpty(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Clear PIN")
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            Text("Non-Destructive Distress PIN Check", style = MaterialTheme.typography.labelLarge)
+            CoyotePasswordField(
+                value = draft.distressCandidateVerify,
+                onValueChange = { draft.distressCandidateVerify = it },
+                label = "Test Candidate Distress PIN",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                onClick = {
+                    val candidate = draft.distressCandidateVerify
+                    draft.distressCandidateVerify = ""
+                    viewModel.verifyDistressPin(candidate)
+                },
+                enabled = !uiState.isBusy && draft.distressCandidateVerify.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Verify Distress PIN (Non-Destructive)")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityMasterPasswordAndKitCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Master Password & CYQ1 Recovery Kit", fontWeight = FontWeight.SemiBold)
+            CoyotePasswordField(
+                value = draft.kitStepUpPw,
+                onValueChange = { draft.kitStepUpPw = it },
+                label = "Current Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val pw = draft.kitStepUpPw
+                        draft.kitStepUpPw = ""
+                        viewModel.viewRecoveryKit(pw)
+                    },
+                    enabled = !uiState.isBusy && draft.kitStepUpPw.isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("View CYQ1 Kit")
+                }
+                OutlinedButton(
+                    onClick = { draft.confirmKitRotation = true },
+                    enabled = !uiState.isBusy && draft.kitStepUpPw.isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Rotate CYQ1 Kit")
+                }
+            }
+
+            HorizontalDivider()
+            Text("Rotate Master Password", style = MaterialTheme.typography.labelLarge)
+            CoyotePasswordField(
+                value = draft.currentMasterForRotate,
+                onValueChange = { draft.currentMasterForRotate = it },
+                label = "Current Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            CoyotePasswordField(
+                value = draft.newMasterForRotate,
+                onValueChange = { draft.newMasterForRotate = it },
+                label = "New Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            CoyotePasswordField(
+                value = draft.confirmMasterForRotate,
+                onValueChange = { draft.confirmMasterForRotate = it },
+                label = "Confirm New Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val cur = draft.currentMasterForRotate
+                    val nxt = draft.newMasterForRotate
+                    draft.currentMasterForRotate = ""
+                    draft.newMasterForRotate = ""
+                    draft.confirmMasterForRotate = ""
+                    viewModel.rotateMasterPassword(cur, nxt)
+                },
+                enabled = !uiState.isBusy &&
+                    draft.currentMasterForRotate.isNotEmpty() &&
+                    draft.newMasterForRotate.isNotEmpty() &&
+                    draft.newMasterForRotate == draft.confirmMasterForRotate,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Rotate Master Password")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityResetLocalVaultCard(
+    uiState: CoyoteUiState,
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Reset Local Vault Cache",
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Text(
+                text = "Destroys local SQLite cache and Android Keystore device keys on this phone without deleting your synced cloud Data Folder.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            CoyotePasswordField(
+                value = draft.resetMasterPw,
+                onValueChange = { draft.resetMasterPw = it },
+                label = "Current Master Password",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = draft.resetConfirmedSwitch,
+                    onCheckedChange = { draft.resetConfirmedSwitch = it },
+                )
+                Text(
+                    text = "I have my CYQ1 kit & Master Password",
+                    modifier = Modifier.padding(start = 10.dp),
+                )
+            }
+            Button(
+                onClick = {
+                    val pw = draft.resetMasterPw
+                    draft.resetMasterPw = ""
+                    draft.resetConfirmedSwitch = false
+                    viewModel.resetLocalVaultAuthenticated(pw)
+                },
+                enabled = !uiState.isBusy && draft.resetMasterPw.isNotEmpty() && draft.resetConfirmedSwitch,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Reset Local Vault")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityTabDialogs(
+    draft: SecurityTabDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    val renameFolderId = draft.renameTargetFolderId
+    if (renameFolderId != null) {
         AlertDialog(
-            onDismissRequest = { renameTargetFolderId = null },
+            onDismissRequest = { draft.renameTargetFolderId = null },
             title = { Text("Rename Personal Folder") },
             text = {
                 OutlinedTextField(
-                    value = renameFolderInput,
-                    onValueChange = { renameFolderInput = it },
+                    value = draft.renameFolderInput,
+                    onValueChange = { draft.renameFolderInput = it },
                     label = { Text("Folder Name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -1788,35 +1903,35 @@ private fun SecurityAndSyncTabContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        val fid = renameTargetFolderId ?: return@Button
-                        renameTargetFolderId = null
-                        viewModel.renamePersonalFolder(fid, renameFolderInput)
+                        draft.renameTargetFolderId = null
+                        viewModel.renamePersonalFolder(renameFolderId, draft.renameFolderInput)
                     },
-                    enabled = renameFolderInput.isNotBlank(),
+                    enabled = draft.renameFolderInput.isNotBlank(),
                 ) { Text("Save") }
             },
             dismissButton = {
-                TextButton(onClick = { renameTargetFolderId = null }) { Text("Cancel") }
+                TextButton(onClick = { draft.renameTargetFolderId = null }) { Text("Cancel") }
             },
         )
     }
 
-    if (inviteTargetSharedFolderId != null) {
+    val inviteFolderId = draft.inviteTargetSharedFolderId
+    if (inviteFolderId != null) {
         AlertDialog(
-            onDismissRequest = { inviteTargetSharedFolderId = null },
+            onDismissRequest = { draft.inviteTargetSharedFolderId = null },
             title = { Text("Invite Shared Folder Member") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = inviteMemberLabel,
-                        onValueChange = { inviteMemberLabel = it },
+                        value = draft.inviteMemberLabel,
+                        onValueChange = { draft.inviteMemberLabel = it },
                         label = { Text("Member Label") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
-                        value = inviteMemberCardJson,
-                        onValueChange = { inviteMemberCardJson = it },
+                        value = draft.inviteMemberCardJson,
+                        onValueChange = { draft.inviteMemberCardJson = it },
                         label = { Text("Paste .coyote-contact JSON") },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1825,26 +1940,25 @@ private fun SecurityAndSyncTabContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        val fid = inviteTargetSharedFolderId ?: return@Button
-                        val lbl = inviteMemberLabel
-                        val card = inviteMemberCardJson
-                        inviteTargetSharedFolderId = null
-                        inviteMemberLabel = ""
-                        inviteMemberCardJson = ""
-                        viewModel.inviteSharedFolderMember(fid, lbl, card)
+                        val lbl = draft.inviteMemberLabel
+                        val card = draft.inviteMemberCardJson
+                        draft.inviteTargetSharedFolderId = null
+                        draft.inviteMemberLabel = ""
+                        draft.inviteMemberCardJson = ""
+                        viewModel.inviteSharedFolderMember(inviteFolderId, lbl, card)
                     },
-                    enabled = inviteMemberLabel.isNotBlank() && inviteMemberCardJson.isNotBlank(),
+                    enabled = draft.inviteMemberLabel.isNotBlank() && draft.inviteMemberCardJson.isNotBlank(),
                 ) { Text("Mint Invite") }
             },
             dismissButton = {
-                TextButton(onClick = { inviteTargetSharedFolderId = null }) { Text("Cancel") }
+                TextButton(onClick = { draft.inviteTargetSharedFolderId = null }) { Text("Cancel") }
             },
         )
     }
 
-    if (confirmKitRotation) {
+    if (draft.confirmKitRotation) {
         AlertDialog(
-            onDismissRequest = { confirmKitRotation = false },
+            onDismissRequest = { draft.confirmKitRotation = false },
             title = { Text("Rotate CYQ1 Recovery Kit?") },
             text = {
                 Text(
@@ -1854,15 +1968,15 @@ private fun SecurityAndSyncTabContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        val pw = kitStepUpPw
-                        kitStepUpPw = ""
-                        confirmKitRotation = false
+                        val pw = draft.kitStepUpPw
+                        draft.kitStepUpPw = ""
+                        draft.confirmKitRotation = false
                         viewModel.rotateRecoveryKit(pw)
                     },
                 ) { Text("Rotate Kit") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmKitRotation = false }) { Text("Cancel") }
+                TextButton(onClick = { draft.confirmKitRotation = false }) { Text("Cancel") }
             },
         )
     }
@@ -1988,221 +2102,51 @@ internal fun UnifiedItemDetailDialog(
                     }
 
                     MobileItemType.PAYMENT_CARD -> {
-                        detail.card?.let { card ->
-                            if (card.cardholderName.isNotEmpty()) {
-                                DetailRow(
-                                    label = "Cardholder",
-                                    value = card.cardholderName,
-                                    onCopy = {
-                                        viewModel.copyPublicField("Cardholder", card.cardholderName)
-                                    },
-                                )
-                            }
-                            card.brand?.let { Text("Brand: $it", style = MaterialTheme.typography.bodySmall) }
-                            if (card.cardNumber.isNotEmpty()) {
-                                SecretDetailRow(
-                                    label = "Card Number",
-                                    value = card.cardNumber,
-                                    revealed = revealPrimarySecret,
-                                    onToggleReveal = { revealPrimarySecret = !revealPrimarySecret },
-                                    onCopy = {
-                                        viewModel.copySecretField(
-                                            detail.itemId,
-                                            MobileSecretField.PasswordOrPrimary,
-                                            "Card Number",
-                                        )
-                                    },
-                                )
-                            }
-                            if (card.expiryMonth != null || card.expiryYear != null) {
-                                val mm = card.expiryMonth?.toString()?.padStart(2, '0') ?: "--"
-                                val yy = card.expiryYear?.toString() ?: "----"
-                                Text("Expires: $mm/$yy", style = MaterialTheme.typography.bodySmall)
-                            }
-                            card.cvv?.takeIf { it.isNotEmpty() }?.let { cvvVal ->
-                                SecretDetailRow(
-                                    label = "CVV",
-                                    value = cvvVal,
-                                    revealed = revealCardCvv,
-                                    onToggleReveal = { revealCardCvv = !revealCardCvv },
-                                    onCopy = {
-                                        viewModel.copySecretField(
-                                            detail.itemId,
-                                            MobileSecretField.CardCvv,
-                                            "Card CVV",
-                                        )
-                                    },
-                                )
-                            }
-                            card.pin?.takeIf { it.isNotEmpty() }?.let { pinVal ->
-                                SecretDetailRow(
-                                    label = "PIN",
-                                    value = pinVal,
-                                    revealed = revealCardPin,
-                                    onToggleReveal = { revealCardPin = !revealCardPin },
-                                    onCopy = {
-                                        viewModel.copySecretField(
-                                            detail.itemId,
-                                            MobileSecretField.CardPin,
-                                            "Card PIN",
-                                        )
-                                    },
-                                )
-                            }
-                            card.billingZip?.takeIf { it.isNotEmpty() }?.let {
-                                Text("Billing ZIP: $it", style = MaterialTheme.typography.bodySmall)
-                            }
+                        val card = detail.card
+                        if (card != null) {
+                            PaymentCardDetailSection(
+                                itemId = detail.itemId,
+                                card = card,
+                                revealPrimary = revealPrimarySecret,
+                                onTogglePrimary = { revealPrimarySecret = !revealPrimarySecret },
+                                revealCvv = revealCardCvv,
+                                onToggleCvv = { revealCardCvv = !revealCardCvv },
+                                revealPin = revealCardPin,
+                                onTogglePin = { revealCardPin = !revealCardPin },
+                                viewModel = viewModel,
+                            )
                         }
                     }
 
                     MobileItemType.IDENTITY -> {
-                        detail.identity?.let { id ->
-                            if (id.fullName.isNotEmpty()) {
-                                DetailRow(
-                                    label = "Full Name",
-                                    value = id.fullName,
-                                    onCopy = { viewModel.copyPublicField("Full Name", id.fullName) },
-                                )
-                            }
-                            id.email?.takeIf { it.isNotEmpty() }?.let { em ->
-                                DetailRow(
-                                    label = "Email",
-                                    value = em,
-                                    onCopy = { viewModel.copyPublicField("Email", em) },
-                                )
-                            }
-                            id.phone?.takeIf { it.isNotEmpty() }?.let { ph ->
-                                DetailRow(
-                                    label = "Phone",
-                                    value = ph,
-                                    onCopy = { viewModel.copyPublicField("Phone", ph) },
-                                )
-                            }
-                            id.company?.takeIf { it.isNotEmpty() }?.let {
-                                Text("Company: $it", style = MaterialTheme.typography.bodySmall)
-                            }
-                            val addr = listOfNotNull(
-                                id.addressLine1,
-                                id.addressLine2,
-                                id.city,
-                                id.stateOrRegion,
-                                id.postalCode,
-                                id.country,
-                            ).filter { it.isNotBlank() }.joinToString(", ")
-                            if (addr.isNotEmpty()) {
-                                DetailRow(
-                                    label = "Address",
-                                    value = addr,
-                                    onCopy = { viewModel.copyPublicField("Address", addr) },
-                                )
-                            }
-                            id.idNumber?.takeIf { it.isNotEmpty() }?.let { idNum ->
-                                SecretDetailRow(
-                                    label = "ID / Passport #",
-                                    value = idNum,
-                                    revealed = revealIdNumber,
-                                    onToggleReveal = { revealIdNumber = !revealIdNumber },
-                                    onCopy = {
-                                        viewModel.copySecretField(
-                                            detail.itemId,
-                                            MobileSecretField.IdentityIdNumber,
-                                            "ID Number",
-                                        )
-                                    },
-                                )
-                            }
+                        val id = detail.identity
+                        if (id != null) {
+                            IdentityDetailSection(
+                                itemId = detail.itemId,
+                                id = id,
+                                revealIdNumber = revealIdNumber,
+                                onToggleIdNumber = { revealIdNumber = !revealIdNumber },
+                                viewModel = viewModel,
+                            )
                         }
                     }
 
                     MobileItemType.SSH_KEY -> {
-                        if (detail.username.isNotEmpty()) {
-                            DetailRow(
-                                label = "Username / Host",
-                                value = detail.username,
-                                onCopy = {
-                                    viewModel.copyPublicField("Username / Host", detail.username)
-                                },
-                            )
-                        }
-                        detail.sshKey?.let { ssh ->
-                            ssh.keyType?.let {
-                                Text("Algorithm: $it", style = MaterialTheme.typography.bodySmall)
-                            }
-                            ssh.fingerprint?.takeIf { it.isNotEmpty() }?.let { fp ->
-                                DetailRow(
-                                    label = "Fingerprint",
-                                    value = fp,
-                                    onCopy = { viewModel.copyPublicField("SSH Fingerprint", fp) },
-                                )
-                            }
-                            if (ssh.publicKey.isNotEmpty()) {
-                                DetailRow(
-                                    label = "Public Key",
-                                    value = ssh.publicKey,
-                                    onCopy = { viewModel.copyPublicField("SSH Public Key", ssh.publicKey) },
-                                )
-                            }
-                            if (ssh.privateKey.isNotEmpty()) {
-                                SecretDetailRow(
-                                    label = "Private Key",
-                                    value = ssh.privateKey,
-                                    revealed = revealPrimarySecret,
-                                    onToggleReveal = { revealPrimarySecret = !revealPrimarySecret },
-                                    onCopy = {
-                                        viewModel.copySecretField(
-                                            detail.itemId,
-                                            MobileSecretField.PasswordOrPrimary,
-                                            "SSH Private Key",
-                                        )
-                                    },
-                                )
-                            }
-                        }
+                        SshKeyDetailSection(
+                            detail = detail,
+                            revealPrimary = revealPrimarySecret,
+                            onTogglePrimary = { revealPrimarySecret = !revealPrimarySecret },
+                            viewModel = viewModel,
+                        )
                     }
 
                     MobileItemType.API_CREDENTIAL -> {
-                        detail.apiCredential?.let { api ->
-                            if (api.accessKeyId.isNotEmpty()) {
-                                DetailRow(
-                                    label = "Access Key ID",
-                                    value = api.accessKeyId,
-                                    onCopy = {
-                                        viewModel.copyPublicField("Access Key ID", api.accessKeyId)
-                                    },
-                                )
-                            }
-                            api.scope?.takeIf { it.isNotEmpty() }?.let {
-                                Text("Scope: $it", style = MaterialTheme.typography.bodySmall)
-                            }
-                            api.expiresAtUnix?.let { expUnix ->
-                                val iso = runCatching {
-                                    Instant.ofEpochSecond(expUnix).atZone(ZoneOffset.UTC).toLocalDate().toString()
-                                }.getOrDefault(expUnix.toString())
-                                Text("Expires: $iso", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        if (detail.password.isNotEmpty()) {
-                            SecretDetailRow(
-                                label = "Secret Token",
-                                value = detail.password,
-                                revealed = revealPrimarySecret,
-                                onToggleReveal = { revealPrimarySecret = !revealPrimarySecret },
-                                onCopy = {
-                                    viewModel.copySecretField(
-                                        detail.itemId,
-                                        MobileSecretField.PasswordOrPrimary,
-                                        "API Secret Token",
-                                    )
-                                },
-                            )
-                        }
-                        detail.url?.let { u ->
-                            DetailRow(
-                                label = "Endpoint URL",
-                                value = u,
-                                onCopy = { viewModel.copyPublicField("Endpoint URL", u) },
-                            )
-                        }
+                        ApiCredentialDetailSection(
+                            detail = detail,
+                            revealPrimary = revealPrimarySecret,
+                            onTogglePrimary = { revealPrimarySecret = !revealPrimarySecret },
+                            viewModel = viewModel,
+                        )
                     }
                 }
 
@@ -2441,6 +2385,363 @@ internal fun UnifiedItemDetailDialog(
     }
 }
 
+@Composable
+private fun PaymentCardDetailSection(
+    itemId: String,
+    card: MobileCardDetails,
+    revealPrimary: Boolean,
+    onTogglePrimary: () -> Unit,
+    revealCvv: Boolean,
+    onToggleCvv: () -> Unit,
+    revealPin: Boolean,
+    onTogglePin: () -> Unit,
+    viewModel: CoyoteMobileViewModel,
+) {
+    if (card.cardholderName.isNotEmpty()) {
+        DetailRow(
+            label = "Cardholder",
+            value = card.cardholderName,
+            onCopy = { viewModel.copyPublicField("Cardholder", card.cardholderName) },
+        )
+    }
+    val brand = card.brand
+    if (brand != null) {
+        Text("Brand: $brand", style = MaterialTheme.typography.bodySmall)
+    }
+    if (card.cardNumber.isNotEmpty()) {
+        SecretDetailRow(
+            label = "Card Number",
+            value = card.cardNumber,
+            revealed = revealPrimary,
+            onToggleReveal = onTogglePrimary,
+            onCopy = {
+                viewModel.copySecretField(
+                    itemId,
+                    MobileSecretField.PasswordOrPrimary,
+                    "Card Number",
+                )
+            },
+        )
+    }
+    val expMonth = card.expiryMonth
+    val expYear = card.expiryYear
+    if (expMonth != null || expYear != null) {
+        val mm = if (expMonth != null) expMonth.toString().padStart(2, '0') else "--"
+        val yy = if (expYear != null) expYear.toString() else "----"
+        Text("Expires: $mm/$yy", style = MaterialTheme.typography.bodySmall)
+    }
+    val cvvVal = card.cvv
+    if (!cvvVal.isNullOrEmpty()) {
+        SecretDetailRow(
+            label = "CVV",
+            value = cvvVal,
+            revealed = revealCvv,
+            onToggleReveal = onToggleCvv,
+            onCopy = {
+                viewModel.copySecretField(itemId, MobileSecretField.CardCvv, "Card CVV")
+            },
+        )
+    }
+    val pinVal = card.pin
+    if (!pinVal.isNullOrEmpty()) {
+        SecretDetailRow(
+            label = "PIN",
+            value = pinVal,
+            revealed = revealPin,
+            onToggleReveal = onTogglePin,
+            onCopy = {
+                viewModel.copySecretField(itemId, MobileSecretField.CardPin, "Card PIN")
+            },
+        )
+    }
+    val zipVal = card.billingZip
+    if (!zipVal.isNullOrEmpty()) {
+        Text("Billing ZIP: $zipVal", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun IdentityDetailSection(
+    itemId: String,
+    id: MobileIdentityDetails,
+    revealIdNumber: Boolean,
+    onToggleIdNumber: () -> Unit,
+    viewModel: CoyoteMobileViewModel,
+) {
+    if (id.fullName.isNotEmpty()) {
+        DetailRow(
+            label = "Full Name",
+            value = id.fullName,
+            onCopy = { viewModel.copyPublicField("Full Name", id.fullName) },
+        )
+    }
+    val em = id.email
+    if (!em.isNullOrEmpty()) {
+        DetailRow(
+            label = "Email",
+            value = em,
+            onCopy = { viewModel.copyPublicField("Email", em) },
+        )
+    }
+    val ph = id.phone
+    if (!ph.isNullOrEmpty()) {
+        DetailRow(
+            label = "Phone",
+            value = ph,
+            onCopy = { viewModel.copyPublicField("Phone", ph) },
+        )
+    }
+    val comp = id.company
+    if (!comp.isNullOrEmpty()) {
+        Text("Company: $comp", style = MaterialTheme.typography.bodySmall)
+    }
+    val addr = listOfNotNull(
+        id.addressLine1,
+        id.addressLine2,
+        id.city,
+        id.stateOrRegion,
+        id.postalCode,
+        id.country,
+    ).filter { it.isNotBlank() }.joinToString(", ")
+    if (addr.isNotEmpty()) {
+        DetailRow(
+            label = "Address",
+            value = addr,
+            onCopy = { viewModel.copyPublicField("Address", addr) },
+        )
+    }
+    val idNum = id.idNumber
+    if (!idNum.isNullOrEmpty()) {
+        SecretDetailRow(
+            label = "ID / Passport #",
+            value = idNum,
+            revealed = revealIdNumber,
+            onToggleReveal = onToggleIdNumber,
+            onCopy = {
+                viewModel.copySecretField(itemId, MobileSecretField.IdentityIdNumber, "ID Number")
+            },
+        )
+    }
+}
+
+@Composable
+private fun SshKeyDetailSection(
+    detail: MobileItemDetail,
+    revealPrimary: Boolean,
+    onTogglePrimary: () -> Unit,
+    viewModel: CoyoteMobileViewModel,
+) {
+    if (detail.username.isNotEmpty()) {
+        DetailRow(
+            label = "Username / Host",
+            value = detail.username,
+            onCopy = { viewModel.copyPublicField("Username / Host", detail.username) },
+        )
+    }
+    val ssh = detail.sshKey ?: return
+    val keyType = ssh.keyType
+    if (keyType != null) {
+        Text("Algorithm: $keyType", style = MaterialTheme.typography.bodySmall)
+    }
+    val fp = ssh.fingerprint
+    if (!fp.isNullOrEmpty()) {
+        DetailRow(
+            label = "Fingerprint",
+            value = fp,
+            onCopy = { viewModel.copyPublicField("SSH Fingerprint", fp) },
+        )
+    }
+    if (ssh.publicKey.isNotEmpty()) {
+        DetailRow(
+            label = "Public Key",
+            value = ssh.publicKey,
+            onCopy = { viewModel.copyPublicField("SSH Public Key", ssh.publicKey) },
+        )
+    }
+    if (ssh.privateKey.isNotEmpty()) {
+        SecretDetailRow(
+            label = "Private Key",
+            value = ssh.privateKey,
+            revealed = revealPrimary,
+            onToggleReveal = onTogglePrimary,
+            onCopy = {
+                viewModel.copySecretField(
+                    detail.itemId,
+                    MobileSecretField.PasswordOrPrimary,
+                    "SSH Private Key",
+                )
+            },
+        )
+    }
+}
+
+@Composable
+private fun ApiCredentialDetailSection(
+    detail: MobileItemDetail,
+    revealPrimary: Boolean,
+    onTogglePrimary: () -> Unit,
+    viewModel: CoyoteMobileViewModel,
+) {
+    val api = detail.apiCredential
+    if (api != null) {
+        if (api.accessKeyId.isNotEmpty()) {
+            DetailRow(
+                label = "Access Key ID",
+                value = api.accessKeyId,
+                onCopy = { viewModel.copyPublicField("Access Key ID", api.accessKeyId) },
+            )
+        }
+        val scope = api.scope
+        if (!scope.isNullOrEmpty()) {
+            Text("Scope: $scope", style = MaterialTheme.typography.bodySmall)
+        }
+        val expUnix = api.expiresAtUnix
+        if (expUnix != null) {
+            val iso = runCatching {
+                Instant.ofEpochSecond(expUnix).atZone(ZoneOffset.UTC).toLocalDate().toString()
+            }.getOrDefault(expUnix.toString())
+            Text("Expires: $iso", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (detail.password.isNotEmpty()) {
+        SecretDetailRow(
+            label = "Secret Token",
+            value = detail.password,
+            revealed = revealPrimary,
+            onToggleReveal = onTogglePrimary,
+            onCopy = {
+                viewModel.copySecretField(
+                    detail.itemId,
+                    MobileSecretField.PasswordOrPrimary,
+                    "API Secret Token",
+                )
+            },
+        )
+    }
+    val endpointUrl = detail.url
+    if (endpointUrl != null) {
+        DetailRow(
+            label = "Endpoint URL",
+            value = endpointUrl,
+            onCopy = { viewModel.copyPublicField("Endpoint URL", endpointUrl) },
+        )
+    }
+}
+
+private class ItemEditorDraft(existing: MobileItemDetail?) {
+    var itemType by mutableStateOf(MobileItemType.LOGIN)
+    var title by mutableStateOf("")
+    var favorite by mutableStateOf(false)
+    var tagsCsv by mutableStateOf("")
+    var personalFolderId by mutableStateOf<String?>(null)
+    var sharedFolderId by mutableStateOf<String?>(null)
+    var stepUpPassword by mutableStateOf("")
+    var username by mutableStateOf("")
+    var password by mutableStateOf("")
+    var url by mutableStateOf("")
+    var totpUri by mutableStateOf("")
+    var clearTotp by mutableStateOf(false)
+    var notes by mutableStateOf("")
+    var cardholderName by mutableStateOf("")
+    var cardBrand by mutableStateOf("")
+    var cardNumber by mutableStateOf("")
+    var cardExpMonth by mutableStateOf("")
+    var cardExpYear by mutableStateOf("")
+    var cardCvv by mutableStateOf("")
+    var cardPin by mutableStateOf("")
+    var cardZip by mutableStateOf("")
+    var idFullName by mutableStateOf("")
+    var idEmail by mutableStateOf("")
+    var idPhone by mutableStateOf("")
+    var idCompany by mutableStateOf("")
+    var idAddress1 by mutableStateOf("")
+    var idAddress2 by mutableStateOf("")
+    var idCity by mutableStateOf("")
+    var idState by mutableStateOf("")
+    var idPostal by mutableStateOf("")
+    var idCountry by mutableStateOf("")
+    var idNumber by mutableStateOf("")
+    var sshKeyType by mutableStateOf("")
+    var sshFingerprint by mutableStateOf("")
+    var sshPublicKey by mutableStateOf("")
+    var sshPrivateKey by mutableStateOf("")
+    var apiAccessKeyId by mutableStateOf("")
+    var apiScope by mutableStateOf("")
+    var apiExpiresText by mutableStateOf("")
+    var localValidationError by mutableStateOf<String?>(null)
+    val customFields = mutableStateListOf<MobileCustomField>()
+
+    init {
+        if (existing != null) {
+            itemType = existing.itemType
+            title = existing.title
+            favorite = existing.favorite
+            tagsCsv = existing.tags.joinToString(", ")
+            personalFolderId = existing.personalFolderId
+            sharedFolderId = existing.folderId
+            username = existing.username
+            password = existing.password
+            url = existing.url.orEmpty()
+            notes = existing.notes.orEmpty()
+
+            val card = existing.card
+            if (card != null) {
+                cardholderName = card.cardholderName
+                cardBrand = card.brand.orEmpty()
+                cardNumber = card.cardNumber
+                val mm = card.expiryMonth
+                cardExpMonth = if (mm != null) mm.toString() else ""
+                val yy = card.expiryYear
+                cardExpYear = if (yy != null) yy.toString() else ""
+                cardCvv = card.cvv.orEmpty()
+                cardPin = card.pin.orEmpty()
+                cardZip = card.billingZip.orEmpty()
+            }
+
+            val id = existing.identity
+            if (id != null) {
+                idFullName = id.fullName
+                idEmail = id.email.orEmpty()
+                idPhone = id.phone.orEmpty()
+                idCompany = id.company.orEmpty()
+                idAddress1 = id.addressLine1.orEmpty()
+                idAddress2 = id.addressLine2.orEmpty()
+                idCity = id.city.orEmpty()
+                idState = id.stateOrRegion.orEmpty()
+                idPostal = id.postalCode.orEmpty()
+                idCountry = id.country.orEmpty()
+                idNumber = id.idNumber.orEmpty()
+            }
+
+            val ssh = existing.sshKey
+            if (ssh != null) {
+                sshKeyType = ssh.keyType.orEmpty()
+                sshFingerprint = ssh.fingerprint.orEmpty()
+                sshPublicKey = ssh.publicKey
+                sshPrivateKey = ssh.privateKey
+            }
+
+            val api = existing.apiCredential
+            if (api != null) {
+                apiAccessKeyId = api.accessKeyId
+                apiScope = api.scope.orEmpty()
+                val expTs = api.expiresAtUnix
+                if (expTs != null) {
+                    apiExpiresText = runCatching {
+                        Instant.ofEpochSecond(expTs).atZone(ZoneOffset.UTC).toLocalDate().toString()
+                    }.getOrDefault(expTs.toString())
+                }
+            }
+
+            for (cf in existing.customFields) {
+                if (cf.kind != "item_link") {
+                    customFields.add(cf.copy())
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun UnifiedItemEditorDialog(
@@ -2449,139 +2750,23 @@ internal fun UnifiedItemEditorDialog(
     viewModel: CoyoteMobileViewModel,
     onDismiss: () -> Unit,
 ) {
-    var itemType by remember(existing?.itemId) {
-        mutableStateOf(existing?.itemType ?: MobileItemType.LOGIN)
-    }
-    var title by remember(existing?.itemId) { mutableStateOf(existing?.title.orEmpty()) }
-    var favorite by remember(existing?.itemId) { mutableStateOf(existing?.favorite ?: false) }
-    var tagsCsv by remember(existing?.itemId) {
-        mutableStateOf(existing?.tags?.joinToString(", ").orEmpty())
-    }
-    var personalFolderId by remember(existing?.itemId) {
-        mutableStateOf(existing?.personalFolderId)
-    }
-    var sharedFolderId by remember(existing?.itemId) {
-        mutableStateOf(existing?.folderId)
-    }
-    var stepUpPassword by remember(existing?.itemId) { mutableStateOf("") }
-
-    // Login / common fields
-    var username by remember(existing?.itemId) { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember(existing?.itemId) { mutableStateOf(existing?.password.orEmpty()) }
-    var url by remember(existing?.itemId) { mutableStateOf(existing?.url.orEmpty()) }
-    var totpUri by remember(existing?.itemId) { mutableStateOf("") }
-    var clearTotp by remember(existing?.itemId) { mutableStateOf(false) }
-    var notes by remember(existing?.itemId) { mutableStateOf(existing?.notes.orEmpty()) }
-
-    // Payment Card fields
-    var cardholderName by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.cardholderName.orEmpty())
-    }
-    var cardBrand by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.brand.orEmpty())
-    }
-    var cardNumber by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.cardNumber.orEmpty())
-    }
-    var cardExpMonth by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.expiryMonth?.toString().orEmpty())
-    }
-    var cardExpYear by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.expiryYear?.toString().orEmpty())
-    }
-    var cardCvv by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.cvv.orEmpty())
-    }
-    var cardPin by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.pin.orEmpty())
-    }
-    var cardZip by remember(existing?.itemId) {
-        mutableStateOf(existing?.card?.billingZip.orEmpty())
-    }
-
-    // Identity fields
-    var idFullName by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.fullName.orEmpty())
-    }
-    var idEmail by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.email.orEmpty())
-    }
-    var idPhone by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.phone.orEmpty())
-    }
-    var idCompany by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.company.orEmpty())
-    }
-    var idAddress1 by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.addressLine1.orEmpty())
-    }
-    var idAddress2 by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.addressLine2.orEmpty())
-    }
-    var idCity by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.city.orEmpty())
-    }
-    var idState by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.stateOrRegion.orEmpty())
-    }
-    var idPostal by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.postalCode.orEmpty())
-    }
-    var idCountry by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.country.orEmpty())
-    }
-    var idNumber by remember(existing?.itemId) {
-        mutableStateOf(existing?.identity?.idNumber.orEmpty())
-    }
-
-    // SSH Key fields
-    var sshKeyType by remember(existing?.itemId) {
-        mutableStateOf(existing?.sshKey?.keyType.orEmpty())
-    }
-    var sshFingerprint by remember(existing?.itemId) {
-        mutableStateOf(existing?.sshKey?.fingerprint.orEmpty())
-    }
-    var sshPublicKey by remember(existing?.itemId) {
-        mutableStateOf(existing?.sshKey?.publicKey.orEmpty())
-    }
-    var sshPrivateKey by remember(existing?.itemId) {
-        mutableStateOf(existing?.sshKey?.privateKey.orEmpty())
-    }
-
-    // API Credential fields
-    var apiAccessKeyId by remember(existing?.itemId) {
-        mutableStateOf(existing?.apiCredential?.accessKeyId.orEmpty())
-    }
-    var apiScope by remember(existing?.itemId) {
-        mutableStateOf(existing?.apiCredential?.scope.orEmpty())
-    }
-    var apiExpiresText by remember(existing?.itemId) {
-        mutableStateOf(
-            existing?.apiCredential?.expiresAtUnix?.let { ts ->
-                runCatching {
-                    Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).toLocalDate().toString()
-                }.getOrDefault(ts.toString())
-            }.orEmpty()
-        )
-    }
-    var localValidationError by remember(existing?.itemId) {
-        mutableStateOf<String?>(null)
-    }
-
-    val customFields = remember(existing?.itemId) {
-        mutableStateListOf<MobileCustomField>().apply {
-            existing?.customFields
-                ?.filter { it.kind != "item_link" }
-                ?.forEach { add(it.copy()) }
-        }
-    }
-
-    val requiresSharedStepUp = sharedFolderId != existing?.folderId && sharedFolderId != null
+    val existingItemId: String? = if (existing != null) existing.itemId else null
+    val existingFolderId: String? = if (existing != null) existing.folderId else null
+    val existingHasTotp: Boolean = existing != null && existing.hasTotp
+    val existingKey: String = existingItemId ?: ""
+    val draft = remember(existingKey) { ItemEditorDraft(existing) }
+    val requiresSharedStepUp = draft.sharedFolderId != existingFolderId && draft.sharedFolderId != null
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (existing == null) "New ${itemTypeLabel(itemType)}" else "Edit ${existing.title}")
+            Text(
+                if (existing == null) {
+                    "New ${itemTypeLabel(draft.itemType)}"
+                } else {
+                    "Edit ${existing.title}"
+                }
+            )
         },
         text = {
             Column(
@@ -2590,10 +2775,11 @@ internal fun UnifiedItemEditorDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
             ) {
-                (localValidationError ?: uiState.errorMessage)?.let { err ->
+                val activeErr = draft.localValidationError ?: uiState.errorMessage
+                if (activeErr != null) {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = err,
+                            text = activeErr,
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(10.dp),
@@ -2605,10 +2791,10 @@ internal fun UnifiedItemEditorDialog(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         MobileItemType.values().forEach { candidate ->
                             FilterChip(
-                                selected = itemType == candidate,
+                                selected = draft.itemType == candidate,
                                 onClick = {
-                                    itemType = candidate
-                                    localValidationError = null
+                                    draft.itemType = candidate
+                                    draft.localValidationError = null
                                 },
                                 label = { Text(itemTypeLabel(candidate)) },
                             )
@@ -2617,514 +2803,51 @@ internal fun UnifiedItemEditorDialog(
                 }
 
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
+                    value = draft.title,
+                    onValueChange = { draft.title = it },
                     label = { Text("Title") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                when (itemType) {
-                    MobileItemType.LOGIN -> {
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it },
-                            label = { Text("Username or Email") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (uiState.status.simpleloginConfigured) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.createAliasForEditor(
-                                            MobileAliasKind.WORD,
-                                            title.ifBlank { null },
-                                        ) { username = it }
-                                    }
-                                ) { Text("Word Alias") }
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.createAliasForEditor(
-                                            MobileAliasKind.UUID,
-                                            title.ifBlank { null },
-                                        ) { username = it }
-                                    }
-                                ) { Text("UUID Alias") }
-                            }
-                        }
-                        CoyotePasswordField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = "Password",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { password = viewModel.generateQuickPassword() }
-                            ) { Text("Random") }
-                            OutlinedButton(
-                                onClick = { password = viewModel.generateQuickPassphrase() }
-                            ) { Text("Passphrase") }
-                        }
-                        OutlinedTextField(
-                            value = url,
-                            onValueChange = { url = it },
-                            label = { Text("Website URL or android://") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        CoyotePasswordField(
-                            value = totpUri,
-                            onValueChange = {
-                                totpUri = it
-                                if (it.isNotBlank()) clearTotp = false
-                            },
-                            label = if (existing?.hasTotp == true) {
-                                "Replace 2FA Secret (leave blank to keep)"
-                            } else {
-                                "2FA Secret / otpauth:// (optional)"
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (existing?.hasTotp == true) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Switch(
-                                    checked = clearTotp,
-                                    onCheckedChange = {
-                                        clearTotp = it
-                                        if (it) totpUri = ""
-                                    },
-                                )
-                                Text(
-                                    text = "Remove existing 2FA secret",
-                                    modifier = Modifier.padding(start = 10.dp),
-                                )
-                            }
-                        }
-                    }
-
+                when (draft.itemType) {
+                    MobileItemType.LOGIN -> LoginEditorFields(
+                        draft = draft,
+                        existingHasTotp = existingHasTotp,
+                        simpleloginConfigured = uiState.status.simpleloginConfigured,
+                        viewModel = viewModel,
+                    )
                     MobileItemType.SECURE_NOTE -> {
                         OutlinedTextField(
-                            value = notes,
-                            onValueChange = { notes = it },
+                            value = draft.notes,
+                            onValueChange = { draft.notes = it },
                             label = { Text("Encrypted Note") },
                             minLines = 4,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-
-                    MobileItemType.PAYMENT_CARD -> {
-                        OutlinedTextField(
-                            value = cardholderName,
-                            onValueChange = { cardholderName = it },
-                            label = { Text("Cardholder Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = cardBrand,
-                            onValueChange = { cardBrand = it },
-                            label = { Text("Brand (Visa, Mastercard, Amex…)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        CoyotePasswordField(
-                            value = cardNumber,
-                            onValueChange = { cardNumber = it },
-                            label = "Card Number",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = cardExpMonth,
-                                onValueChange = {
-                                    cardExpMonth = it
-                                    localValidationError = null
-                                },
-                                label = { Text("Exp MM") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Number,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = cardExpYear,
-                                onValueChange = {
-                                    cardExpYear = it
-                                    localValidationError = null
-                                },
-                                label = { Text("Exp YYYY") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Number,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        CoyotePasswordField(
-                            value = cardCvv,
-                            onValueChange = { cardCvv = it },
-                            label = "CVV",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        CoyotePasswordField(
-                            value = cardPin,
-                            onValueChange = { cardPin = it },
-                            label = "Card PIN (optional)",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = cardZip,
-                            onValueChange = { cardZip = it },
-                            label = { Text("Billing ZIP / Postal Code") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    MobileItemType.IDENTITY -> {
-                        OutlinedTextField(
-                            value = idFullName,
-                            onValueChange = { idFullName = it },
-                            label = { Text("Full Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = idEmail,
-                            onValueChange = { idEmail = it },
-                            label = { Text("Email") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = idPhone,
-                            onValueChange = { idPhone = it },
-                            label = { Text("Phone") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = idCompany,
-                            onValueChange = { idCompany = it },
-                            label = { Text("Company") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = idAddress1,
-                            onValueChange = { idAddress1 = it },
-                            label = { Text("Address Line 1") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = idAddress2,
-                            onValueChange = { idAddress2 = it },
-                            label = { Text("Address Line 2") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = idCity,
-                                onValueChange = { idCity = it },
-                                label = { Text("City") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = idState,
-                                onValueChange = { idState = it },
-                                label = { Text("State/Region") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = idPostal,
-                                onValueChange = { idPostal = it },
-                                label = { Text("Postal Code") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = idCountry,
-                                onValueChange = { idCountry = it },
-                                label = { Text("Country") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        CoyotePasswordField(
-                            value = idNumber,
-                            onValueChange = { idNumber = it },
-                            label = "Government / Passport ID Number",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    MobileItemType.SSH_KEY -> {
-                        Text("Generate OpenSSH Keypair in Rust:", style = MaterialTheme.typography.labelMedium)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.generateSshKeypairForEditor(
-                                        MobileSshKeyAlgorithm.ED25519,
-                                        title.ifBlank { null },
-                                    ) { pair ->
-                                        sshKeyType = pair.keyType
-                                        sshFingerprint = pair.fingerprint
-                                        sshPublicKey = pair.publicKey
-                                        sshPrivateKey = pair.privateKey
-                                    }
-                                }
-                            ) { Text("Ed25519") }
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.generateSshKeypairForEditor(
-                                        MobileSshKeyAlgorithm.ECDSA_P256,
-                                        title.ifBlank { null },
-                                    ) { pair ->
-                                        sshKeyType = pair.keyType
-                                        sshFingerprint = pair.fingerprint
-                                        sshPublicKey = pair.publicKey
-                                        sshPrivateKey = pair.privateKey
-                                    }
-                                }
-                            ) { Text("P-256") }
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.generateSshKeypairForEditor(
-                                        MobileSshKeyAlgorithm.ECDSA_P384,
-                                        title.ifBlank { null },
-                                    ) { pair ->
-                                        sshKeyType = pair.keyType
-                                        sshFingerprint = pair.fingerprint
-                                        sshPublicKey = pair.publicKey
-                                        sshPrivateKey = pair.privateKey
-                                    }
-                                }
-                            ) { Text("P-384") }
-                        }
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it },
-                            label = { Text("Default User / Host (optional)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Ascii,
-                                autoCorrectEnabled = false,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = sshPublicKey,
-                            onValueChange = { sshPublicKey = it },
-                            label = { Text("Public Key (ssh-ed25519 / ecdsa-sha2-*)") },
-                            minLines = 2,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Ascii,
-                                autoCorrectEnabled = false,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = sshPrivateKey,
-                            onValueChange = { sshPrivateKey = it },
-                            label = { Text("Private Key PEM") },
-                            minLines = 3,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Ascii,
-                                autoCorrectEnabled = false,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (sshFingerprint.isNotEmpty()) {
-                            Text(
-                                text = "Fingerprint: $sshFingerprint",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                    }
-
-                    MobileItemType.API_CREDENTIAL -> {
-                        OutlinedTextField(
-                            value = apiAccessKeyId,
-                            onValueChange = { apiAccessKeyId = it },
-                            label = { Text("Access Key ID / Client ID") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        CoyotePasswordField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = "Secret Token / API Key",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedButton(
-                            onClick = { password = viewModel.generateQuickPassword() }
-                        ) { Text("Generate Random Token") }
-                        OutlinedTextField(
-                            value = apiScope,
-                            onValueChange = { apiScope = it },
-                            label = { Text("Scopes (optional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = url,
-                            onValueChange = { url = it },
-                            label = { Text("Endpoint URL (optional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = apiExpiresText,
-                            onValueChange = {
-                                apiExpiresText = it
-                                localValidationError = null
-                            },
-                            label = { Text("Expires YYYY-MM-DD (optional)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Ascii,
-                                autoCorrectEnabled = false,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                    MobileItemType.PAYMENT_CARD -> PaymentCardEditorFields(draft = draft)
+                    MobileItemType.IDENTITY -> IdentityEditorFields(draft = draft)
+                    MobileItemType.SSH_KEY -> SshKeyEditorFields(draft = draft, viewModel = viewModel)
+                    MobileItemType.API_CREDENTIAL -> ApiCredentialEditorFields(
+                        draft = draft,
+                        viewModel = viewModel,
+                    )
                 }
 
-                // Folder assignment
-                if (uiState.personalFolders.isNotEmpty() || uiState.sharedFolders.isNotEmpty()) {
-                    HorizontalDivider()
-                    Text("Folder Assignment", fontWeight = FontWeight.SemiBold)
-                    if (existing?.folderId != null) {
-                        Text(
-                            text = "Shared Folder item — use \"Unshare to Personal\" in item details to move out.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    } else {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip(
-                                selected = personalFolderId == null && sharedFolderId == null,
-                                onClick = {
-                                    personalFolderId = null
-                                    sharedFolderId = null
-                                },
-                                label = { Text("Unfiled Personal") },
-                            )
-                            uiState.personalFolders.forEach { pf ->
-                                FilterChip(
-                                    selected = personalFolderId == pf.folderId && sharedFolderId == null,
-                                    onClick = {
-                                        personalFolderId = pf.folderId
-                                        sharedFolderId = null
-                                    },
-                                    label = { Text("Folder: ${pf.name}") },
-                                )
-                            }
-                            uiState.sharedFolders.forEach { sf ->
-                                FilterChip(
-                                    selected = sharedFolderId == sf.folderId,
-                                    onClick = {
-                                        sharedFolderId = sf.folderId
-                                        personalFolderId = null
-                                    },
-                                    label = { Text("Shared: ${sf.name}") },
-                                )
-                            }
-                        }
-                        if (requiresSharedStepUp) {
-                            CoyotePasswordField(
-                                value = stepUpPassword,
-                                onValueChange = { stepUpPassword = it },
-                                label = "Master Password (Required for Shared Folder)",
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                }
+                FolderAssignmentEditorSection(
+                    draft = draft,
+                    existingFolderId = existingFolderId,
+                    requiresSharedStepUp = requiresSharedStepUp,
+                    uiState = uiState,
+                )
 
-                // Custom Fields
-                HorizontalDivider()
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Custom Fields", fontWeight = FontWeight.SemiBold)
-                    Row {
-                        TextButton(
-                            onClick = {
-                                customFields.add(MobileCustomField(label = "", kind = "text", value = ""))
-                            }
-                        ) { Text("+ Text") }
-                        TextButton(
-                            onClick = {
-                                customFields.add(MobileCustomField(label = "", kind = "hidden", value = ""))
-                            }
-                        ) { Text("+ Hidden") }
-                        TextButton(
-                            onClick = {
-                                customFields.add(MobileCustomField(label = "URL", kind = "url", value = ""))
-                            }
-                        ) { Text("+ URL") }
-                    }
-                }
-                for (idx in customFields.indices) {
-                    val cf = customFields[idx]
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Type: ${cf.kind.uppercase()}", style = MaterialTheme.typography.labelSmall)
-                                TextButton(onClick = { customFields.removeAt(idx) }) {
-                                    Text("Remove", color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                            OutlinedTextField(
-                                value = cf.label,
-                                onValueChange = { customFields[idx] = cf.copy(label = it) },
-                                label = { Text("Field Label") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            if (cf.kind == "hidden") {
-                                CoyotePasswordField(
-                                    value = cf.value,
-                                    onValueChange = { customFields[idx] = cf.copy(value = it) },
-                                    label = "Hidden Value",
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            } else {
-                                OutlinedTextField(
-                                    value = cf.value,
-                                    onValueChange = { customFields[idx] = cf.copy(value = it) },
-                                    label = { Text(if (cf.kind == "url") "Additional URL" else "Value") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
-                    }
-                }
+                CustomFieldsEditorSection(draft = draft)
 
-                if (itemType != MobileItemType.SECURE_NOTE) {
+                if (draft.itemType != MobileItemType.SECURE_NOTE) {
                     OutlinedTextField(
-                        value = notes,
-                        onValueChange = { notes = it },
+                        value = draft.notes,
+                        onValueChange = { draft.notes = it },
                         label = { Text("Notes (optional)") },
                         minLines = 2,
                         modifier = Modifier.fillMaxWidth(),
@@ -3132,14 +2855,14 @@ internal fun UnifiedItemEditorDialog(
                 }
 
                 OutlinedTextField(
-                    value = tagsCsv,
-                    onValueChange = { tagsCsv = it },
+                    value = draft.tagsCsv,
+                    onValueChange = { draft.tagsCsv = it },
                     label = { Text("Tags (comma-separated)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = favorite, onCheckedChange = { favorite = it })
+                    Switch(checked = draft.favorite, onCheckedChange = { draft.favorite = it })
                     Text("Favorite", modifier = Modifier.padding(start = 10.dp))
                 }
             }
@@ -3147,130 +2870,12 @@ internal fun UnifiedItemEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    localValidationError = null
-                    val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                    val cardPayload = if (itemType == MobileItemType.PAYMENT_CARD) {
-                        val trimmedMonth = cardExpMonth.trim()
-                        val parsedMonth: UByte? = if (trimmedMonth.isEmpty()) {
-                            null
-                        } else {
-                            val m = trimmedMonth.toIntOrNull()
-                            if (m == null || m !in 1..12) {
-                                localValidationError =
-                                    "Card expiry month must be a number between 1 and 12 (or left blank)."
-                                return@Button
-                            }
-                            m.toUByte()
-                        }
-                        val trimmedYear = cardExpYear.trim()
-                        val parsedYear: UShort? = if (trimmedYear.isEmpty()) {
-                            null
-                        } else {
-                            val y = trimmedYear.toIntOrNull()
-                            if (y == null || y !in 2000..2200) {
-                                localValidationError =
-                                    "Card expiry year must be a 4-digit year between 2000 and 2200 (or left blank)."
-                                return@Button
-                            }
-                            y.toUShort()
-                        }
-                        MobileCardDetails(
-                            cardholderName = cardholderName.trim(),
-                            brand = cardBrand.trim().ifEmpty { null },
-                            cardNumber = cardNumber.trim(),
-                            expiryMonth = parsedMonth,
-                            expiryYear = parsedYear,
-                            cvv = cardCvv.trim().ifEmpty { null },
-                            pin = cardPin.trim().ifEmpty { null },
-                            billingZip = cardZip.trim().ifEmpty { null },
-                        )
-                    } else {
-                        null
-                    }
-                    val identityPayload = if (itemType == MobileItemType.IDENTITY) {
-                        MobileIdentityDetails(
-                            fullName = idFullName.trim(),
-                            email = idEmail.trim().ifEmpty { null },
-                            phone = idPhone.trim().ifEmpty { null },
-                            company = idCompany.trim().ifEmpty { null },
-                            addressLine1 = idAddress1.trim().ifEmpty { null },
-                            addressLine2 = idAddress2.trim().ifEmpty { null },
-                            city = idCity.trim().ifEmpty { null },
-                            stateOrRegion = idState.trim().ifEmpty { null },
-                            postalCode = idPostal.trim().ifEmpty { null },
-                            country = idCountry.trim().ifEmpty { null },
-                            idNumber = idNumber.trim().ifEmpty { null },
-                        )
-                    } else {
-                        null
-                    }
-                    val sshPayload = if (itemType == MobileItemType.SSH_KEY) {
-                        MobileSshKeyDetails(
-                            publicKey = sshPublicKey.trim(),
-                            privateKey = sshPrivateKey,
-                            fingerprint = sshFingerprint.trim().ifEmpty { null },
-                            keyType = sshKeyType.trim().ifEmpty { null },
-                        )
-                    } else {
-                        null
-                    }
-                    val apiPayload = if (itemType == MobileItemType.API_CREDENTIAL) {
-                        val parsedExpiry = parseStrictOptionalExpiryUnix(apiExpiresText).getOrElse {
-                            localValidationError = "API expiry date must use YYYY-MM-DD format."
-                            return@Button
-                        }
-                        MobileApiCredentialDetails(
-                            accessKeyId = apiAccessKeyId.trim(),
-                            scope = apiScope.trim().ifEmpty { null },
-                            expiresAtUnix = parsedExpiry,
-                        )
-                    } else {
-                        null
-                    }
-
-                    val primaryPassword = when (itemType) {
-                        MobileItemType.LOGIN, MobileItemType.API_CREDENTIAL -> password
-                        else -> ""
-                    }
-                    val primaryUsername = when (itemType) {
-                        MobileItemType.LOGIN, MobileItemType.SSH_KEY -> username.trim()
-                        else -> ""
-                    }
-                    val pwStepUp = stepUpPassword.trim().ifEmpty { null }
-                    stepUpPassword = ""
-
-                    viewModel.saveUnifiedItem(
-                        MobileItemInput(
-                            itemId = existing?.itemId,
-                            itemType = itemType,
-                            title = title.trim(),
-                            username = primaryUsername,
-                            password = primaryPassword,
-                            url = url.trim().ifEmpty { null },
-                            notes = notes.ifBlank { null },
-                            totpUri = if (itemType == MobileItemType.LOGIN) {
-                                totpUri.trim().ifEmpty { null }
-                            } else {
-                                null
-                            },
-                            clearTotp = itemType == MobileItemType.LOGIN && clearTotp,
-                            favorite = favorite,
-                            personalFolderId = personalFolderId,
-                            folderId = sharedFolderId,
-                            stepUpMasterPassword = pwStepUp,
-                            tags = tags,
-                            customFields = customFields.toList(),
-                            card = cardPayload,
-                            identity = identityPayload,
-                            sshKey = sshPayload,
-                            apiCredential = apiPayload,
-                        ),
-                        onSaved = onDismiss,
-                    )
+                    val built = buildValidatedItemInput(existingItemId, draft) ?: return@Button
+                    viewModel.saveUnifiedItem(built, onSaved = onDismiss)
                 },
                 enabled = !uiState.isBusy &&
-                    title.isNotBlank() &&
-                    (!requiresSharedStepUp || stepUpPassword.isNotEmpty()),
+                    draft.title.isNotBlank() &&
+                    (!requiresSharedStepUp || draft.stepUpPassword.isNotEmpty()),
             ) {
                 Text("Save")
             }
@@ -3280,6 +2885,642 @@ internal fun UnifiedItemEditorDialog(
                 Text("Cancel")
             }
         },
+    )
+}
+
+@Composable
+private fun LoginEditorFields(
+    draft: ItemEditorDraft,
+    existingHasTotp: Boolean,
+    simpleloginConfigured: Boolean,
+    viewModel: CoyoteMobileViewModel,
+) {
+    OutlinedTextField(
+        value = draft.username,
+        onValueChange = { draft.username = it },
+        label = { Text("Username or Email") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    if (simpleloginConfigured) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(
+                onClick = {
+                    viewModel.createAliasForEditor(
+                        MobileAliasKind.WORD,
+                        draft.title.ifBlank { null },
+                    ) { draft.username = it }
+                }
+            ) { Text("Word Alias") }
+            OutlinedButton(
+                onClick = {
+                    viewModel.createAliasForEditor(
+                        MobileAliasKind.UUID,
+                        draft.title.ifBlank { null },
+                    ) { draft.username = it }
+                }
+            ) { Text("UUID Alias") }
+        }
+    }
+    CoyotePasswordField(
+        value = draft.password,
+        onValueChange = { draft.password = it },
+        label = "Password",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = { draft.password = viewModel.generateQuickPassword() }
+        ) { Text("Random") }
+        OutlinedButton(
+            onClick = { draft.password = viewModel.generateQuickPassphrase() }
+        ) { Text("Passphrase") }
+    }
+    OutlinedTextField(
+        value = draft.url,
+        onValueChange = { draft.url = it },
+        label = { Text("Website URL or android://") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    CoyotePasswordField(
+        value = draft.totpUri,
+        onValueChange = {
+            draft.totpUri = it
+            if (it.isNotBlank()) draft.clearTotp = false
+        },
+        label = if (existingHasTotp) {
+            "Replace 2FA Secret (leave blank to keep)"
+        } else {
+            "2FA Secret / otpauth:// (optional)"
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+    if (existingHasTotp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(
+                checked = draft.clearTotp,
+                onCheckedChange = {
+                    draft.clearTotp = it
+                    if (it) draft.totpUri = ""
+                },
+            )
+            Text(
+                text = "Remove existing 2FA secret",
+                modifier = Modifier.padding(start = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PaymentCardEditorFields(draft: ItemEditorDraft) {
+    OutlinedTextField(
+        value = draft.cardholderName,
+        onValueChange = { draft.cardholderName = it },
+        label = { Text("Cardholder Name") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.cardBrand,
+        onValueChange = { draft.cardBrand = it },
+        label = { Text("Brand (Visa, Mastercard, Amex…)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    CoyotePasswordField(
+        value = draft.cardNumber,
+        onValueChange = { draft.cardNumber = it },
+        label = "Card Number",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = draft.cardExpMonth,
+            onValueChange = {
+                draft.cardExpMonth = it
+                draft.localValidationError = null
+            },
+            label = { Text("Exp MM") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+            ),
+            modifier = Modifier.weight(1f),
+        )
+        OutlinedTextField(
+            value = draft.cardExpYear,
+            onValueChange = {
+                draft.cardExpYear = it
+                draft.localValidationError = null
+            },
+            label = { Text("Exp YYYY") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+            ),
+            modifier = Modifier.weight(1f),
+        )
+    }
+    CoyotePasswordField(
+        value = draft.cardCvv,
+        onValueChange = { draft.cardCvv = it },
+        label = "CVV",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    CoyotePasswordField(
+        value = draft.cardPin,
+        onValueChange = { draft.cardPin = it },
+        label = "Card PIN (optional)",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.cardZip,
+        onValueChange = { draft.cardZip = it },
+        label = { Text("Billing ZIP / Postal Code") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun IdentityEditorFields(draft: ItemEditorDraft) {
+    OutlinedTextField(
+        value = draft.idFullName,
+        onValueChange = { draft.idFullName = it },
+        label = { Text("Full Name") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.idEmail,
+        onValueChange = { draft.idEmail = it },
+        label = { Text("Email") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.idPhone,
+        onValueChange = { draft.idPhone = it },
+        label = { Text("Phone") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.idCompany,
+        onValueChange = { draft.idCompany = it },
+        label = { Text("Company") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.idAddress1,
+        onValueChange = { draft.idAddress1 = it },
+        label = { Text("Address Line 1") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.idAddress2,
+        onValueChange = { draft.idAddress2 = it },
+        label = { Text("Address Line 2") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = draft.idCity,
+            onValueChange = { draft.idCity = it },
+            label = { Text("City") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+        OutlinedTextField(
+            value = draft.idState,
+            onValueChange = { draft.idState = it },
+            label = { Text("State/Region") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = draft.idPostal,
+            onValueChange = { draft.idPostal = it },
+            label = { Text("Postal Code") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+        OutlinedTextField(
+            value = draft.idCountry,
+            onValueChange = { draft.idCountry = it },
+            label = { Text("Country") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    CoyotePasswordField(
+        value = draft.idNumber,
+        onValueChange = { draft.idNumber = it },
+        label = "Government / Passport ID Number",
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SshKeyEditorFields(
+    draft: ItemEditorDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    Text("Generate OpenSSH Keypair in Rust:", style = MaterialTheme.typography.labelMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(
+            onClick = {
+                viewModel.generateSshKeypairForEditor(
+                    MobileSshKeyAlgorithm.ED25519,
+                    draft.title.ifBlank { null },
+                ) { pair ->
+                    draft.sshKeyType = pair.keyType
+                    draft.sshFingerprint = pair.fingerprint
+                    draft.sshPublicKey = pair.publicKey
+                    draft.sshPrivateKey = pair.privateKey
+                }
+            }
+        ) { Text("Ed25519") }
+        OutlinedButton(
+            onClick = {
+                viewModel.generateSshKeypairForEditor(
+                    MobileSshKeyAlgorithm.ECDSA_P256,
+                    draft.title.ifBlank { null },
+                ) { pair ->
+                    draft.sshKeyType = pair.keyType
+                    draft.sshFingerprint = pair.fingerprint
+                    draft.sshPublicKey = pair.publicKey
+                    draft.sshPrivateKey = pair.privateKey
+                }
+            }
+        ) { Text("P-256") }
+        OutlinedButton(
+            onClick = {
+                viewModel.generateSshKeypairForEditor(
+                    MobileSshKeyAlgorithm.ECDSA_P384,
+                    draft.title.ifBlank { null },
+                ) { pair ->
+                    draft.sshKeyType = pair.keyType
+                    draft.sshFingerprint = pair.fingerprint
+                    draft.sshPublicKey = pair.publicKey
+                    draft.sshPrivateKey = pair.privateKey
+                }
+            }
+        ) { Text("P-384") }
+    }
+    OutlinedTextField(
+        value = draft.username,
+        onValueChange = { draft.username = it },
+        label = { Text("Default User / Host (optional)") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Ascii,
+            autoCorrectEnabled = false,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.sshPublicKey,
+        onValueChange = { draft.sshPublicKey = it },
+        label = { Text("Public Key (ssh-ed25519 / ecdsa-sha2-*)") },
+        minLines = 2,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Ascii,
+            autoCorrectEnabled = false,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.sshPrivateKey,
+        onValueChange = { draft.sshPrivateKey = it },
+        label = { Text("Private Key PEM") },
+        minLines = 3,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Ascii,
+            autoCorrectEnabled = false,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    if (draft.sshFingerprint.isNotEmpty()) {
+        Text(
+            text = "Fingerprint: ${draft.sshFingerprint}",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+@Composable
+private fun ApiCredentialEditorFields(
+    draft: ItemEditorDraft,
+    viewModel: CoyoteMobileViewModel,
+) {
+    OutlinedTextField(
+        value = draft.apiAccessKeyId,
+        onValueChange = { draft.apiAccessKeyId = it },
+        label = { Text("Access Key ID / Client ID") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    CoyotePasswordField(
+        value = draft.password,
+        onValueChange = { draft.password = it },
+        label = "Secret Token / API Key",
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedButton(
+        onClick = { draft.password = viewModel.generateQuickPassword() }
+    ) { Text("Generate Random Token") }
+    OutlinedTextField(
+        value = draft.apiScope,
+        onValueChange = { draft.apiScope = it },
+        label = { Text("Scopes (optional)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.url,
+        onValueChange = { draft.url = it },
+        label = { Text("Endpoint URL (optional)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.apiExpiresText,
+        onValueChange = {
+            draft.apiExpiresText = it
+            draft.localValidationError = null
+        },
+        label = { Text("Expires YYYY-MM-DD (optional)") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Ascii,
+            autoCorrectEnabled = false,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FolderAssignmentEditorSection(
+    draft: ItemEditorDraft,
+    existingFolderId: String?,
+    requiresSharedStepUp: Boolean,
+    uiState: CoyoteUiState,
+) {
+    if (uiState.personalFolders.isEmpty() && uiState.sharedFolders.isEmpty()) {
+        return
+    }
+    HorizontalDivider()
+    Text("Folder Assignment", fontWeight = FontWeight.SemiBold)
+    if (existingFolderId != null) {
+        Text(
+            text = "Shared Folder item — use \"Unshare to Personal\" in item details to move out.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        return
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(
+            selected = draft.personalFolderId == null && draft.sharedFolderId == null,
+            onClick = {
+                draft.personalFolderId = null
+                draft.sharedFolderId = null
+            },
+            label = { Text("Unfiled Personal") },
+        )
+        uiState.personalFolders.forEach { pf ->
+            FilterChip(
+                selected = draft.personalFolderId == pf.folderId && draft.sharedFolderId == null,
+                onClick = {
+                    draft.personalFolderId = pf.folderId
+                    draft.sharedFolderId = null
+                },
+                label = { Text("Folder: ${pf.name}") },
+            )
+        }
+        uiState.sharedFolders.forEach { sf ->
+            FilterChip(
+                selected = draft.sharedFolderId == sf.folderId,
+                onClick = {
+                    draft.sharedFolderId = sf.folderId
+                    draft.personalFolderId = null
+                },
+                label = { Text("Shared: ${sf.name}") },
+            )
+        }
+    }
+    if (requiresSharedStepUp) {
+        CoyotePasswordField(
+            value = draft.stepUpPassword,
+            onValueChange = { draft.stepUpPassword = it },
+            label = "Master Password (Required for Shared Folder)",
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun CustomFieldsEditorSection(draft: ItemEditorDraft) {
+    HorizontalDivider()
+    Row(
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("Custom Fields", fontWeight = FontWeight.SemiBold)
+        Row {
+            TextButton(
+                onClick = {
+                    draft.customFields.add(MobileCustomField(label = "", kind = "text", value = ""))
+                }
+            ) { Text("+ Text") }
+            TextButton(
+                onClick = {
+                    draft.customFields.add(MobileCustomField(label = "", kind = "hidden", value = ""))
+                }
+            ) { Text("+ Hidden") }
+            TextButton(
+                onClick = {
+                    draft.customFields.add(MobileCustomField(label = "URL", kind = "url", value = ""))
+                }
+            ) { Text("+ URL") }
+        }
+    }
+    for (idx in draft.customFields.indices) {
+        val cf = draft.customFields[idx]
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Type: ${cf.kind.uppercase()}", style = MaterialTheme.typography.labelSmall)
+                    TextButton(onClick = { draft.customFields.removeAt(idx) }) {
+                        Text("Remove", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                OutlinedTextField(
+                    value = cf.label,
+                    onValueChange = { draft.customFields[idx] = cf.copy(label = it) },
+                    label = { Text("Field Label") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (cf.kind == "hidden") {
+                    CoyotePasswordField(
+                        value = cf.value,
+                        onValueChange = { draft.customFields[idx] = cf.copy(value = it) },
+                        label = "Hidden Value",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = cf.value,
+                        onValueChange = { draft.customFields[idx] = cf.copy(value = it) },
+                        label = { Text(if (cf.kind == "url") "Additional URL" else "Value") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun buildValidatedItemInput(
+    existingItemId: String?,
+    draft: ItemEditorDraft,
+): MobileItemInput? {
+    draft.localValidationError = null
+    val tags = draft.tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    val cardPayload = if (draft.itemType == MobileItemType.PAYMENT_CARD) {
+        val trimmedMonth = draft.cardExpMonth.trim()
+        val parsedMonth: UByte? = if (trimmedMonth.isEmpty()) {
+            null
+        } else {
+            val m = trimmedMonth.toIntOrNull()
+            if (m == null || m !in 1..12) {
+                draft.localValidationError =
+                    "Card expiry month must be a number between 1 and 12 (or left blank)."
+                return null
+            }
+            m.toUByte()
+        }
+        val trimmedYear = draft.cardExpYear.trim()
+        val parsedYear: UShort? = if (trimmedYear.isEmpty()) {
+            null
+        } else {
+            val y = trimmedYear.toIntOrNull()
+            if (y == null || y !in 2000..2200) {
+                draft.localValidationError =
+                    "Card expiry year must be a 4-digit year between 2000 and 2200 (or left blank)."
+                return null
+            }
+            y.toUShort()
+        }
+        MobileCardDetails(
+            cardholderName = draft.cardholderName.trim(),
+            brand = draft.cardBrand.trim().ifEmpty { null },
+            cardNumber = draft.cardNumber.trim(),
+            expiryMonth = parsedMonth,
+            expiryYear = parsedYear,
+            cvv = draft.cardCvv.trim().ifEmpty { null },
+            pin = draft.cardPin.trim().ifEmpty { null },
+            billingZip = draft.cardZip.trim().ifEmpty { null },
+        )
+    } else {
+        null
+    }
+    val identityPayload = if (draft.itemType == MobileItemType.IDENTITY) {
+        MobileIdentityDetails(
+            fullName = draft.idFullName.trim(),
+            email = draft.idEmail.trim().ifEmpty { null },
+            phone = draft.idPhone.trim().ifEmpty { null },
+            company = draft.idCompany.trim().ifEmpty { null },
+            addressLine1 = draft.idAddress1.trim().ifEmpty { null },
+            addressLine2 = draft.idAddress2.trim().ifEmpty { null },
+            city = draft.idCity.trim().ifEmpty { null },
+            stateOrRegion = draft.idState.trim().ifEmpty { null },
+            postalCode = draft.idPostal.trim().ifEmpty { null },
+            country = draft.idCountry.trim().ifEmpty { null },
+            idNumber = draft.idNumber.trim().ifEmpty { null },
+        )
+    } else {
+        null
+    }
+    val sshPayload = if (draft.itemType == MobileItemType.SSH_KEY) {
+        MobileSshKeyDetails(
+            publicKey = draft.sshPublicKey.trim(),
+            privateKey = draft.sshPrivateKey,
+            fingerprint = draft.sshFingerprint.trim().ifEmpty { null },
+            keyType = draft.sshKeyType.trim().ifEmpty { null },
+        )
+    } else {
+        null
+    }
+    val apiPayload = if (draft.itemType == MobileItemType.API_CREDENTIAL) {
+        val parsedExpiry = parseStrictOptionalExpiryUnix(draft.apiExpiresText).getOrElse {
+            draft.localValidationError = "API expiry date must use YYYY-MM-DD format."
+            return null
+        }
+        MobileApiCredentialDetails(
+            accessKeyId = draft.apiAccessKeyId.trim(),
+            scope = draft.apiScope.trim().ifEmpty { null },
+            expiresAtUnix = parsedExpiry,
+        )
+    } else {
+        null
+    }
+
+    val primaryPassword = when (draft.itemType) {
+        MobileItemType.LOGIN, MobileItemType.API_CREDENTIAL -> draft.password
+        else -> ""
+    }
+    val primaryUsername = when (draft.itemType) {
+        MobileItemType.LOGIN, MobileItemType.SSH_KEY -> draft.username.trim()
+        else -> ""
+    }
+    val pwStepUp = draft.stepUpPassword.trim().ifEmpty { null }
+    draft.stepUpPassword = ""
+
+    return MobileItemInput(
+        itemId = existingItemId,
+        itemType = draft.itemType,
+        title = draft.title.trim(),
+        username = primaryUsername,
+        password = primaryPassword,
+        url = draft.url.trim().ifEmpty { null },
+        notes = draft.notes.ifBlank { null },
+        totpUri = if (draft.itemType == MobileItemType.LOGIN) {
+            draft.totpUri.trim().ifEmpty { null }
+        } else {
+            null
+        },
+        clearTotp = draft.itemType == MobileItemType.LOGIN && draft.clearTotp,
+        favorite = draft.favorite,
+        personalFolderId = draft.personalFolderId,
+        folderId = draft.sharedFolderId,
+        stepUpMasterPassword = pwStepUp,
+        tags = tags,
+        customFields = draft.customFields.toList(),
+        card = cardPayload,
+        identity = identityPayload,
+        sshKey = sshPayload,
+        apiCredential = apiPayload,
     )
 }
 

@@ -1350,6 +1350,14 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             "apps/coyote-android/gradle.properties: must exist, enable `android.useAndroidX=true`, and size `kotlin.daemon.jvmargs=-Xmx...` for K2 + Compose + UniFFI compilation"
         )
+    for kt_file in sorted(
+        (root / "apps/coyote-android/app/src/main/java/com/coyotevault/android").rglob("*.kt")
+    ):
+        kt_txt = kt_file.read_text(encoding="utf-8")
+        if re.search(r"\bby\s+remember\s*\([^)\n]*\?\.", kt_txt):
+            errors.append(
+                f"{kt_file.relative_to(root)}: lift nullable `?.` keys into a local `val` or draft class instead of `by remember(foo?.bar)` (avoids K2 FirDataFlowAnalyzer OOM)"
+            )
     ci_yml = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     if "android-actions/setup-android" in ci_yml or "sdkmanager tools" in ci_yml:
         errors.append(
