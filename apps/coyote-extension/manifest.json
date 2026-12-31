@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Coyote Vault",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Zero-knowledge companion autofill, password & passphrase generator, and SimpleLogin alias bridge for Coyote Vault.",
   "homepage_url": "https://coyotevault.com",
   "icons": {

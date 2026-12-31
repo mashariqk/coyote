@@ -71,10 +71,10 @@ Even if you lose every enrolled device, forget your Master Password, **and** los
 
 Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), the Native Messaging browser bridge (`coyote-nm-host`), and the full-hardware `coyote` CLI together with zero binary juggling:
 
-- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.8-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **macOS (Intel):** `coyote-v0.2.8-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **Windows (x86_64):** `coyote-v0.2.8-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
-- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.8-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.8-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
+- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.9-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **macOS (Intel):** `coyote-v0.2.9-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **Windows (x86_64):** `coyote-v0.2.9-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
+- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.9-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.9-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
 
 On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`:
 
@@ -127,7 +127,7 @@ bash scripts/package-linux-deb.sh --build
 
 ### Browser Extensions (Chrome / Brave / Edge / Arc / Vivaldi & Firefox / LibreWolf)
 
-Pre-built extension archives (`coyote-v0.2.8-chrome-extension.zip` and `coyote-v0.2.8-firefox-extension.xpi`) are attached to every [GitHub Release](https://github.com/mashariqk/coyote/releases), or you can generate ready-to-load unpacked bundles and archives locally from source:
+Pre-built extension archives (`coyote-v0.2.9-chrome-extension.zip` and `coyote-v0.2.9-firefox-extension.xpi`) are attached to every [GitHub Release](https://github.com/mashariqk/coyote/releases), or you can generate ready-to-load unpacked bundles and archives locally from source:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -138,7 +138,7 @@ bash scripts/package-browser-extensions.sh
 ```
 
 1. **Load & Register in Chrome / Chromium / Brave / Edge / Arc / Vivaldi:**
-   - Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `target/extensions/coyote-chrome-extension` (or an extracted `coyote-v0.2.8-chrome-extension.zip` folder).
+   - Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `target/extensions/coyote-chrome-extension` (or an extracted `coyote-v0.2.9-chrome-extension.zip` folder).
    - Copy the 32-character **Extension ID** shown on the extension card (or click **Copy Extension ID** inside the Coyote toolbar popup).
    - Register the Native Messaging host either in **Coyote Desktop** (`⌘,` / `Ctrl+,` -> **Browser Extension** -> paste the Extension ID -> **Install Native Host**) or via CLI:
      ```bash
@@ -298,8 +298,8 @@ Verify downloaded release installers and archives before running:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.8-aarch64-apple-darwin.dmg -R mashariqk/coyote
-gh attestation verify coyote-v0.2.8-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.9-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.9-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 <details>

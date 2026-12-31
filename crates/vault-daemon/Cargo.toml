@@ -34,8 +34,8 @@ path = "src/main.rs"
 argon2.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
-coyote-vault-core = { path = "../vault-core", version = "0.2.8" }
-coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.8" }
+coyote-vault-core = { path = "../vault-core", version = "0.2.9" }
+coyote-vault-integrations = { path = "../vault-integrations", version = "0.2.9" }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true
