@@ -1809,3 +1809,216 @@ fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
 
     rec_srv.stop();
 }
+
+#[test]
+fn cli_run_and_inject_secret_injection_redacts_and_fails_closed() {
+    use coyote_vault_core::{crypto::KdfParams, envelope::ItemType};
+    use coyote_vault_daemon::{
+        DaemonClient, DaemonRequest, DaemonResponse, DaemonServer, ServerConfig,
+        biometrics::SimulatedBiometricProvider, protocol::SensitiveString,
+    };
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let runtime_dir = dir.path().join("runtime");
+    let data_dir = dir.path().join("data");
+    let key_path = dir.path().join("dev.key");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.kdf_params = KdfParams::new_for_testing().unwrap();
+    let mut server = DaemonServer::start(cfg, Arc::new(SimulatedBiometricProvider::new())).unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Dev Vault".into(),
+            data_dir,
+            master_password: SensitiveString::new("DevInjectMaster!2026"),
+            label: "primary".into(),
+            keyfile_path: Some(key_path),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    let secret_pw = "CoyoteInjectSecret#987654!";
+    let recursive_pw = "{{ coyote://current/ProdDB/password }}";
+    let item1_id = match client
+        .request(&DaemonRequest::AddItem {
+            title: "ProdDB".into(),
+            username: "db_admin".into(),
+            password: SensitiveString::new(secret_pw),
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://db.internal.example".into()),
+            notes: Some(recursive_pw.into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id.to_string(),
+        _ => unreachable!(),
+    };
+
+    // Add duplicate-titled items to verify fail-closed ambiguity rejection.
+    for suffix in ["one", "two"] {
+        client
+            .request(&DaemonRequest::AddItem {
+                title: "DuplicateTitle".into(),
+                username: suffix.into(),
+                password: SensitiveString::new("DupSecretValue123!"),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                require_step_up: false,
+            })
+            .unwrap();
+    }
+
+    // 1. `coyote run` rejects forbidden loader override variables (`LD_PRELOAD`).
+    let bad_env = Command::new(binary())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--runtime-dir",
+            runtime_dir.to_str().unwrap(),
+            "run",
+            "--env",
+            "LD_PRELOAD=coyote://current/ProdDB/password",
+            "--",
+            "echo",
+            "nope",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_env.status.success());
+
+    // 2. `coyote run` fails closed on ambiguous item title.
+    let dup_out = Command::new(binary())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--runtime-dir",
+            runtime_dir.to_str().unwrap(),
+            "run",
+            "--env",
+            "DUP=coyote://current/DuplicateTitle/password",
+            "--",
+            "echo",
+            "nope",
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_out.stderr).contains("ambiguous"),
+        "expected ambiguity error, got: {}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+
+    // 3. `coyote run` delivers secrets into child env, redacts echoed secrets, and preserves exit code.
+    #[cfg(unix)]
+    {
+        let run_out = Command::new(binary())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap(),
+                "run",
+                "--env",
+                "DB_USER=coyote://current/ProdDB/username",
+                "--env",
+                &format!("DB_PASS=coyote://current/{item1_id}/password"),
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'u=%s len=%d leak=%s\\n' \"$DB_USER\" \"${#DB_PASS}\" \"$DB_PASS\"; exit 7",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(run_out.status.code(), Some(7));
+        let stdout_txt = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout_txt.contains(&format!("len={}", secret_pw.len())),
+            "child did not receive full secret length: {stdout_txt}"
+        );
+        assert!(
+            stdout_txt.contains("leak=[REDACTED BY COYOTE]"),
+            "expected secret echo redaction: {stdout_txt}"
+        );
+        assert!(!stdout_txt.contains(secret_pw));
+    }
+
+    // 4. `coyote inject` performs single-pass non-recursive substitution and writes `0600`.
+    let tmpl_path = dir.path().join("app.env.tmpl");
+    let out_path = dir.path().join("app.env");
+    fs::write(
+        &tmpl_path,
+        format!(
+            "USER={{{{ coyote://current/ProdDB/username }}}}\nPASS={{{{ coyote://current/{item1_id}/password }}}}\nNOTE={{{{ coyote://current/ProdDB/notes }}}}\n"
+        ),
+    )
+    .unwrap();
+
+    // Missing both --out and --stdout must fail closed.
+    let missing_dest = Command::new(binary())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--runtime-dir",
+            runtime_dir.to_str().unwrap(),
+            "inject",
+            "--in",
+            tmpl_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_dest.status.success());
+
+    let inject_out = Command::new(binary())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--runtime-dir",
+            runtime_dir.to_str().unwrap(),
+            "inject",
+            "--in",
+            tmpl_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inject_out.status.success(),
+        "inject failed: {}",
+        String::from_utf8_lossy(&inject_out.stderr)
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&out_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let rendered = fs::read_to_string(&out_path).unwrap();
+    assert_eq!(
+        rendered,
+        format!("USER=db_admin\nPASS={secret_pw}\nNOTE={recursive_pw}\n")
+    );
+
+    server.stop();
+}

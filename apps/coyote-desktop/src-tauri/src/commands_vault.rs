@@ -1832,6 +1832,37 @@ pub(super) async fn import_kdbx(
     })
 }
 
+/// Runs either a dry-run preview or a live FIDO Alliance `CXF` (`.cxf` or `.coyote-cxf`) passkey
+/// import inside `coyoted`'s isolated archive parser worker.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] providing authenticated `coyoted` IPC.
+/// * `input_path` - Filesystem path to the `.cxf` or `.coyote-cxf` passkey file.
+/// * `passphrase` - Optional export passphrase required when importing an encrypted `.coyote-cxf` bundle.
+/// * `dry_run` - `true` to validate and preview passkey counts; `false` to commit passkeys into the vault.
+///
+/// # Returns
+/// * `Ok(DaemonResponse)` (`DaemonResponse::CxfImported`) containing the import report, or
+///   `Err(String)` on invalid passphrase, schema error, protected-path overlap, or locked vault.
+#[tauri::command]
+pub(super) async fn import_cxf(
+    state: State<'_, DesktopState>,
+    input_path: PathBuf,
+    passphrase: Option<SensitiveString>,
+    dry_run: bool,
+) -> Result<DaemonResponse, String> {
+    desktop_command!(state, {
+        send(
+            &state,
+            DaemonRequest::ImportCxfFromPath {
+                input_path: path(input_path)?,
+                passphrase,
+                dry_run,
+            },
+        )
+    })
+}
+
 /// Rotates the immutable 37-byte `CYQ1` Recovery Kit after human step-up re-authentication and
 /// cuts the Vault Data Folder over to a fresh `blind_channel_id` pool (`8` x `512 KiB` initial
 /// objects) using two-phase crash-durable handoff.

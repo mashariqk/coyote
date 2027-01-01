@@ -44,7 +44,7 @@ use crate::{
     import_kdbx::{
         KdbxImportOptions, KdbxImportReport, PreparedKdbxOutput, prepare_kdbx_from_path,
     },
-    protocol::SensitiveString,
+    protocol::{CxfImportReportView, SensitiveString},
     subprocess::ARCHIVE_WORKER_TIMEOUT,
 };
 
@@ -97,8 +97,8 @@ impl Drop for WirePreparedEntry {
     }
 }
 
-/// Tagged stdio request sent from the parent `coyoted` process to the isolated `.1pux` or `.kdbx`
-/// parser worker.
+/// Tagged stdio request sent from the parent `coyoted` process to the isolated `.1pux`, `.kdbx`,
+/// or FIDO `CXF` parser worker.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
 enum ArchiveWorkerRequest {
@@ -114,10 +114,19 @@ enum ArchiveWorkerRequest {
         keyfile_path: Option<PathBuf>,
         options: KdbxImportOptions,
     },
+    Cxf {
+        existing_passkeys: Vec<(String, String)>,
+        input_path: PathBuf,
+        passphrase: Option<SensitiveString>,
+        allow_test_kdf: bool,
+        dry_run: bool,
+        now_unix: i64,
+    },
 }
 
 impl Drop for ArchiveWorkerRequest {
-    /// Zeroizes folder names and any `.kdbx` archive password stored inside the request on drop.
+    /// Zeroizes folder names, passkey identifiers, and any archive passphrase stored inside the
+    /// request on drop.
     ///
     /// # Arguments
     /// * None.
@@ -143,6 +152,17 @@ impl Drop for ArchiveWorkerRequest {
                 }
                 kdbx_password.zeroize();
             }
+            Self::Cxf {
+                existing_passkeys,
+                passphrase,
+                ..
+            } => {
+                for (rp_id, cred_id) in existing_passkeys {
+                    rp_id.zeroize();
+                    cred_id.zeroize();
+                }
+                passphrase.zeroize();
+            }
         }
     }
 }
@@ -160,6 +180,10 @@ enum ArchiveWorkerResponse {
         created_folders: Vec<(Uuid, String)>,
         entries: Vec<WirePreparedEntry>,
         report: KdbxImportReport,
+    },
+    CxfOk {
+        entries: Vec<WirePreparedEntry>,
+        report: CxfImportReportView,
     },
     Error {
         is_io: bool,
@@ -191,6 +215,9 @@ impl Drop for ArchiveWorkerResponse {
                 for (_, name) in created_folders {
                     name.zeroize();
                 }
+                entries.clear();
+            }
+            Self::CxfOk { entries, .. } => {
                 entries.clear();
             }
             Self::Error { message, .. } => message.zeroize(),
@@ -914,6 +941,43 @@ fn restore_vault_error(is_io: bool, message: &str) -> VaultError {
         "KeePass (.kdbx) import is not enabled in this minimal build" => {
             VaultError::Crypto("KeePass (.kdbx) import is not enabled in this minimal build")
         }
+        "encrypted FIDO CXF file requires an export passphrase" => {
+            VaultError::Crypto("encrypted FIDO CXF file requires an export passphrase")
+        }
+        "invalid encrypted FIDO CXF header" => {
+            VaultError::Crypto("invalid encrypted FIDO CXF header")
+        }
+        "unencrypted FIDO CXF (.cxf) file does not accept a passphrase" => {
+            VaultError::Crypto("unencrypted FIDO CXF (.cxf) file does not accept a passphrase")
+        }
+        "FIDO CXF input must be a regular non-symlink file" => {
+            VaultError::Crypto("FIDO CXF input must be a regular non-symlink file")
+        }
+        "FIDO CXF input file is empty or exceeds the size limit" => {
+            VaultError::Crypto("FIDO CXF input file is empty or exceeds the size limit")
+        }
+        "FIDO CXF JSON exceeds size limit" => {
+            VaultError::Crypto("FIDO CXF JSON exceeds size limit")
+        }
+        "encrypted CXF Argon2id parameters fall below minimum security floor" => {
+            VaultError::Crypto(
+                "encrypted CXF Argon2id parameters fall below minimum security floor",
+            )
+        }
+        "encrypted CXF Argon2id parameters exceed safe DoS ceiling" => {
+            VaultError::Crypto("encrypted CXF Argon2id parameters exceed safe DoS ceiling")
+        }
+        "FIDO CXF decryption failed — check the export passphrase" => {
+            VaultError::Crypto("FIDO CXF decryption failed — check the export passphrase")
+        }
+        _ if message.contains("CXF")
+            || message.contains("PKCS#8")
+            || message.contains("passkey") =>
+        {
+            VaultError::Crypto(
+                "FIDO CXF authentication or parsing failed — check the file and optional export passphrase",
+            )
+        }
         _ if message.contains("KDBX") || message.contains("KeePass") => VaultError::Crypto(
             "KeePass (.kdbx) authentication or parsing failed — check the archive password and optional keyfile",
         ),
@@ -924,19 +988,189 @@ fn restore_vault_error(is_io: bool, message: &str) -> VaultError {
     }
 }
 
-/// Entrypoint executed by `coyoted --internal-parse-archive <1pux|kdbx>` inside the isolated child
-/// process, reading one length-prefixed request from `stdin`, parsing the archive without holding
-/// any vault keys, and writing one length-prefixed response frame to `stdout`.
+/// Parses and optionally decrypts a FIDO Alliance `CXF` v1.0 (`.cxf` or `.coyote-cxf`) file
+/// inside the isolated archive worker process, deduplicating passkeys by `(rp_id, credential_id)`
+/// against `existing_passkeys` and intra-file duplicates.
 ///
 /// # Arguments
-/// * `kind` - Expected archive format selector (`"1pux"` or `"kdbx"`), cross-checked against the
-///   deserialized `ArchiveWorkerRequest` variant.
+/// * `existing_passkeys` - Existing active `(rp_id, credential_id_b64url)` pairs already in the vault.
+/// * `input_path` - Path to the `.cxf` or `.coyote-cxf` input file.
+/// * `passphrase` - Optional passphrase required when `input_path` holds a `CYCXF1\x01` container.
+/// * `allow_test_kdf` - Permits minimal test Argon2id floors when running under test daemon configs.
+/// * `dry_run` - When `true`, returns counts only with an empty entry vector.
+/// * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+///
+/// # Returns
+/// `Ok((Vec<PreparedImportEntry>, CxfImportReportView))` or a [`VaultError`] if file checks,
+/// decryption, PKCS#8 validation, or CXF JSON parsing fails.
+pub fn prepare_cxf_from_path(
+    existing_passkeys: &[(String, String)],
+    input_path: &Path,
+    passphrase: Option<&str>,
+    allow_test_kdf: bool,
+    dry_run: bool,
+    now_unix: i64,
+) -> Result<(Vec<PreparedImportEntry>, CxfImportReportView), VaultError> {
+    let meta = fs::symlink_metadata(input_path).map_err(VaultError::Io)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input must be a regular non-symlink file",
+        ));
+    }
+    let max_bytes = coyote_vault_core::cxf::MAX_ENCRYPTED_CXF_BYTES as u64;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input file is empty or exceeds the size limit",
+        ));
+    }
+    let file = fs::File::open(input_path).map_err(VaultError::Io)?;
+    let opened_meta = file.metadata().map_err(VaultError::Io)?;
+    if !opened_meta.is_file() || opened_meta.len() == 0 || opened_meta.len() > max_bytes {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input file is empty or exceeds the size limit",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            return Err(VaultError::Crypto(
+                "FIDO CXF input must be a regular non-symlink file",
+            ));
+        }
+    }
+    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(opened_meta.len())
+            .unwrap_or(0)
+            .min(1024 * 1024),
+    ));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(VaultError::Io)?;
+    if raw_bytes.is_empty() || raw_bytes.len() > coyote_vault_core::cxf::MAX_ENCRYPTED_CXF_BYTES {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input file is empty or exceeds the size limit",
+        ));
+    }
+
+    let is_coyote_cxf_ext = input_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("coyote-cxf"));
+
+    let plaintext_json = if coyote_vault_core::cxf::is_encrypted_cxf_payload(raw_bytes.as_slice()) {
+        let Some(pw) = passphrase.filter(|text| !text.is_empty()) else {
+            return Err(VaultError::Crypto(
+                "encrypted FIDO CXF file requires an export passphrase",
+            ));
+        };
+        let (min_m_cost, min_t_cost) = if allow_test_kdf {
+            (coyote_vault_core::crypto::MIN_TEST_M_COST_KIB, 1)
+        } else {
+            (
+                coyote_vault_core::cxf::CXF_PROD_M_COST_KIB,
+                coyote_vault_core::cxf::CXF_PROD_T_COST,
+            )
+        };
+        coyote_vault_core::cxf::open_encrypted_cxf_with_min_kdf(
+            raw_bytes.as_slice(),
+            pw,
+            min_m_cost,
+            min_t_cost,
+        )
+        .map_err(|err| match err {
+            VaultError::AuthenticationFailed => {
+                VaultError::Crypto("FIDO CXF decryption failed — check the export passphrase")
+            }
+            other => other,
+        })?
+    } else {
+        if is_coyote_cxf_ext {
+            return Err(VaultError::Crypto("invalid encrypted FIDO CXF header"));
+        }
+        if passphrase.is_some_and(|text| !text.is_empty()) {
+            return Err(VaultError::Crypto(
+                "unencrypted FIDO CXF (.cxf) file does not accept a passphrase",
+            ));
+        }
+        if raw_bytes.len() > coyote_vault_core::cxf::MAX_CXF_JSON_BYTES {
+            return Err(VaultError::Crypto("FIDO CXF JSON exceeds size limit"));
+        }
+        raw_bytes
+    };
+
+    let mut parsed =
+        coyote_vault_core::cxf::parse_fido_cxf_json(plaintext_json.as_slice(), now_unix)?;
+    drop(plaintext_json);
+
+    /// Drop-safe wrapper zeroizing collected `(rp_id, credential_id)` pairs inside a `BTreeSet`.
+    struct ZeroizePasskeySet(std::collections::BTreeSet<(String, String)>);
+    impl Drop for ZeroizePasskeySet {
+        /// Zeroizes every stored `(rp_id, credential_id)` pair when dropped.
+        ///
+        /// # Arguments
+        /// * `&mut self` - Passkey set leaving scope.
+        ///
+        /// # Returns
+        /// `()` after scrubbing all strings.
+        fn drop(&mut self) {
+            for (mut rp, mut cid) in std::mem::take(&mut self.0) {
+                rp.zeroize();
+                cid.zeroize();
+            }
+        }
+    }
+
+    let mut seen_passkeys = ZeroizePasskeySet(
+        existing_passkeys
+            .iter()
+            .map(|(rp, cid)| (rp.to_ascii_lowercase(), cid.clone()))
+            .collect(),
+    );
+
+    let mut imported_items = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let mut entries = ZeroizePreparedGuard(Vec::new());
+
+    for record in std::mem::take(&mut parsed.records) {
+        let Some(ref pk) = record.passkey else {
+            continue;
+        };
+        let key = (
+            pk.rp_id.to_ascii_lowercase(),
+            pk.credential_id_b64url.clone(),
+        );
+        if !seen_passkeys.0.insert(key) {
+            skipped_duplicates = skipped_duplicates.saturating_add(1);
+            continue;
+        }
+        imported_items = imported_items.saturating_add(1);
+        if !dry_run {
+            entries.0.push((Uuid::new_v4(), record, Vec::new()));
+        }
+    }
+
+    let report = CxfImportReportView {
+        imported_items,
+        skipped_duplicates,
+        skipped_non_passkey_items: parsed.skipped_non_passkey_items,
+    };
+    Ok((std::mem::take(&mut entries.0), report))
+}
+
+/// Entrypoint executed by `coyoted --internal-parse-archive <1pux|kdbx|cxf>` inside the isolated
+/// child process, reading one length-prefixed request from `stdin`, parsing the archive without
+/// holding any vault keys, and writing one length-prefixed response frame to `stdout`.
+///
+/// # Arguments
+/// * `kind` - Expected archive format selector (`"1pux"`, `"kdbx"`, or `"cxf"`), cross-checked
+///   against the deserialized `ArchiveWorkerRequest` variant.
 ///
 /// # Returns
 /// `Ok(())` once the encoded response frame is flushed to `stdout`, or `Err(String)` if the format
 /// selector is unsupported, `stdin` framing is invalid, or `stdout` transmission fails.
 pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
-    if !matches!(kind, "1pux" | "kdbx") {
+    if !matches!(kind, "1pux" | "kdbx" | "cxf") {
         return Err("unsupported internal archive parser format".to_owned());
     }
     let mut stdin = io::stdin().lock();
@@ -1008,6 +1242,36 @@ pub fn run_archive_worker_stdio(kind: &str) -> Result<(), String> {
                     }
                 }
             }
+            Err(error) => (map_worker_error(error), Vec::new()),
+        },
+        (
+            "cxf",
+            ArchiveWorkerRequest::Cxf {
+                existing_passkeys,
+                input_path,
+                passphrase,
+                allow_test_kdf,
+                dry_run,
+                now_unix,
+            },
+        ) => match prepare_cxf_from_path(
+            existing_passkeys,
+            input_path,
+            passphrase.as_ref().map(SensitiveString::as_str),
+            *allow_test_kdf,
+            *dry_run,
+            *now_unix,
+        ) {
+            Ok((entries, report)) => match split_entries_for_binary_wire(entries) {
+                Ok((wire_entries, raw_chunks)) => (
+                    ArchiveWorkerResponse::CxfOk {
+                        entries: wire_entries,
+                        report,
+                    },
+                    raw_chunks,
+                ),
+                Err(error) => (map_worker_error(error), Vec::new()),
+            },
             Err(error) => (map_worker_error(error), Vec::new()),
         },
         _ => (
@@ -1296,6 +1560,10 @@ enum StreamedWorkerOutput {
         entries: Vec<PreparedImportEntry>,
         report: KdbxImportReport,
     },
+    Cxf {
+        entries: Vec<PreparedImportEntry>,
+        report: CxfImportReportView,
+    },
 }
 
 impl Drop for StreamedWorkerOutput {
@@ -1317,6 +1585,9 @@ impl Drop for StreamedWorkerOutput {
                 for (_, name) in folders {
                     name.zeroize();
                 }
+                zeroize_prepared_entries(entries);
+            }
+            Self::Cxf { entries, .. } => {
                 zeroize_prepared_entries(entries);
             }
         }
@@ -1507,17 +1778,62 @@ fn read_worker_multipart_stream(
                 }
             }
         }
+        ArchiveWorkerResponse::CxfOk {
+            ref mut entries,
+            ref report,
+        } if expected_kind == "cxf" => {
+            let report_out = *report;
+            let raw_entries = std::mem::take(entries);
+            drop(response);
+            if dry_run {
+                if !raw_entries.is_empty() || ensure_eof(reader).is_err() {
+                    return Err(WorkerStreamError::Vault(VaultError::Crypto(
+                        "archive parser worker returned invalid output",
+                    )));
+                }
+                Ok(StreamedWorkerOutput::Cxf {
+                    entries: Vec::new(),
+                    report: report_out,
+                })
+            } else {
+                let mut seen_ids = std::collections::BTreeSet::new();
+                let empty_folders = std::collections::BTreeSet::new();
+                match decode_entries_from_reader(
+                    raw_entries,
+                    reader,
+                    &mut seen_ids,
+                    Some(&empty_folders),
+                ) {
+                    Ok(mut decoded) => {
+                        if !decoded
+                            .iter()
+                            .all(|(_, rec, atts)| rec.passkey.is_some() && atts.is_empty())
+                        {
+                            zeroize_prepared_entries(&mut decoded);
+                            return Err(WorkerStreamError::Vault(VaultError::Crypto(
+                                "archive parser worker returned invalid output",
+                            )));
+                        }
+                        Ok(StreamedWorkerOutput::Cxf {
+                            entries: decoded,
+                            report: report_out,
+                        })
+                    }
+                    Err(error) => Err(WorkerStreamError::Vault(error)),
+                }
+            }
+        }
         ArchiveWorkerResponse::Error { is_io, ref message } => {
             ensure_eof(reader)?;
             Err(WorkerStreamError::Vault(restore_vault_error(
                 is_io, message,
             )))
         }
-        ArchiveWorkerResponse::OnePuxOk { .. } | ArchiveWorkerResponse::KdbxOk { .. } => {
-            Err(WorkerStreamError::Vault(VaultError::Crypto(
-                "archive parser worker returned mismatched format",
-            )))
-        }
+        ArchiveWorkerResponse::OnePuxOk { .. }
+        | ArchiveWorkerResponse::KdbxOk { .. }
+        | ArchiveWorkerResponse::CxfOk { .. } => Err(WorkerStreamError::Vault(VaultError::Crypto(
+            "archive parser worker returned mismatched format",
+        ))),
     }
 }
 
@@ -1638,6 +1954,7 @@ fn invoke_archive_worker_streaming(
         | ArchiveWorkerRequest::Kdbx {
             existing_folders, ..
         } => existing_folders.iter().map(|(id, _)| *id).collect(),
+        ArchiveWorkerRequest::Cxf { .. } => std::collections::BTreeSet::new(),
     };
     let out_overflow = Arc::clone(&overflow);
     let out_abort = Arc::clone(&stream_abort);
@@ -1822,9 +2139,9 @@ pub fn parse_1pux_in_worker(
             std::mem::take(entries),
             report.clone(),
         )),
-        StreamedWorkerOutput::Kdbx { .. } => Err(VaultError::Crypto(
-            "archive parser worker returned mismatched format",
-        )),
+        StreamedWorkerOutput::Kdbx { .. } | StreamedWorkerOutput::Cxf { .. } => Err(
+            VaultError::Crypto("archive parser worker returned mismatched format"),
+        ),
     }
 }
 
@@ -1867,9 +2184,53 @@ pub fn parse_kdbx_in_worker(
             ref mut entries,
             ref report,
         } => Ok((std::mem::take(folders), std::mem::take(entries), *report)),
-        StreamedWorkerOutput::OnePux { .. } => Err(VaultError::Crypto(
-            "archive parser worker returned mismatched format",
-        )),
+        StreamedWorkerOutput::OnePux { .. } | StreamedWorkerOutput::Cxf { .. } => Err(
+            VaultError::Crypto("archive parser worker returned mismatched format"),
+        ),
+    }
+}
+
+/// Parses and optionally decrypts a FIDO `CXF` (`.cxf` or `.coyote-cxf`) file inside an isolated
+/// `--internal-parse-archive cxf` child process holding zero vault `DEK`s.
+///
+/// # Arguments
+/// * `worker_override` - Optional explicit path to a trusted archive-worker binary.
+/// * `existing_passkeys` - Existing `(rp_id, credential_id_b64url)` pairs already in the vault.
+/// * `input_path` - Filesystem path to the source `.cxf` or `.coyote-cxf` file.
+/// * `passphrase` - Optional passphrase required for encrypted `.coyote-cxf` files.
+/// * `allow_test_kdf` - Permits minimal test Argon2id floors when running under test configs.
+/// * `dry_run` - When `true`, validates and counts passkeys without returning private keys.
+/// * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+///
+/// # Returns
+/// `Ok((Vec<PreparedImportEntry>, CxfImportReportView))` or a [`VaultError`] if worker execution,
+/// authentication, PKCS#8 verification, or schema validation fails.
+pub fn parse_cxf_in_worker(
+    worker_override: Option<&Path>,
+    existing_passkeys: Vec<(String, String)>,
+    input_path: PathBuf,
+    passphrase: Option<&str>,
+    allow_test_kdf: bool,
+    dry_run: bool,
+    now_unix: i64,
+) -> Result<(Vec<PreparedImportEntry>, CxfImportReportView), VaultError> {
+    let request = ArchiveWorkerRequest::Cxf {
+        existing_passkeys,
+        input_path,
+        passphrase: passphrase.map(SensitiveString::new),
+        allow_test_kdf,
+        dry_run,
+        now_unix,
+    };
+    let mut streamed = invoke_archive_worker_streaming(worker_override, "cxf", dry_run, &request)?;
+    match streamed {
+        StreamedWorkerOutput::Cxf {
+            ref mut entries,
+            ref report,
+        } => Ok((std::mem::take(entries), *report)),
+        StreamedWorkerOutput::OnePux { .. } | StreamedWorkerOutput::Kdbx { .. } => Err(
+            VaultError::Crypto("archive parser worker returned mismatched format"),
+        ),
     }
 }
 

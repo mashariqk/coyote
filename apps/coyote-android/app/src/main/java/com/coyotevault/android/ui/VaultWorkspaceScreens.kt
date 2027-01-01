@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -65,6 +66,7 @@ import uniffi.coyote_mobile.MobileAliasKind
 import uniffi.coyote_mobile.MobileApiCredentialDetails
 import uniffi.coyote_mobile.MobileCardDetails
 import uniffi.coyote_mobile.MobileCustomField
+import uniffi.coyote_mobile.MobileFidoCxfExport
 import uniffi.coyote_mobile.MobileFileSummary
 import uniffi.coyote_mobile.MobileGuardianInput
 import uniffi.coyote_mobile.MobileIdentityDetails
@@ -74,6 +76,7 @@ import uniffi.coyote_mobile.MobileItemType
 import uniffi.coyote_mobile.MobileSecretField
 import uniffi.coyote_mobile.MobileSshKeyAlgorithm
 import uniffi.coyote_mobile.MobileSshKeyDetails
+import uniffi.coyote_mobile.MobileStepUpAuth
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -826,6 +829,7 @@ private fun SecurityAndSyncTabContent(
             viewModel = viewModel,
             onPickSyncFolder = onPickSyncFolder,
         )
+        SecurityPasskeyPortabilityCard(uiState = uiState, viewModel = viewModel)
         SecurityFoldersCard(uiState = uiState, draft = draft, viewModel = viewModel)
         SecuritySimpleLoginCard(uiState = uiState, draft = draft, viewModel = viewModel)
         SecurityTrustedContactsCard(
@@ -1216,6 +1220,144 @@ private fun SecurityBlindPoolSyncCard(
                         Text("Sync Now")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityPasskeyPortabilityCard(
+    uiState: CoyoteUiState,
+    viewModel: CoyoteMobileViewModel,
+) {
+    var encryptExport by remember { mutableStateOf(true) }
+    var exportPassphrase by remember { mutableStateOf("") }
+    var exportStepUpPassword by remember { mutableStateOf("") }
+    var importPassphrase by remember { mutableStateOf("") }
+    var pendingExport by remember { mutableStateOf<MobileFidoCxfExport?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingExport?.payload?.fill(0)
+            pendingExport = null
+        }
+    }
+
+    val launchCxfSavePicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { destUri ->
+        val staged = pendingExport
+        pendingExport = null
+        if (destUri != null && staged != null) {
+            viewModel.writeFidoCxfExportToUri(staged, destUri)
+        } else if (staged != null) {
+            staged.payload.fill(0)
+        }
+    }
+
+    val launchCxfOpenPicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { sourceUri ->
+        val phrase = importPassphrase
+        importPassphrase = ""
+        if (sourceUri != null) {
+            viewModel.importFidoCxfFromUri(sourceUri, phrase.ifEmpty { null })
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("FIDO Passkey Portability (CXF)", fontWeight = FontWeight.SemiBold)
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Encrypt export (.coyote-cxf)", style = MaterialTheme.typography.bodyMedium)
+                Switch(checked = encryptExport, onCheckedChange = { encryptExport = it })
+            }
+            if (encryptExport) {
+                CoyotePasswordField(
+                    value = exportPassphrase,
+                    onValueChange = { exportPassphrase = it },
+                    label = "Export Passphrase (12+ chars)",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Text(
+                    text = "Unencrypted .cxf JSON writes passkey private keys in plaintext; delete immediately after migrating.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFFB74D),
+                )
+            }
+            if (uiState.status.biometricEnrolled) {
+                OutlinedButton(
+                    onClick = {
+                        val phrase = if (encryptExport) exportPassphrase else null
+                        exportPassphrase = ""
+                        viewModel.prepareFidoCxfExport(
+                            stepUp = MobileStepUpAuth.Biometric,
+                            passphrase = phrase,
+                        ) { prepared ->
+                            pendingExport?.payload?.fill(0)
+                            pendingExport = prepared
+                            launchCxfSavePicker(prepared.suggestedFilename)
+                        }
+                    },
+                    enabled = !uiState.isBusy && (!encryptExport || exportPassphrase.length >= 12),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Export Passkeys with Biometrics")
+                }
+            }
+            CoyotePasswordField(
+                value = exportStepUpPassword,
+                onValueChange = { exportStepUpPassword = it },
+                label = "Master Password (Step-Up to Export)",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val pw = exportStepUpPassword
+                    val phrase = if (encryptExport) exportPassphrase else null
+                    exportStepUpPassword = ""
+                    exportPassphrase = ""
+                    viewModel.prepareFidoCxfExport(
+                        stepUp = MobileStepUpAuth.MasterPassword(pw),
+                        passphrase = phrase,
+                    ) { prepared ->
+                        pendingExport?.payload?.fill(0)
+                        pendingExport = prepared
+                        launchCxfSavePicker(prepared.suggestedFilename)
+                    }
+                },
+                enabled = !uiState.isBusy &&
+                    exportStepUpPassword.isNotEmpty() &&
+                    (!encryptExport || exportPassphrase.length >= 12),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Verify Master Password & Export Passkeys")
+            }
+
+            HorizontalDivider()
+
+            CoyotePasswordField(
+                value = importPassphrase,
+                onValueChange = { importPassphrase = it },
+                label = "Import Passphrase (for .coyote-cxf)",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                onClick = { launchCxfOpenPicker(arrayOf("*/*")) },
+                enabled = !uiState.isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Import Passkeys (.coyote-cxf / .cxf)...")
             }
         }
     }

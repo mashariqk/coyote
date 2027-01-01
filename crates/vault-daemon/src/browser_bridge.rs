@@ -1563,6 +1563,12 @@ pub fn install_native_messaging_manifests(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let host_binary = resolve_nm_host_binary(explicit_host_binary)?;
+    #[cfg(target_os = "macos")]
+    if explicit_host_binary.is_none() && host_binary.starts_with(Path::new("/Volumes")) {
+        return Err(VaultError::Crypto(
+            "Move Coyote Vault.app to /Applications before registering browser Native Messaging manifests so the bridge stays connected after ejecting the disk image",
+        ));
+    }
     let raw_host_str = host_binary.to_str().ok_or(VaultError::Crypto(
         "native messaging host path must be valid UTF-8",
     ))?;

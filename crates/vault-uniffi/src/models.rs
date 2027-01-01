@@ -868,3 +868,27 @@ pub struct MobileEmergencyCeremonyStatus {
     pub collected_guardian_indices: Vec<u8>,
     pub ready_to_complete: bool,
 }
+
+/// Step-Up authentication proof for sensitive mobile operations such as FIDO `CXF` passkey export.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Enum)]
+pub enum MobileStepUpAuth {
+    MasterPassword { password: String },
+    Biometric,
+}
+
+/// Serialized FIDO Alliance `CXF` v1.0 passkey export payload produced on mobile.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileFidoCxfExport {
+    pub payload: Vec<u8>,
+    pub encrypted: bool,
+    pub suggested_filename: String,
+    pub exported_items: u32,
+}
+
+/// Summary of a completed FIDO Alliance `CXF` v1.0 passkey import on mobile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileFidoCxfImportReport {
+    pub imported_items: u32,
+    pub skipped_duplicates: u32,
+    pub skipped_non_passkey_items: u32,
+}

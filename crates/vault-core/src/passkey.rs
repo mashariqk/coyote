@@ -699,7 +699,7 @@ pub fn encode_none_attestation_object(auth_data: &[u8]) -> Vec<u8> {
 ///
 /// # Returns
 /// Canonical CBOR `COSE_Key` bytes, or [`VaultError::Crypto`] on invalid scalar.
-fn derive_cose_public_key(
+pub(crate) fn derive_cose_public_key(
     algorithm: PasskeyAlgorithm,
     seed: &[u8; 32],
 ) -> Result<Vec<u8>, VaultError> {

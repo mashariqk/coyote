@@ -273,6 +273,37 @@ pub fn export_vault_to_path_with_summaries(
             }
             build_csv_export(vault, options.include_trashed, prehydrated_summaries)?
         }
+        ExportFormat::CxfEncrypted => {
+            let password = options.kdbx_password.ok_or(VaultError::Crypto(
+                "Encrypted FIDO CXF (.coyote-cxf) export requires an export passphrase",
+            ))?;
+            build_cxf_export(
+                vault,
+                Some(password),
+                options.kdf_params,
+                options.include_trashed,
+                options.now_unix,
+                prehydrated_summaries,
+            )?
+        }
+        ExportFormat::CxfJson => {
+            if options
+                .kdbx_password
+                .is_some_and(|password| !password.is_empty())
+            {
+                return Err(VaultError::Crypto(
+                    "Unencrypted FIDO CXF (.cxf) exports do not accept an export passphrase",
+                ));
+            }
+            build_cxf_export(
+                vault,
+                None,
+                options.kdf_params,
+                options.include_trashed,
+                options.now_unix,
+                prehydrated_summaries,
+            )?
+        }
     };
 
     write_atomic_export_file(options.out_path, encoded.bytes.as_slice())?;
@@ -317,6 +348,10 @@ pub fn validate_export_extension(path: &Path, format: ExportFormat) -> Result<()
             ExportFormat::OnePux => "1Password export path must end with .1pux",
             ExportFormat::Kdbx => "KeePass export path must end with .kdbx",
             ExportFormat::Csv => "CSV export path must end with .csv",
+            ExportFormat::CxfEncrypted => {
+                "Encrypted FIDO CXF export path must end with .coyote-cxf"
+            }
+            ExportFormat::CxfJson => "FIDO CXF export path must end with .cxf",
         }));
     }
     Ok(())
@@ -2560,6 +2595,88 @@ fn build_csv_export(
         exported_files: 0,
         exported_folders,
         disclosures,
+    })
+}
+
+/// Builds either an encrypted (`CYCXF1\x01`, `.coyote-cxf`) or standard UTF-8 JSON (`.cxf`) FIDO
+/// Alliance Credential Exchange Format v1.0 passkey export in `O(|passkeys|)` time by decrypting
+/// only summaries whose `has_passkey` flag is set.
+///
+/// # Arguments
+/// * `vault` - Unlocked [`Vault`] handle supplying batched passkey record decryption.
+/// * `passphrase` - `Some(pw)` for an encrypted `.coyote-cxf` container, or `None` for `.cxf` JSON.
+/// * `kdf_params` - Daemon KDF settings (uses fast test cost only when `m_cost_kib == MIN_TEST_M_COST_KIB`, otherwise production `64 MiB` Argon2id).
+/// * `include_trashed` - Whether trashed passkey items should be included.
+/// * `now_unix` - Export Unix timestamp in seconds.
+/// * `prehydrated_summaries` - Optional fresh `Vec<ItemSummary>` from `VaultSummaryIndex`.
+///
+/// # Returns
+/// `Ok(EncodedExport)` carrying the zeroizing serialized CXF payload and exported passkey count,
+/// or a [`VaultError`] if decryption, serialization, or passphrase sealing fails.
+fn build_cxf_export(
+    vault: &Vault,
+    passphrase: Option<&str>,
+    kdf_params: &KdfParams,
+    include_trashed: bool,
+    now_unix: i64,
+    prehydrated_summaries: Option<Vec<ItemSummary>>,
+) -> Result<EncodedExport, VaultError> {
+    let summaries = match prehydrated_summaries {
+        Some(items) => items,
+        None => vault.list_summaries()?,
+    };
+    let passkey_ids: Vec<Uuid> = summaries
+        .iter()
+        .filter(|summary| {
+            summary.has_passkey && (include_trashed || summary.trashed_at_unix.is_none())
+        })
+        .map(|summary| summary.id)
+        .collect();
+
+    let mut passkey_records: Vec<(Uuid, VaultRecord)> = Vec::with_capacity(passkey_ids.len());
+    for chunk in passkey_ids.chunks(1024) {
+        let batch = vault.get_items_batch(chunk)?;
+        for (id, record) in batch {
+            if record.passkey.is_some() && (include_trashed || record.trashed_at_unix.is_none()) {
+                passkey_records.push((id, record));
+            }
+        }
+    }
+
+    let (json_bytes, exported_items) = coyote_vault_core::cxf::export_fido_cxf_json(
+        "coyote-vault",
+        "Coyote Vault",
+        &passkey_records,
+        now_unix,
+    )?;
+    drop(passkey_records);
+
+    let bytes = if let Some(password) = passphrase {
+        let effective_kdf = if kdf_params.m_cost_kib == MIN_TEST_M_COST_KIB {
+            kdf_params.clone()
+        } else {
+            KdfParams::with_costs(
+                coyote_vault_core::cxf::CXF_PROD_M_COST_KIB,
+                coyote_vault_core::cxf::CXF_PROD_T_COST,
+                coyote_vault_core::cxf::CXF_PROD_P_COST,
+            )?
+        };
+        coyote_vault_core::cxf::seal_encrypted_cxf_with_kdf(
+            &json_bytes,
+            password,
+            &effective_kdf,
+            now_unix,
+        )?
+    } else {
+        json_bytes
+    };
+
+    Ok(EncodedExport {
+        bytes,
+        exported_items,
+        exported_files: 0,
+        exported_folders: 0,
+        disclosures: CsvDisclosures::default(),
     })
 }
 

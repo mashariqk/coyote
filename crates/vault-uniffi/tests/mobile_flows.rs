@@ -4048,3 +4048,191 @@ fn phase_6_synced_passkeys_create_assert_preserve_and_reject_phishing() {
     assert_eq!(assertion.credential_id_b64url, created.credential_id_b64url);
     assert!(!assertion.signature_b64url.is_empty());
 }
+
+#[test]
+fn fido_cxf_passkey_export_and_import_round_trip() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use coyote_vault_uniffi::mobile_sync::DirectoryBlindPoolTransport;
+    use coyote_vault_uniffi::{MobileBlindPoolTransport, MobileStepUpAuth};
+
+    let tmp = TempDir::new().unwrap();
+    let src_state = tmp.path().join("cxf-src-state");
+    let src_sync = tmp.path().join("cxf-src-sync");
+    let dst_state = tmp.path().join("cxf-dst-state");
+    let dst_sync = tmp.path().join("cxf-dst-sync");
+    std::fs::create_dir_all(&src_sync).unwrap();
+    std::fs::create_dir_all(&dst_sync).unwrap();
+
+    let src_store = Box::new(SharedKeystore::new());
+    let src_transport: Box<dyn MobileBlindPoolTransport> =
+        Box::new(DirectoryBlindPoolTransport::new(src_sync).unwrap());
+    let src =
+        CoyoteMobileVault::new_for_testing(src_state.to_string_lossy().into_owned(), src_store)
+            .unwrap();
+    let _ = src
+        .create_vault(
+            "SourcePass!2027".into(),
+            "Source".into(),
+            true,
+            Some(src_transport),
+        )
+        .unwrap();
+
+    let chal = URL_SAFE_NO_PAD.encode([0x5Au8; 32]);
+    let es256 = src
+        .create_passkey_credential(
+            "https://login.alpha.example.com".into(),
+            "alpha.example.com".into(),
+            "Alpha".into(),
+            URL_SAFE_NO_PAD.encode([0x11u8; 16]),
+            "alice@alpha.example.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    let eddsa = src
+        .create_passkey_credential(
+            "https://auth.beta.example.com".into(),
+            "beta.example.com".into(),
+            "Beta".into(),
+            URL_SAFE_NO_PAD.encode([0x22u8; 16]),
+            "alice@beta.example.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "eddsa".into(),
+            Vec::new(),
+        )
+        .unwrap();
+
+    // 1. Export encrypted `.coyote-cxf` via Biometric Step-Up and `.cxf` JSON via Master Password.
+    let encrypted = src
+        .export_fido_cxf(
+            MobileStepUpAuth::Biometric,
+            Some("correct-horse-mobile-cxf".into()),
+            false,
+            1_750_100_000,
+        )
+        .unwrap();
+    assert!(encrypted.encrypted);
+    assert_eq!(encrypted.suggested_filename, "coyote-passkeys.coyote-cxf");
+    assert_eq!(encrypted.exported_items, 2);
+
+    let plain_json = src
+        .export_fido_cxf(
+            MobileStepUpAuth::MasterPassword {
+                password: "SourcePass!2027".into(),
+            },
+            None,
+            false,
+            1_750_100_005,
+        )
+        .unwrap();
+    assert!(!plain_json.encrypted);
+    assert_eq!(plain_json.suggested_filename, "coyote-passkeys.cxf");
+    assert_eq!(plain_json.exported_items, 2);
+
+    // 2. Import into a fresh destination vault.
+    let dst_store = Box::new(SharedKeystore::new());
+    let dst_transport: Box<dyn MobileBlindPoolTransport> =
+        Box::new(DirectoryBlindPoolTransport::new(dst_sync).unwrap());
+    let dst =
+        CoyoteMobileVault::new_for_testing(dst_state.to_string_lossy().into_owned(), dst_store)
+            .unwrap();
+    let _ = dst
+        .create_vault(
+            "DestPass!2027".into(),
+            "Dest".into(),
+            false,
+            Some(dst_transport),
+        )
+        .unwrap();
+
+    // Wrong passphrase returns InvalidInput and keeps vault unlocked.
+    let wrong = dst
+        .import_fido_cxf(
+            encrypted.payload.clone(),
+            Some("wrong-passphrase-123".into()),
+            true,
+            1_750_100_010,
+        )
+        .unwrap_err();
+    assert!(matches!(wrong, MobileVaultError::InvalidInput { .. }));
+    assert!(dst.status().unwrap().unlocked);
+
+    // Dry-run preview writes nothing.
+    let dry = dst
+        .import_fido_cxf(
+            encrypted.payload.clone(),
+            Some("correct-horse-mobile-cxf".into()),
+            true,
+            1_750_100_015,
+        )
+        .unwrap();
+    assert_eq!(dry.imported_items, 2);
+    assert_eq!(dry.skipped_duplicates, 0);
+    assert_eq!(dst.status().unwrap().active_item_count, 0);
+
+    // Live import writes both passkeys.
+    let live = dst
+        .import_fido_cxf(
+            encrypted.payload,
+            Some("correct-horse-mobile-cxf".into()),
+            false,
+            1_750_100_020,
+        )
+        .unwrap();
+    assert_eq!(live.imported_items, 2);
+    assert_eq!(live.skipped_duplicates, 0);
+    assert_eq!(dst.status().unwrap().active_item_count, 2);
+
+    // Re-importing the plain `.cxf` skips both duplicates cleanly.
+    let dup = dst
+        .import_fido_cxf(plain_json.payload, None, false, 1_750_100_025)
+        .unwrap();
+    assert_eq!(dup.imported_items, 0);
+    assert_eq!(dup.skipped_duplicates, 2);
+
+    // Both imported ES256 and EdDSA passkeys sign valid WebAuthn assertions!
+    let alpha_cands = dst
+        .passkey_candidates_for_rp(
+            "https://login.alpha.example.com".into(),
+            Some("alpha.example.com".into()),
+            vec![es256.credential_id_b64url.clone()],
+        )
+        .unwrap();
+    assert_eq!(alpha_cands.len(), 1);
+    let alpha_assert = dst
+        .assert_passkey_credential(
+            alpha_cands[0].item_id.clone(),
+            "https://login.alpha.example.com".into(),
+            "alpha.example.com".into(),
+            chal.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        alpha_assert.credential_id_b64url,
+        es256.credential_id_b64url
+    );
+    assert!(!alpha_assert.signature_b64url.is_empty());
+
+    let beta_cands = dst
+        .passkey_candidates_for_rp(
+            "https://auth.beta.example.com".into(),
+            Some("beta.example.com".into()),
+            vec![eddsa.credential_id_b64url.clone()],
+        )
+        .unwrap();
+    assert_eq!(beta_cands.len(), 1);
+    let beta_assert = dst
+        .assert_passkey_credential(
+            beta_cands[0].item_id.clone(),
+            "https://auth.beta.example.com".into(),
+            "beta.example.com".into(),
+            chal,
+        )
+        .unwrap();
+    assert_eq!(beta_assert.credential_id_b64url, eddsa.credential_id_b64url);
+    assert!(!beta_assert.signature_b64url.is_empty());
+}

@@ -1240,10 +1240,13 @@ pub enum ExportFormat {
     OnePux,
     Kdbx,
     Csv,
+    CxfEncrypted,
+    CxfJson,
 }
 
 impl ExportFormat {
-    /// Returns the canonical lowercase file extension without a leading dot (`"1pux"`, `"kdbx"`, or `"csv"`).
+    /// Returns the canonical lowercase file extension without a leading dot (`"1pux"`, `"kdbx"`,
+    /// `"csv"`, `"coyote-cxf"`, or `"cxf"`).
     ///
     /// # Arguments
     /// * None.
@@ -1255,18 +1258,22 @@ impl ExportFormat {
             Self::OnePux => "1pux",
             Self::Kdbx => "kdbx",
             Self::Csv => "csv",
+            Self::CxfEncrypted => "coyote-cxf",
+            Self::CxfJson => "cxf",
         }
     }
 
-    /// Indicates whether the exported archive is encrypted at rest (`true` only for `KDBX 4.0`).
+    /// Indicates whether the exported archive is encrypted at rest (`true` for `KDBX 4.0` and
+    /// encrypted FIDO `CXF` containers).
     ///
     /// # Arguments
     /// * None.
     ///
     /// # Returns
-    /// * `true` for [`Self::Kdbx`]; `false` for unencrypted `.1pux` or `.csv` exports.
+    /// * `true` for [`Self::Kdbx`] and [`Self::CxfEncrypted`]; `false` for unencrypted `.1pux`,
+    ///   `.csv`, or `.cxf` exports.
     pub fn is_encrypted(self) -> bool {
-        matches!(self, Self::Kdbx)
+        matches!(self, Self::Kdbx | Self::CxfEncrypted)
     }
 }
 
@@ -1303,6 +1310,15 @@ pub type LookoutReportView = coyote_vault_core::lookout::LookoutReport;
 pub type OnePuxImportReportView = crate::import_1pux::OnePuxImportReport;
 /// Wire-protocol alias for [`crate::import_kdbx::KdbxImportReport`].
 pub type KdbxImportReportView = crate::import_kdbx::KdbxImportReport;
+
+/// Summary of a completed FIDO Credential Exchange Format (`CXF`) passkey import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxfImportReportView {
+    pub imported_items: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_non_passkey_items: usize,
+}
 
 /// Progress phase of an opt-in Lookout data-breach check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
@@ -1810,6 +1826,12 @@ pub enum DaemonRequest {
         create_group_folders: bool,
         dry_run: bool,
     },
+    ImportCxfFromPath {
+        input_path: PathBuf,
+        #[serde(default)]
+        passphrase: Option<SensitiveString>,
+        dry_run: bool,
+    },
     RotateRecoveryKit {
         current: FactorCredentials,
     },
@@ -2242,6 +2264,9 @@ pub enum DaemonResponse {
     },
     KdbxImported {
         report: KdbxImportReportView,
+    },
+    CxfImported {
+        report: CxfImportReportView,
     },
     VaultExported {
         report: ExportVaultReportView,
@@ -2705,6 +2730,9 @@ impl Drop for DaemonRequest {
             }
             Self::ImportKdbxFromPath { kdbx_password, .. } => {
                 kdbx_password.zeroize();
+            }
+            Self::ImportCxfFromPath { passphrase, .. } => {
+                passphrase.zeroize();
             }
             Self::QueryItems { query } => {
                 query.zeroize();
@@ -3292,6 +3320,7 @@ impl Drop for DaemonResponse {
             | Self::TrashEmptied { .. }
             | Self::OnePuxImported { .. }
             | Self::KdbxImported { .. }
+            | Self::CxfImported { .. }
             | Self::VaultExported { .. }
             | Self::DataDirectoryCompacted { .. }
             | Self::DistressStatus { .. }

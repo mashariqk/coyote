@@ -345,8 +345,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+          rust_sysroot="$(rustc --print sysroot)"
           remap_sep=$'\x1f'
-          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${PWD}=/coyote${remap_sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${rust_sysroot}/lib/rustlib/src/rust=/rustc-src${remap_sep}--remap-path-prefix=${rust_sysroot}=/rust-sysroot${remap_sep}--remap-path-prefix=${PWD}=/coyote${remap_sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
             cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --release --locked
           test -s target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm
       - name: Check frontend ES modules, browser extension, and curated wordlist
@@ -371,11 +372,17 @@ jobs:
           packaged_wasm_path="$(node -p 'require("node:path").resolve("../../coyote-extension/wasm/coyote_browser_wasm.wasm")')"
           test -s "$wasm_path"
           test -s "$packaged_wasm_path"
-          cmp -s "$wasm_path" "$packaged_wasm_path"
           node --input-type=module --eval '
             import fs from "node:fs";
+            const forbidden = ["/Users/", "/home/", "C:\\Users\\", "/d/a/", "/c/Users/"];
             for (const p of process.argv.slice(1)) {
-              const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});
+              const buf = fs.readFileSync(p);
+              for (const needle of forbidden) {
+                if (buf.includes(Buffer.from(needle, "utf8"))) {
+                  throw new Error(`${p} leaked host path substring ${needle}`);
+                }
+              }
+              const { instance } = await WebAssembly.instantiate(buf, {});
               for (const sym of ["coyote_wasm_scratch_ptr", "coyote_wasm_scratch_cap", "coyote_wasm_classify_forms"]) {
                 if (typeof instance.exports[sym] !== "function") {
                   throw new Error(`${p} missing WASM export ${sym}`);

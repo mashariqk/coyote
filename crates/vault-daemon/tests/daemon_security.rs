@@ -20122,3 +20122,472 @@ fn phase_5_zero_knowledge_ssh_agent_ed25519_ecdsa_zero_decrypt_step_up_and_harve
     srv.stop();
     assert!(!Path::new(&sock_path).exists());
 }
+
+#[test]
+fn fido_cxf_export_and_import_round_trip_in_isolated_worker() {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    };
+    use coyote_vault_core::passkey::PasskeyAlgorithm;
+    use coyote_vault_daemon::{
+        ExportFormat, StepUpAuth,
+        browser_bridge::{BrowserHmacFields, compute_browser_request_hmac},
+        keychain::SimulatedKeychainProvider,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let src_data_dir = dir.path().join("src-data");
+    let dst_data_dir = dir.path().join("dst-data");
+    let src_key = dir.path().join("src.key");
+    let dst_key = dir.path().join("dst.key");
+
+    let mut server = DaemonServer::start_with_all_providers(
+        config(dir.path()),
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = client(dir.path());
+
+    // Helper to pair a browser extension with whichever profile is currently unlocked.
+    let pair_browser = |ext_origin: &str| -> (Uuid, Uuid, [u8; 32]) {
+        let code = match client
+            .request(&DaemonRequest::BeginBrowserPairing {
+                label: "Chrome CXF Test".into(),
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingTicketIssued {
+                ref pairing_code, ..
+            } => pairing_code.clone(),
+            _ => panic!("expected pairing code"),
+        };
+        match client
+            .request(&DaemonRequest::CompleteBrowserPairing {
+                extension_origin: ext_origin.to_owned(),
+                browser_label: Some("Chrome CXF Test".into()),
+                pairing_code: code,
+            })
+            .unwrap()
+        {
+            DaemonResponse::BrowserPairingCompleted {
+                profile_id,
+                ref pairing,
+                ref pairing_secret_base64,
+            } => {
+                let raw = STANDARD_NO_PAD
+                    .decode(pairing_secret_base64.as_str())
+                    .unwrap();
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&raw);
+                (profile_id, pairing.pairing_id, key)
+            }
+            _ => panic!("expected pairing completion"),
+        }
+    };
+
+    let make_auth = |ext_origin: &str,
+                     profile_id: Uuid,
+                     pairing_id: Uuid,
+                     secret: &[u8; 32],
+                     seq: &mut u64,
+                     fields: &BrowserHmacFields<'_>| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let current_seq = *seq;
+        *seq += 1;
+        let nonce_hex = format!("{current_seq:032x}");
+        let tag = compute_browser_request_hmac(
+            secret,
+            pairing_id,
+            profile_id,
+            ext_origin,
+            current_seq,
+            now_ms,
+            &nonce_hex,
+            fields,
+        )
+        .unwrap();
+        coyote_vault_daemon::protocol::BrowserRequestAuth {
+            extension_origin: ext_origin.to_owned(),
+            pairing_id,
+            seq: current_seq,
+            timestamp_ms: now_ms,
+            nonce_hex,
+            signature_base64: SensitiveString::new(STANDARD_NO_PAD.encode(tag)),
+        }
+    };
+
+    // 1. Create source vault and mint ES256 + EdDSA passkeys.
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "CXF Source".into(),
+            data_dir: src_data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "src".into(),
+            keyfile_path: Some(src_key.clone()),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    let ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    let (src_pid, src_pair_id, src_secret) = pair_browser(&ext_origin);
+    let mut src_seq = 1u64;
+
+    let chal = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+    let es256_origin = "https://login.alpha.example.com".to_owned();
+    let es256_user = URL_SAFE_NO_PAD.encode([0xA1u8; 16]);
+    let es256_meta = format!("Alice\0{}\0", PasskeyAlgorithm::Es256.as_str());
+    let es256_auth = make_auth(
+        &ext_origin,
+        src_pid,
+        src_pair_id,
+        &src_secret,
+        &mut src_seq,
+        &BrowserHmacFields {
+            operation: "create_passkey",
+            tab_origin: &es256_origin,
+            search_query: "alpha.example.com",
+            generator_spec: &chal,
+            alias_kind: &es256_user,
+            title: "Alpha",
+            username: "alice@alpha.example.com",
+            password: &es256_meta,
+            ..BrowserHmacFields::default()
+        },
+    );
+    let es256_cid = match client
+        .request(&DaemonRequest::BrowserCreatePasskey {
+            extension_origin: ext_origin.clone(),
+            auth: es256_auth,
+            tab_origin: es256_origin.clone(),
+            rp_id: "alpha.example.com".into(),
+            rp_name: "Alpha".into(),
+            user_handle_b64url: es256_user,
+            user_name: "alice@alpha.example.com".into(),
+            user_display_name: "Alice".into(),
+            challenge_b64url: chal.clone(),
+            algorithm: PasskeyAlgorithm::Es256,
+            exclude_credential_ids: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyCreated {
+            ref credential_id_b64url,
+            ..
+        } => credential_id_b64url.clone(),
+        _ => panic!("expected es256 passkey"),
+    };
+
+    let eddsa_origin = "https://auth.beta.example.com".to_owned();
+    let eddsa_user = URL_SAFE_NO_PAD.encode([0xB2u8; 16]);
+    let eddsa_meta = format!("Alice\0{}\0", PasskeyAlgorithm::EdDsa.as_str());
+    let eddsa_auth = make_auth(
+        &ext_origin,
+        src_pid,
+        src_pair_id,
+        &src_secret,
+        &mut src_seq,
+        &BrowserHmacFields {
+            operation: "create_passkey",
+            tab_origin: &eddsa_origin,
+            search_query: "beta.example.com",
+            generator_spec: &chal,
+            alias_kind: &eddsa_user,
+            title: "Beta",
+            username: "alice@beta.example.com",
+            password: &eddsa_meta,
+            ..BrowserHmacFields::default()
+        },
+    );
+    let eddsa_cid = match client
+        .request(&DaemonRequest::BrowserCreatePasskey {
+            extension_origin: ext_origin.clone(),
+            auth: eddsa_auth,
+            tab_origin: eddsa_origin.clone(),
+            rp_id: "beta.example.com".into(),
+            rp_name: "Beta".into(),
+            user_handle_b64url: eddsa_user,
+            user_name: "alice@beta.example.com".into(),
+            user_display_name: "Alice".into(),
+            challenge_b64url: chal.clone(),
+            algorithm: PasskeyAlgorithm::EdDsa,
+            exclude_credential_ids: Vec::new(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyCreated {
+            ref credential_id_b64url,
+            ..
+        } => credential_id_b64url.clone(),
+        _ => panic!("expected eddsa passkey"),
+    };
+
+    // 2. Export both encrypted `.coyote-cxf` and plain `.cxf` JSON.
+    let enc_cxf_path = dir.path().join("passkeys.coyote-cxf");
+    let enc_report = match client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    keyfile_paths: vec![src_key.clone()],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            },
+            format: ExportFormat::CxfEncrypted,
+            out_path: enc_cxf_path.clone(),
+            kdbx_password: Some(SensitiveString::new("correct-horse-daemon-cxf")),
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => panic!("expected encrypted cxf export report"),
+    };
+    assert!(enc_report.encrypted);
+    assert_eq!(enc_report.exported_items, 2);
+
+    let json_cxf_path = dir.path().join("passkeys.cxf");
+    let json_report = match client
+        .request(&DaemonRequest::ExportVaultToPath {
+            auth: StepUpAuth::HumanCredentials {
+                credentials: FactorCredentials {
+                    master_password: SensitiveString::new(HUMAN_PASSWORD),
+                    keyfile_paths: vec![src_key],
+                    default_keyfile_path: None,
+                    use_yubikey: false,
+                    yubikey_serial: None,
+                    fido2_pin: None,
+                },
+            },
+            format: ExportFormat::CxfJson,
+            out_path: json_cxf_path.clone(),
+            kdbx_password: None,
+            include_trashed: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultExported { ref report } => report.clone(),
+        _ => panic!("expected json cxf export report"),
+    };
+    assert!(!json_report.encrypted);
+    assert_eq!(json_report.exported_items, 2);
+
+    // 3. Create destination vault and import through the isolated `--internal-parse-archive cxf` worker!
+    client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "CXF Dest".into(),
+            data_dir: dst_data_dir,
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            label: "dst".into(),
+            keyfile_path: Some(dst_key),
+            remember_in_keychain: false,
+            enroll_biometric: false,
+        })
+        .unwrap();
+
+    // Wrong passphrase returns InvalidInput (NOT AuthenticationFailed) and keeps vault unlocked.
+    let wrong_pw = client.request_detailed(&DaemonRequest::ImportCxfFromPath {
+        input_path: enc_cxf_path.clone(),
+        passphrase: Some(SensitiveString::new("wrong-cxf-passphrase")),
+        dry_run: true,
+    });
+    assert!(matches!(
+        wrong_pw,
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        })
+    ));
+
+    let dry = match client
+        .request(&DaemonRequest::ImportCxfFromPath {
+            input_path: enc_cxf_path.clone(),
+            passphrase: Some(SensitiveString::new("correct-horse-daemon-cxf")),
+            dry_run: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CxfImported { report } => report,
+        _ => panic!("expected cxf dry-run report"),
+    };
+    assert_eq!(dry.imported_items, 2);
+    assert_eq!(dry.skipped_duplicates, 0);
+
+    let live = match client
+        .request(&DaemonRequest::ImportCxfFromPath {
+            input_path: enc_cxf_path,
+            passphrase: Some(SensitiveString::new("correct-horse-daemon-cxf")),
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CxfImported { report } => report,
+        _ => panic!("expected cxf live import report"),
+    };
+    assert_eq!(live.imported_items, 2);
+    assert_eq!(live.skipped_duplicates, 0);
+
+    // Re-importing the plain `.cxf` skips both duplicates cleanly.
+    let dup = match client
+        .request(&DaemonRequest::ImportCxfFromPath {
+            input_path: json_cxf_path,
+            passphrase: None,
+            dry_run: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CxfImported { report } => report,
+        _ => panic!("expected cxf duplicate report"),
+    };
+    assert_eq!(dup.imported_items, 0);
+    assert_eq!(dup.skipped_duplicates, 2);
+
+    // Pair browser with destination vault and verify both imported passkeys sign valid WebAuthn assertions!
+    let (dst_pid, dst_pair_id, dst_secret) = pair_browser(&ext_origin);
+    let mut dst_seq = 1u64;
+
+    let list_alpha_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "list_passkey_candidates",
+            tab_origin: &es256_origin,
+            search_query: "alpha.example.com",
+            generator_spec: &es256_cid,
+            ..BrowserHmacFields::default()
+        },
+    );
+    let alpha_cands = match client
+        .request(&DaemonRequest::BrowserListPasskeyCandidates {
+            extension_origin: ext_origin.clone(),
+            auth: list_alpha_auth,
+            tab_origin: es256_origin.clone(),
+            rp_id: Some("alpha.example.com".into()),
+            allow_credential_ids: vec![es256_cid.clone()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyCandidates { ref candidates, .. } => candidates.clone(),
+        _ => panic!("expected alpha passkey candidates"),
+    };
+    assert_eq!(alpha_cands.len(), 1);
+    let alpha_id = alpha_cands[0].item_id;
+    let alpha_id_str = alpha_id.to_string();
+    let assert_alpha_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "get_passkey_assertion",
+            tab_origin: &es256_origin,
+            target_id: &alpha_id_str,
+            search_query: "alpha.example.com",
+            generator_spec: &chal,
+            ..BrowserHmacFields::default()
+        },
+    );
+    match client
+        .request(&DaemonRequest::BrowserGetPasskeyAssertion {
+            extension_origin: ext_origin.clone(),
+            auth: assert_alpha_auth,
+            tab_origin: es256_origin,
+            item_id: alpha_id,
+            rp_id: "alpha.example.com".into(),
+            challenge_b64url: chal.clone(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyAssertion {
+            ref credential_id_b64url,
+            ref signature_b64url,
+            ..
+        } => {
+            assert_eq!(credential_id_b64url.as_str(), es256_cid.as_str());
+            assert!(!signature_b64url.is_empty());
+        }
+        _ => panic!("expected alpha assertion"),
+    }
+
+    let list_beta_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "list_passkey_candidates",
+            tab_origin: &eddsa_origin,
+            search_query: "beta.example.com",
+            generator_spec: &eddsa_cid,
+            ..BrowserHmacFields::default()
+        },
+    );
+    let beta_cands = match client
+        .request(&DaemonRequest::BrowserListPasskeyCandidates {
+            extension_origin: ext_origin.clone(),
+            auth: list_beta_auth,
+            tab_origin: eddsa_origin.clone(),
+            rp_id: Some("beta.example.com".into()),
+            allow_credential_ids: vec![eddsa_cid.clone()],
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyCandidates { ref candidates, .. } => candidates.clone(),
+        _ => panic!("expected beta passkey candidates"),
+    };
+    assert_eq!(beta_cands.len(), 1);
+    let beta_id = beta_cands[0].item_id;
+    let beta_id_str = beta_id.to_string();
+    let assert_beta_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "get_passkey_assertion",
+            tab_origin: &eddsa_origin,
+            target_id: &beta_id_str,
+            search_query: "beta.example.com",
+            generator_spec: &chal,
+            ..BrowserHmacFields::default()
+        },
+    );
+    match client
+        .request(&DaemonRequest::BrowserGetPasskeyAssertion {
+            extension_origin: ext_origin,
+            auth: assert_beta_auth,
+            tab_origin: eddsa_origin,
+            item_id: beta_id,
+            rp_id: "beta.example.com".into(),
+            challenge_b64url: chal,
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPasskeyAssertion {
+            ref credential_id_b64url,
+            ref signature_b64url,
+            ..
+        } => {
+            assert_eq!(credential_id_b64url.as_str(), eddsa_cid.as_str());
+            assert!(!signature_b64url.is_empty());
+        }
+        _ => panic!("expected beta assertion"),
+    }
+
+    server.stop();
+}

@@ -1849,12 +1849,13 @@ enum State {
         unlock_epoch: u64,
         active_keyfile_paths: Vec<PathBuf>,
         unlocked_at: SessionStamp,
+        screen_grace_floor: Instant,
         last_activity: SessionStamp,
         last_poll: SessionStamp,
         idle_timeout: Duration,
         hard_max_lifetime: Duration,
         master_password_due_at_unix: i64,
-        soft_capsule: Option<SoftCapsule>,
+        soft_capsule: Option<Box<SoftCapsule>>,
         harvest_monitor: HarvestMonitor,
         lookout_step_up_verified: bool,
         item_step_up_leases: BTreeMap<Uuid, Instant>,
@@ -2427,6 +2428,7 @@ impl Session {
 
         let should_lock_from_screen_or_idle = if let State::Unlocked {
             unlocked_at,
+            screen_grace_floor,
             last_activity,
             last_poll,
             idle_timeout,
@@ -2453,12 +2455,14 @@ impl Session {
 
             if let Some(cache) = &self.idle_probe_cache {
                 let snapshot = cache.read();
-                let explicit_locked = snapshot
-                    .latest
-                    .is_some_and(|sample| sample.screen_state == ScreenLockState::Locked);
+                let grace_anchor = unlocked_at.mono.max(*screen_grace_floor);
+                let explicit_locked = snapshot.latest.is_some_and(|sample| {
+                    sample.sampled_at >= grace_anchor
+                        && sample.screen_state == ScreenLockState::Locked
+                });
                 let reference = snapshot
                     .last_unlocked_screen_at
-                    .map_or(unlocked_at.mono, |t_ok| t_ok.max(unlocked_at.mono));
+                    .map_or(grace_anchor, |t_ok| t_ok.max(grace_anchor));
                 let probe_unhealthy_past_grace = !self.screen_lock_probe_grace.is_zero()
                     && now.saturating_duration_since(reference) >= self.screen_lock_probe_grace;
 
@@ -2470,7 +2474,10 @@ impl Session {
                     || !stamp_expired(now, now_wall, *last_activity, *idle_timeout)
                 {
                     false
-                } else if let Some((sampled_at, raw_idle)) = snapshot.last_idle_sample {
+                } else if let Some((sampled_at, raw_idle)) = snapshot
+                    .last_idle_sample
+                    .filter(|(sampled_at, _)| *sampled_at >= grace_anchor)
+                {
                     let sample_age = now.saturating_duration_since(sampled_at);
                     let max_fresh = if self.screen_lock_probe_grace.is_zero() {
                         DEFAULT_SCREEN_LOCK_PROBE_GRACE
@@ -3130,13 +3137,13 @@ impl Session {
         let soft_capsule =
             if self.allow_soft_biometric && self.biometric.is_available() && has_enrolled_biometric
             {
-                Some(seal_soft_material(
+                Some(Box::new(seal_soft_material(
                     &material,
                     slot_id,
                     yubikey_serial,
                     requires_yubikey,
                     active_keyfile_paths.clone(),
-                )?)
+                )?))
             } else {
                 None
             };
@@ -3157,6 +3164,7 @@ impl Session {
             unlock_epoch: next_epoch,
             active_keyfile_paths,
             unlocked_at: stamp,
+            screen_grace_floor: stamp.mono,
             last_activity: stamp,
             last_poll: stamp,
             idle_timeout: self.idle_timeout,
@@ -3437,13 +3445,13 @@ impl Session {
                 && self.biometric.is_available()
                 && still_has_biometric
             {
-                Some(seal_soft_material(
+                Some(Box::new(seal_soft_material(
                     &material,
                     slot_id,
                     effective_serial,
                     requires_yubikey,
                     active_keyfile_paths.clone(),
-                )?)
+                )?))
             } else {
                 None
             };
@@ -3460,6 +3468,7 @@ impl Session {
                 unlock_epoch: next_epoch,
                 active_keyfile_paths,
                 unlocked_at,
+                screen_grace_floor: fresh_stamp.mono,
                 last_activity: fresh_stamp,
                 last_poll: fresh_stamp,
                 idle_timeout: self.idle_timeout,
@@ -3599,13 +3608,13 @@ impl Session {
                 keyfile_key: keyfile_factor.map(|factor| *factor.expose()),
                 fido2_pin,
             };
-            *soft_capsule = Some(seal_soft_material(
+            *soft_capsule = Some(Box::new(seal_soft_material(
                 &material,
                 slot_id,
                 yubikey_serial,
                 requires_yubikey,
                 active_keyfile_paths.clone(),
-            )?);
+            )?));
         }
         Ok(())
     }

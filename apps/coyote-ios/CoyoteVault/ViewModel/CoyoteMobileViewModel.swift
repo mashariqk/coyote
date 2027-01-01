@@ -896,6 +896,65 @@ public final class CoyoteMobileViewModel: ObservableObject {
         return opened
     }
 
+    // MARK: - FIDO Passkey Portability (CXF)
+
+    public func exportFidoCxf(
+        useBiometric: Bool,
+        masterPassword: String?,
+        passphrase: String?,
+        includeTrashed: Bool = false
+    ) async -> MobileFidoCxfExport? {
+        guard let handle = vault else { return nil }
+        let stepUp: MobileStepUpAuth = useBiometric
+            ? .biometric
+            : .masterPassword(password: masterPassword ?? "")
+        let cleanPassphrase = passphrase.flatMap { $0.isEmpty ? nil : $0 }
+        let nowUnix = Int64(Date().timeIntervalSince1970)
+        var exported: MobileFidoCxfExport?
+        await runAsync {
+            try handle.exportFidoCxf(
+                stepUp: stepUp,
+                passphrase: cleanPassphrase,
+                includeTrashed: includeTrashed,
+                nowUnix: nowUnix
+            )
+        } onSuccess: { result in
+            exported = result
+            self.bannerMessage = result.encrypted
+                ? "Prepared encrypted FIDO CXF export (\(result.exportedItems) passkey(s))."
+                : "Prepared unencrypted FIDO CXF JSON (\(result.exportedItems) passkey(s))."
+        }
+        return exported
+    }
+
+    public func importFidoCxf(
+        payload: Data,
+        passphrase: String?,
+        dryRun: Bool = false
+    ) async -> MobileFidoCxfImportReport? {
+        guard let handle = vault else { return nil }
+        let cleanPassphrase = passphrase.flatMap { $0.isEmpty ? nil : $0 }
+        let nowUnix = Int64(Date().timeIntervalSince1970)
+        var report: MobileFidoCxfImportReport?
+        await runAsync {
+            try handle.importFidoCxf(
+                payload: payload,
+                passphrase: cleanPassphrase,
+                dryRun: dryRun,
+                nowUnix: nowUnix
+            )
+        } onSuccess: { result in
+            report = result
+            if !dryRun {
+                self.refreshStatusAndList()
+            }
+            self.bannerMessage = dryRun
+                ? "Preview: \(result.importedItems) passkey(s) ready (\(result.skippedDuplicates) duplicate(s))."
+                : "Imported \(result.importedItems) passkey(s) (\(result.skippedDuplicates) duplicate(s) skipped)."
+        }
+        return report
+    }
+
     // MARK: - Multi-Vault Profiles & AutoFill Quick-Sync
 
     public func refreshProfiles() {

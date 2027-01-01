@@ -271,6 +271,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands_vault::set_item_favorite,
             commands_vault::import_1pux,
             commands_vault::import_kdbx,
+            commands_vault::import_cxf,
             commands_vault::rotate_recovery_kit,
             commands_vault::retrieve_pending_recovery_kit,
             commands_vault::finalize_recovery_kit_rotation,

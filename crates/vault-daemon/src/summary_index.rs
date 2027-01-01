@@ -1937,11 +1937,11 @@ impl VaultSummaryIndex {
                 linked_item_labels: Vec::new(),
                 ssh_public_key_blob_base64: None,
                 ssh_fingerprint: None,
-                ssh_agent_enabled: false,
-                has_passkey: false,
-                passkey_rp_id: None,
-                passkey_credential_id_b64url: None,
-                passkey_user_name: None,
+                ssh_agent_enabled: entry.summary.ssh_agent_enabled,
+                has_passkey: entry.summary.has_passkey,
+                passkey_rp_id: entry.summary.passkey_rp_id.clone(),
+                passkey_credential_id_b64url: entry.summary.passkey_credential_id_b64url.clone(),
+                passkey_user_name: entry.summary.passkey_user_name.clone(),
             });
         }
         out

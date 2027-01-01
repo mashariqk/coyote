@@ -154,6 +154,7 @@
 
 pub mod autofill;
 pub mod crypto;
+pub mod cxf;
 pub mod drop_share;
 pub mod emergency;
 pub mod envelope;

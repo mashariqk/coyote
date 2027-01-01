@@ -2113,7 +2113,8 @@ pub(super) fn random_auto_compact_threshold() -> Result<u32, VaultError> {
 /// `true` if `request` mutates vault records, files, folders, slots, or settings; `false` otherwise.
 pub(super) fn request_mutates_vault(request: &DaemonRequest) -> bool {
     if let DaemonRequest::Import1PuxFromPath { dry_run, .. }
-    | DaemonRequest::ImportKdbxFromPath { dry_run, .. } = request
+    | DaemonRequest::ImportKdbxFromPath { dry_run, .. }
+    | DaemonRequest::ImportCxfFromPath { dry_run, .. } = request
     {
         return !*dry_run;
     }

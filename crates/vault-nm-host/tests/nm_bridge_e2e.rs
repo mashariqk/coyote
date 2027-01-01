@@ -1815,3 +1815,207 @@ fn native_messaging_passkeys_create_list_zero_decrypt_assert_and_reject_phishing
 
     server.stop();
 }
+
+#[test]
+fn firefox_soft_lock_then_biometric_unlock_past_probe_grace_stays_unlocked() {
+    use coyote_vault_daemon::base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let runtime_dir = temp.path().join("runtime");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let mut cfg = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    cfg.kdf_params = KdfParams::new_for_testing().unwrap();
+    cfg.allow_soft_biometric = true;
+    cfg.lock_on_screen_lock = true;
+    cfg.screen_lock_probe_grace = Duration::from_millis(150);
+    cfg.idle_probe_interval = Duration::from_millis(50);
+
+    let mut server = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+
+    let create_resp = client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Firefox TouchID".into(),
+            data_dir,
+            master_password: SensitiveString::new("correct-horse-battery-staple"),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: true,
+        })
+        .unwrap();
+    let profile_id = match create_resp {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => panic!("expected VaultCreated"),
+    };
+    let _ = client
+        .request(&DaemonRequest::AddItem {
+            item_type: ItemType::Login,
+            title: "Example Login".into(),
+            username: "alice@example.com".into(),
+            password: SensitiveString::new("hunter2-secret-pass"),
+            url: Some("https://example.com".into()),
+            notes: None,
+            totp: None,
+            tags: Vec::new(),
+            favorite: false,
+            folder_id: None,
+            personal_folder_id: None,
+            details: None,
+            custom_fields: Vec::new(),
+            require_step_up: false,
+        })
+        .unwrap();
+
+    let ticket_code = match client
+        .request(&DaemonRequest::BeginBrowserPairing {
+            label: "Firefox".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingTicketIssued {
+            ref pairing_code, ..
+        } => pairing_code.as_str().to_owned(),
+        _ => panic!("expected BrowserPairingTicketIssued"),
+    };
+
+    let caller_origin = "moz-addon://security@coyotevault.com".to_owned();
+    let nm_cfg = NmHostConfig {
+        extension_origin: caller_origin.clone(),
+        runtime_dir_override: Some(runtime_dir.clone()),
+    };
+    let run_nm = |req: &NmRequest| -> NmResponse {
+        let mut input = Cursor::new(encode_nm_frame(req));
+        let mut output = Vec::new();
+        run_nm_stdio_loop(&nm_cfg, &mut input, &mut output).unwrap();
+        let mut out_cursor = Cursor::new(output);
+        let raw = read_nm_frame(&mut out_cursor).unwrap().unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+
+    let (pairing_id, secret) = match run_nm(&NmRequest::CompletePairing {
+        pairing_code: ticket_code,
+        browser_label: Some("Firefox".into()),
+    }) {
+        NmResponse::PairingCompleted {
+            ref pairing,
+            ref pairing_secret_base64,
+            ..
+        } => {
+            let bytes = STANDARD_NO_PAD
+                .decode(pairing_secret_base64.as_bytes())
+                .unwrap();
+            let secret: [u8; 32] = bytes.try_into().unwrap();
+            (pairing.pairing_id, secret)
+        }
+        _ => panic!("expected PairingCompleted"),
+    };
+
+    // Wait longer than `screen_lock_probe_grace` (150ms) so the initial `unlocked_at` timestamp
+    // is strictly older than the grace window before locking from Firefox.
+    std::thread::sleep(Duration::from_millis(220));
+
+    let mut seq = 1u64;
+    assert!(matches!(
+        run_nm(&NmRequest::Lock {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "lock",
+                    ..BrowserHmacFields::default()
+                },
+            ),
+        }),
+        NmResponse::Locked
+    ));
+
+    // Confirm SoftLocked posture and wait past `screen_lock_probe_grace` while `coyoted-idle-probe`
+    // is parked so `IdleProbeCache` remains empty until after biometric unlock completes.
+    std::thread::sleep(Duration::from_millis(220));
+
+    seq += 1;
+    let unlocked = run_nm(&NmRequest::UnlockBiometric {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "unlock_biometric",
+                ..BrowserHmacFields::default()
+            },
+        ),
+    });
+    assert!(
+        matches!(
+            unlocked,
+            NmResponse::BridgeState {
+                state: SessionState::Unlocked,
+                paired: true,
+                ..
+            }
+        ),
+        "expected Unlocked after soft-lock biometric resume, got error or locked state"
+    );
+
+    // Subsequent status and candidate list calls must remain Unlocked (never flash back to Locked).
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::Status {
+            auth: Some(sign_nm_header(
+                &secret,
+                pairing_id,
+                profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "status",
+                    ..BrowserHmacFields::default()
+                },
+            )),
+        }),
+        NmResponse::BridgeState {
+            state: SessionState::Unlocked,
+            paired: true,
+            ..
+        }
+    ));
+
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::ListCandidates {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "list_candidates",
+                    tab_origin: "https://example.com",
+                    ..BrowserHmacFields::default()
+                },
+            ),
+            tab_origin: "https://example.com".into(),
+            search_query: None,
+        }),
+        NmResponse::Candidates { ref candidates, .. } if candidates.len() == 1
+    ));
+
+    server.stop();
+}

@@ -6,6 +6,7 @@
 //! Enforces session lock gates, `HarvestMonitor` secret-read accounting, and `(profile_id, unlock_epoch)` bindings.
 
 use super::*;
+use zeroize::Zeroize;
 
 /// Internal request-execution error distinguishing ordinary `VaultError` failures from
 /// Anti-Harvesting Velocity Guard cold-locks and missing/insufficient `StepUpAuth`.
@@ -2234,6 +2235,194 @@ pub(super) fn process_request_inner(
                 )?;
             }
             Ok(DaemonResponse::KdbxImported { report })
+        }
+        DaemonRequest::ImportCxfFromPath {
+            ref input_path,
+            ref passphrase,
+            dry_run,
+        } => {
+            /// Drop-safe wrapper zeroizing collected `(rp_id, credential_id)` tuples.
+            struct ZeroizePasskeyList(Vec<(String, String)>);
+            impl Drop for ZeroizePasskeyList {
+                /// Zeroizes every stored `(rp_id, credential_id)` pair on drop.
+                ///
+                /// # Arguments
+                /// * `&mut self` - Passkey pair list leaving scope.
+                ///
+                /// # Returns
+                /// `()` after scrubbing all strings.
+                fn drop(&mut self) {
+                    for (rp, cid) in &mut self.0 {
+                        rp.zeroize();
+                        cid.zeroize();
+                    }
+                }
+            }
+
+            let (profile_id, unlock_epoch, mut existing_passkeys) = {
+                let mut session = lock_session(inner)?;
+                let (profile, epoch) = session.unlocked_profile_with_epoch(now)?;
+                let pairs = session.with_summary_index(now, |vault, index| {
+                    let summaries = index.export_core_summaries(false);
+                    let mut out = Vec::new();
+                    let mut fallback_ids = Vec::new();
+                    for s in &summaries {
+                        if !s.has_passkey || s.trashed_at_unix.is_some() {
+                            continue;
+                        }
+                        if let (Some(rp), Some(cid)) = (
+                            s.passkey_rp_id.as_deref(),
+                            s.passkey_credential_id_b64url.as_deref(),
+                        ) {
+                            out.push((rp.to_ascii_lowercase(), cid.to_owned()));
+                        } else {
+                            fallback_ids.push(s.id);
+                        }
+                    }
+                    for chunk in fallback_ids.chunks(1024) {
+                        for (_, rec) in vault.get_items_batch(chunk)? {
+                            if let Some(ref pk) = rec.passkey {
+                                out.push((
+                                    pk.rp_id.to_ascii_lowercase(),
+                                    pk.credential_id_b64url.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(out)
+                })?;
+                (profile.profile_id, epoch, ZeroizePasskeyList(pairs))
+            };
+            let (input_path, validated_profile, validated_epoch) =
+                validate_cxf_input(inner, input_path, now)?;
+            if validated_profile != profile_id || validated_epoch != unlock_epoch {
+                return Err(RequestError::Vault(VaultError::AuthenticationFailed));
+            }
+            let allow_test_kdf = fresh_kdf_params(inner)?.m_cost_kib
+                == coyote_vault_core::crypto::MIN_TEST_M_COST_KIB;
+            let now_unix = current_unix_seconds()?;
+            let failpoint_path = input_path.clone();
+            let worker_passkeys = std::mem::take(&mut existing_passkeys.0);
+            let (entries_raw, mut report) = crate::archive_worker::parse_cxf_in_worker(
+                inner.archive_worker_path.as_deref(),
+                worker_passkeys,
+                input_path,
+                passphrase.as_ref().map(SensitiveString::as_str),
+                allow_test_kdf,
+                dry_run,
+                now_unix,
+            )?;
+            let mut entries = crate::archive_worker::ZeroizePreparedGuard(entries_raw);
+            coyote_vault_core::failpoints::check(
+                &failpoint_path,
+                coyote_vault_core::failpoints::CoreFailpoint::AfterArchiveWorkerParse,
+            )?;
+            if !dry_run {
+                let post_now = Instant::now().max(now);
+                let mut session = lock_session(inner)?;
+                let prehydrated = session.peek_fresh_export_summaries_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                )?;
+                let summaries = session.with_vault_mut_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |vault| {
+                        let live_summaries = match prehydrated {
+                            Some(items) => items,
+                            None => vault.list_summaries()?,
+                        };
+                        /// Drop-safe wrapper zeroizing collected `(rp_id, credential_id)` pairs inside a `BTreeSet`.
+                        struct ZeroizePasskeySet(std::collections::BTreeSet<(String, String)>);
+                        impl Drop for ZeroizePasskeySet {
+                            /// Zeroizes every stored `(rp_id, credential_id)` pair on drop.
+                            ///
+                            /// # Arguments
+                            /// * `&mut self` - Passkey set leaving scope.
+                            ///
+                            /// # Returns
+                            /// `()` after scrubbing all strings.
+                            fn drop(&mut self) {
+                                for (mut rp, mut cid) in std::mem::take(&mut self.0) {
+                                    rp.zeroize();
+                                    cid.zeroize();
+                                }
+                            }
+                        }
+                        let mut live_seen = ZeroizePasskeySet(std::collections::BTreeSet::new());
+                        let mut live_fallback_ids = Vec::new();
+                        for s in &live_summaries {
+                            if !s.has_passkey || s.trashed_at_unix.is_some() {
+                                continue;
+                            }
+                            if let (Some(rp), Some(cid)) = (
+                                s.passkey_rp_id.as_deref(),
+                                s.passkey_credential_id_b64url.as_deref(),
+                            ) {
+                                live_seen
+                                    .0
+                                    .insert((rp.to_ascii_lowercase(), cid.to_owned()));
+                            } else {
+                                live_fallback_ids.push(s.id);
+                            }
+                        }
+                        for chunk in live_fallback_ids.chunks(1024) {
+                            for (_, rec) in vault.get_items_batch(chunk)? {
+                                if let Some(ref pk) = rec.passkey {
+                                    live_seen.0.insert((
+                                        pk.rp_id.to_ascii_lowercase(),
+                                        pk.credential_id_b64url.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        let mut filtered = crate::archive_worker::ZeroizePreparedGuard(Vec::new());
+                        let mut extra_dups = 0usize;
+                        for (id, rec, atts) in std::mem::take(&mut entries.0) {
+                            if let Some(ref pk) = rec.passkey {
+                                let key = (
+                                    pk.rp_id.to_ascii_lowercase(),
+                                    pk.credential_id_b64url.clone(),
+                                );
+                                if !live_seen.0.insert(key) {
+                                    extra_dups = extra_dups.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                            filtered.0.push((id, rec, atts));
+                        }
+                        if extra_dups > 0 {
+                            report.imported_items =
+                                report.imported_items.saturating_sub(extra_dups);
+                            report.skipped_duplicates =
+                                report.skipped_duplicates.saturating_add(extra_dups);
+                        }
+                        if filtered.0.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let (_imported_ids, added) = vault
+                            .import_prepared_entries_with_folders_and_summaries(&[], &filtered.0)?;
+                        Ok(added)
+                    },
+                )?;
+                if !summaries.is_empty() {
+                    session.sync_summary_index_folders_and_summaries(None, summaries);
+                }
+            } else {
+                let post_now = Instant::now().max(now);
+                lock_session(inner)?.with_vault_bound(
+                    post_now,
+                    profile_id,
+                    unlock_epoch,
+                    false,
+                    |_| Ok(()),
+                )?;
+            }
+            Ok(DaemonResponse::CxfImported { report })
         }
         DaemonRequest::RotateRecoveryKit { ref current } => {
             Ok(rotate_recovery_kit(inner, current, now)?)

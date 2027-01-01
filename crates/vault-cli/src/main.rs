@@ -102,7 +102,9 @@ use coyote_vault_daemon::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+mod secret_inject;
 
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
 const UPDATE_REQUIRED_BANNER: &str =
@@ -222,6 +224,12 @@ enum ExportFormatArg {
     Kdbx,
     /// Unencrypted `.csv` credential table (excludes attachments and password history).
     Csv,
+    /// Encrypted FIDO Alliance `CXF` v1.0 passkey bundle (`.coyote-cxf`, Argon2id + XChaCha20-Poly1305).
+    #[value(name = "cxf-encrypted")]
+    CxfEncrypted,
+    /// Unencrypted FIDO Alliance `CXF` v1.0 passkey JSON (`.cxf`).
+    #[value(name = "cxf")]
+    Cxf,
 }
 
 impl ExportFormatArg {
@@ -237,6 +245,8 @@ impl ExportFormatArg {
             Self::OnePux => ExportFormat::OnePux,
             Self::Kdbx => ExportFormat::Kdbx,
             Self::Csv => ExportFormat::Csv,
+            Self::CxfEncrypted => ExportFormat::CxfEncrypted,
+            Self::Cxf => ExportFormat::CxfJson,
         }
     }
 }
@@ -384,6 +394,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import passkeys from a FIDO Alliance `CXF` v1.0 (`.cxf` or encrypted `.coyote-cxf`) bundle.
+    #[command(name = "import-cxf")]
+    ImportCxf {
+        input_path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List, add, or revoke vault unlock slots.
     Slot {
         #[command(subcommand)]
@@ -428,6 +445,24 @@ enum Command {
     SshAgent {
         #[command(subcommand)]
         command: SshAgentCommand,
+    },
+    /// Execute a command with `coyote://` vault secrets injected solely into child environment variables.
+    Run {
+        #[arg(long = "env", value_name = "VAR=coyote://...", required = true)]
+        env: Vec<String>,
+        #[arg(long)]
+        no_redact: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Render a template replacing `{{ coyote://... }}` placeholders in a single non-recursive pass.
+    Inject {
+        #[arg(long = "in", value_name = "TEMPLATE_PATH")]
+        input: PathBuf,
+        #[arg(long = "out", value_name = "OUTPUT_PATH")]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        stdout: bool,
     },
     /// Start, stop, lock, unlock, and query the local `coyoted` background daemon.
     Daemon {
@@ -1140,6 +1175,11 @@ fn main() -> anyhow::Result<()> {
     }
     let cli = Cli::parse();
     if let Err(error) = run_cli(&cli) {
+        if let Some(child_exit) = error.downcast_ref::<secret_inject::ChildExitCode>() {
+            let code = child_exit.0;
+            drop(error);
+            std::process::exit(code);
+        }
         if error
             .downcast_ref::<DaemonClientError>()
             .is_some_and(|err| err.kind() == Some(DaemonErrorKind::HarvestLocked))
@@ -1238,10 +1278,22 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             !*skip_trashed,
             *dry_run,
         ),
+        Command::ImportCxf {
+            input_path,
+            dry_run,
+        } => import_cxf_cli(cli, input_path, *dry_run),
         Command::Biometric { command } => biometric_command(cli, command),
         Command::Distress { command } => distress_command(cli, command),
         Command::Drop { command } => drop_command(cli, command),
         Command::SshAgent { command } => ssh_agent_command(cli, command),
+        Command::Run {
+            env,
+            no_redact,
+            command,
+        } => secret_inject::run_secret_command(cli, env, *no_redact, command),
+        Command::Inject { input, out, stdout } => {
+            secret_inject::run_inject_command(cli, input, out.as_deref(), *stdout)
+        }
         Command::Emergency { command } => emergency_command(cli, command),
         Command::Browser { command } => browser_command(cli, command),
         Command::Daemon { command } => daemon_command(cli, command),
@@ -9074,6 +9126,251 @@ fn import_kdbx_cli(
     }
 }
 
+/// Validates a CLI-supplied FIDO `CXF` (`.cxf` or `.coyote-cxf`) path, ensuring it is a non-empty
+/// regular non-symlink file within `MAX_ENCRYPTED_CXF_BYTES` and disjoint from protected vault,
+/// keyfile, state, and runtime paths.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `input_path` - Untrusted `.cxf` or `.coyote-cxf` path provided on the command line.
+/// * `vault_path` - Active Coyote `.vault` SQLite cache path.
+///
+/// # Returns
+/// `Ok(PathBuf)` with the ancestor-resolved CXF path, or an `anyhow::Error` on validation failure.
+fn validate_cli_cxf_path(
+    cli: &Cli,
+    input_path: &Path,
+    vault_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let max_bytes = coyote_vault_core::cxf::MAX_ENCRYPTED_CXF_BYTES as u64;
+    let check_regular = |candidate: &Path| -> anyhow::Result<()> {
+        let meta = fs::symlink_metadata(candidate)
+            .with_context(|| format!("cannot access input file {}", candidate.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "input is not a regular file or is a symbolic link: {}",
+                candidate.display()
+            );
+        }
+        if meta.len() == 0 || meta.len() > max_bytes {
+            bail!(
+                "input file is empty or exceeds the FIDO CXF size limit: {}",
+                candidate.display()
+            );
+        }
+        Ok(())
+    };
+    check_regular(input_path)?;
+    let resolved = resolve_with_existing_ancestor(input_path)?;
+    check_regular(&resolved)?;
+    if resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| {
+            !ext.eq_ignore_ascii_case("cxf") && !ext.eq_ignore_ascii_case("coyote-cxf")
+        })
+    {
+        bail!("input must be a .cxf or .coyote-cxf file");
+    }
+    let registry = VaultProfileRegistry::load(&cli_sync_state_dir(cli)?)?;
+    reject_protected_cli_path(cli, input_path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved, &registry, true)?;
+    for protected in sqlite_path_family(vault_path) {
+        if paths_equal(input_path, &protected) || paths_equal(&resolved, &protected) {
+            bail!("FIDO CXF input must not overlap the Coyote vault");
+        }
+    }
+    for coyote_keyfile in &cli.key_file {
+        if paths_equal(input_path, coyote_keyfile) || paths_equal(&resolved, coyote_keyfile) {
+            bail!("FIDO CXF input must not overlap a Coyote keyfile");
+        }
+    }
+    Ok(resolved)
+}
+
+/// Executes `coyote import-cxf`, validating the `.cxf` or `.coyote-cxf` input path, probing the
+/// 7-byte `CYCXF1\x01` magic prefix to prompt for a passphrase only when encrypted, and routing
+/// through `coyoted`'s `ImportCxfFromPath` IPC handler or the isolated `--internal-parse-archive cxf`
+/// worker subprocess in standalone mode.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments.
+/// * `input_path` - Path to the `.cxf` or `.coyote-cxf` file.
+/// * `dry_run` - When `true`, validates and previews counts without modifying the vault.
+///
+/// # Returns
+/// `Ok(())` after printing the dry-run or committed passkey import report, or an `anyhow::Error`
+/// on validation, authentication, parsing, or vault commit failure.
+fn import_cxf_cli(cli: &Cli, input_path: &Path, dry_run: bool) -> anyhow::Result<()> {
+    let preliminary_vault_path = cli
+        .cache_path
+        .clone()
+        .or_else(|| {
+            resolve_cli_profile(cli)
+                .ok()
+                .map(|profile| profile.cache_vault_path)
+        })
+        .unwrap_or_else(|| PathBuf::from(".coyote-dry-run.vault"));
+    let mut resolved_cxf = validate_cli_cxf_path(cli, input_path, &preliminary_vault_path)?;
+    let daemon_client = if cli.cache_path.is_none() {
+        connect_cli_daemon(cli).ok()
+    } else {
+        None
+    };
+    if daemon_client.is_none() {
+        let profile = resolve_cli_profile(cli)?;
+        if !profile.cache_vault_path.exists() {
+            bail!(
+                "vault cache {} does not exist yet; run `coyote init` or `coyote connect` first",
+                profile.cache_vault_path.display()
+            );
+        }
+        resolved_cxf = validate_cli_cxf_path(cli, input_path, &profile.cache_vault_path)?;
+    }
+
+    let mut header = [0u8; 7];
+    let header_len = {
+        let mut file = fs::File::open(&resolved_cxf)
+            .with_context(|| format!("cannot open {}", resolved_cxf.display()))?;
+        let mut filled = 0usize;
+        while filled < header.len() {
+            let Some(tail) = header.get_mut(filled..) else {
+                break;
+            };
+            match file.read(tail) {
+                Ok(0) => break,
+                Ok(n) => filled = filled.saturating_add(n),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("cannot read {}", resolved_cxf.display()));
+                }
+            }
+        }
+        filled
+    };
+    let is_encrypted = header_len == 7 && coyote_vault_core::cxf::is_encrypted_cxf_payload(&header);
+    let is_coyote_cxf_ext = resolved_cxf
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("coyote-cxf"));
+    if is_coyote_cxf_ext && !is_encrypted {
+        bail!("invalid encrypted FIDO CXF header");
+    }
+    let passphrase = if is_encrypted {
+        if !std::io::stdin().is_terminal() {
+            bail!("failed to read CXF passphrase from TTY: standard input is not a terminal");
+        }
+        let pw = SecretString::from(rpassword::prompt_password("Encrypted CXF Passphrase: ")?);
+        Some(coyote_vault_daemon::protocol::SensitiveString::new(
+            pw.expose_secret(),
+        ))
+    } else {
+        None
+    };
+
+    let report = if let Some(client) = daemon_client {
+        unlock_cli_daemon(cli, &client)?;
+        match client.request_detailed(&DaemonRequest::ImportCxfFromPath {
+            input_path: resolved_cxf,
+            passphrase,
+            dry_run,
+        })? {
+            DaemonResponse::CxfImported { ref report } => *report,
+            _ => bail!("unexpected FIDO CXF import response from daemon"),
+        }
+    } else {
+        if !dry_run && probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+            bail!(
+                "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct CXF cache import"
+            );
+        }
+        let now_unix = current_unix_seconds()?;
+        let (entries_raw, mut report) = coyote_vault_daemon::archive_worker::parse_cxf_in_worker(
+            None,
+            Vec::new(),
+            resolved_cxf,
+            passphrase
+                .as_ref()
+                .map(coyote_vault_daemon::protocol::SensitiveString::as_str),
+            false,
+            dry_run,
+            now_unix,
+        )?;
+        let mut entries = coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(entries_raw);
+        if !dry_run {
+            let mut session = unlock_session(cli)?;
+            if probe_unlocked_daemon_for_cli_profile(cli)?.is_some() {
+                bail!(
+                    "coyoted currently has this vault profile unlocked; lock coyoted first ('coyote daemon lock') before running direct CXF cache import"
+                );
+            }
+            cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
+            let summaries = session.vault.list_summaries()?;
+            let passkey_ids: Vec<Uuid> = summaries
+                .iter()
+                .filter(|s| s.has_passkey && s.trashed_at_unix.is_none())
+                .map(|s| s.id)
+                .collect();
+            let mut existing = std::collections::BTreeSet::new();
+            for chunk in passkey_ids.chunks(1024) {
+                for (_, rec) in session.vault.get_items_batch(chunk)? {
+                    if let Some(ref pk) = rec.passkey {
+                        existing.insert((
+                            pk.rp_id.to_ascii_lowercase(),
+                            pk.credential_id_b64url.clone(),
+                        ));
+                    }
+                }
+            }
+            let mut filtered =
+                coyote_vault_daemon::archive_worker::ZeroizePreparedGuard(Vec::new());
+            let mut extra_dups = 0usize;
+            for (id, rec, atts) in std::mem::take(&mut entries.0) {
+                if let Some(ref pk) = rec.passkey {
+                    let key = (
+                        pk.rp_id.to_ascii_lowercase(),
+                        pk.credential_id_b64url.clone(),
+                    );
+                    if !existing.insert(key) {
+                        extra_dups = extra_dups.saturating_add(1);
+                        continue;
+                    }
+                }
+                filtered.0.push((id, rec, atts));
+            }
+            for (mut rp, mut cid) in existing {
+                rp.zeroize();
+                cid.zeroize();
+            }
+            if extra_dups > 0 {
+                report.imported_items = report.imported_items.saturating_sub(extra_dups);
+                report.skipped_duplicates = report.skipped_duplicates.saturating_add(extra_dups);
+            }
+            if !filtered.0.is_empty() {
+                let _ = session
+                    .vault
+                    .import_prepared_entries_with_folders(&[], &filtered.0)?;
+                flush_cli_mutation_to_data_dir(&mut session)?;
+            }
+        }
+        report
+    };
+
+    if dry_run {
+        println!(
+            "Dry run: found {} importable passkey(s) (skipped {} duplicate(s), {} non-passkey item(s)); vault unchanged",
+            report.imported_items, report.skipped_duplicates, report.skipped_non_passkey_items
+        );
+    } else {
+        println!(
+            "Imported {} passkey(s) (skipped {} duplicate(s), {} non-passkey item(s))",
+            report.imported_items, report.skipped_duplicates, report.skipped_non_passkey_items
+        );
+    }
+    Ok(())
+}
+
 /// Converts core `ItemDetails` into daemon IPC `ItemDetailsInput`, wrapping sensitive card,
 /// identity, and SSH private-key strings in zeroizing `SensitiveString` fields.
 ///
@@ -10505,12 +10802,30 @@ fn export_vault_cli(
             "Note: CSV is a limited credential table, not a full backup. Attachments, encrypted files, and password history are not included; use .kdbx or .1pux for a complete export."
         );
     }
+    if matches!(format, ExportFormat::CxfEncrypted | ExportFormat::CxfJson) {
+        eprintln!(
+            "Note: FIDO CXF exports passkey credentials only (Ed25519 / P-256). Use .kdbx or .1pux for a complete vault backup."
+        );
+    }
     let kdbx_password = if format == ExportFormat::Kdbx {
         let confirmed =
             confirm_master_password("KDBX Export Password: ", "Confirm KDBX Export Password: ")?;
         coyote_vault_daemon::export_vault::validate_kdbx_export_password(
             confirmed.expose_secret(),
         )?;
+        Some(coyote_vault_daemon::protocol::SensitiveString::new(
+            confirmed.expose_secret(),
+        ))
+    } else if format == ExportFormat::CxfEncrypted {
+        let confirmed = confirm_master_password(
+            "Encrypted CXF Export Passphrase: ",
+            "Confirm Encrypted CXF Export Passphrase: ",
+        )?;
+        if confirmed.expose_secret().chars().count()
+            < coyote_vault_core::cxf::MIN_CXF_PASSPHRASE_CHARS
+        {
+            bail!("encrypted CXF export passphrase must be at least 12 characters");
+        }
         Some(coyote_vault_daemon::protocol::SensitiveString::new(
             confirmed.expose_secret(),
         ))
@@ -10557,7 +10872,9 @@ fn export_vault_cli(
         report.exported_files,
         report.exported_folders,
         sanitize_terminal_line(&report.path.display().to_string()),
-        if report.encrypted {
+        if report.format == ExportFormat::CxfEncrypted {
+            "encrypted FIDO CXF"
+        } else if report.encrypted {
             "encrypted KDBX 4.0"
         } else {
             "unencrypted archive — shred after use"

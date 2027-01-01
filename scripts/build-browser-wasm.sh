@@ -24,8 +24,9 @@ OUT_WASM="${OUT_DIR}/coyote_browser_wasm.wasm"
 mkdir -p "${OUT_DIR}"
 
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+RUST_SYSROOT="$(rustc --print sysroot)"
 REMAP_SEP=$'\x1f'
-ENCODED_REMAP="--remap-path-prefix=${REPO_ROOT}=/coyote${REMAP_SEP}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+ENCODED_REMAP="--remap-path-prefix=${RUST_SYSROOT}/lib/rustlib/src/rust=/rustc-src${REMAP_SEP}--remap-path-prefix=${RUST_SYSROOT}=/rust-sysroot${REMAP_SEP}--remap-path-prefix=${REPO_ROOT}=/coyote${REMAP_SEP}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
 if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
   ENCODED_REMAP="${CARGO_ENCODED_RUSTFLAGS}${REMAP_SEP}${ENCODED_REMAP}"
 fi

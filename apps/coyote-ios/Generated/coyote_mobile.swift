@@ -1297,6 +1297,25 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func exportContactCardJson() throws  -> String
     
     /**
+     * Exports passkey credentials in FIDO Alliance `CXF` v1.0 format—either encrypted as a
+     * `CYCXF1\x01` Argon2id + XChaCha20-Poly1305 `.coyote-cxf` container when `passphrase` is
+     * provided or as unencrypted `.cxf` UTF-8 JSON when `passphrase` is `None`/empty—after
+     * verifying [`MobileStepUpAuth`] and releasing `self.inner` before biometric/KDF work.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `step_up` - Human Master Password or cryptographic Biometric Step-Up proof.
+     * * `passphrase` - Optional `>= 12`-char export passphrase (`Some` -> `.coyote-cxf`, `None` -> `.cxf`).
+     * * `include_trashed` - Whether trashed passkey items should be included.
+     * * `now_unix` - Current Unix timestamp in seconds.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfExport)` carrying serialized bytes, encryption posture, suggested
+     * filename, and exported passkey count, or `Err(MobileVaultError)`.
+     */
+    func exportFidoCxf(stepUp: MobileStepUpAuth, passphrase: String?, includeTrashed: Bool, nowUnix: Int64) throws  -> MobileFidoCxfExport
+    
+    /**
      * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
      * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
      *
@@ -1461,6 +1480,23 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `Ok(MobileLoginDetail)` or `Err(MobileVaultError)`.
      */
     func getLoginDetail(itemId: String) throws  -> MobileLoginDetail
+    
+    /**
+     * Imports passkeys from a FIDO Alliance `CXF` v1.0 `.cxf` JSON or encrypted `.coyote-cxf`
+     * payload, running Argon2id decryption and PKCS#8 DER validation outside `self.inner`, then
+     * committing deduplicated passkeys under `(profile_id, session_epoch)` binding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `payload` - Raw `.cxf` or `.coyote-cxf` file bytes (`<= MAX_ENCRYPTED_CXF_BYTES`).
+     * * `passphrase` - Optional passphrase required when `payload` starts with `CYCXF1\x01`.
+     * * `dry_run` - When `true`, validates and computes counts without writing to SQLite.
+     * * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfImportReport)` or `Err(MobileVaultError)`.
+     */
+    func importFidoCxf(payload: Data, passphrase: String?, dryRun: Bool, nowUnix: Int64) throws  -> MobileFidoCxfImportReport
     
     /**
      * Inspects an incoming `CYER1-...` Emergency Recovery Request and computes its 4-Word Safety
@@ -3136,6 +3172,34 @@ open func exportContactCardJson()throws  -> String  {
 }
     
     /**
+     * Exports passkey credentials in FIDO Alliance `CXF` v1.0 format—either encrypted as a
+     * `CYCXF1\x01` Argon2id + XChaCha20-Poly1305 `.coyote-cxf` container when `passphrase` is
+     * provided or as unencrypted `.cxf` UTF-8 JSON when `passphrase` is `None`/empty—after
+     * verifying [`MobileStepUpAuth`] and releasing `self.inner` before biometric/KDF work.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `step_up` - Human Master Password or cryptographic Biometric Step-Up proof.
+     * * `passphrase` - Optional `>= 12`-char export passphrase (`Some` -> `.coyote-cxf`, `None` -> `.cxf`).
+     * * `include_trashed` - Whether trashed passkey items should be included.
+     * * `now_unix` - Current Unix timestamp in seconds.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfExport)` carrying serialized bytes, encryption posture, suggested
+     * filename, and exported passkey count, or `Err(MobileVaultError)`.
+     */
+open func exportFidoCxf(stepUp: MobileStepUpAuth, passphrase: String?, includeTrashed: Bool, nowUnix: Int64)throws  -> MobileFidoCxfExport  {
+    return try  FfiConverterTypeMobileFidoCxfExport_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_fido_cxf(self.uniffiClonePointer(),
+        FfiConverterTypeMobileStepUpAuth_lower(stepUp),
+        FfiConverterOptionString.lower(passphrase),
+        FfiConverterBool.lower(includeTrashed),
+        FfiConverterInt64.lower(nowUnix),$0
+    )
+})
+}
+    
+    /**
      * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
      * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
      *
@@ -3385,6 +3449,32 @@ open func getLoginDetail(itemId: String)throws  -> MobileLoginDetail  {
     return try  FfiConverterTypeMobileLoginDetail_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_login_detail(self.uniffiClonePointer(),
         FfiConverterString.lower(itemId),$0
+    )
+})
+}
+    
+    /**
+     * Imports passkeys from a FIDO Alliance `CXF` v1.0 `.cxf` JSON or encrypted `.coyote-cxf`
+     * payload, running Argon2id decryption and PKCS#8 DER validation outside `self.inner`, then
+     * committing deduplicated passkeys under `(profile_id, session_epoch)` binding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `payload` - Raw `.cxf` or `.coyote-cxf` file bytes (`<= MAX_ENCRYPTED_CXF_BYTES`).
+     * * `passphrase` - Optional passphrase required when `payload` starts with `CYCXF1\x01`.
+     * * `dry_run` - When `true`, validates and computes counts without writing to SQLite.
+     * * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfImportReport)` or `Err(MobileVaultError)`.
+     */
+open func importFidoCxf(payload: Data, passphrase: String?, dryRun: Bool, nowUnix: Int64)throws  -> MobileFidoCxfImportReport  {
+    return try  FfiConverterTypeMobileFidoCxfImportReport_lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_import_fido_cxf(self.uniffiClonePointer(),
+        FfiConverterData.lower(payload),
+        FfiConverterOptionString.lower(passphrase),
+        FfiConverterBool.lower(dryRun),
+        FfiConverterInt64.lower(nowUnix),$0
     )
 })
 }
@@ -4961,7 +5051,7 @@ public func FfiConverterTypeMobileCoyoteDropOpened_lower(_ value: MobileCoyoteDr
 
 
 /**
- * Output produced by [`CoyoteMobileVault::create_passkey_credential`].
+ * Output produced by [`crate::CoyoteMobileVault::create_passkey_credential`].
  */
 public struct MobileCreatedPasskey {
     public var itemId: String
@@ -5694,6 +5784,176 @@ public func FfiConverterTypeMobileEmergencyStatus_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeMobileEmergencyStatus_lower(_ value: MobileEmergencyStatus) -> RustBuffer {
     return FfiConverterTypeMobileEmergencyStatus.lower(value)
+}
+
+
+/**
+ * Serialized FIDO Alliance `CXF` v1.0 passkey export payload produced on mobile.
+ */
+public struct MobileFidoCxfExport {
+    public var payload: Data
+    public var encrypted: Bool
+    public var suggestedFilename: String
+    public var exportedItems: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(payload: Data, encrypted: Bool, suggestedFilename: String, exportedItems: UInt32) {
+        self.payload = payload
+        self.encrypted = encrypted
+        self.suggestedFilename = suggestedFilename
+        self.exportedItems = exportedItems
+    }
+}
+
+#if compiler(>=6)
+extension MobileFidoCxfExport: Sendable {}
+#endif
+
+
+extension MobileFidoCxfExport: Equatable, Hashable {
+    public static func ==(lhs: MobileFidoCxfExport, rhs: MobileFidoCxfExport) -> Bool {
+        if lhs.payload != rhs.payload {
+            return false
+        }
+        if lhs.encrypted != rhs.encrypted {
+            return false
+        }
+        if lhs.suggestedFilename != rhs.suggestedFilename {
+            return false
+        }
+        if lhs.exportedItems != rhs.exportedItems {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(payload)
+        hasher.combine(encrypted)
+        hasher.combine(suggestedFilename)
+        hasher.combine(exportedItems)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileFidoCxfExport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileFidoCxfExport {
+        return
+            try MobileFidoCxfExport(
+                payload: FfiConverterData.read(from: &buf), 
+                encrypted: FfiConverterBool.read(from: &buf), 
+                suggestedFilename: FfiConverterString.read(from: &buf), 
+                exportedItems: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileFidoCxfExport, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.payload, into: &buf)
+        FfiConverterBool.write(value.encrypted, into: &buf)
+        FfiConverterString.write(value.suggestedFilename, into: &buf)
+        FfiConverterUInt32.write(value.exportedItems, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFidoCxfExport_lift(_ buf: RustBuffer) throws -> MobileFidoCxfExport {
+    return try FfiConverterTypeMobileFidoCxfExport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFidoCxfExport_lower(_ value: MobileFidoCxfExport) -> RustBuffer {
+    return FfiConverterTypeMobileFidoCxfExport.lower(value)
+}
+
+
+/**
+ * Summary of a completed FIDO Alliance `CXF` v1.0 passkey import on mobile.
+ */
+public struct MobileFidoCxfImportReport {
+    public var importedItems: UInt32
+    public var skippedDuplicates: UInt32
+    public var skippedNonPasskeyItems: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(importedItems: UInt32, skippedDuplicates: UInt32, skippedNonPasskeyItems: UInt32) {
+        self.importedItems = importedItems
+        self.skippedDuplicates = skippedDuplicates
+        self.skippedNonPasskeyItems = skippedNonPasskeyItems
+    }
+}
+
+#if compiler(>=6)
+extension MobileFidoCxfImportReport: Sendable {}
+#endif
+
+
+extension MobileFidoCxfImportReport: Equatable, Hashable {
+    public static func ==(lhs: MobileFidoCxfImportReport, rhs: MobileFidoCxfImportReport) -> Bool {
+        if lhs.importedItems != rhs.importedItems {
+            return false
+        }
+        if lhs.skippedDuplicates != rhs.skippedDuplicates {
+            return false
+        }
+        if lhs.skippedNonPasskeyItems != rhs.skippedNonPasskeyItems {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(importedItems)
+        hasher.combine(skippedDuplicates)
+        hasher.combine(skippedNonPasskeyItems)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileFidoCxfImportReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileFidoCxfImportReport {
+        return
+            try MobileFidoCxfImportReport(
+                importedItems: FfiConverterUInt32.read(from: &buf), 
+                skippedDuplicates: FfiConverterUInt32.read(from: &buf), 
+                skippedNonPasskeyItems: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileFidoCxfImportReport, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.importedItems, into: &buf)
+        FfiConverterUInt32.write(value.skippedDuplicates, into: &buf)
+        FfiConverterUInt32.write(value.skippedNonPasskeyItems, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFidoCxfImportReport_lift(_ buf: RustBuffer) throws -> MobileFidoCxfImportReport {
+    return try FfiConverterTypeMobileFidoCxfImportReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileFidoCxfImportReport_lower(_ value: MobileFidoCxfImportReport) -> RustBuffer {
+    return FfiConverterTypeMobileFidoCxfImportReport.lower(value)
 }
 
 
@@ -7334,7 +7594,7 @@ public func FfiConverterTypeMobileLookoutReport_lower(_ value: MobileLookoutRepo
 
 
 /**
- * Output produced by [`CoyoteMobileVault::assert_passkey_credential`].
+ * Output produced by [`crate::CoyoteMobileVault::assert_passkey_credential`].
  */
 public struct MobilePasskeyAssertion {
     public var credentialIdB64url: String
@@ -9152,6 +9412,82 @@ extension MobileSshKeyAlgorithm: Equatable, Hashable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Step-Up authentication proof for sensitive mobile operations such as FIDO `CXF` passkey export.
+ */
+
+public enum MobileStepUpAuth {
+    
+    case masterPassword(password: String
+    )
+    case biometric
+}
+
+
+#if compiler(>=6)
+extension MobileStepUpAuth: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileStepUpAuth: FfiConverterRustBuffer {
+    typealias SwiftType = MobileStepUpAuth
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileStepUpAuth {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .masterPassword(password: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .biometric
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileStepUpAuth, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .masterPassword(password):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(password, into: &buf)
+            
+        
+        case .biometric:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileStepUpAuth_lift(_ buf: RustBuffer) throws -> MobileStepUpAuth {
+    return try FfiConverterTypeMobileStepUpAuth.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileStepUpAuth_lower(_ value: MobileStepUpAuth) -> RustBuffer {
+    return FfiConverterTypeMobileStepUpAuth.lower(value)
+}
+
+
+extension MobileStepUpAuth: Equatable, Hashable {}
+
+
+
+
+
+
 
 /**
  * Opaque, FFI-safe error taxonomy returned by [`crate::CoyoteMobileVault`] operations.
@@ -10808,6 +11144,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json() != 46683) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_fido_cxf() != 35139) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit() != 44488) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10842,6 +11181,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_login_detail() != 13459) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_import_fido_cxf() != 38525) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_inspect_emergency_request() != 21807) {

@@ -171,6 +171,11 @@ let breachPollTimer = null;
 let pendingBreachCheckAfterLookout = false;
 let importPreviewGeneration = 0;
 let kdbxPreviewGeneration = 0;
+let cxfPreviewGeneration = 0;
+let cxfPreviewHasImportable = false;
+let cxfPreviewInFlight = false;
+let cxfCommitGeneration = 0;
+let cxfCommitInFlight = false;
 let pendingCadenceAfterReverify = null;
 let lockTransitionEpoch = 0;
 let consecutiveStatusFailures = 0;
@@ -1683,6 +1688,21 @@ function scrubAllSecrets() {
   }
   setPathInput("import-kdbx-path", "");
   setPathInput("import-kdbx-keyfile", "");
+  cxfPreviewGeneration += 1;
+  cxfPreviewHasImportable = false;
+  cxfPreviewInFlight = false;
+  cxfCommitGeneration += 1;
+  cxfCommitInFlight = false;
+  if (byId("import-cxf-preview")) {
+    clearChildren(byId("import-cxf-preview"));
+    byId("import-cxf-preview").hidden = true;
+  }
+  setPathInput("import-cxf-path", "");
+  if (byId("choose-cxf-file")) byId("choose-cxf-file").disabled = false;
+  if (byId("import-cxf-passphrase")) {
+    byId("import-cxf-passphrase").value = "";
+    byId("import-cxf-passphrase").disabled = false;
+  }
   clearChildren(byId("home-advisories"));
   byId("home-advisories").hidden = true;
   scrubEmergencyRecoveryDomAndState();
@@ -4025,6 +4045,11 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   if (activeModal === "large-type-modal") clearLargeType();
   if (activeModal === "import-1pux-modal") importPreviewGeneration += 1;
   if (activeModal === "import-kdbx-modal") kdbxPreviewGeneration += 1;
+  if (activeModal === "import-cxf-modal") {
+    cxfPreviewGeneration += 1;
+    cxfPreviewHasImportable = false;
+    cxfPreviewInFlight = false;
+  }
   if (activeModal === "harvest-incident-modal") scrubHarvestIncidentModal();
   if (activeModal === "coyote-drop-create-modal" || activeModal === "coyote-drop-open-modal") scrubCoyoteDropModals();
   if (!preserveNotices) clearNotices();
@@ -8659,23 +8684,31 @@ function openHarvestIncidentModal(incident) {
 }
 
 /**
- * Returns the canonical file extension (`"kdbx"`, `"1pux"`, or `"csv"`) for the selected vault
- * export UI format option.
+ * Returns the canonical file extension (`"kdbx"`, `"1pux"`, `"csv"`, `"coyote-cxf"`, or `"cxf"`)
+ * for the selected vault export UI format option.
  * @param {string} format - Selected `#export-format` value.
  * @returns {string} File extension without leading dot.
  */
 function exportExtensionForFormat(format) {
-  return format === "1pux" ? "1pux" : format === "csv" ? "csv" : "kdbx";
+  if (format === "1pux") return "1pux";
+  if (format === "csv") return "csv";
+  if (format === "cxf_encrypted") return "coyote-cxf";
+  if (format === "cxf_json") return "cxf";
+  return "kdbx";
 }
 
 /**
- * Maps the UI export format value (`"kdbx"`, `"1pux"`, `"csv"`) to the daemon `ExportFormat`
- * enum variant (`"kdbx"`, `"one_pux"`, `"csv"`).
+ * Maps the UI export format value (`"kdbx"`, `"1pux"`, `"csv"`, `"cxf_encrypted"`, `"cxf_json"`)
+ * to the daemon `ExportFormat` enum variant.
  * @param {string} format - Selected `#export-format` value.
  * @returns {string} Daemon IPC `format` identifier.
  */
 function exportApiFormat(format) {
-  return format === "1pux" ? "one_pux" : format === "csv" ? "csv" : "kdbx";
+  if (format === "1pux") return "one_pux";
+  if (format === "csv") return "csv";
+  if (format === "cxf_encrypted") return "cxf_encrypted";
+  if (format === "cxf_json") return "cxf_json";
+  return "kdbx";
 }
 
 /**
@@ -8725,10 +8758,10 @@ function syncExportCsvOmissionNotice() {
  */
 function syncExportModalFormat() {
   const format = byId("export-format").value;
-  const isKdbx = format === "kdbx";
-  byId("export-kdbx-fields").hidden = !isKdbx;
-  byId("export-plaintext-fields").hidden = isKdbx;
-  if (!isKdbx) {
+  const isEncrypted = format === "kdbx" || format === "cxf_encrypted";
+  byId("export-kdbx-fields").hidden = !isEncrypted;
+  byId("export-plaintext-fields").hidden = isEncrypted;
+  if (!isEncrypted) {
     byId("export-kdbx-password").value = "";
     byId("export-kdbx-confirm").value = "";
     setPasswordVisibility(byId("export-kdbx-password"), false);
@@ -8740,8 +8773,8 @@ function syncExportModalFormat() {
   const currentPath = pathValue("export-out-path");
   if (currentPath) {
     const ext = exportExtensionForFormat(format);
-    const updated = /\.(kdbx|1pux|csv)$/i.test(currentPath)
-      ? currentPath.replace(/\.(kdbx|1pux|csv)$/i, `.${ext}`)
+    const updated = /\.(kdbx|1pux|csv|coyote-cxf|cxf)$/i.test(currentPath)
+      ? currentPath.replace(/\.(kdbx|1pux|csv|coyote-cxf|cxf)$/i, `.${ext}`)
       : `${currentPath}.${ext}`;
     setPathInput("export-out-path", updated);
   }
@@ -8783,20 +8816,20 @@ async function executeVaultExport(useBiometric) {
     throw new Error("Choose where to save the vault export outside your Vault Data Folder.");
   }
   let kdbxPassword = null;
-  if (uiFormat === "kdbx") {
+  if (uiFormat === "kdbx" || uiFormat === "cxf_encrypted") {
     const first = byId("export-kdbx-password").value;
     const second = byId("export-kdbx-confirm").value;
     if ([...first].length < 12) {
-      throw new Error("Use a KDBX archive password of at least 12 characters.");
+      throw new Error("Use an export passphrase of at least 12 characters.");
     }
-    if (first !== second) throw new Error("The KDBX archive password entries do not match.");
+    if (first !== second) throw new Error("The export passphrase entries do not match.");
     kdbxPassword = first;
   } else {
     if (uiFormat === "csv" && !byId("export-csv-omission-ack").checked) {
       throw new Error("Confirm that you understand CSV is a limited credential table and omits files and password history.");
     }
     if (!byId("export-plaintext-ack").checked) {
-      throw new Error("Confirm that you understand .1pux and .csv exports are unencrypted on disk.");
+      throw new Error("Confirm that you understand unencrypted exports (.1pux, .csv, .cxf) write plaintext secrets to disk.");
     }
   }
   const authPayload = useBiometric
@@ -8825,7 +8858,11 @@ async function executeVaultExport(useBiometric) {
   closeModal();
   await refreshStatus();
   if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
-  if (report.encrypted) {
+  if (report.format === "cxf_encrypted") {
+    notify(`Encrypted FIDO CXF passkey bundle saved (${report.exported_items} passkey(s)).`);
+  } else if (report.format === "cxf_json") {
+    notify(`FIDO CXF passkey JSON saved (${report.exported_items} passkey(s)). Securely delete this unencrypted file after migration.`);
+  } else if (report.encrypted) {
     notify(`Encrypted KDBX 4.0 export saved (${report.exported_items} item(s), ${report.exported_files} file(s)).`);
   } else if (report.format === "csv") {
     const details = [];
@@ -12505,6 +12542,154 @@ async function runKdbxImport(dryRun) {
 }
 
 /**
+ * Resets `#import-cxf-modal` fields and opens the FIDO Passkey (`CXF`) import workflow when unlocked.
+ * Inputs: None.
+ * @returns {void} Initializes `#import-cxf-modal` controls and focuses `#choose-cxf-file`.
+ */
+function openCxfImport() {
+  if (sessionState !== "unlocked" || cxfCommitInFlight) return;
+  cxfPreviewGeneration += 1;
+  cxfPreviewHasImportable = false;
+  cxfPreviewInFlight = false;
+  setPathInput("import-cxf-path", "");
+  byId("choose-cxf-file").disabled = false;
+  byId("import-cxf-passphrase").disabled = false;
+  byId("import-cxf-passphrase").value = "";
+  setPasswordVisibility(byId("import-cxf-passphrase"), false);
+  clearChildren(byId("import-cxf-preview"));
+  byId("import-cxf-preview").hidden = true;
+  byId("run-cxf-preview").disabled = true;
+  byId("import-cxf-submit").disabled = true;
+  openModal("import-cxf-modal");
+  byId("choose-cxf-file").focus();
+}
+
+/**
+ * Renders dry-run FIDO `CXF` passkey import metrics (importable passkeys, skipped duplicates,
+ * and skipped non-passkey records) into `#import-cxf-preview`.
+ * @param {Object} report - Dry-run report returned by `import_cxf`.
+ * @returns {void} Populates `#import-cxf-preview` and updates `#import-cxf-submit` enablement.
+ */
+function renderCxfImportPreview(report) {
+  const preview = byId("import-cxf-preview");
+  clearChildren(preview);
+  for (const [label, value] of [
+    ["Passkeys to Import", report.imported_items],
+    ["Duplicate Passkeys Skipped", report.skipped_duplicates],
+    ["Non-Passkey Records Skipped", report.skipped_non_passkey_items]
+  ]) {
+    const metric = document.createElement("div");
+    metric.className = "import-metric";
+    const number = document.createElement("strong");
+    number.textContent = String(value ?? 0);
+    const text = document.createElement("span");
+    text.textContent = label;
+    metric.append(number, text);
+    preview.append(metric);
+  }
+  preview.hidden = false;
+  cxfPreviewHasImportable = Number(report.imported_items ?? 0) > 0;
+  byId("import-cxf-submit").disabled = !cxfPreviewHasImportable;
+}
+
+/**
+ * Invokes `import_cxf` with the selected `.coyote-cxf` or `.cxf` path and optional passphrase in
+ * either dry-run preview or live commit mode, guarded by `cxfPreviewGeneration` and `workspaceEpoch`.
+ * @param {boolean} dryRun - `true` to preview passkey counts without writing; `false` to import.
+ * @returns {Promise<void>} Resolves once the preview or post-import `refreshAll()` completes.
+ */
+async function runCxfImport(dryRun) {
+  if (cxfCommitInFlight || (dryRun && cxfPreviewInFlight)) return;
+  if (!dryRun && (cxfPreviewInFlight || !cxfPreviewHasImportable)) return;
+  const inputPath = pathValue("import-cxf-path");
+  if (!inputPath) {
+    notify("Choose a .coyote-cxf or .cxf passkey file first.", true);
+    return;
+  }
+  const epoch = workspaceEpoch;
+  const generation = ++cxfPreviewGeneration;
+  const commitGen = dryRun ? cxfCommitGeneration : ++cxfCommitGeneration;
+  const chooseBtn = byId("choose-cxf-file");
+  const passphraseInput = byId("import-cxf-passphrase");
+  const previewBtn = byId("run-cxf-preview");
+  const submit = byId("import-cxf-submit");
+  if (dryRun) {
+    cxfPreviewInFlight = true;
+  } else {
+    cxfCommitInFlight = true;
+    chooseBtn.disabled = true;
+    passphraseInput.disabled = true;
+  }
+  previewBtn.disabled = true;
+  submit.disabled = true;
+  try {
+    const passphraseValue = passphraseInput.value;
+    const response = await invoke("import_cxf", {
+      inputPath,
+      passphrase: passphraseValue ? passphraseValue : null,
+      dryRun
+    });
+    if (dryRun) {
+      if (
+        generation !== cxfPreviewGeneration ||
+        epoch !== workspaceEpoch ||
+        sessionState !== "unlocked" ||
+        activeModal !== "import-cxf-modal"
+      ) {
+        return;
+      }
+      renderCxfImportPreview(response.report);
+      notify("Passkey preview complete. Nothing has been written to your vault yet.");
+    } else {
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      cxfPreviewHasImportable = false;
+      if (activeModal === "import-cxf-modal") closeModal();
+      await syncGenerationAfterLocalMutation();
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      await refreshAll();
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      notify(`Imported ${response.report.imported_items} passkey(s) from FIDO CXF.`);
+    }
+  } catch (error) {
+    if (dryRun) {
+      if (generation !== cxfPreviewGeneration || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      if (activeModal === "import-cxf-modal") {
+        cxfPreviewHasImportable = false;
+        clearChildren(byId("import-cxf-preview"));
+        byId("import-cxf-preview").hidden = true;
+      }
+      notify(friendlyError(error), true);
+    } else {
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      if (activeModal === "import-cxf-modal") {
+        cxfPreviewHasImportable = false;
+        clearChildren(byId("import-cxf-preview"));
+        byId("import-cxf-preview").hidden = true;
+      }
+      notify(friendlyError(error), true);
+    }
+  } finally {
+    if (dryRun) {
+      if (generation === cxfPreviewGeneration) {
+        cxfPreviewInFlight = false;
+        if (activeModal === "import-cxf-modal" && !cxfCommitInFlight) {
+          previewBtn.disabled = !pathValue("import-cxf-path");
+          submit.disabled = byId("import-cxf-preview").hidden || !cxfPreviewHasImportable;
+        }
+      }
+    } else if (commitGen === cxfCommitGeneration) {
+      cxfCommitInFlight = false;
+      chooseBtn.disabled = false;
+      passphraseInput.disabled = false;
+      if (activeModal === "import-cxf-modal") {
+        previewBtn.disabled = !pathValue("import-cxf-path");
+        submit.disabled = byId("import-cxf-preview").hidden || !cxfPreviewHasImportable;
+      }
+    }
+  }
+}
+
+/**
  * Resets and opens `#connect-vault-modal` for connecting an existing Vault Data Folder on a new or
  * recovered device using an immutable 37-byte `CYQ1` Recovery Kit + current Master Password,
  * configuring OS credential store sealing vs manual `.key` file output and optional biometrics.
@@ -12977,6 +13162,44 @@ for (const id of ["import-kdbx-create-folders", "import-kdbx-include-recycle"]) 
     }
   });
 }
+byId("import-cxf-open").addEventListener("click", openCxfImport);
+byId("choose-cxf-file").addEventListener("click", async () => {
+  if (cxfCommitInFlight) return;
+  const epoch = workspaceEpoch;
+  const selected = await invoke("choose_file", { prompt: "Choose a FIDO CXF (.coyote-cxf or .cxf) passkey bundle" });
+  if (!selected || cxfCommitInFlight || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "import-cxf-modal") return;
+  cxfPreviewGeneration += 1;
+  cxfPreviewHasImportable = false;
+  cxfPreviewInFlight = false;
+  setPathInput("import-cxf-path", selected);
+  clearChildren(byId("import-cxf-preview"));
+  byId("import-cxf-preview").hidden = true;
+  byId("run-cxf-preview").disabled = false;
+  byId("import-cxf-submit").disabled = true;
+  byId("import-cxf-passphrase").focus();
+});
+byId("import-cxf-passphrase").addEventListener("input", () => {
+  if (cxfCommitInFlight) return;
+  cxfPreviewGeneration += 1;
+  cxfPreviewHasImportable = false;
+  cxfPreviewInFlight = false;
+  if (!byId("import-cxf-preview").hidden) {
+    clearChildren(byId("import-cxf-preview"));
+    byId("import-cxf-preview").hidden = true;
+  }
+  byId("run-cxf-preview").disabled = !pathValue("import-cxf-path");
+  byId("import-cxf-submit").disabled = true;
+});
+byId("run-cxf-preview").addEventListener("click", () => runCxfImport(true));
+byId("import-cxf-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (cxfCommitInFlight || cxfPreviewInFlight) return;
+  if (byId("import-cxf-preview").hidden) {
+    await runCxfImport(true);
+  } else if (cxfPreviewHasImportable) {
+    await runCxfImport(false);
+  }
+});
 
 byId("open-connect-vault").addEventListener("click", openConnectVault);
 byId("unlock-connect-folder").addEventListener("click", openConnectVault);

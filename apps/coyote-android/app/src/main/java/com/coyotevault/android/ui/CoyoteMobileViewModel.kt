@@ -28,12 +28,17 @@ import com.coyotevault.android.security.SensitiveClipboard
 import com.coyotevault.android.sync.SafBlindPoolTransport
 import uniffi.coyote_mobile.CoyoteMobileVault
 import uniffi.coyote_mobile.MobileAliasKind
+import uniffi.coyote_mobile.MobileCoyoteDropCreated
+import uniffi.coyote_mobile.MobileCoyoteDropOpened
+import uniffi.coyote_mobile.MobileCoyoteDropTtl
 import uniffi.coyote_mobile.MobileCustomField
 import uniffi.coyote_mobile.MobileEmergencyCeremonyStatus
 import uniffi.coyote_mobile.MobileEmergencyChallenge
 import uniffi.coyote_mobile.MobileEmergencyInvite
 import uniffi.coyote_mobile.MobileEmergencyRequestInspection
 import uniffi.coyote_mobile.MobileEmergencyStatus
+import uniffi.coyote_mobile.MobileFidoCxfExport
+import uniffi.coyote_mobile.MobileFidoCxfImportReport
 import uniffi.coyote_mobile.MobileFileSummary
 import uniffi.coyote_mobile.MobileGuardianInput
 import uniffi.coyote_mobile.MobileGuardianPassView
@@ -51,6 +56,7 @@ import uniffi.coyote_mobile.MobileSharedFolderMemberView
 import uniffi.coyote_mobile.MobileSharedFolderView
 import uniffi.coyote_mobile.MobileSshKeyAlgorithm
 import uniffi.coyote_mobile.MobileSshKeypair
+import uniffi.coyote_mobile.MobileStepUpAuth
 import uniffi.coyote_mobile.MobileTotpCode
 import uniffi.coyote_mobile.MobileVaultCreated
 import uniffi.coyote_mobile.MobileVaultException
@@ -1075,6 +1081,118 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 plainBytes.fill(0)
             }
             _state.update { it.copy(bannerMessage = "Exported decrypted attachment.") }
+        }
+    }
+
+    // --- FIDO Passkey Portability (CXF) ---
+
+    fun prepareFidoCxfExport(
+        stepUp: MobileStepUpAuth,
+        passphrase: String?,
+        includeTrashed: Boolean = false,
+        onPrepared: (MobileFidoCxfExport) -> Unit,
+    ) {
+        runIo {
+            val cleanPassphrase = passphrase?.ifEmpty { null }
+            val nowUnix = System.currentTimeMillis() / 1000L
+            val exported = vault.exportFidoCxf(stepUp, cleanPassphrase, includeTrashed, nowUnix)
+            withContext(Dispatchers.Main) {
+                onPrepared(exported)
+            }
+        }
+    }
+
+    fun writeFidoCxfExportToUri(exported: MobileFidoCxfExport, destUri: Uri) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val bytes = exported.payload
+            try {
+                val out = appCtx.contentResolver.openOutputStream(destUri, "wt")
+                    ?: throw MobileVaultException.Storage("Unable to open export destination.")
+                out.use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                }
+            } finally {
+                bytes.fill(0)
+            }
+            _state.update {
+                it.copy(
+                    bannerMessage = if (exported.encrypted) {
+                        "Saved encrypted FIDO CXF export (${exported.exportedItems} passkey(s))."
+                    } else {
+                        "Saved unencrypted FIDO CXF JSON (${exported.exportedItems} passkey(s))."
+                    },
+                )
+            }
+        }
+    }
+
+    private class ZeroizingByteArrayOutputStream : ByteArrayOutputStream() {
+        fun wipeInternalBuffer() {
+            buf.fill(0)
+            count = 0
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            val prevBuf = buf
+            super.write(b, off, len)
+            if (buf !== prevBuf) {
+                prevBuf.fill(0)
+            }
+        }
+    }
+
+    fun importFidoCxfFromUri(
+        sourceUri: Uri,
+        passphrase: String?,
+        dryRun: Boolean = false,
+        onReport: ((MobileFidoCxfImportReport) -> Unit)? = null,
+    ) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val maxBytes = 64 * 1024 * 1024 + 16 * 1024
+            val rawBytes = appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+                val out = ZeroizingByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                try {
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw MobileVaultException.InvalidInput("FIDO CXF file exceeds the 64 MiB limit.")
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                } finally {
+                    buf.fill(0)
+                    out.wipeInternalBuffer()
+                }
+            } ?: throw MobileVaultException.Storage("Unable to open selected FIDO CXF file.")
+            val report = try {
+                val cleanPassphrase = passphrase?.ifEmpty { null }
+                val nowUnix = System.currentTimeMillis() / 1000L
+                vault.importFidoCxf(rawBytes, cleanPassphrase, dryRun, nowUnix)
+            } finally {
+                rawBytes.fill(0)
+            }
+            _state.update {
+                it.copy(
+                    bannerMessage = if (dryRun) {
+                        "Preview: ${report.importedItems} passkey(s) ready (${report.skippedDuplicates} duplicate(s))."
+                    } else {
+                        "Imported ${report.importedItems} passkey(s) (${report.skippedDuplicates} duplicate(s) skipped)."
+                    },
+                )
+            }
+            if (onReport != null) {
+                withContext(Dispatchers.Main) {
+                    onReport(report)
+                }
+            }
         }
     }
 

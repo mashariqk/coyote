@@ -1012,6 +1012,10 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1127,6 +1131,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_enroll_biometri
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_fido_cxf(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_find_passkey_item_id_for_user_handle(
@@ -1150,6 +1156,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_item_detail
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_item_secret(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_login_detail(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_import_fido_cxf(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_inspect_emergency_request(
 ): Short
@@ -1402,6 +1410,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_enroll_biometric_auto
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_contact_card_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_fido_cxf(`ptr`: Pointer,`stepUp`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`includeTrashed`: Byte,`nowUnix`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_recovery_kit(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_find_passkey_item_id_for_user_handle(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`userHandleB64url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1425,6 +1435,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_item_detail(`ptr`
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_item_secret(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`field`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_login_detail(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_import_fido_cxf(`ptr`: Pointer,`payload`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`dryRun`: Byte,`nowUnix`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_inspect_emergency_request(`ptr`: Pointer,`requestToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1782,6 +1794,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json() != 46683.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_fido_cxf() != 35139.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit() != 44488.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1816,6 +1831,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_get_login_detail() != 13459.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_import_fido_cxf() != 38525.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_inspect_emergency_request() != 21807.toShort()) {
@@ -3177,6 +3195,25 @@ public interface CoyoteMobileVaultInterface {
     fun `exportContactCardJson`(): kotlin.String
     
     /**
+     * Exports passkey credentials in FIDO Alliance `CXF` v1.0 format—either encrypted as a
+     * `CYCXF1\x01` Argon2id + XChaCha20-Poly1305 `.coyote-cxf` container when `passphrase` is
+     * provided or as unencrypted `.cxf` UTF-8 JSON when `passphrase` is `None`/empty—after
+     * verifying [`MobileStepUpAuth`] and releasing `self.inner` before biometric/KDF work.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `step_up` - Human Master Password or cryptographic Biometric Step-Up proof.
+     * * `passphrase` - Optional `>= 12`-char export passphrase (`Some` -> `.coyote-cxf`, `None` -> `.cxf`).
+     * * `include_trashed` - Whether trashed passkey items should be included.
+     * * `now_unix` - Current Unix timestamp in seconds.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfExport)` carrying serialized bytes, encryption posture, suggested
+     * filename, and exported passkey count, or `Err(MobileVaultError)`.
+     */
+    fun `exportFidoCxf`(`stepUp`: MobileStepUpAuth, `passphrase`: kotlin.String?, `includeTrashed`: kotlin.Boolean, `nowUnix`: kotlin.Long): MobileFidoCxfExport
+    
+    /**
      * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
      * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
      *
@@ -3341,6 +3378,23 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(MobileLoginDetail)` or `Err(MobileVaultError)`.
      */
     fun `getLoginDetail`(`itemId`: kotlin.String): MobileLoginDetail
+    
+    /**
+     * Imports passkeys from a FIDO Alliance `CXF` v1.0 `.cxf` JSON or encrypted `.coyote-cxf`
+     * payload, running Argon2id decryption and PKCS#8 DER validation outside `self.inner`, then
+     * committing deduplicated passkeys under `(profile_id, session_epoch)` binding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `payload` - Raw `.cxf` or `.coyote-cxf` file bytes (`<= MAX_ENCRYPTED_CXF_BYTES`).
+     * * `passphrase` - Optional passphrase required when `payload` starts with `CYCXF1\x01`.
+     * * `dry_run` - When `true`, validates and computes counts without writing to SQLite.
+     * * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfImportReport)` or `Err(MobileVaultError)`.
+     */
+    fun `importFidoCxf`(`payload`: kotlin.ByteArray, `passphrase`: kotlin.String?, `dryRun`: kotlin.Boolean, `nowUnix`: kotlin.Long): MobileFidoCxfImportReport
     
     /**
      * Inspects an incoming `CYER1-...` Emergency Recovery Request and computes its 4-Word Safety
@@ -5221,6 +5275,36 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Exports passkey credentials in FIDO Alliance `CXF` v1.0 format—either encrypted as a
+     * `CYCXF1\x01` Argon2id + XChaCha20-Poly1305 `.coyote-cxf` container when `passphrase` is
+     * provided or as unencrypted `.cxf` UTF-8 JSON when `passphrase` is `None`/empty—after
+     * verifying [`MobileStepUpAuth`] and releasing `self.inner` before biometric/KDF work.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `step_up` - Human Master Password or cryptographic Biometric Step-Up proof.
+     * * `passphrase` - Optional `>= 12`-char export passphrase (`Some` -> `.coyote-cxf`, `None` -> `.cxf`).
+     * * `include_trashed` - Whether trashed passkey items should be included.
+     * * `now_unix` - Current Unix timestamp in seconds.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfExport)` carrying serialized bytes, encryption posture, suggested
+     * filename, and exported passkey count, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `exportFidoCxf`(`stepUp`: MobileStepUpAuth, `passphrase`: kotlin.String?, `includeTrashed`: kotlin.Boolean, `nowUnix`: kotlin.Long): MobileFidoCxfExport {
+            return FfiConverterTypeMobileFidoCxfExport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_fido_cxf(
+        it, FfiConverterTypeMobileStepUpAuth.lower(`stepUp`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterBoolean.lower(`includeTrashed`),FfiConverterLong.lower(`nowUnix`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Re-verifies the human Master Password + 512-bit Device Key and exports the vault's current
      * immutable 37-byte `CYQ1` Recovery Kit QR matrix and grouped code.
      *
@@ -5511,6 +5595,34 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_get_login_detail(
         it, FfiConverterString.lower(`itemId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Imports passkeys from a FIDO Alliance `CXF` v1.0 `.cxf` JSON or encrypted `.coyote-cxf`
+     * payload, running Argon2id decryption and PKCS#8 DER validation outside `self.inner`, then
+     * committing deduplicated passkeys under `(profile_id, session_epoch)` binding.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `payload` - Raw `.cxf` or `.coyote-cxf` file bytes (`<= MAX_ENCRYPTED_CXF_BYTES`).
+     * * `passphrase` - Optional passphrase required when `payload` starts with `CYCXF1\x01`.
+     * * `dry_run` - When `true`, validates and computes counts without writing to SQLite.
+     * * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+     *
+     * # Returns
+     * * `Ok(MobileFidoCxfImportReport)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `importFidoCxf`(`payload`: kotlin.ByteArray, `passphrase`: kotlin.String?, `dryRun`: kotlin.Boolean, `nowUnix`: kotlin.Long): MobileFidoCxfImportReport {
+            return FfiConverterTypeMobileFidoCxfImportReport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_import_fido_cxf(
+        it, FfiConverterByteArray.lower(`payload`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterBoolean.lower(`dryRun`),FfiConverterLong.lower(`nowUnix`),_status)
 }
     }
     )
@@ -6844,7 +6956,7 @@ public object FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer<Mob
 
 
 /**
- * Output produced by [`CoyoteMobileVault::create_passkey_credential`].
+ * Output produced by [`crate::CoyoteMobileVault::create_passkey_credential`].
  */
 data class MobileCreatedPasskey (
     var `itemId`: kotlin.String, 
@@ -7197,6 +7309,88 @@ public object FfiConverterTypeMobileEmergencyStatus: FfiConverterRustBuffer<Mobi
             FfiConverterUShort.write(value.`cooldownHours`, buf)
             FfiConverterOptionalString.write(value.`verificationQuestion`, buf)
             FfiConverterSequenceString.write(value.`guardianLabels`, buf)
+    }
+}
+
+
+
+/**
+ * Serialized FIDO Alliance `CXF` v1.0 passkey export payload produced on mobile.
+ */
+data class MobileFidoCxfExport (
+    var `payload`: kotlin.ByteArray, 
+    var `encrypted`: kotlin.Boolean, 
+    var `suggestedFilename`: kotlin.String, 
+    var `exportedItems`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileFidoCxfExport: FfiConverterRustBuffer<MobileFidoCxfExport> {
+    override fun read(buf: ByteBuffer): MobileFidoCxfExport {
+        return MobileFidoCxfExport(
+            FfiConverterByteArray.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileFidoCxfExport) = (
+            FfiConverterByteArray.allocationSize(value.`payload`) +
+            FfiConverterBoolean.allocationSize(value.`encrypted`) +
+            FfiConverterString.allocationSize(value.`suggestedFilename`) +
+            FfiConverterUInt.allocationSize(value.`exportedItems`)
+    )
+
+    override fun write(value: MobileFidoCxfExport, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`payload`, buf)
+            FfiConverterBoolean.write(value.`encrypted`, buf)
+            FfiConverterString.write(value.`suggestedFilename`, buf)
+            FfiConverterUInt.write(value.`exportedItems`, buf)
+    }
+}
+
+
+
+/**
+ * Summary of a completed FIDO Alliance `CXF` v1.0 passkey import on mobile.
+ */
+data class MobileFidoCxfImportReport (
+    var `importedItems`: kotlin.UInt, 
+    var `skippedDuplicates`: kotlin.UInt, 
+    var `skippedNonPasskeyItems`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileFidoCxfImportReport: FfiConverterRustBuffer<MobileFidoCxfImportReport> {
+    override fun read(buf: ByteBuffer): MobileFidoCxfImportReport {
+        return MobileFidoCxfImportReport(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileFidoCxfImportReport) = (
+            FfiConverterUInt.allocationSize(value.`importedItems`) +
+            FfiConverterUInt.allocationSize(value.`skippedDuplicates`) +
+            FfiConverterUInt.allocationSize(value.`skippedNonPasskeyItems`)
+    )
+
+    override fun write(value: MobileFidoCxfImportReport, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`importedItems`, buf)
+            FfiConverterUInt.write(value.`skippedDuplicates`, buf)
+            FfiConverterUInt.write(value.`skippedNonPasskeyItems`, buf)
     }
 }
 
@@ -8005,7 +8199,7 @@ public object FfiConverterTypeMobileLookoutReport: FfiConverterRustBuffer<Mobile
 
 
 /**
- * Output produced by [`CoyoteMobileVault::assert_passkey_credential`].
+ * Output produced by [`crate::CoyoteMobileVault::assert_passkey_credential`].
  */
 data class MobilePasskeyAssertion (
     var `credentialIdB64url`: kotlin.String, 
@@ -8927,6 +9121,73 @@ public object FfiConverterTypeMobileSshKeyAlgorithm: FfiConverterRustBuffer<Mobi
 
     override fun write(value: MobileSshKeyAlgorithm, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Step-Up authentication proof for sensitive mobile operations such as FIDO `CXF` passkey export.
+ */
+sealed class MobileStepUpAuth {
+    
+    data class MasterPassword(
+        val `password`: kotlin.String) : MobileStepUpAuth() {
+        companion object
+    }
+    
+    object Biometric : MobileStepUpAuth()
+    
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileStepUpAuth : FfiConverterRustBuffer<MobileStepUpAuth>{
+    override fun read(buf: ByteBuffer): MobileStepUpAuth {
+        return when(buf.getInt()) {
+            1 -> MobileStepUpAuth.MasterPassword(
+                FfiConverterString.read(buf),
+                )
+            2 -> MobileStepUpAuth.Biometric
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: MobileStepUpAuth) = when(value) {
+        is MobileStepUpAuth.MasterPassword -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`password`)
+            )
+        }
+        is MobileStepUpAuth.Biometric -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: MobileStepUpAuth, buf: ByteBuffer) {
+        when(value) {
+            is MobileStepUpAuth.MasterPassword -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`password`, buf)
+                Unit
+            }
+            is MobileStepUpAuth.Biometric -> {
+                buf.putInt(2)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 }
 

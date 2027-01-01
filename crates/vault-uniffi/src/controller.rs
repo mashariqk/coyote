@@ -105,15 +105,15 @@ use crate::{
         MobileCompromisedItemView, MobileCoyoteDropCreated, MobileCoyoteDropOpened,
         MobileCoyoteDropTtl, MobileCreatedPasskey, MobileCustomField,
         MobileEmergencyCeremonyStatus, MobileEmergencyChallenge, MobileEmergencyInvite,
-        MobileEmergencyRequestInspection, MobileEmergencyStatus, MobileFileSummary,
-        MobileGuardianInput, MobileGuardianPassView, MobileHarvestIncidentView,
-        MobileIdentityDetails, MobileItemDetail, MobileItemInput, MobileItemSummary,
-        MobileItemType, MobileLoginDetail, MobileLookoutFinding, MobileLookoutReport,
-        MobilePasskeyAssertion, MobilePasskeyCandidate, MobilePersonalFolderView,
-        MobileProfileSummary, MobileRecoveryKitView, MobileSecretField, MobileSecureStore,
-        MobileSharedFolderMemberView, MobileSharedFolderView, MobileSshKeyAlgorithm,
-        MobileSshKeyDetails, MobileSshKeypair, MobileSyncReport, MobileTotpCode,
-        MobileVaultCreated, MobileVaultError, MobileVaultStatus,
+        MobileEmergencyRequestInspection, MobileEmergencyStatus, MobileFidoCxfExport,
+        MobileFidoCxfImportReport, MobileFileSummary, MobileGuardianInput, MobileGuardianPassView,
+        MobileHarvestIncidentView, MobileIdentityDetails, MobileItemDetail, MobileItemInput,
+        MobileItemSummary, MobileItemType, MobileLoginDetail, MobileLookoutFinding,
+        MobileLookoutReport, MobilePasskeyAssertion, MobilePasskeyCandidate,
+        MobilePersonalFolderView, MobileProfileSummary, MobileRecoveryKitView, MobileSecretField,
+        MobileSecureStore, MobileSharedFolderMemberView, MobileSharedFolderView,
+        MobileSshKeyAlgorithm, MobileSshKeyDetails, MobileSshKeypair, MobileStepUpAuth,
+        MobileSyncReport, MobileTotpCode, MobileVaultCreated, MobileVaultError, MobileVaultStatus,
     },
 };
 
@@ -5780,6 +5780,373 @@ impl CoyoteMobileVault {
             signature_b64url: b64(&assertion.signature),
         })
     }
+    /// Exports passkey credentials in FIDO Alliance `CXF` v1.0 format—either encrypted as a
+    /// `CYCXF1\x01` Argon2id + XChaCha20-Poly1305 `.coyote-cxf` container when `passphrase` is
+    /// provided or as unencrypted `.cxf` UTF-8 JSON when `passphrase` is `None`/empty—after
+    /// verifying [`MobileStepUpAuth`] and releasing `self.inner` before biometric/KDF work.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `step_up` - Human Master Password or cryptographic Biometric Step-Up proof.
+    /// * `passphrase` - Optional `>= 12`-char export passphrase (`Some` -> `.coyote-cxf`, `None` -> `.cxf`).
+    /// * `include_trashed` - Whether trashed passkey items should be included.
+    /// * `now_unix` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    /// * `Ok(MobileFidoCxfExport)` carrying serialized bytes, encryption posture, suggested
+    ///   filename, and exported passkey count, or `Err(MobileVaultError)`.
+    pub fn export_fido_cxf(
+        &self,
+        step_up: MobileStepUpAuth,
+        passphrase: Option<String>,
+        include_trashed: bool,
+        now_unix: i64,
+    ) -> Result<MobileFidoCxfExport, MobileVaultError> {
+        let phrase_zero = passphrase.map(Zeroizing::new).filter(|pw| !pw.is_empty());
+
+        let (start_epoch, profile_id, use_testing_kdf, json_bytes, exported_items) = match step_up {
+            MobileStepUpAuth::Biometric => {
+                let (bio_epoch, profile_id, state_dir, store, enrolled_ids) = {
+                    let guard = self.lock_inner()?;
+                    let Some(pid) = guard.active_profile_id else {
+                        return Err(MobileVaultError::AuthenticationFailed);
+                    };
+                    if guard.locked_by_harvest_guard
+                        || has_harvest_lock_flag(&guard.state_dir, pid)
+                        || guard.unlocked.is_none()
+                    {
+                        return Err(MobileVaultError::AuthenticationFailed);
+                    }
+                    let enrolled_ids = enrolled_biometric_slot_ids(&guard.state_dir, pid);
+                    if enrolled_ids.is_empty() {
+                        return Err(MobileVaultError::AuthenticationFailed);
+                    }
+                    (
+                        self.session_epoch.load(AtomicOrdering::SeqCst),
+                        pid,
+                        guard.state_dir.clone(),
+                        Arc::clone(&guard.store),
+                        enrolled_ids,
+                    )
+                };
+                let (loaded_slot_id, pw, keyfile_factor) = load_biometric_split_halves(
+                    &state_dir,
+                    profile_id,
+                    store.as_ref(),
+                    "Authorize FIDO CXF passkey export",
+                )?;
+                if !enrolled_ids.contains(&loaded_slot_id) {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                }
+                let mut guard = self.lock_inner()?;
+                self.ensure_session_epoch(bio_epoch)?;
+                if guard.active_profile_id != Some(profile_id)
+                    || guard.locked_by_harvest_guard
+                    || has_harvest_lock_flag(&guard.state_dir, profile_id)
+                {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                }
+                let use_testing_kdf = guard.use_testing_kdf;
+                let Some(ref mut active) = guard.unlocked else {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                };
+                active
+                    .vault
+                    .verify_slot(UnlockFactors {
+                        master_password: &pw,
+                        keyfile_factor: &keyfile_factor,
+                        hardware_provider: None,
+                        target_slot_id: Some(loaded_slot_id),
+                    })
+                    .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+                let passkey_ids = collect_mobile_passkey_ids(active, include_trashed)?;
+                let mut records = Vec::with_capacity(passkey_ids.len());
+                for chunk in passkey_ids.chunks(1024) {
+                    for (id, rec) in active.vault.get_items_batch(chunk)? {
+                        if rec.passkey.is_some()
+                            && (include_trashed || rec.trashed_at_unix.is_none())
+                        {
+                            records.push((id, rec));
+                        }
+                    }
+                }
+                let (json_bytes, count) = coyote_vault_core::cxf::export_fido_cxf_json(
+                    "coyote-mobile",
+                    "Coyote Vault",
+                    &records,
+                    now_unix,
+                )?;
+                drop(records);
+                (
+                    self.session_epoch.load(AtomicOrdering::SeqCst),
+                    profile_id,
+                    use_testing_kdf,
+                    json_bytes,
+                    count,
+                )
+            }
+            MobileStepUpAuth::MasterPassword { password } => {
+                let pw_zero = Zeroizing::new(password);
+                let mut guard = self.lock_inner()?;
+                let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+                let Some(profile_id) = guard.active_profile_id else {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                };
+                let use_testing_kdf = guard.use_testing_kdf;
+                let Some(ref active) = guard.unlocked else {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                };
+                let passkey_ids = collect_mobile_passkey_ids(active, include_trashed)?;
+                let mut records = Vec::with_capacity(passkey_ids.len());
+                for chunk in passkey_ids.chunks(1024) {
+                    for (id, rec) in active.vault.get_items_batch(chunk)? {
+                        if rec.passkey.is_some()
+                            && (include_trashed || rec.trashed_at_unix.is_none())
+                        {
+                            records.push((id, rec));
+                        }
+                    }
+                }
+                let (json_bytes, count) = coyote_vault_core::cxf::export_fido_cxf_json(
+                    "coyote-mobile",
+                    "Coyote Vault",
+                    &records,
+                    now_unix,
+                )?;
+                drop(records);
+                (
+                    self.session_epoch.load(AtomicOrdering::SeqCst),
+                    profile_id,
+                    use_testing_kdf,
+                    json_bytes,
+                    count,
+                )
+            }
+        };
+
+        let (payload_zero, encrypted, suggested_filename) = if let Some(ref pw) = phrase_zero {
+            let kdf = if use_testing_kdf {
+                KdfParams::new_for_testing()?
+            } else {
+                KdfParams::with_costs(
+                    coyote_vault_core::cxf::CXF_PROD_M_COST_KIB,
+                    coyote_vault_core::cxf::CXF_PROD_T_COST,
+                    coyote_vault_core::cxf::CXF_PROD_P_COST,
+                )?
+            };
+            let sealed = coyote_vault_core::cxf::seal_encrypted_cxf_with_kdf(
+                json_bytes.as_slice(),
+                pw.as_str(),
+                &kdf,
+                now_unix,
+            )?;
+            drop(json_bytes);
+            (sealed, true, "coyote-passkeys.coyote-cxf".to_owned())
+        } else {
+            (json_bytes, false, "coyote-passkeys.cxf".to_owned())
+        };
+
+        {
+            let mut guard = self.lock_inner()?;
+            self.ensure_session_epoch(start_epoch)?;
+            if guard.active_profile_id != Some(profile_id)
+                || guard.locked_by_harvest_guard
+                || has_harvest_lock_flag(&guard.state_dir, profile_id)
+            {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            let Some(ref mut active) = guard.unlocked else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            active.vault.record_vault_export(now_unix)?;
+            active.vault.flush_deferred_wal_checkpoint();
+        }
+
+        let exported_u32 = u32::try_from(exported_items).unwrap_or(u32::MAX);
+        Ok(MobileFidoCxfExport {
+            payload: payload_zero.as_slice().to_vec(),
+            encrypted,
+            suggested_filename,
+            exported_items: exported_u32,
+        })
+    }
+
+    /// Imports passkeys from a FIDO Alliance `CXF` v1.0 `.cxf` JSON or encrypted `.coyote-cxf`
+    /// payload, running Argon2id decryption and PKCS#8 DER validation outside `self.inner`, then
+    /// committing deduplicated passkeys under `(profile_id, session_epoch)` binding.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `payload` - Raw `.cxf` or `.coyote-cxf` file bytes (`<= MAX_ENCRYPTED_CXF_BYTES`).
+    /// * `passphrase` - Optional passphrase required when `payload` starts with `CYCXF1\x01`.
+    /// * `dry_run` - When `true`, validates and computes counts without writing to SQLite.
+    /// * `now_unix` - Current Unix timestamp in seconds stamped on imported passkey records.
+    ///
+    /// # Returns
+    /// * `Ok(MobileFidoCxfImportReport)` or `Err(MobileVaultError)`.
+    pub fn import_fido_cxf(
+        &self,
+        payload: Vec<u8>,
+        passphrase: Option<String>,
+        dry_run: bool,
+        now_unix: i64,
+    ) -> Result<MobileFidoCxfImportReport, MobileVaultError> {
+        let raw = Zeroizing::new(payload);
+        let phrase_zero = passphrase.map(Zeroizing::new).filter(|pw| !pw.is_empty());
+        if raw.is_empty() || raw.len() > coyote_vault_core::cxf::MAX_ENCRYPTED_CXF_BYTES {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "FIDO CXF file is empty or exceeds size limit.".to_owned(),
+            });
+        }
+        let (start_epoch, profile_id, use_testing_kdf) = {
+            let guard = self.lock_inner()?;
+            let Some(pid) = guard.active_profile_id else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            if guard.unlocked.is_none()
+                || guard.locked_by_harvest_guard
+                || has_harvest_lock_flag(&guard.state_dir, pid)
+            {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            (
+                self.session_epoch.load(AtomicOrdering::SeqCst),
+                pid,
+                guard.use_testing_kdf,
+            )
+        };
+
+        let plaintext_json = if coyote_vault_core::cxf::is_encrypted_cxf_payload(raw.as_slice()) {
+            let Some(ref pw) = phrase_zero else {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Encrypted FIDO CXF bundle requires an export passphrase.".to_owned(),
+                });
+            };
+            let (min_m, min_t) = if use_testing_kdf {
+                (coyote_vault_core::crypto::MIN_TEST_M_COST_KIB, 1)
+            } else {
+                (
+                    coyote_vault_core::cxf::CXF_PROD_M_COST_KIB,
+                    coyote_vault_core::cxf::CXF_PROD_T_COST,
+                )
+            };
+            coyote_vault_core::cxf::open_encrypted_cxf_with_min_kdf(
+                raw.as_slice(),
+                pw.as_str(),
+                min_m,
+                min_t,
+            )
+            .map_err(|err| match err {
+                VaultError::AuthenticationFailed => MobileVaultError::InvalidInput {
+                    reason: "FIDO CXF decryption failed — check the export passphrase.".to_owned(),
+                },
+                other => MobileVaultError::from(other),
+            })?
+        } else {
+            if phrase_zero.is_some() {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Unencrypted FIDO CXF (.cxf) file does not take a passphrase."
+                        .to_owned(),
+                });
+            }
+            if raw.len() > coyote_vault_core::cxf::MAX_CXF_JSON_BYTES {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "FIDO CXF JSON exceeds size limit.".to_owned(),
+                });
+            }
+            raw
+        };
+        let mut parsed =
+            coyote_vault_core::cxf::parse_fido_cxf_json(plaintext_json.as_slice(), now_unix)?;
+        drop(plaintext_json);
+
+        /// Drop-safe set scrubbing `(rp_id, credential_id)` strings upon exit.
+        struct ZeroizeMobilePasskeySet(std::collections::BTreeSet<(String, String)>);
+        impl Drop for ZeroizeMobilePasskeySet {
+            /// Scrubs all stored passkey identifiers on drop.
+            ///
+            /// # Arguments
+            /// * `&mut self` - Passkey set leaving scope.
+            ///
+            /// # Returns
+            /// * `()`.
+            fn drop(&mut self) {
+                for (mut rp, mut cid) in std::mem::take(&mut self.0) {
+                    rp.zeroize();
+                    cid.zeroize();
+                }
+            }
+        }
+
+        let mut guard = self.lock_inner()?;
+        self.ensure_session_epoch(start_epoch)?;
+        if guard.active_profile_id != Some(profile_id)
+            || guard.locked_by_harvest_guard
+            || has_harvest_lock_flag(&guard.state_dir, profile_id)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let passkey_ids = collect_mobile_passkey_ids(active, false)?;
+        let mut seen = ZeroizeMobilePasskeySet(std::collections::BTreeSet::new());
+        for chunk in passkey_ids.chunks(1024) {
+            for (_, rec) in active.vault.get_items_batch(chunk)? {
+                if let Some(ref pk) = rec.passkey {
+                    seen.0.insert((
+                        pk.rp_id.to_ascii_lowercase(),
+                        pk.credential_id_b64url.clone(),
+                    ));
+                }
+            }
+        }
+
+        let mut imported_items = 0usize;
+        let mut skipped_duplicates = 0usize;
+        let mut prepared: Vec<coyote_vault_core::storage::PreparedImportEntry> = Vec::new();
+        for rec in std::mem::take(&mut parsed.records) {
+            let Some(ref pk) = rec.passkey else {
+                continue;
+            };
+            let key = (
+                pk.rp_id.to_ascii_lowercase(),
+                pk.credential_id_b64url.clone(),
+            );
+            if !seen.0.insert(key) {
+                skipped_duplicates = skipped_duplicates.saturating_add(1);
+                continue;
+            }
+            imported_items = imported_items.saturating_add(1);
+            if !dry_run {
+                prepared.push((Uuid::new_v4(), rec, Vec::new()));
+            }
+        }
+
+        if !dry_run && !prepared.is_empty() {
+            invalidate_stale_caches_pre_mutation(active);
+            let (_ids, added) = active
+                .vault
+                .import_prepared_entries_with_folders_and_summaries(&[], &prepared)?;
+            active.vault.flush_deferred_wal_checkpoint();
+            if active.summary_index.is_some() {
+                let epoch = active.vault.items_mutation_epoch();
+                let dv = active.vault.current_sqlite_data_version()?;
+                if let Some(ref mut idx) = active.summary_index {
+                    for summary in added {
+                        idx.upsert(summary, epoch, dv);
+                    }
+                }
+            }
+        }
+
+        Ok(MobileFidoCxfImportReport {
+            imported_items: u32::try_from(imported_items).unwrap_or(u32::MAX),
+            skipped_duplicates: u32::try_from(skipped_duplicates).unwrap_or(u32::MAX),
+            skipped_non_passkey_items: u32::try_from(parsed.skipped_non_passkey_items)
+                .unwrap_or(u32::MAX),
+        })
+    }
 }
 
 impl CoyoteMobileVault {
@@ -5923,6 +6290,43 @@ impl CoyoteMobileVault {
             algorithm: created.credential.algorithm.as_str().to_owned(),
         })
     }
+}
+
+/// Collects UUIDs of passkey-bearing items in `active` using either the already-fresh in-RAM
+/// `summary_index` (`0` SQLite decrypts) or Jetsam-safe `visit_summaries_streaming` (`< 2 MB` RAM
+/// even on `100,000`-item vaults).
+///
+/// # Arguments
+/// * `active` - Unlocked mobile session state.
+/// * `include_trashed` - Whether trashed passkey items should be included.
+///
+/// # Returns
+/// * `Ok(Vec<Uuid>)` of matching passkey item IDs, or `Err(MobileVaultError)`.
+fn collect_mobile_passkey_ids(
+    active: &UnlockedMobileState,
+    include_trashed: bool,
+) -> Result<Vec<Uuid>, MobileVaultError> {
+    if let Some(ref idx) = active.summary_index
+        && idx.is_fresh(&active.vault)?
+    {
+        return Ok(idx
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.summary.has_passkey
+                    && (include_trashed || entry.summary.trashed_at_unix.is_none())
+            })
+            .map(|entry| entry.summary.id)
+            .collect());
+    }
+    let mut ids = Vec::new();
+    active.vault.visit_summaries_streaming(|summary| {
+        if summary.has_passkey && (include_trashed || summary.trashed_at_unix.is_none()) {
+            ids.push(summary.id);
+        }
+        Ok(())
+    })?;
+    Ok(ids)
 }
 
 /// Canonicalizes a web autofill origin via `vault-core`'s UTS #46 IDNA2008 parser, strictly

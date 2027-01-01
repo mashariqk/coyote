@@ -42,7 +42,7 @@ The Tauri desktop process never holds `Vault`, DEKs, or a direct SQLite handle. 
 
 Optional `vault-cli` build tiers have different parser and hardware dependencies:
 
-- **Standard (`default = ["kdbx-import"]`):** Includes the pure-Rust KDBX migration parser stack and does not require C USB HID libraries. Untrusted `.1pux` and `.kdbx` imports opened by `coyoted` run inside an isolated, owner/parent-verified `coyoted --internal-parse-archive` child worker (`RLIMIT_CORE = 0`, zero vault keys, bounded `stdout`/`stderr` pipes, `180s` timeout).
+- **Standard (`default = ["kdbx-import"]`):** Includes the pure-Rust KDBX migration parser stack and does not require C USB HID libraries. Untrusted `.1pux`, `.kdbx`, and FIDO `.cxf`/`.coyote-cxf` imports opened by `coyoted` run inside an isolated, owner/parent-verified `coyoted --internal-parse-archive <1pux|kdbx|cxf>` child worker (`RLIMIT_CORE = 0`, zero vault keys, bounded `stdout`/`stderr` pipes, `180s` timeout). Encrypted `.coyote-cxf` passkey exports seal FIDO Alliance `CXF` v1.0 JSON inside a `4 KiB`-padded `XChaCha20-Poly1305` container (`Argon2id` + `HKDF-SHA384` + `BLAKE3` key commitment) with pure-Rust PKCS#8 `Ed25519`/`P-256` DER validation. `coyote run` and `coyote inject` enforce `HarvestMonitor`/Step-Up resolution, block `LD_PRELOAD`/loader-hijack environment variables, and apply exact prefix-holdback raw + Base64 stdout/stderr redaction.
 - **Full Hardware (`--all-features` / `-fido2`):** Adds direct CTAP2 USB HID `hmac-secret` support through `hidapi` and `ring` in `vault-cli`.
 - **Minimal Pure-Core (`--no-default-features`):** Removes both the `keepass` migration parser stack and `ctap-hid-fido2` (`hidapi` and `ring`).
 

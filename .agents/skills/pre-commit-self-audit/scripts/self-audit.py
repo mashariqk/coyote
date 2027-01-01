@@ -1550,6 +1550,53 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             errors.append(
                 f"{snap_rel}: Windows process DACL must not grant `PROCESS_ALL_ACCESS` to `WinBuiltinAdministratorsSid`"
             )
+    android_jni_script = (root / "scripts/build-android-jni.sh").read_text(encoding="utf-8")
+    if (
+        "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS" not in android_jni_script
+        or "CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS" not in android_jni_script
+        or "max-page-size=16384" not in android_jni_script
+    ):
+        errors.append(
+            "scripts/build-android-jni.sh: must pass `-Wl,-z,max-page-size=16384` for both `aarch64-linux-android` and `x86_64-linux-android` to satisfy Google Play 16 KB ELF alignment"
+        )
+    wasm_path = root / "apps/coyote-extension/wasm/coyote_browser_wasm.wasm"
+    if wasm_path.is_file():
+        wasm_bytes = wasm_path.read_bytes()
+        for leaked in (b"/Users/", b"/home/", b"C:\\Users\\"):
+            if leaked in wasm_bytes:
+                errors.append(
+                    f"apps/coyote-extension/wasm/coyote_browser_wasm.wasm: leaked host path `{leaked.decode('ascii', 'ignore')}`; rebuild via scripts/build-browser-wasm.sh"
+                )
+    kt_app_root = root / "apps/coyote-android/app/src/main/java/com/coyotevault"
+    if kt_app_root.is_dir():
+        for kt_file in sorted(kt_app_root.rglob("*.kt")):
+            kt_txt = kt_file.read_text(encoding="utf-8")
+            if re.search(r"^\s*import\s+uniffi\.coyote_mobile\.\*\s*$", kt_txt, re.M):
+                continue
+            imported_syms = set(
+                re.findall(r"^\s*import\s+uniffi\.coyote_mobile\.([A-Za-z0-9_]+)\s*$", kt_txt, re.M)
+            )
+            local_decls = set(
+                re.findall(
+                    r"\b(?:class|interface|object|enum\s+class|data\s+class|typealias)\s+(Mobile[A-Z][A-Za-z0-9_]*|CoyoteMobileVault)\b",
+                    kt_txt,
+                )
+            )
+            code_only = re.sub(r"//[^\n]*", "", kt_txt)
+            code_only = re.sub(r"/\*.*?\*/", "", code_only, flags=re.S)
+            code_only = re.sub(r'"(?:\\.|[^"\\])*"', '""', code_only)
+            code_only = re.sub(r"^\s*import\s+[^\n]+$", "", code_only, flags=re.M)
+            used_syms = set(
+                re.findall(
+                    r"(?<![A-Za-z0-9_.])(Mobile[A-Z][A-Za-z0-9_]*|CoyoteMobileVault)\b",
+                    code_only,
+                )
+            )
+            missing = sorted(used_syms - imported_syms - local_decls)
+            if missing:
+                errors.append(
+                    f"{kt_file.relative_to(root)}: missing `import uniffi.coyote_mobile.*` for {', '.join(missing)}"
+                )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:

@@ -1703,6 +1703,16 @@ private struct GuardianDraft: Identifiable {
     @State private var deleteProfilePassword = ""
     @State private var deleteProfileConfirmShredded = false
 
+    // FIDO Passkey Portability (CXF)
+    @State private var cxfEncryptExport = true
+    @State private var cxfExportPassphrase = ""
+    @State private var cxfExportStepUpPassword = ""
+    @State private var cxfImportPassphrase = ""
+    @State private var cxfExportDocument: ExportedAttachmentDocument?
+    @State private var cxfExportFilename = "coyote-passkeys.coyote-cxf"
+    @State private var showCxfExporter = false
+    @State private var showCxfImporter = false
+
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -1713,6 +1723,7 @@ private struct GuardianDraft: Identifiable {
                 }
                 vaultProfilesSection
                 blindPoolSyncSection
+                passkeyCxfPortabilitySection
                 personalAndSharedFoldersSection
                 simpleLoginSection
                 trustedContactsOwnerSection
@@ -1885,7 +1896,7 @@ private struct GuardianDraft: Identifiable {
                         text: $pairProfilePassword
                     )
                     Button(
-                        pairProfileFolderURL?.lastPathComponent.map { "Folder: \($0)" }
+                        pairProfileFolderURL.map { "Folder: \($0.lastPathComponent)" }
                             ?? "Select Vault Data Folder..."
                     ) {
                         showPairProfilePicker = true
@@ -1955,6 +1966,139 @@ private struct GuardianDraft: Identifiable {
                     Task { await viewModel.syncNow() }
                 }
                 .disabled(viewModel.isBusy)
+            }
+        }
+    }
+
+    private var passkeyCxfPortabilitySection: some View {
+        Section("FIDO Passkey Portability (CXF)") {
+            Toggle("Encrypt export (.coyote-cxf)", isOn: $cxfEncryptExport)
+            if cxfEncryptExport {
+                CoyoteRevealableSecureField(
+                    placeholder: "Export Passphrase (12+ chars)",
+                    text: $cxfExportPassphrase
+                )
+            } else {
+                Text("Unencrypted .cxf JSON writes passkey private keys in plaintext; delete immediately after migrating.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            if viewModel.status.biometricEnrolled {
+                Button("Export Passkeys with \(viewModel.biometryLabel)") {
+                    let phrase = cxfEncryptExport ? cxfExportPassphrase : nil
+                    cxfExportPassphrase = ""
+                    Task {
+                        if let exported = await viewModel.exportFidoCxf(
+                            useBiometric: true,
+                            masterPassword: nil,
+                            passphrase: phrase
+                        ) {
+                            cxfExportFilename = exported.suggestedFilename
+                            cxfExportDocument = ExportedAttachmentDocument(bytes: exported.payload)
+                            showCxfExporter = true
+                        }
+                    }
+                }
+                .disabled(viewModel.isBusy || (cxfEncryptExport && cxfExportPassphrase.count < 12))
+            }
+            CoyoteRevealableSecureField(
+                placeholder: "Master Password (Step-Up to Export)",
+                text: $cxfExportStepUpPassword
+            )
+            Button("Verify Master Password & Export Passkeys") {
+                let pw = cxfExportStepUpPassword
+                let phrase = cxfEncryptExport ? cxfExportPassphrase : nil
+                cxfExportStepUpPassword = ""
+                cxfExportPassphrase = ""
+                Task {
+                    if let exported = await viewModel.exportFidoCxf(
+                        useBiometric: false,
+                        masterPassword: pw,
+                        passphrase: phrase
+                    ) {
+                        cxfExportFilename = exported.suggestedFilename
+                        cxfExportDocument = ExportedAttachmentDocument(bytes: exported.payload)
+                        showCxfExporter = true
+                    }
+                }
+            }
+            .disabled(
+                viewModel.isBusy
+                    || cxfExportStepUpPassword.isEmpty
+                    || (cxfEncryptExport && cxfExportPassphrase.count < 12)
+            )
+            .fileExporter(
+                isPresented: $showCxfExporter,
+                document: cxfExportDocument,
+                contentType: .data,
+                defaultFilename: cxfExportFilename
+            ) { _ in
+                cxfExportDocument = nil
+            }
+
+            Divider()
+
+            CoyoteRevealableSecureField(
+                placeholder: "Import Passphrase (for .coyote-cxf)",
+                text: $cxfImportPassphrase
+            )
+            Button("Import Passkeys (.coyote-cxf / .cxf)...") {
+                showCxfImporter = true
+            }
+            .disabled(viewModel.isBusy)
+            .fileImporter(
+                isPresented: $showCxfImporter,
+                allowedContentTypes: [.data, .json],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let picked = urls.first {
+                    let phrase = cxfImportPassphrase.isEmpty ? nil : cxfImportPassphrase
+                    cxfImportPassphrase = ""
+                    Task.detached(priority: .userInitiated) {
+                        let maxBytes = 64 * 1024 * 1024 + 16 * 1024
+                        let accessed = picked.startAccessingSecurityScopedResource()
+                        defer {
+                            if accessed { picked.stopAccessingSecurityScopedResource() }
+                        }
+                        let fileSize = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        if fileSize > maxBytes {
+                            await MainActor.run {
+                                viewModel.errorMessage = "FIDO CXF file exceeds the 64 MiB limit."
+                            }
+                            return
+                        }
+                        var raw = Data()
+                        defer {
+                            if !raw.isEmpty {
+                                raw.resetBytes(in: 0..<raw.count)
+                            }
+                        }
+                        do {
+                            let handle = try FileHandle(forReadingFrom: picked)
+                            defer { try? handle.close() }
+                            while raw.count <= maxBytes {
+                                let remaining = (maxBytes + 1) - raw.count
+                                let chunkSize = min(64 * 1024, remaining)
+                                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                                    break
+                                }
+                                raw.append(chunk)
+                            }
+                        } catch {
+                            await MainActor.run {
+                                viewModel.errorMessage = "Unable to read FIDO CXF file."
+                            }
+                            return
+                        }
+                        if raw.isEmpty || raw.count > maxBytes {
+                            await MainActor.run {
+                                viewModel.errorMessage = "FIDO CXF file is empty or exceeds the 64 MiB limit."
+                            }
+                            return
+                        }
+                        _ = await viewModel.importFidoCxf(payload: raw, passphrase: phrase)
+                    }
+                }
             }
         }
     }

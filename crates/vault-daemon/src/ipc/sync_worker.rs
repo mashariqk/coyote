@@ -2179,6 +2179,65 @@ pub(super) fn validate_kdbx_input(
     Ok((candidate, active_profile.profile_id, unlock_epoch))
 }
 
+/// Validates an IPC-supplied FIDO `CXF` (`.cxf` or `.coyote-cxf`) input file path before spawning
+/// the isolated archive worker: confirms an unlocked session, rejects overlap with protected vault
+/// material, `state_dir`, or `runtime_dir`, and checks non-symlink regular file bounds.
+///
+/// # Arguments
+/// * `inner` - Shared `ServerInner` state.
+/// * `path` - Untrusted `.cxf` or `.coyote-cxf` path received over IPC.
+/// * `now` - Monotonic timestamp for active-session protected-path lookup.
+///
+/// # Returns
+/// `Ok((PathBuf, Uuid, u64))` with the validated ancestor-resolved CXF path and bound
+/// `(profile_id, unlock_epoch)`, or `Err(VaultError)` otherwise.
+pub(super) fn validate_cxf_input(
+    inner: &Arc<ServerInner>,
+    path: &Path,
+    now: Instant,
+) -> Result<(PathBuf, Uuid, u64), VaultError> {
+    let (active_profile, unlock_epoch, vault_path, active_keyfiles) =
+        lock_session(inner)?.unlocked_protected_paths_with_epoch(now)?;
+    if is_protected_path(inner, &vault_path, &active_keyfiles, path)? {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input overlaps protected vault material",
+        ));
+    }
+    let candidate = resolve_with_existing_ancestor(path)?;
+    let resolved_state = resolve_with_existing_ancestor(&inner.state_dir)?;
+    let resolved_runtime = resolve_with_existing_ancestor(&inner.runtime_dir)?;
+    if path_overlaps_root(&candidate, &resolved_state)
+        || path_overlaps_root(&candidate, &resolved_runtime)
+    {
+        return Err(VaultError::Crypto(
+            "FIDO CXF input must be outside Coyote state and runtime directories",
+        ));
+    }
+    let max_bytes = coyote_vault_core::cxf::MAX_ENCRYPTED_CXF_BYTES as u64;
+    for input in [path, candidate.as_path()] {
+        let metadata = fs::symlink_metadata(input)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > max_bytes
+        {
+            return Err(VaultError::Crypto("invalid FIDO CXF input file"));
+        }
+    }
+    if candidate
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| {
+            !extension.eq_ignore_ascii_case("cxf") && !extension.eq_ignore_ascii_case("coyote-cxf")
+        })
+    {
+        return Err(VaultError::Crypto(
+            "input must be a .cxf or .coyote-cxf file",
+        ));
+    }
+    Ok((candidate, active_profile.profile_id, unlock_epoch))
+}
+
 /// Validates an optional `.kdbx` keyfile path supplied to `ImportKdbxFromPath`, ensuring it is a
 /// non-empty regular non-symlink file (`<= 256 MiB`) distinct from `kdbx_path` and disjoint from
 /// Coyote's `state_dir`, `runtime_dir`, `.vault` caches, Vault Data Folders, and `.key` Device Keys.

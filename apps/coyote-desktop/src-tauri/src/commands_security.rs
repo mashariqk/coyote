@@ -2774,6 +2774,13 @@ pub(super) async fn export_vault(
                 })?;
                 Some(secret(password, false)?)
             }
+            coyote_vault_daemon::ExportFormat::CxfEncrypted => {
+                let password = kdbx_password.ok_or_else(|| {
+                    "Encrypted FIDO CXF (.coyote-cxf) export requires an export passphrase"
+                        .to_owned()
+                })?;
+                Some(secret(password, false)?)
+            }
             _ => None,
         };
         let auth = step_up_auth_from_args(

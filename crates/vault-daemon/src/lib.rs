@@ -114,11 +114,11 @@ pub use ipc::{DaemonClient, DaemonClientError, DaemonServer, ServerConfig};
 pub use profiles::{VaultProfileEntry, VaultProfileRegistry};
 pub use protocol::{
     ActivitySnapshotView, BreachAuditPhase, BreachAuditStatusView, CategoryCountView,
-    DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus, ExportFormat,
-    ExportVaultReportView, IntegrationCapabilities, ItemBreachFindingView, ItemQueryPageView,
-    ItemQueryParams, ItemQueryScope, KdbxImportReportView, LinkedItemEdgeView, LockReasonView,
-    MAX_ACTIVITY_WATCH_TIMEOUT_MS, PersonalFolderCountView, ProviderMode, RandomAliasKind,
-    SessionState, SidebarMetricsView, StepUpAuth, TagCountView, VaultProfileView,
+    CxfImportReportView, DaemonErrorKind, DaemonRequest, DaemonResponse, DaemonStatus,
+    ExportFormat, ExportVaultReportView, IntegrationCapabilities, ItemBreachFindingView,
+    ItemQueryPageView, ItemQueryParams, ItemQueryScope, KdbxImportReportView, LinkedItemEdgeView,
+    LockReasonView, MAX_ACTIVITY_WATCH_TIMEOUT_MS, PersonalFolderCountView, ProviderMode,
+    RandomAliasKind, SessionState, SidebarMetricsView, StepUpAuth, TagCountView, VaultProfileView,
     extract_valid_recovery_qr,
 };
 pub use secrecy;

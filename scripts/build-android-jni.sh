@@ -22,6 +22,8 @@ mkdir -p "${JNI_LIBS_DIR}"
 rm -rf "${JNI_LIBS_DIR}/armeabi-v7a"
 
 if command -v cargo-ndk >/dev/null 2>&1; then
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
+  export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS:+${CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
   CARGO_TARGET_DIR="${UNIFFI_TARGET}" cargo ndk \
     --manifest-path "${UNIFFI_MANIFEST}" \
     -t arm64-v8a \
