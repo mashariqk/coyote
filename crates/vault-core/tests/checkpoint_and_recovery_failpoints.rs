@@ -45,6 +45,7 @@ fn sample_login(title: &str, username: &str, secret: &str) -> VaultRecord {
         personal_folder_id: None,
         tags: vec!["resilience".to_owned()],
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: HlcTimestamp::default(),
         clocks: Some(FieldClocks::default()),
         shared_folder: None,
@@ -52,6 +53,7 @@ fn sample_login(title: &str, username: &str, secret: &str) -> VaultRecord {
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     }
 }
 

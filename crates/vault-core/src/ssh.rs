@@ -19,7 +19,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -396,9 +396,6 @@ fn decode_positive_mpint_fixed<const N: usize>(
         }
         rest
     } else {
-        if mpint.first() == Some(&0x00) {
-            return Err(invalid_ssh_key());
-        }
         mpint
     };
     if stripped.is_empty() || stripped.len() > N {
@@ -471,7 +468,7 @@ fn inspect_private_pem(private_key: &str) -> Result<SshKeyMetadata, VaultError> 
                 continue;
             }
             encoded.push_str(line);
-        } else if !line.is_empty() && !complete {
+        } else if !line.is_empty() {
             return Err(invalid_ssh_key());
         }
     }
@@ -794,6 +791,340 @@ pub fn inspect_openssh_key(
     Err(invalid_ssh_key())
 }
 
+pub const SSH_AGENT_MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const SSH_AGENT_FAILURE: u8 = 5;
+pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+pub const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+
+/// Non-secret identity advertised in `SSH_AGENT_IDENTITIES_ANSWER (12)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshAgentIdentity {
+    pub key_blob: Vec<u8>,
+    pub comment: String,
+}
+
+/// Parsed inbound `draft-miller-ssh-agent` client message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshAgentRequest {
+    RequestIdentities,
+    SignRequest {
+        key_blob: Vec<u8>,
+        data: Vec<u8>,
+        flags: u32,
+    },
+    Unsupported(u8),
+}
+
+/// Extracts the raw OpenSSH binary public-key wire blob and `SHA256:<base64>` fingerprint,
+/// preferring `public_key` (`O(1)` wire validation with zero private-key curve math) and falling
+/// back to `private_key` PEM only when `public_key` is absent or blank.
+///
+/// # Arguments
+/// * `public_key` - Optional `authorized_keys` public-key line.
+/// * `private_key` - Optional `openssh-key-v1` PEM private-key string.
+///
+/// # Returns
+/// `Ok((blob_bytes, fingerprint))` or [`VaultError::Crypto`].
+pub fn extract_ssh_public_key_blob(
+    public_key: Option<&str>,
+    private_key: Option<&str>,
+) -> Result<(Vec<u8>, String), VaultError> {
+    if let Some(line) = public_key.filter(|value| !value.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let declared_type = parts.next().ok_or_else(invalid_ssh_key)?;
+        let encoded = parts.next().ok_or_else(invalid_ssh_key)?;
+        if !supported_key_type(declared_type) {
+            return Err(invalid_ssh_key());
+        }
+        let blob = decode_base64(encoded)?;
+        let meta = metadata_from_blob(blob.as_slice(), None)?;
+        if meta.key_type != declared_type {
+            return Err(invalid_ssh_key());
+        }
+        return Ok((blob.as_slice().to_vec(), meta.fingerprint));
+    }
+    if let Some(pem) = private_key.filter(|value| !value.trim().is_empty()) {
+        let meta = inspect_private_pem(pem)?;
+        let mut parts = meta.public_key.split_whitespace();
+        let _ = parts.next().ok_or_else(invalid_ssh_key)?;
+        let encoded = parts.next().ok_or_else(invalid_ssh_key)?;
+        let blob = decode_base64(encoded)?;
+        return Ok((blob.as_slice().to_vec(), meta.fingerprint));
+    }
+    Err(invalid_ssh_key())
+}
+
+/// Parses an unframed `ssh-agent` request message payload (`type || fields`) enforcing
+/// [`SSH_AGENT_MAX_MESSAGE_BYTES`] (`256 KiB`).
+///
+/// # Arguments
+/// * `payload` - Raw message bytes after the 4-byte big-endian length prefix.
+///
+/// # Returns
+/// Parsed [`SshAgentRequest`], or [`VaultError::Crypto`] if empty, oversized, or malformed.
+pub fn parse_ssh_agent_request(payload: &[u8]) -> Result<SshAgentRequest, VaultError> {
+    if payload.is_empty() || payload.len() > SSH_AGENT_MAX_MESSAGE_BYTES {
+        return Err(invalid_ssh_key());
+    }
+    let (&msg_type, mut input) = payload.split_first().ok_or_else(invalid_ssh_key)?;
+    match msg_type {
+        SSH_AGENTC_REQUEST_IDENTITIES => {
+            if !input.is_empty() {
+                return Err(invalid_ssh_key());
+            }
+            Ok(SshAgentRequest::RequestIdentities)
+        }
+        SSH_AGENTC_SIGN_REQUEST => {
+            let key_blob = read_ssh_string(&mut input)?.to_vec();
+            let data = read_ssh_string(&mut input)?.to_vec();
+            let flags = read_u32(&mut input)?;
+            if !input.is_empty() || key_blob.is_empty() {
+                return Err(invalid_ssh_key());
+            }
+            Ok(SshAgentRequest::SignRequest {
+                key_blob,
+                data,
+                flags,
+            })
+        }
+        other => Ok(SshAgentRequest::Unsupported(other)),
+    }
+}
+
+/// Frames an `ssh-agent` response payload with its 4-byte big-endian length prefix.
+///
+/// # Arguments
+/// * `payload` - Unframed response bytes starting with the message type octet.
+///
+/// # Returns
+/// Length-prefixed wire packet bytes, or [`VaultError::Serialization`] if oversized.
+fn frame_ssh_agent_message(payload: &[u8]) -> Result<Vec<u8>, VaultError> {
+    if payload.is_empty() || payload.len() > SSH_AGENT_MAX_MESSAGE_BYTES {
+        return Err(VaultError::Serialization);
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| VaultError::Serialization)?;
+    let mut out = Vec::with_capacity(4usize.saturating_add(payload.len()));
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Encodes a framed `SSH_AGENT_FAILURE (5)` packet (`[0, 0, 0, 1, 5]`).
+///
+/// # Arguments
+/// * None.
+///
+/// # Returns
+/// Framed 5-byte `SSH_AGENT_FAILURE` packet.
+#[must_use]
+pub fn encode_ssh_agent_failure() -> Vec<u8> {
+    vec![0, 0, 0, 1, SSH_AGENT_FAILURE]
+}
+
+/// Encodes a framed `SSH_AGENT_IDENTITIES_ANSWER (12)` packet listing zero or more non-secret
+/// public identities.
+///
+/// # Arguments
+/// * `identities` - Slice of [`SshAgentIdentity`] entries to advertise.
+///
+/// # Returns
+/// Framed wire bytes, or [`VaultError::Serialization`] if the answer exceeds `256 KiB`.
+pub fn encode_ssh_agent_identities_answer(
+    identities: &[SshAgentIdentity],
+) -> Result<Vec<u8>, VaultError> {
+    let count = u32::try_from(identities.len()).map_err(|_| VaultError::Serialization)?;
+    let mut payload = Vec::with_capacity(5);
+    payload.push(SSH_AGENT_IDENTITIES_ANSWER);
+    append_u32(&mut payload, count);
+    for id in identities {
+        append_ssh_string(&mut payload, &id.key_blob)?;
+        append_ssh_string(&mut payload, id.comment.as_bytes())?;
+        if payload.len() > SSH_AGENT_MAX_MESSAGE_BYTES {
+            return Err(VaultError::Serialization);
+        }
+    }
+    frame_ssh_agent_message(&payload)
+}
+
+/// Encodes a framed `SSH_AGENT_SIGN_RESPONSE (14)` packet carrying an RFC 4253 signature blob.
+///
+/// # Arguments
+/// * `signature_blob` - Serialized OpenSSH signature blob (`string algo || string sig`).
+///
+/// # Returns
+/// Framed wire bytes, or [`VaultError::Serialization`] if oversized.
+pub fn encode_ssh_agent_sign_response(signature_blob: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let mut payload = Vec::with_capacity(5usize.saturating_add(signature_blob.len()));
+    payload.push(SSH_AGENT_SIGN_RESPONSE);
+    append_ssh_string(&mut payload, signature_blob)?;
+    frame_ssh_agent_message(&payload)
+}
+
+/// Signs an `SSH_AGENTC_SIGN_REQUEST (13)` challenge using an unencrypted `openssh-key-v1`
+/// private key PEM (`ssh-ed25519`, `ecdsa-sha2-nistp256`, or `ecdsa-sha2-nistp384`), verifying
+/// `flags == 0` and constant-time equality between the PEM's embedded public blob and
+/// `expected_key_blob` before producing the RFC 4253 / RFC 5656 signature blob.
+///
+/// # Arguments
+/// * `private_key_pem` - Unencrypted `openssh-key-v1` PEM text.
+/// * `expected_key_blob` - OpenSSH binary public-key blob requested by the SSH client.
+/// * `data` - Raw challenge bytes to sign.
+/// * `flags` - Request signature flags (must be `0` for Ed25519/ECDSA).
+///
+/// # Returns
+/// Serialized OpenSSH signature blob (`string algo || string raw_or_mpint_pair`), or [`VaultError::Crypto`].
+pub fn sign_ssh_agent_request(
+    private_key_pem: &str,
+    expected_key_blob: &[u8],
+    data: &[u8],
+    flags: u32,
+) -> Result<Vec<u8>, VaultError> {
+    if flags != 0 || data.len() > SSH_AGENT_MAX_MESSAGE_BYTES {
+        return Err(invalid_ssh_key());
+    }
+    let mut encoded = Zeroizing::new(String::new());
+    let mut inside = false;
+    let mut complete = false;
+    for line in private_key_pem.lines().map(str::trim) {
+        if line == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            if inside || complete {
+                return Err(invalid_ssh_key());
+            }
+            inside = true;
+        } else if line == "-----END OPENSSH PRIVATE KEY-----" {
+            if !inside {
+                return Err(invalid_ssh_key());
+            }
+            inside = false;
+            complete = true;
+        } else if inside {
+            if !line.is_empty() {
+                encoded.push_str(line);
+            }
+        } else if !line.is_empty() {
+            return Err(invalid_ssh_key());
+        }
+    }
+    if !complete || inside || encoded.is_empty() {
+        return Err(invalid_ssh_key());
+    }
+    let decoded = decode_base64(encoded.as_str())?;
+    let mut input = decoded.as_slice();
+    if take_bytes(&mut input, OPENSSH_MAGIC.len())? != OPENSSH_MAGIC
+        || read_ssh_string(&mut input)? != b"none"
+        || read_ssh_string(&mut input)? != b"none"
+        || !read_ssh_string(&mut input)?.is_empty()
+        || read_u32(&mut input)? != 1
+    {
+        return Err(invalid_ssh_key());
+    }
+    let public_blob = read_ssh_string(&mut input)?;
+    let private_blob = read_ssh_string(&mut input)?;
+    if !input.is_empty()
+        || private_blob.len() < 8
+        || private_blob.len() % 8 != 0
+        || public_blob.len() != expected_key_blob.len()
+        || !bool::from(public_blob.ct_eq(expected_key_blob))
+    {
+        return Err(invalid_ssh_key());
+    }
+    let outer_meta = metadata_from_blob(public_blob, None)?;
+    let mut private_input = private_blob;
+    let first_check = read_u32(&mut private_input)?.to_be_bytes();
+    let second_check = read_u32(&mut private_input)?.to_be_bytes();
+    if !bool::from(first_check.ct_eq(&second_check))
+        || read_ssh_string(&mut private_input)? != outer_meta.key_type.as_bytes()
+    {
+        return Err(invalid_ssh_key());
+    }
+    let mut sig_blob = Vec::new();
+    match outer_meta.key_type.as_str() {
+        ED25519_KEY_TYPE => {
+            let pub_bytes = read_ssh_string(&mut private_input)?;
+            let priv_bytes = read_ssh_string(&mut private_input)?;
+            let _comment = read_ssh_string(&mut private_input)?;
+            verify_openssh_padding(private_input)?;
+            if pub_bytes.len() != 32 || priv_bytes.len() != 64 {
+                return Err(invalid_ssh_key());
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(priv_bytes.get(..32).ok_or_else(invalid_ssh_key)?);
+            let signing_key = SigningKey::from_bytes(&seed);
+            let derived_pub = signing_key.verifying_key().to_bytes();
+            if !bool::from(derived_pub.ct_eq(pub_bytes))
+                || !bool::from(derived_pub.ct_eq(priv_bytes.get(32..).ok_or_else(invalid_ssh_key)?))
+            {
+                return Err(invalid_ssh_key());
+            }
+            let signature = signing_key.sign(data);
+            append_ssh_string(&mut sig_blob, ED25519_KEY_TYPE.as_bytes())?;
+            append_ssh_string(&mut sig_blob, &signature.to_bytes())?;
+        }
+        ECDSA_P256_KEY_TYPE => {
+            let curve = read_ssh_string(&mut private_input)?;
+            let point = read_ssh_string(&mut private_input)?;
+            let scalar_mpint = read_ssh_string(&mut private_input)?;
+            let _comment = read_ssh_string(&mut private_input)?;
+            verify_openssh_padding(private_input)?;
+            if curve != ECDSA_P256_CURVE.as_bytes() || point.len() != 65 {
+                return Err(invalid_ssh_key());
+            }
+            let scalar = decode_positive_mpint_fixed::<32>(scalar_mpint)?;
+            let signing = p256::ecdsa::SigningKey::from_slice(scalar.as_slice())
+                .map_err(|_| invalid_ssh_key())?;
+            if !bool::from(
+                signing
+                    .verifying_key()
+                    .to_sec1_point(false)
+                    .as_bytes()
+                    .ct_eq(point),
+            ) {
+                return Err(invalid_ssh_key());
+            }
+            let sig: p256::ecdsa::Signature = signing.sign(data);
+            let (r, s) = sig.split_bytes();
+            let mut rs = Vec::with_capacity(74);
+            append_ssh_mpint_positive(&mut rs, r.as_slice())?;
+            append_ssh_mpint_positive(&mut rs, s.as_slice())?;
+            append_ssh_string(&mut sig_blob, ECDSA_P256_KEY_TYPE.as_bytes())?;
+            append_ssh_string(&mut sig_blob, &rs)?;
+        }
+        ECDSA_P384_KEY_TYPE => {
+            let curve = read_ssh_string(&mut private_input)?;
+            let point = read_ssh_string(&mut private_input)?;
+            let scalar_mpint = read_ssh_string(&mut private_input)?;
+            let _comment = read_ssh_string(&mut private_input)?;
+            verify_openssh_padding(private_input)?;
+            if curve != ECDSA_P384_CURVE.as_bytes() || point.len() != 97 {
+                return Err(invalid_ssh_key());
+            }
+            let scalar = decode_positive_mpint_fixed::<48>(scalar_mpint)?;
+            let signing = p384::ecdsa::SigningKey::from_slice(scalar.as_slice())
+                .map_err(|_| invalid_ssh_key())?;
+            if !bool::from(
+                signing
+                    .verifying_key()
+                    .to_sec1_point(false)
+                    .as_bytes()
+                    .ct_eq(point),
+            ) {
+                return Err(invalid_ssh_key());
+            }
+            let sig: p384::ecdsa::Signature = signing.sign(data);
+            let (r, s) = sig.split_bytes();
+            let mut rs = Vec::with_capacity(106);
+            append_ssh_mpint_positive(&mut rs, r.as_slice())?;
+            append_ssh_mpint_positive(&mut rs, s.as_slice())?;
+            append_ssh_string(&mut sig_blob, ECDSA_P384_KEY_TYPE.as_bytes())?;
+            append_ssh_string(&mut sig_blob, &rs)?;
+        }
+        _ => return Err(invalid_ssh_key()),
+    }
+    Ok(sig_blob)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -853,5 +1184,185 @@ mod tests {
         assert!(decode_positive_mpint_fixed::<32>(&[0x00, 0x7f]).is_err());
         // Negative two's-complement mpint must be rejected
         assert!(decode_positive_mpint_fixed::<32>(&[0x80, 0x01]).is_err());
+    }
+
+    #[test]
+    fn ssh_agent_sign_and_verify_ed25519_p256_and_p384() {
+        use super::{
+            SshAgentIdentity, SshAgentRequest, append_ssh_string, encode_ssh_agent_failure,
+            encode_ssh_agent_identities_answer, encode_ssh_agent_sign_response,
+            extract_ssh_public_key_blob, parse_ssh_agent_request, read_ssh_string,
+            sign_ssh_agent_request,
+        };
+        use ed25519_dalek::Verifier as _;
+
+        let challenge = b"coyote-ssh-agent-test-challenge";
+        for alg in [
+            SshKeyAlgorithm::Ed25519,
+            SshKeyAlgorithm::EcdsaP256,
+            SshKeyAlgorithm::EcdsaP384,
+        ] {
+            let pair = generate_openssh_keypair(alg, Some("agent@host"))
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let (blob, fp) = extract_ssh_public_key_blob(Some(&pair.public_key), None)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(fp, pair.fingerprint);
+
+            let mut req_payload = vec![super::SSH_AGENTC_SIGN_REQUEST];
+            assert!(append_ssh_string(&mut req_payload, &blob).is_ok());
+            assert!(append_ssh_string(&mut req_payload, challenge).is_ok());
+            req_payload.extend_from_slice(&0u32.to_be_bytes());
+            match parse_ssh_agent_request(&req_payload)
+                .ok()
+                .unwrap_or_else(|| unreachable!())
+            {
+                SshAgentRequest::SignRequest {
+                    key_blob,
+                    data,
+                    flags,
+                } => {
+                    assert_eq!(key_blob, blob);
+                    assert_eq!(data, challenge);
+                    assert_eq!(flags, 0);
+                }
+                other => unreachable!("unexpected request: {other:?}"),
+            }
+
+            // Reject non-zero flags and mismatched public blobs
+            assert!(
+                sign_ssh_agent_request(pair.private_key.as_str(), &blob, challenge, 2).is_err()
+            );
+            let mut wrong_blob = blob.clone();
+            if let Some(last) = wrong_blob.last_mut() {
+                *last ^= 0x01;
+            }
+            assert!(
+                sign_ssh_agent_request(pair.private_key.as_str(), &wrong_blob, challenge, 0)
+                    .is_err()
+            );
+
+            let sig_blob = sign_ssh_agent_request(pair.private_key.as_str(), &blob, challenge, 0)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let framed_sig = encode_ssh_agent_sign_response(&sig_blob)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(framed_sig.get(4), Some(&super::SSH_AGENT_SIGN_RESPONSE));
+
+            let mut cursor = sig_blob.as_slice();
+            let sig_alg = read_ssh_string(&mut cursor)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let sig_data = read_ssh_string(&mut cursor)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            assert!(cursor.is_empty());
+            assert_eq!(sig_alg, alg.openssh_key_type().as_bytes());
+
+            match alg {
+                SshKeyAlgorithm::Ed25519 => {
+                    let mut pub_c = blob.as_slice();
+                    let _ = read_ssh_string(&mut pub_c).ok();
+                    let pk_bytes = read_ssh_string(&mut pub_c)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    let vk = ed25519_dalek::VerifyingKey::from_bytes(
+                        pk_bytes.try_into().ok().unwrap_or_else(|| unreachable!()),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                    let sig = ed25519_dalek::Signature::from_bytes(
+                        sig_data.try_into().ok().unwrap_or_else(|| unreachable!()),
+                    );
+                    assert!(vk.verify(challenge, &sig).is_ok());
+                }
+                SshKeyAlgorithm::EcdsaP256 => {
+                    use p256::ecdsa::signature::Verifier as _;
+                    let mut pub_c = blob.as_slice();
+                    let _ = read_ssh_string(&mut pub_c).ok();
+                    let _ = read_ssh_string(&mut pub_c).ok();
+                    let pt = read_ssh_string(&mut pub_c)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(pt)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    let mut rs = sig_data;
+                    let r = decode_positive_mpint_fixed::<32>(
+                        read_ssh_string(&mut rs)
+                            .ok()
+                            .unwrap_or_else(|| unreachable!()),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                    let s = decode_positive_mpint_fixed::<32>(
+                        read_ssh_string(&mut rs)
+                            .ok()
+                            .unwrap_or_else(|| unreachable!()),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                    assert!(rs.is_empty());
+                    let mut raw_sig = [0u8; 64];
+                    raw_sig[..32].copy_from_slice(r.as_slice());
+                    raw_sig[32..].copy_from_slice(s.as_slice());
+                    let sig = p256::ecdsa::Signature::from_slice(&raw_sig)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    assert!(vk.verify(challenge, &sig).is_ok());
+                }
+                SshKeyAlgorithm::EcdsaP384 => {
+                    use p384::ecdsa::signature::Verifier as _;
+                    let mut pub_c = blob.as_slice();
+                    let _ = read_ssh_string(&mut pub_c).ok();
+                    let _ = read_ssh_string(&mut pub_c).ok();
+                    let pt = read_ssh_string(&mut pub_c)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(pt)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    let mut rs = sig_data;
+                    let r = decode_positive_mpint_fixed::<48>(
+                        read_ssh_string(&mut rs)
+                            .ok()
+                            .unwrap_or_else(|| unreachable!()),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                    let s = decode_positive_mpint_fixed::<48>(
+                        read_ssh_string(&mut rs)
+                            .ok()
+                            .unwrap_or_else(|| unreachable!()),
+                    )
+                    .ok()
+                    .unwrap_or_else(|| unreachable!());
+                    assert!(rs.is_empty());
+                    let mut raw_sig = [0u8; 96];
+                    raw_sig[..48].copy_from_slice(r.as_slice());
+                    raw_sig[48..].copy_from_slice(s.as_slice());
+                    let sig = p384::ecdsa::Signature::from_slice(&raw_sig)
+                        .ok()
+                        .unwrap_or_else(|| unreachable!());
+                    assert!(vk.verify(challenge, &sig).is_ok());
+                }
+            }
+
+            let answer = encode_ssh_agent_identities_answer(&[SshAgentIdentity {
+                key_blob: blob,
+                comment: "agent@host".to_owned(),
+            }])
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+            assert_eq!(answer.get(4), Some(&super::SSH_AGENT_IDENTITIES_ANSWER));
+        }
+
+        assert_eq!(encode_ssh_agent_failure(), vec![0, 0, 0, 1, 5]);
+        assert!(matches!(
+            parse_ssh_agent_request(&[17]),
+            Ok(SshAgentRequest::Unsupported(17))
+        ));
     }
 }

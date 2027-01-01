@@ -1165,6 +1165,7 @@ pub fn sync_vault_with_transport_preemptible(
         transport,
         &channel_hex,
         &disk_ids,
+        None,
         &mut report,
     )?;
 
@@ -1247,6 +1248,45 @@ pub fn sync_vault_with_transport_preemptible(
         &mut report,
     )?;
 
+    Ok(report)
+}
+
+/// Jetsam-safe AutoFill extension delta pull: probes unseen remote `.bin` objects using strictly
+/// `64`-byte outer locator prefixes, pulls and merges at most `max_new_shards.clamp(1, 16)`
+/// matching personal shards (`0x02`), and skips `0x04` attachment blobs and outbound pushes so
+/// iOS/Android AutoFill extensions stay well within `< 20 MB` RAM limits.
+///
+/// # Arguments
+/// * `with_vault` - Step-scoped mutable [`Vault`] accessor bound to `session_epoch`.
+/// * `check_preempted` - Cooperative preemption callback checked around every `transport` call.
+/// * `transport` - Platform [`MobileBlindPoolTransport`].
+/// * `max_new_shards` - Requested upper bound on newly pulled personal shards (`1..=16`).
+///
+/// # Returns
+/// * `Ok(MobileSyncReport)` summarizing newly pulled and merged shards, or `Err(MobileVaultError)`.
+pub fn autofill_quick_sync_preemptible(
+    with_vault: &mut PreemptibleVaultRunner<'_>,
+    check_preempted: &PreemptCheckFn<'_>,
+    transport: &dyn MobileBlindPoolTransport,
+    max_new_shards: usize,
+) -> Result<MobileSyncReport, MobileVaultError> {
+    let channel_hex = run_vault_step(with_vault, |vault| Ok(vault.sync_channel_id_hex()?))?;
+    let mut report = MobileSyncReport {
+        channel_id: channel_hex.clone(),
+        ..MobileSyncReport::default()
+    };
+    check_preempted()?;
+    let disk_ids = list_bounded_channel_ids(transport, &channel_hex)?;
+    let cap = max_new_shards.clamp(1, 16);
+    pull_personal_frames_streaming_preemptible(
+        with_vault,
+        check_preempted,
+        transport,
+        &channel_hex,
+        &disk_ids,
+        Some(cap),
+        &mut report,
+    )?;
     Ok(report)
 }
 
@@ -1380,6 +1420,7 @@ fn pull_personal_frames_streaming_preemptible(
     transport: &dyn MobileBlindPoolTransport,
     channel_hex: &str,
     disk_ids: &[[u8; 16]],
+    max_new_shards: Option<usize>,
     report: &mut MobileSyncReport,
 ) -> Result<(), MobileVaultError> {
     let (channel_secrets, known_structured, applied_ops, ignored_ids, local_chaff) =
@@ -1396,8 +1437,21 @@ fn pull_personal_frames_streaming_preemptible(
     let mut batch_frames: Vec<CloudSyncFrame> = Vec::new();
     let mut newly_ignored: Vec<[u8; 16]> = Vec::new();
     let mut freshly_queued = 0usize;
+    let mut total_pulled = 0usize;
+    let mut prefix_probes = 0usize;
+    let max_prefix_probes = max_new_shards.map(|cap| cap.saturating_mul(8).max(64));
 
     for &obj_id in disk_ids {
+        if let Some(cap) = max_new_shards
+            && total_pulled >= cap
+        {
+            break;
+        }
+        if let Some(probe_cap) = max_prefix_probes
+            && prefix_probes >= probe_cap
+        {
+            break;
+        }
         if known_structured.contains(&obj_id)
             || applied_ops.contains(&obj_id)
             || ignored_ids.contains(&obj_id)
@@ -1406,6 +1460,7 @@ fn pull_personal_frames_streaming_preemptible(
             continue;
         }
         check_preempted()?;
+        prefix_probes = prefix_probes.saturating_add(1);
         let obj_hex = hex_lower(&obj_id);
         let prefix = match transport.read_channel_object_prefix(
             channel_hex.to_owned(),
@@ -1437,6 +1492,7 @@ fn pull_personal_frames_streaming_preemptible(
                     bytes: raw,
                 });
                 freshly_queued = freshly_queued.saturating_add(1);
+                total_pulled = total_pulled.saturating_add(1);
             }
             Ok(None) | Err(_) => {
                 newly_ignored.push(obj_id);

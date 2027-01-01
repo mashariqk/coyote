@@ -28,14 +28,19 @@
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+/// Safe idle-reuse margin (`4s`) strictly below `coyoted`'s congested `5s` idle frame timeout so
+/// signed requests proactively open a fresh socket instead of hitting stale-connection EOF.
+const PERSISTENT_SESSION_MAX_IDLE: Duration = Duration::from_secs(4);
 
 pub use coyote_vault_daemon::protocol::BrowserCopyField;
 use coyote_vault_daemon::{
     DaemonClient, DaemonClientError, DaemonErrorKind, DaemonRequest, DaemonResponse,
     RandomAliasKind, SessionState, VaultError,
     browser_bridge::{validate_extension_origin, validate_firefox_extension_id},
-    ipc::default_runtime_dir,
+    ipc::{PersistentDaemonSession, default_runtime_dir},
     protocol::{
         BrowserAutofillCandidateView, BrowserPairingView, BrowserRequestAuth,
         BrowserSecretGeneratorKind, SensitiveString,
@@ -114,6 +119,37 @@ pub enum NmRequest {
         username: String,
         password: String,
     },
+    /// Lists non-secret WebAuthn passkey assertion candidates for `tab_origin` (`0` decrypts).
+    ListPasskeyCandidates {
+        auth: NmAuthHeader,
+        tab_origin: String,
+        #[serde(default)]
+        rp_id: Option<String>,
+        #[serde(default)]
+        allow_credential_ids: Vec<String>,
+    },
+    /// Creates a new synced WebAuthn passkey credential inside the unlocked vault.
+    CreatePasskey {
+        auth: NmAuthHeader,
+        tab_origin: String,
+        rp_id: String,
+        rp_name: String,
+        user_handle_b64url: String,
+        user_name: String,
+        user_display_name: String,
+        challenge_b64url: String,
+        algorithm: coyote_vault_core::passkey::PasskeyAlgorithm,
+        #[serde(default)]
+        exclude_credential_ids: Vec<String>,
+    },
+    /// Signs a WebAuthn passkey assertion for `item_id` under the `10-in-10s` Velocity Guard.
+    GetPasskeyAssertion {
+        auth: NmAuthHeader,
+        tab_origin: String,
+        item_id: Uuid,
+        rp_id: String,
+        challenge_b64url: String,
+    },
 }
 
 impl Drop for NmRequest {
@@ -180,6 +216,51 @@ impl Drop for NmRequest {
                 title.zeroize();
                 username.zeroize();
                 password.zeroize();
+            }
+            Self::ListPasskeyCandidates {
+                auth,
+                tab_origin,
+                rp_id,
+                allow_credential_ids,
+            } => {
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                allow_credential_ids.zeroize();
+            }
+            Self::CreatePasskey {
+                auth,
+                tab_origin,
+                rp_id,
+                rp_name,
+                user_handle_b64url,
+                user_name,
+                user_display_name,
+                challenge_b64url,
+                exclude_credential_ids,
+                ..
+            } => {
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                rp_name.zeroize();
+                user_handle_b64url.zeroize();
+                user_name.zeroize();
+                user_display_name.zeroize();
+                challenge_b64url.zeroize();
+                exclude_credential_ids.zeroize();
+            }
+            Self::GetPasskeyAssertion {
+                auth,
+                tab_origin,
+                rp_id,
+                challenge_b64url,
+                ..
+            } => {
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                challenge_b64url.zeroize();
             }
         }
     }
@@ -272,6 +353,31 @@ pub enum NmResponse {
     AliasCreated { alias: String },
     /// Newly saved or updated login item UUID.
     LoginSaved { item_id: Uuid },
+    /// Non-secret WebAuthn passkey assertion candidates matching `origin` and `rp_id`.
+    PasskeyCandidates {
+        origin: String,
+        rp_id: String,
+        candidates: Vec<coyote_vault_daemon::protocol::BrowserPasskeyCandidateView>,
+    },
+    /// Created WebAuthn passkey registration payload with daemon-serialized `clientDataJSON`.
+    PasskeyCreated {
+        item_id: Uuid,
+        credential_id_b64url: String,
+        user_handle_b64url: String,
+        client_data_json_b64url: String,
+        attestation_object_b64url: String,
+        authenticator_data_b64url: String,
+        public_key_cose_b64url: String,
+        algorithm: String,
+    },
+    /// Signed WebAuthn passkey assertion payload with daemon-serialized `clientDataJSON`.
+    PasskeyAssertion {
+        credential_id_b64url: String,
+        user_handle_b64url: String,
+        authenticator_data_b64url: String,
+        client_data_json_b64url: String,
+        signature_b64url: String,
+    },
     /// Confirmation that the requested secret was copied directly to the concealed OS clipboard.
     SecretCopied,
     /// Confirmation that the paired vault profile is now locked.
@@ -329,6 +435,46 @@ impl Drop for NmResponse {
             Self::Error { code, message } => {
                 code.zeroize();
                 message.zeroize();
+            }
+            Self::PasskeyCandidates {
+                origin,
+                rp_id,
+                candidates,
+            } => {
+                origin.zeroize();
+                rp_id.zeroize();
+                candidates.zeroize();
+            }
+            Self::PasskeyCreated {
+                credential_id_b64url,
+                user_handle_b64url,
+                client_data_json_b64url,
+                attestation_object_b64url,
+                authenticator_data_b64url,
+                public_key_cose_b64url,
+                algorithm,
+                ..
+            } => {
+                credential_id_b64url.zeroize();
+                user_handle_b64url.zeroize();
+                client_data_json_b64url.zeroize();
+                attestation_object_b64url.zeroize();
+                authenticator_data_b64url.zeroize();
+                public_key_cose_b64url.zeroize();
+                algorithm.zeroize();
+            }
+            Self::PasskeyAssertion {
+                credential_id_b64url,
+                user_handle_b64url,
+                authenticator_data_b64url,
+                client_data_json_b64url,
+                signature_b64url,
+            } => {
+                credential_id_b64url.zeroize();
+                user_handle_b64url.zeroize();
+                authenticator_data_b64url.zeroize();
+                client_data_json_b64url.zeroize();
+                signature_b64url.zeroize();
             }
             Self::LoginSaved { .. } | Self::SecretCopied | Self::Locked | Self::Unpaired => {}
         }
@@ -500,10 +646,11 @@ pub fn run_nm_stdio_loop(
         Some(path) => path.clone(),
         None => default_runtime_dir().map_err(|err| io::Error::other(err.to_string()))?,
     };
-    let mut cached_client: Option<DaemonClient> = None;
+    let mut cached_client: Option<(DaemonClient, Option<(PersistentDaemonSession, Instant)>)> =
+        None;
     while let Some(frame) = read_nm_frame(reader)? {
         let response = match serde_json::from_slice::<NmRequest>(&frame) {
-            Ok(req) => dispatch_nm_request_with_client(
+            Ok(req) => dispatch_nm_request_with_session(
                 &runtime_dir,
                 &config.extension_origin,
                 req,
@@ -584,16 +731,49 @@ pub fn dispatch_nm_request_with_client(
     request: NmRequest,
     cached_client: &mut Option<DaemonClient>,
 ) -> NmResponse {
+    let mut wrapped = cached_client.take().map(|client| (client, None));
+    let response =
+        dispatch_nm_request_with_session(runtime_dir, caller_origin, request, &mut wrapped);
+    *cached_client = wrapped.map(|(client, _)| client);
+    response
+}
+
+/// Dispatches a validated [`NmRequest`] to `coyoted` over a cached persistent
+/// [`PersistentDaemonSession`] (`seq = 0, 1, 2, ...`), refreshing capability on daemon restarts,
+/// dropping the session on EOF/transport errors, and retrying once strictly for unsigned
+/// `NmRequest::Status { auth: None }` probes so signed monotonic-`seq` requests never replay.
+///
+/// # Arguments
+/// * `runtime_dir` - Daemon runtime directory containing `coyoted.auth` and the Unix/TCP endpoint.
+/// * `caller_origin` - Browser-enforced canonical caller extension origin.
+/// * `request` - Deserialized [`NmRequest`].
+/// * `cached_session` - Mutable cache storing the active [`DaemonClient`] and optional [`PersistentDaemonSession`].
+///
+/// # Returns
+/// * [`NmResponse`] projecting the daemon reply or structured error code.
+pub fn dispatch_nm_request_with_session(
+    runtime_dir: &Path,
+    caller_origin: &str,
+    request: NmRequest,
+    cached_session: &mut Option<(DaemonClient, Option<(PersistentDaemonSession, Instant)>)>,
+) -> NmResponse {
     let is_unsigned_status_probe = matches!(request, NmRequest::Status { auth: None });
-    if cached_client
+    if cached_session
         .as_ref()
-        .is_none_or(|client| !client.has_current_capability())
+        .is_none_or(|(client, _)| !client.has_current_capability())
     {
-        *cached_client = None;
+        *cached_session = None;
         match DaemonClient::connect(runtime_dir) {
-            Ok(client) => *cached_client = Some(client),
+            Ok(client) => *cached_session = Some((client, None)),
             Err(_) => return offline_nm_response(&request),
         }
+    }
+    if let Some((_, session_slot)) = cached_session.as_mut()
+        && session_slot
+            .as_ref()
+            .is_some_and(|(_, last_used)| last_used.elapsed() >= PERSISTENT_SESSION_MAX_IDLE)
+    {
+        *session_slot = None;
     }
 
     let daemon_req = match &request {
@@ -682,40 +862,109 @@ pub fn dispatch_nm_request_with_client(
             username: username.clone(),
             password: SensitiveString::new(password.as_str()),
         },
+        NmRequest::ListPasskeyCandidates {
+            auth,
+            tab_origin,
+            rp_id,
+            allow_credential_ids,
+        } => DaemonRequest::BrowserListPasskeyCandidates {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+            tab_origin: tab_origin.clone(),
+            rp_id: rp_id.clone(),
+            allow_credential_ids: allow_credential_ids.clone(),
+        },
+        NmRequest::CreatePasskey {
+            auth,
+            tab_origin,
+            rp_id,
+            rp_name,
+            user_handle_b64url,
+            user_name,
+            user_display_name,
+            challenge_b64url,
+            algorithm,
+            exclude_credential_ids,
+        } => DaemonRequest::BrowserCreatePasskey {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+            tab_origin: tab_origin.clone(),
+            rp_id: rp_id.clone(),
+            rp_name: rp_name.clone(),
+            user_handle_b64url: user_handle_b64url.clone(),
+            user_name: user_name.clone(),
+            user_display_name: user_display_name.clone(),
+            challenge_b64url: challenge_b64url.clone(),
+            algorithm: *algorithm,
+            exclude_credential_ids: exclude_credential_ids.clone(),
+        },
+        NmRequest::GetPasskeyAssertion {
+            auth,
+            tab_origin,
+            item_id,
+            rp_id,
+            challenge_b64url,
+        } => DaemonRequest::BrowserGetPasskeyAssertion {
+            extension_origin: caller_origin.to_owned(),
+            auth: auth.to_daemon_auth(caller_origin),
+            tab_origin: tab_origin.clone(),
+            item_id: *item_id,
+            rp_id: rp_id.clone(),
+            challenge_b64url: challenge_b64url.clone(),
+        },
     };
 
-    let first_result = match cached_client.as_ref() {
-        Some(client) => client.request_detailed(&daemon_req),
+    let first_result = match cached_session.as_mut() {
+        Some((client, session_slot)) => if session_slot.is_none() {
+            match client.open_persistent_session() {
+                Ok(session) => {
+                    *session_slot = Some((session, Instant::now()));
+                    Ok(())
+                }
+                Err(err) => Err(DaemonClientError::Vault(err)),
+            }
+        } else {
+            Ok(())
+        }
+        .and_then(|()| match session_slot.as_mut() {
+            Some((session, last_used)) => {
+                let res = session.request_detailed(&daemon_req);
+                *last_used = Instant::now();
+                res
+            }
+            None => Err(DaemonClientError::Vault(VaultError::AuthenticationFailed)),
+        }),
         None => return offline_nm_response(&request),
     };
     match first_result {
         Ok(resp) => map_daemon_response(resp),
         Err(err) => {
             if err.kind().is_none() {
-                *cached_client = None;
+                *cached_session = None;
                 if is_unsigned_status_probe {
                     let client = match DaemonClient::connect(runtime_dir) {
                         Ok(client) => client,
                         Err(_) => return offline_nm_response(&request),
                     };
-                    let retry_result = client.request_detailed(&daemon_req);
+                    let mut session = match client.open_persistent_session() {
+                        Ok(session) => session,
+                        Err(_) => return offline_nm_response(&request),
+                    };
+                    let retry_result = session.request_detailed(&daemon_req);
+                    let used_at = Instant::now();
                     return match retry_result {
                         Ok(resp) => {
-                            *cached_client = Some(client);
+                            *cached_session = Some((client, Some((session, used_at))));
                             map_daemon_response(resp)
                         }
                         Err(retry_err) => {
                             if retry_err.kind().is_some() {
-                                *cached_client = Some(client);
+                                *cached_session = Some((client, Some((session, used_at))));
                             }
                             map_client_error(&retry_err)
                         }
                     };
                 }
-                // Never auto-retry signed monotonic-`seq` requests across a broken socket, as the
-                // previous daemon instance may have processed the sequence number before closing.
-                // However, if `coyoted` is now cleanly offline (`coyoted.auth` absent or socket
-                // unreachable), return the structured offline posture instead of a raw OS pipe error.
                 if DaemonClient::connect(runtime_dir).is_err() {
                     return offline_nm_response(&request);
                 }
@@ -788,6 +1037,47 @@ fn map_daemon_response(response: DaemonResponse) -> NmResponse {
             alias: created.alias.clone(),
         },
         DaemonResponse::ItemAdded { id } => NmResponse::LoginSaved { item_id: id },
+        DaemonResponse::BrowserPasskeyCandidates {
+            ref origin,
+            ref rp_id,
+            ref candidates,
+        } => NmResponse::PasskeyCandidates {
+            origin: origin.clone(),
+            rp_id: rp_id.clone(),
+            candidates: candidates.clone(),
+        },
+        DaemonResponse::BrowserPasskeyCreated {
+            item_id,
+            ref credential_id_b64url,
+            ref user_handle_b64url,
+            ref client_data_json_b64url,
+            ref attestation_object_b64url,
+            ref authenticator_data_b64url,
+            ref public_key_cose_b64url,
+            ref algorithm,
+        } => NmResponse::PasskeyCreated {
+            item_id,
+            credential_id_b64url: credential_id_b64url.clone(),
+            user_handle_b64url: user_handle_b64url.clone(),
+            client_data_json_b64url: client_data_json_b64url.clone(),
+            attestation_object_b64url: attestation_object_b64url.clone(),
+            authenticator_data_b64url: authenticator_data_b64url.clone(),
+            public_key_cose_b64url: public_key_cose_b64url.clone(),
+            algorithm: algorithm.clone(),
+        },
+        DaemonResponse::BrowserPasskeyAssertion {
+            ref credential_id_b64url,
+            ref user_handle_b64url,
+            ref authenticator_data_b64url,
+            ref client_data_json_b64url,
+            ref signature_b64url,
+        } => NmResponse::PasskeyAssertion {
+            credential_id_b64url: credential_id_b64url.clone(),
+            user_handle_b64url: user_handle_b64url.clone(),
+            authenticator_data_b64url: authenticator_data_b64url.clone(),
+            client_data_json_b64url: client_data_json_b64url.clone(),
+            signature_b64url: signature_b64url.clone(),
+        },
         DaemonResponse::SecretCopied => NmResponse::SecretCopied,
         DaemonResponse::Locked { .. } => NmResponse::Locked,
         DaemonResponse::BrowserPairingRevoked => NmResponse::Unpaired,

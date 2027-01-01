@@ -495,7 +495,7 @@ fn contains_forbidden_url_chars(input: &str) -> bool {
             || ch.is_whitespace()
             || matches!(
                 ch,
-                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
             )
     })
 }
@@ -691,6 +691,9 @@ fn parse_strict_port(port_str: &str) -> Result<u16, VaultError> {
 ///   8 lowercase hex hextets), or `Err(VaultError::Serialization)` if malformed.
 fn validate_bracketed_ipv6(body: &str) -> Result<String, VaultError> {
     let hextets = parse_ipv6_hextets(body)?;
+    if matches!(hextets, [0, 0, 0, 0, 0, 0xffff, _, _]) {
+        return Err(VaultError::Serialization);
+    }
     if hextets == [0, 0, 0, 0, 0, 0, 0, 1] {
         return Ok("::1".to_owned());
     }
@@ -1138,6 +1141,7 @@ mod tests {
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -1145,6 +1149,7 @@ mod tests {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         };
         assert_eq!(
             record_matches_autofill_origin(&rec, &req),

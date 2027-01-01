@@ -22,5 +22,6 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [dependencies]
+idna.workspace = true
 serde.workspace = true
 serde_json.workspace = true

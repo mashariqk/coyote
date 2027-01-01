@@ -449,11 +449,13 @@ pub struct SshKeyDetails {
     pub private_key: String,
     pub fingerprint: Option<String>,
     pub key_type: Option<String>,
+    #[serde(default)]
+    pub ssh_agent_enabled: bool,
 }
 
 impl std::fmt::Debug for SshKeyDetails {
     /// Formats [`SshKeyDetails`] redacting `private_key` as `"[REDACTED]"` while preserving
-    /// non-secret public key, fingerprint, and key-type diagnostics.
+    /// non-secret public key, fingerprint, key-type, and agent-enabled diagnostics.
     ///
     /// # Arguments
     ///
@@ -470,6 +472,7 @@ impl std::fmt::Debug for SshKeyDetails {
             .field("private_key", &"[REDACTED]")
             .field("fingerprint", &self.fingerprint)
             .field("key_type", &self.key_type)
+            .field("ssh_agent_enabled", &self.ssh_agent_enabled)
             .finish()
     }
 }
@@ -636,6 +639,9 @@ pub struct VaultRecord {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_at_unix: Option<i64>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_step_up: bool,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub hlc: HlcTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,6 +656,8 @@ pub struct VaultRecord {
     pub emergency_policy: Option<EmergencyPolicyRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_pass: Option<GuardianPassMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<crate::passkey::PasskeyCredential>,
 }
 
 impl ZeroizeOnDrop for VaultRecord {}
@@ -701,6 +709,7 @@ impl std::fmt::Debug for VaultRecord {
             .field("notes", &"[REDACTED]")
             .field("updated_at_unix", &"[REDACTED]")
             .field("folder_id", &self.folder_id)
+            .field("require_step_up", &self.require_step_up)
             .field("hlc", &self.hlc)
             .field("clocks", &self.clocks)
             .field("shared_folder", &self.shared_folder)
@@ -708,6 +717,7 @@ impl std::fmt::Debug for VaultRecord {
             .field("integration_settings", &self.integration_settings)
             .field("emergency_policy", &self.emergency_policy)
             .field("guardian_pass", &self.guardian_pass)
+            .field("passkey", &self.passkey)
             .finish()
     }
 }
@@ -920,6 +930,8 @@ impl VaultRecord {
                 .max(clocks.details)
                 .max(clocks.custom_fields)
                 .max(clocks.trash)
+                .max(clocks.step_up)
+                .max(clocks.passkey)
         });
         latest = latest.max(self.history_cleared_hlc);
         for entry in &self.password_history {
@@ -1021,12 +1033,14 @@ impl VaultRecord {
                 || !self.password_history.is_empty()
                 || !self.history_cleared_hlc.is_zero()
                 || self.favorite
+                || self.require_step_up
                 || self.personal_folder_id.is_some()
                 || !self.tags.is_empty()
                 || (self.kind != RecordKind::IntegrationSettings
                     && self.integration_settings.is_some())
                 || (self.kind != RecordKind::EmergencyPolicy && self.emergency_policy.is_some())
                 || (self.kind != RecordKind::GuardianPass && self.guardian_pass.is_some())
+                || self.passkey.is_some()
             {
                 return Err(invalid_real_payload());
             }
@@ -1088,6 +1102,12 @@ impl VaultRecord {
         }
         if let Some(totp) = &self.totp {
             crate::totp::TotpConfig::parse(totp)?;
+        }
+        if let Some(passkey) = &self.passkey {
+            if self.item_type != ItemType::Login {
+                return Err(invalid_real_payload());
+            }
+            passkey.validate().map_err(|_| invalid_real_payload())?;
         }
         for field in &self.custom_fields {
             if !valid_text(&field.label, 128, false, false)
@@ -1186,6 +1206,7 @@ impl VaultRecord {
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc,
             clocks: None,
             shared_folder: None,
@@ -1193,6 +1214,7 @@ impl VaultRecord {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         }
     }
 }
@@ -1248,6 +1270,7 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -1255,6 +1278,7 @@ pub fn generate_chaff_record() -> Result<VaultRecord, VaultError> {
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     })
 }
 

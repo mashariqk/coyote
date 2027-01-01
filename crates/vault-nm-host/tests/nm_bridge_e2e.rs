@@ -223,6 +223,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
                 } else {
                     Vec::new()
                 },
+                require_step_up: false,
             })
             .unwrap();
         if let DaemonResponse::ItemAdded { id } = resp {
@@ -245,6 +246,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -725,6 +727,7 @@ fn native_messaging_bridge_enforces_profile_isolation_velocity_guard_reunlock_an
     match client
         .request(&DaemonRequest::GetPasswordHistory {
             id: saved_gitlab_id,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -1254,6 +1257,7 @@ fn native_messaging_stdio_loop_reuses_client_and_recovers_across_daemon_restarts
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -1525,4 +1529,289 @@ fn native_messaging_stdio_loop_reuses_client_and_recovers_across_daemon_restarts
     drop(in_tx);
     host_thread.join().unwrap().unwrap();
     server3.stop();
+}
+
+#[test]
+fn native_messaging_passkeys_create_list_zero_decrypt_assert_and_reject_phishing() {
+    use coyote_vault_core::passkey::PasskeyAlgorithm;
+    use coyote_vault_daemon::base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let runtime_dir = root.join("run");
+    let state_dir = root.join("state");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let mut config = ServerConfig::new(runtime_dir.clone(), state_dir.clone()).unwrap();
+    config.kdf_params = KdfParams::new_for_testing().unwrap();
+    let mut server = DaemonServer::start_with_all_providers(
+        config,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let client = DaemonClient::connect(&runtime_dir).unwrap();
+    let profile_id = match client
+        .request(&DaemonRequest::CreateVault {
+            display_name: "Passkey Vault".into(),
+            data_dir: data_dir.clone(),
+            master_password: SensitiveString::new("PasskeyMaster!2027"),
+            label: "primary".into(),
+            keyfile_path: None,
+            remember_in_keychain: true,
+            enroll_biometric: false,
+        })
+        .unwrap()
+    {
+        DaemonResponse::VaultCreated { ref profile, .. } => profile.profile_id,
+        _ => panic!("expected VaultCreated"),
+    };
+
+    let pairing_code = match client
+        .request(&DaemonRequest::BeginBrowserPairing {
+            label: "Chrome Passkeys".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingTicketIssued {
+            ref pairing_code, ..
+        } => pairing_code.as_str().to_owned(),
+        _ => panic!("expected pairing ticket"),
+    };
+
+    let caller_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop".to_owned();
+    let host_cfg = NmHostConfig {
+        extension_origin: caller_origin.clone(),
+        runtime_dir_override: Some(runtime_dir.clone()),
+    };
+    let run_nm = |req: &NmRequest| -> NmResponse {
+        let input = encode_nm_frame(req);
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        run_nm_stdio_loop(&host_cfg, &mut reader, &mut output).unwrap();
+        let mut out_reader = Cursor::new(output);
+        let frame = read_nm_frame(&mut out_reader).unwrap().unwrap();
+        serde_json::from_slice(&frame).unwrap()
+    };
+
+    let (pairing_id, secret) = match run_nm(&NmRequest::CompletePairing {
+        pairing_code,
+        browser_label: Some("Chrome".into()),
+    }) {
+        NmResponse::PairingCompleted {
+            ref pairing,
+            ref pairing_secret_base64,
+            ..
+        } => (
+            pairing.pairing_id,
+            STANDARD_NO_PAD
+                .decode(pairing_secret_base64.as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+        _ => panic!("expected PairingCompleted"),
+    };
+
+    let challenge = URL_SAFE_NO_PAD.encode([0x55u8; 32]);
+    let user_handle = URL_SAFE_NO_PAD.encode([0x77u8; 16]);
+    let mut seq = 1u64;
+
+    // 1. Create synced ES256 passkey for https://accounts.example.com (rpId = example.com).
+    let create_bound = "Alice\0es256\0".to_owned();
+    let (item_id, cred_id, client_data_b64) = match run_nm(&NmRequest::CreatePasskey {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "create_passkey",
+                tab_origin: "https://accounts.example.com",
+                search_query: "example.com",
+                generator_spec: &challenge,
+                alias_kind: &user_handle,
+                title: "Example",
+                username: "alice@example.com",
+                password: &create_bound,
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://accounts.example.com".into(),
+        rp_id: "example.com".into(),
+        rp_name: "Example".into(),
+        user_handle_b64url: user_handle.clone(),
+        user_name: "alice@example.com".into(),
+        user_display_name: "Alice".into(),
+        challenge_b64url: challenge.clone(),
+        algorithm: PasskeyAlgorithm::Es256,
+        exclude_credential_ids: Vec::new(),
+    }) {
+        NmResponse::PasskeyCreated {
+            item_id,
+            ref credential_id_b64url,
+            ref client_data_json_b64url,
+            ref algorithm,
+            ..
+        } => {
+            assert_eq!(algorithm, "es256");
+            (
+                item_id,
+                credential_id_b64url.clone(),
+                client_data_json_b64url.clone(),
+            )
+        }
+        _ => panic!("expected PasskeyCreated"),
+    };
+    let client_data_str =
+        String::from_utf8(URL_SAFE_NO_PAD.decode(client_data_b64.as_bytes()).unwrap()).unwrap();
+    assert!(client_data_str.contains("\"origin\":\"https://accounts.example.com\""));
+
+    // 2. Duplicate create with matching excludeCredentials must fail closed.
+    seq += 1;
+    let excl_bound = format!("Alice\0es256\0{cred_id}");
+    assert!(matches!(
+        run_nm(&NmRequest::CreatePasskey {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "create_passkey",
+                    tab_origin: "https://accounts.example.com",
+                    search_query: "example.com",
+                    generator_spec: &challenge,
+                    alias_kind: &user_handle,
+                    title: "Example",
+                    username: "alice@example.com",
+                    password: &excl_bound,
+                    ..BrowserHmacFields::default()
+                },
+            ),
+            tab_origin: "https://accounts.example.com".into(),
+            rp_id: "example.com".into(),
+            rp_name: "Example".into(),
+            user_handle_b64url: user_handle,
+            user_name: "alice@example.com".into(),
+            user_display_name: "Alice".into(),
+            challenge_b64url: challenge.clone(),
+            algorithm: PasskeyAlgorithm::Es256,
+            exclude_credential_ids: vec![cred_id.clone()],
+        }),
+        NmResponse::Error { .. }
+    ));
+
+    // 3. ListPasskeyCandidates returns matching passkey on exact & sibling subdomains.
+    seq += 1;
+    match run_nm(&NmRequest::ListPasskeyCandidates {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "list_passkey_candidates",
+                tab_origin: "https://app.example.com",
+                search_query: "example.com",
+                generator_spec: &cred_id,
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://app.example.com".into(),
+        rp_id: Some("example.com".into()),
+        allow_credential_ids: vec![cred_id.clone()],
+    }) {
+        NmResponse::PasskeyCandidates {
+            ref rp_id,
+            ref candidates,
+            ..
+        } => {
+            assert_eq!(rp_id, "example.com");
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].item_id, item_id);
+        }
+        _ => panic!("expected PasskeyCandidates"),
+    }
+
+    // 4. Phishing origin must fail closed on both List and GetAssertion.
+    seq += 1;
+    assert!(matches!(
+        run_nm(&NmRequest::GetPasskeyAssertion {
+            auth: sign_nm_header(
+                &secret,
+                pairing_id,
+                profile_id,
+                &caller_origin,
+                seq,
+                &BrowserHmacFields {
+                    operation: "get_passkey_assertion",
+                    tab_origin: "https://evil-example.com",
+                    target_id: &item_id.to_string(),
+                    search_query: "example.com",
+                    generator_spec: &challenge,
+                    ..BrowserHmacFields::default()
+                },
+            ),
+            tab_origin: "https://evil-example.com".into(),
+            item_id,
+            rp_id: "example.com".into(),
+            challenge_b64url: challenge.clone(),
+        }),
+        NmResponse::Error { .. }
+    ));
+
+    // 5. Legitimate assertion succeeds and carries daemon-built clientDataJSON.
+    seq += 1;
+    match run_nm(&NmRequest::GetPasskeyAssertion {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "get_passkey_assertion",
+                tab_origin: "https://app.example.com",
+                target_id: &item_id.to_string(),
+                search_query: "example.com",
+                generator_spec: &challenge,
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://app.example.com".into(),
+        item_id,
+        rp_id: "example.com".into(),
+        challenge_b64url: challenge,
+    }) {
+        NmResponse::PasskeyAssertion {
+            ref credential_id_b64url,
+            ref client_data_json_b64url,
+            ref signature_b64url,
+            ..
+        } => {
+            assert_eq!(credential_id_b64url, &cred_id);
+            let cd = String::from_utf8(
+                URL_SAFE_NO_PAD
+                    .decode(client_data_json_b64url.as_bytes())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(cd.contains("\"origin\":\"https://app.example.com\""));
+            assert!(!signature_b64url.is_empty());
+        }
+        _ => panic!("expected PasskeyAssertion"),
+    }
+
+    server.stop();
 }

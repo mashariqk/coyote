@@ -14,6 +14,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     private var vault: CoyoteMobileVault?
     private var activeOrigin: String?
     private var pendingCredentialIdentity: ASPasswordCredentialIdentity?
+    private var pendingPasskeyRegistration: AnyObject?
+    private var pendingPasskeyAssertion: AnyObject?
+    private var pendingStepUpItemId: String?
+    private var pendingStepUpOrigin: String?
     private var candidates: [MobileAutofillCandidate] = []
     private var biometricAvailable: Bool = false
     private var harvestLocked: Bool = false
@@ -21,7 +25,12 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     private let headerBar = UIView()
     private let titleLabel = UILabel()
     private let originLabel = UILabel()
+    private let syncStatusLabel = UILabel()
+    private let profileButton = UIButton(type: .system)
+    private let quickSyncButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
+    private var availableProfiles: [MobileProfileSummary] = []
+    private let folderStore = ICloudFolderBookmarkStore()
 
     // Picker UI
     private let pickerContainer = UIView()
@@ -46,6 +55,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        pendingPasskeyRegistration = nil
+        pendingPasskeyAssertion = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
         vault?.lock()
         vault = nil
     }
@@ -67,6 +80,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         vault = nil
         activeOrigin = nil
         pendingCredentialIdentity = nil
+        pendingPasskeyRegistration = nil
+        pendingPasskeyAssertion = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
         originLabel.text = "Credential Provider Enabled"
         cancelButton.isHidden = true
         pickerContainer.isHidden = true
@@ -82,6 +99,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         vault = nil
         activeOrigin = nil
         pendingCredentialIdentity = nil
+        pendingPasskeyRegistration = nil
+        pendingPasskeyAssertion = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
         candidates = []
         searchBar.text = ""
         cancelButton.isHidden = false
@@ -114,6 +135,8 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 return
             }
             self.vault = handle
+            self.availableProfiles = (try? handle.listProfiles()) ?? []
+            self.refreshProfileSelectorUI()
             self.harvestLocked = st.lockedByHarvestGuard
             self.biometricAvailable = st.biometricEnrolled && !st.lockedByHarvestGuard
 
@@ -149,6 +172,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         vault?.lock()
         vault = nil
         pendingCredentialIdentity = nil
+        pendingPasskeyRegistration = nil
+        pendingPasskeyAssertion = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -178,6 +205,8 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 return
             }
             self.vault = handle
+            self.availableProfiles = (try? handle.listProfiles()) ?? []
+            self.refreshProfileSelectorUI()
             self.harvestLocked = st.lockedByHarvestGuard
             self.biometricAvailable = st.biometricEnrolled && !st.lockedByHarvestGuard
 
@@ -221,8 +250,56 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
 
     private func attemptBiometricUnlock() {
         guard let handle = vault else { return }
+        if let stepUpId = pendingStepUpItemId {
+            do {
+                try handle.authorizeItemStepUpWithBiometric(itemId: stepUpId)
+                let stepUpOrigin = pendingStepUpOrigin ?? activeOrigin
+                pendingStepUpItemId = nil
+                pendingStepUpOrigin = nil
+                if #available(iOS 17.0, *),
+                   let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyRegistration(passkeyReq)
+                    return
+                }
+                if #available(iOS 17.0, *),
+                   let passkeyReq = pendingPasskeyAssertion as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyAssertion(passkeyReq)
+                    return
+                }
+                if let origin = stepUpOrigin {
+                    fulfillSingleCredential(origin: origin, itemId: stepUpId)
+                    return
+                }
+            } catch MobileVaultError.HarvestLocked {
+                ExpiringPasteboard.clearNow()
+                pendingStepUpItemId = nil
+                pendingStepUpOrigin = nil
+                harvestLocked = true
+                biometricAvailable = false
+                presentPasswordFallback(
+                    message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                    allowInputs: true
+                )
+            } catch {
+                presentPasswordFallback(
+                    message: "Biometric verification was canceled. Enter your Master Password to continue.",
+                    allowInputs: true
+                )
+            }
+            return
+        }
         do {
             _ = try handle.unlockWithBiometricFast(prompt: "Unlock Coyote AutoFill")
+            if #available(iOS 17.0, *),
+               let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
+                fulfillPasskeyRegistration(passkeyReq)
+                return
+            }
+            if #available(iOS 17.0, *),
+               let passkeyReq = pendingPasskeyAssertion as? ASPasskeyCredentialRequest {
+                fulfillPasskeyAssertion(passkeyReq)
+                return
+            }
             if let identity = pendingCredentialIdentity,
                let itemId = identity.recordIdentifier,
                let origin = activeOrigin {
@@ -252,9 +329,56 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         passwordField.text = ""
         guard !submitted.isEmpty else { return }
 
+        if let stepUpId = pendingStepUpItemId {
+            do {
+                try handle.authorizeItemStepUpWithPassword(itemId: stepUpId, masterPassword: submitted)
+                let stepUpOrigin = pendingStepUpOrigin ?? activeOrigin
+                pendingStepUpItemId = nil
+                pendingStepUpOrigin = nil
+                if #available(iOS 17.0, *),
+                   let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyRegistration(passkeyReq)
+                    return
+                }
+                if #available(iOS 17.0, *),
+                   let passkeyReq = pendingPasskeyAssertion as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyAssertion(passkeyReq)
+                    return
+                }
+                if let origin = stepUpOrigin {
+                    fulfillSingleCredential(origin: origin, itemId: stepUpId)
+                    return
+                }
+            } catch MobileVaultError.HarvestLocked {
+                ExpiringPasteboard.clearNow()
+                pendingStepUpItemId = nil
+                pendingStepUpOrigin = nil
+                harvestLocked = true
+                biometricAvailable = false
+                presentPasswordFallback(
+                    message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                    allowInputs: true
+                )
+            } catch {
+                unlockNoticeLabel.text = "Step-Up verification failed. Verify your Master Password."
+                unlockNoticeLabel.textColor = .systemRed
+            }
+            return
+        }
+
         do {
             _ = try handle.unlockWithPassword(masterPassword: submitted)
             harvestLocked = false
+            if #available(iOS 17.0, *),
+               let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
+                fulfillPasskeyRegistration(passkeyReq)
+                return
+            }
+            if #available(iOS 17.0, *),
+               let passkeyReq = pendingPasskeyAssertion as? ASPasskeyCredentialRequest {
+                fulfillPasskeyAssertion(passkeyReq)
+                return
+            }
             if let identity = pendingCredentialIdentity,
                let itemId = identity.recordIdentifier,
                let origin = activeOrigin {
@@ -273,6 +397,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     private func showUnlockedPickerAndReload(query: String?) {
         unlockContainer.isHidden = true
         configContainer.isHidden = true
+        quickSyncButton.isHidden = false
         pickerContainer.isHidden = false
         reloadCandidates(searchText: query)
     }
@@ -313,6 +438,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
 
     private func presentPasswordFallback(message: String, allowInputs: Bool) {
         pickerContainer.isHidden = true
+        quickSyncButton.isHidden = true
         configContainer.isHidden = true
         unlockContainer.isHidden = false
         unlockNoticeLabel.text = message
@@ -337,8 +463,21 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
             }
             let credential = ASPasswordCredential(user: filled.username, password: filled.password)
             extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+        } catch MobileVaultError.StepUpRequired {
+            pendingStepUpItemId = itemId
+            pendingStepUpOrigin = origin
+            if biometricAvailable && !harvestLocked {
+                attemptBiometricUnlock()
+            } else {
+                presentPasswordFallback(
+                    message: "Step-Up verification is required to fill this protected login.",
+                    allowInputs: true
+                )
+            }
         } catch MobileVaultError.HarvestLocked {
             ExpiringPasteboard.clearNow()
+            pendingStepUpItemId = nil
+            pendingStepUpOrigin = nil
             handle.lock()
             harvestLocked = true
             biometricAvailable = false
@@ -407,12 +546,30 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         originLabel.textColor = .secondaryLabel
         originLabel.lineBreakMode = .byTruncatingMiddle
 
+        syncStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        syncStatusLabel.font = .preferredFont(forTextStyle: .caption2)
+        syncStatusLabel.textColor = .tertiaryLabel
+        syncStatusLabel.isHidden = true
+
         cancelButton.translatesAutoresizingMaskIntoConstraints = false
         cancelButton.setTitle("Cancel", for: .normal)
         cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
 
+        profileButton.translatesAutoresizingMaskIntoConstraints = false
+        profileButton.setTitle("Vault", for: .normal)
+        profileButton.showsMenuAsPrimaryAction = true
+        profileButton.isHidden = true
+
+        quickSyncButton.translatesAutoresizingMaskIntoConstraints = false
+        quickSyncButton.setTitle("Sync Latest", for: .normal)
+        quickSyncButton.addTarget(self, action: #selector(quickSyncTapped), for: .touchUpInside)
+        quickSyncButton.isHidden = true
+
         headerBar.addSubview(titleLabel)
         headerBar.addSubview(originLabel)
+        headerBar.addSubview(syncStatusLabel)
+        headerBar.addSubview(profileButton)
+        headerBar.addSubview(quickSyncButton)
         headerBar.addSubview(cancelButton)
 
         NSLayoutConstraint.activate([
@@ -422,16 +579,120 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
 
             titleLabel.topAnchor.constraint(equalTo: headerBar.topAnchor, constant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: cancelButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: profileButton.leadingAnchor, constant: -8),
 
             originLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             originLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             originLabel.trailingAnchor.constraint(lessThanOrEqualTo: cancelButton.leadingAnchor, constant: -8),
-            originLabel.bottomAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: -8),
+
+            syncStatusLabel.topAnchor.constraint(equalTo: originLabel.bottomAnchor, constant: 2),
+            syncStatusLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            syncStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: cancelButton.leadingAnchor, constant: -8),
+            syncStatusLabel.bottomAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: -8),
+
+            profileButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            profileButton.trailingAnchor.constraint(equalTo: quickSyncButton.leadingAnchor, constant: -8),
+
+            quickSyncButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            quickSyncButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
 
             cancelButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             cancelButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -16),
         ])
+    }
+
+    private func refreshProfileSelectorUI() {
+        let isUnlocked = !pickerContainer.isHidden
+        let isPasskeyCeremony = pendingPasskeyRegistration != nil || pendingPasskeyAssertion != nil
+        guard availableProfiles.count > 1, !isPasskeyCeremony else {
+            profileButton.isHidden = true
+            quickSyncButton.isHidden = !isUnlocked || availableProfiles.isEmpty || isPasskeyCeremony
+            return
+        }
+        profileButton.isHidden = false
+        quickSyncButton.isHidden = !isUnlocked
+        let activeName = availableProfiles.first(where: { $0.isActive })?.displayName ?? "Vault"
+        profileButton.setTitle(activeName, for: .normal)
+        let actions = availableProfiles.map { entry in
+            UIAction(
+                title: entry.displayName,
+                state: entry.isActive ? .on : .off
+            ) { [weak self] _ in
+                guard let self = self, let handle = self.vault else { return }
+                self.profileButton.isEnabled = false
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    do {
+                        let updated = try handle.switchProfile(profileId: entry.profileId)
+                        let refreshed = (try? handle.listProfiles()) ?? []
+                        await MainActor.run {
+                            guard let self = self else { return }
+                            self.profileButton.isEnabled = true
+                            self.availableProfiles = refreshed
+                            self.pendingCredentialIdentity = nil
+                            self.pendingPasskeyRegistration = nil
+                            self.pendingPasskeyAssertion = nil
+                            self.pendingStepUpItemId = nil
+                            self.pendingStepUpOrigin = nil
+                            self.searchBar.text = ""
+                            self.passwordField.text = ""
+                            self.candidates = []
+                            self.tableView.reloadData()
+                            self.syncStatusLabel.text = nil
+                            self.syncStatusLabel.isHidden = true
+                            self.harvestLocked = updated.lockedByHarvestGuard
+                            self.biometricAvailable = updated.biometricEnrolled && !updated.lockedByHarvestGuard
+                            self.presentPasswordFallback(
+                                message: "Switched to \(entry.displayName). Unlock to continue.",
+                                allowInputs: true
+                            )
+                            self.refreshProfileSelectorUI()
+                        }
+                    } catch {
+                        await MainActor.run {
+                            guard let self = self else { return }
+                            self.profileButton.isEnabled = true
+                            self.syncStatusLabel.text = Self.describeError(error)
+                            self.syncStatusLabel.isHidden = false
+                        }
+                    }
+                }
+            }
+        }
+        profileButton.menu = UIMenu(title: "Switch Vault", children: actions)
+    }
+
+    @objc private func quickSyncTapped() {
+        guard let handle = vault, (try? handle.status().unlocked) == true else { return }
+        let activeId = availableProfiles.first(where: { $0.isActive })?.profileId
+        quickSyncButton.isEnabled = false
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self = self else { return }
+            do {
+                let report = try self.folderStore.withScopedTransport(forProfileId: activeId) { transport in
+                    try handle.autofillQuickSync(transport: transport, maxNewShards: 16)
+                }
+                await MainActor.run {
+                    self.quickSyncButton.isEnabled = true
+                    let currentActiveId = self.availableProfiles.first(where: { $0.isActive })?.profileId
+                    guard self.vault === handle,
+                          currentActiveId == activeId,
+                          (try? handle.status().unlocked) == true else {
+                        return
+                    }
+                    self.syncStatusLabel.text = "Synced \(report.pulledObjects) update(s)"
+                    self.syncStatusLabel.isHidden = false
+                    self.showUnlockedPickerAndReload(query: self.searchBar.text)
+                }
+            } catch {
+                await MainActor.run {
+                    self.quickSyncButton.isEnabled = true
+                    let currentActiveId = self.availableProfiles.first(where: { $0.isActive })?.profileId
+                    guard self.vault === handle, currentActiveId == activeId else { return }
+                    self.syncStatusLabel.text = Self.describeError(error)
+                    self.syncStatusLabel.isHidden = false
+                }
+            }
+        }
     }
 
     private func buildPickerUI() {
@@ -601,6 +862,8 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 return "Authentication failed."
             case .HarvestLocked:
                 return "Velocity Guard cold-locked the vault."
+            case .StepUpRequired:
+                return "Step-Up authentication is required for this item."
             case .InvalidInput(let reason):
                 return reason
             case .NotFound:
@@ -634,7 +897,17 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         if !urlItems.isEmpty {
             var resolvedOrigin: String?
             for item in urlItems {
-                guard let parsed = canonicalizeWebUrlIdentifier(item.identifier) else {
+                let raw = item.identifier
+                guard !raw.isEmpty, raw.utf8.count <= 2048 else {
+                    return nil
+                }
+                for scalar in raw.unicodeScalars {
+                    if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                        || CharacterSet.controlCharacters.contains(scalar) {
+                        return nil
+                    }
+                }
+                guard let parsed = canonicalizeAutofillOrigin(rawOrigin: raw) else {
                     return nil
                 }
                 if let existing = resolvedOrigin, existing != parsed {
@@ -645,103 +918,35 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
             return resolvedOrigin
         }
 
+        let forbiddenDomainChars = CharacterSet(charactersIn: "/@?#:;\\%[]")
         var resolvedDomainOrigin: String?
         for item in identifiers {
             guard item.type == .domain else {
                 return nil
             }
-            guard let sanitized = sanitizeBareDomain(item.identifier) else {
+            let rawDomain = item.identifier
+            guard !rawDomain.isEmpty, rawDomain.utf8.count <= 2048 else {
                 return nil
             }
-            let candidate = "https://\(sanitized)"
+            for scalar in rawDomain.unicodeScalars {
+                if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                    || CharacterSet.controlCharacters.contains(scalar)
+                    || forbiddenDomainChars.contains(scalar) {
+                    return nil
+                }
+            }
+            if rawDomain.hasPrefix(".") || rawDomain.hasSuffix(".") || rawDomain.contains("..") {
+                return nil
+            }
+            guard let candidate = canonicalizeAutofillOrigin(rawOrigin: "https://\(rawDomain)") else {
+                return nil
+            }
             if let existing = resolvedDomainOrigin, existing != candidate {
                 return nil
             }
             resolvedDomainOrigin = candidate
         }
         return resolvedDomainOrigin
-    }
-
-    private static func canonicalizeWebUrlIdentifier(_ raw: String) -> String? {
-        if raw.isEmpty || raw.utf8.count > 2048 {
-            return nil
-        }
-        for scalar in raw.unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar)
-                || CharacterSet.controlCharacters.contains(scalar) {
-                return nil
-            }
-        }
-        guard let components = URLComponents(string: raw),
-              components.user == nil,
-              components.password == nil,
-              let rawScheme = components.scheme?.lowercased(),
-              let rawHost = components.host?.lowercased(),
-              !rawHost.isEmpty else {
-            return nil
-        }
-        if raw.contains("@") {
-            return nil
-        }
-
-        let isBracketedLoopbackV6 = rawHost == "::1" || rawHost == "[::1]"
-        let normalizedHost = isBracketedLoopbackV6 ? "[::1]" : rawHost
-
-        switch rawScheme {
-        case "https":
-            if !isBracketedLoopbackV6 && sanitizeBareDomain(normalizedHost) == nil {
-                return nil
-            }
-        case "http":
-            let isLoopback = normalizedHost == "localhost"
-                || normalizedHost == "127.0.0.1"
-                || normalizedHost == "[::1]"
-            if !isLoopback {
-                return nil
-            }
-        default:
-            return nil
-        }
-
-        if let port = components.port {
-            guard (1...65535).contains(port) else {
-                return nil
-            }
-            let isDefaultPort = (rawScheme == "https" && port == 443)
-                || (rawScheme == "http" && port == 80)
-            if !isDefaultPort {
-                return "\(rawScheme)://\(normalizedHost):\(port)"
-            }
-        }
-        return "\(rawScheme)://\(normalizedHost)"
-    }
-
-    private static func sanitizeBareDomain(_ raw: String) -> String? {
-        if raw.isEmpty || raw.utf8.count > 253 {
-            return nil
-        }
-        let forbiddenCharacters = CharacterSet(charactersIn: "/@?#:;\\%")
-        for scalar in raw.unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar)
-                || CharacterSet.controlCharacters.contains(scalar)
-                || forbiddenCharacters.contains(scalar) {
-                return nil
-            }
-            let v = scalar.value
-            let isValidAsciiDomainChar = (v >= 0x30 && v <= 0x39)
-                || (v >= 0x41 && v <= 0x5A)
-                || (v >= 0x61 && v <= 0x7A)
-                || v == 0x2D
-                || v == 0x2E
-            if !isValidAsciiDomainChar {
-                return nil
-            }
-        }
-        let lower = raw.lowercased()
-        if lower.hasPrefix(".") || lower.hasSuffix(".") || lower.contains("..") {
-            return nil
-        }
-        return lower
     }
 }
 
@@ -782,5 +987,294 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
             submitPasswordUnlock()
         }
         return true
+    }
+
+    /// Handles iOS 17+ WebAuthn passkey registration ceremonies via `CoyoteMobileVault`, unlocking
+    /// through the shared biometric/password UI before signing directly over `clientDataHash`.
+    @available(iOS 17.0, *)
+    public override func prepareInterface(
+        forPasskeyRegistration registrationRequest: ASCredentialRequest
+    ) {
+        loadViewIfNeeded()
+        vault?.lock()
+        vault = nil
+        pendingCredentialIdentity = nil
+        pendingPasskeyAssertion = nil
+        pendingPasskeyRegistration = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
+        cancelButton.isHidden = false
+        configContainer.isHidden = true
+
+        guard let passkeyReq = registrationRequest as? ASPasskeyCredentialRequest,
+              let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
+              let origin = canonicalizeAutofillOrigin(rawOrigin: "https://\(identity.relyingPartyIdentifier)"),
+              passkeyReq.clientDataHash.count == 32 else {
+            extensionContext.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
+            )
+            return
+        }
+        activeOrigin = origin
+        originLabel.text = origin
+        pendingPasskeyRegistration = passkeyReq
+        beginPasskeyUnlock(prompt: "Save passkey for \(identity.relyingPartyIdentifier)")
+    }
+
+    /// Handles iOS 17+ interactive WebAuthn passkey assertion ceremonies via `CoyoteMobileVault`.
+    @available(iOS 17.0, *)
+    public override func prepareInterfaceToProvideCredential(
+        for credentialRequest: ASCredentialRequest
+    ) {
+        loadViewIfNeeded()
+        vault?.lock()
+        vault = nil
+        pendingCredentialIdentity = nil
+        pendingPasskeyRegistration = nil
+        pendingPasskeyAssertion = nil
+        pendingStepUpItemId = nil
+        pendingStepUpOrigin = nil
+        cancelButton.isHidden = false
+        configContainer.isHidden = true
+
+        guard let passkeyReq = credentialRequest as? ASPasskeyCredentialRequest,
+              let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
+              let origin = canonicalizeAutofillOrigin(rawOrigin: "https://\(identity.relyingPartyIdentifier)"),
+              passkeyReq.clientDataHash.count == 32 else {
+            extensionContext.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
+            )
+            return
+        }
+        activeOrigin = origin
+        originLabel.text = origin
+        pendingPasskeyAssertion = passkeyReq
+        beginPasskeyUnlock(prompt: "Sign in to \(identity.relyingPartyIdentifier)")
+    }
+
+    /// Handles non-interactive iOS 17+ passkey requests by requesting interactive unlock when locked.
+    @available(iOS 17.0, *)
+    public override func provideCredentialWithoutUserInteraction(
+        for credentialRequest: ASCredentialRequest
+    ) {
+        // Fresh AutoFill extension processes hold zero unlocked RAM state; require interactive
+        // biometric/password unlock via `prepareInterfaceToProvideCredential(for:)`.
+        extensionContext.cancelRequest(
+            withError: NSError(
+                domain: ASExtensionErrorDomain,
+                code: ASExtensionError.userInteractionRequired.rawValue
+            )
+        )
+    }
+
+    @available(iOS 17.0, *)
+    private func beginPasskeyUnlock(prompt: String) {
+        do {
+            let stateDir = try KeychainSecureStore.resolveSharedStateDirectory()
+            let handle = try CoyoteMobileVault(
+                stateDir: stateDir.path,
+                store: KeychainSecureStore.makeSharedStore()
+            )
+            let st = try handle.status()
+            guard st.vaultExists else {
+                presentPasswordFallback(
+                    message: "Open Coyote Vault to create or pair your vault before using passkeys.",
+                    allowInputs: false
+                )
+                return
+            }
+            self.vault = handle
+            self.availableProfiles = (try? handle.listProfiles()) ?? []
+            self.refreshProfileSelectorUI()
+            self.harvestLocked = st.lockedByHarvestGuard
+            self.biometricAvailable = st.biometricEnrolled && !st.lockedByHarvestGuard
+
+            if st.lockedByHarvestGuard {
+                ExpiringPasteboard.clearNow()
+                presentPasswordFallback(
+                    message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password to continue.",
+                    allowInputs: true
+                )
+                return
+            }
+            if st.unlocked {
+                if let reg = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyRegistration(reg)
+                } else if let getReq = pendingPasskeyAssertion as? ASPasskeyCredentialRequest {
+                    fulfillPasskeyAssertion(getReq)
+                }
+                return
+            }
+            if self.biometricAvailable {
+                attemptBiometricUnlock()
+            } else {
+                presentPasswordFallback(
+                    message: prompt,
+                    allowInputs: true
+                )
+            }
+        } catch {
+            cancelWithFailed()
+        }
+    }
+
+    @available(iOS 17.0, *)
+    private func fulfillPasskeyRegistration(_ passkeyReq: ASPasskeyCredentialRequest) {
+        guard let handle = vault,
+              let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
+              let origin = activeOrigin else {
+            cancelWithFailed()
+            return
+        }
+        let userHandleB64 = Self.base64UrlNoPad(identity.userHandle)
+        do {
+            let created = try handle.createPasskeyWithClientDataHash(
+                requestOrigin: origin,
+                rpId: identity.relyingPartyIdentifier,
+                rpName: identity.relyingPartyIdentifier,
+                userHandleB64url: userHandleB64,
+                userName: identity.userName,
+                userDisplayName: identity.userName,
+                clientDataHash: passkeyReq.clientDataHash,
+                algorithm: "es256",
+                excludeCredentialIds: []
+            )
+            pendingPasskeyRegistration = nil
+            handle.lock()
+            self.vault = nil
+            guard let credIdData = Self.decodeBase64UrlNoPad(created.credentialIdB64url),
+                  let attObj = Self.decodeBase64UrlNoPad(created.attestationObjectB64url) else {
+                cancelWithFailed()
+                return
+            }
+            let cred = ASPasskeyRegistrationCredential(
+                relyingParty: identity.relyingPartyIdentifier,
+                clientDataHash: passkeyReq.clientDataHash,
+                credentialID: credIdData,
+                attestationObject: attObj
+            )
+            extensionContext.completeRegistrationRequest(using: cred)
+        } catch MobileVaultError.StepUpRequired {
+            if let protectedId = try? handle.findPasskeyItemIdForUserHandle(
+                requestOrigin: origin,
+                rpId: identity.relyingPartyIdentifier,
+                userHandleB64url: userHandleB64
+            ) {
+                pendingStepUpItemId = protectedId
+                pendingStepUpOrigin = origin
+                if biometricAvailable && !harvestLocked {
+                    attemptBiometricUnlock()
+                } else {
+                    presentPasswordFallback(
+                        message: "Step-Up verification is required to replace this protected passkey.",
+                        allowInputs: true
+                    )
+                }
+            } else {
+                pendingPasskeyRegistration = nil
+                cancelWithFailed()
+            }
+        } catch MobileVaultError.HarvestLocked {
+            ExpiringPasteboard.clearNow()
+            pendingStepUpItemId = nil
+            pendingStepUpOrigin = nil
+            handle.lock()
+            harvestLocked = true
+            biometricAvailable = false
+            presentPasswordFallback(
+                message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                allowInputs: true
+            )
+        } catch {
+            pendingPasskeyRegistration = nil
+            cancelWithFailed()
+        }
+    }
+
+    @available(iOS 17.0, *)
+    private func fulfillPasskeyAssertion(_ passkeyReq: ASPasskeyCredentialRequest) {
+        guard let handle = vault,
+              let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
+              let recordId = identity.recordIdentifier,
+              let origin = activeOrigin else {
+            cancelWithFailed()
+            return
+        }
+        do {
+            let assertion = try handle.assertPasskeyWithClientDataHash(
+                itemId: recordId,
+                requestOrigin: origin,
+                rpId: identity.relyingPartyIdentifier,
+                clientDataHash: passkeyReq.clientDataHash
+            )
+            pendingPasskeyAssertion = nil
+            handle.lock()
+            self.vault = nil
+            guard let credIdData = Self.decodeBase64UrlNoPad(assertion.credentialIdB64url),
+                  let authData = Self.decodeBase64UrlNoPad(assertion.authenticatorDataB64url),
+                  let sigData = Self.decodeBase64UrlNoPad(assertion.signatureB64url),
+                  let userHandleData = Self.decodeBase64UrlNoPad(assertion.userHandleB64url) else {
+                cancelWithFailed()
+                return
+            }
+            let cred = ASPasskeyAssertionCredential(
+                userHandle: userHandleData,
+                relyingParty: identity.relyingPartyIdentifier,
+                signature: sigData,
+                clientDataHash: passkeyReq.clientDataHash,
+                authenticatorData: authData,
+                credentialID: credIdData
+            )
+            extensionContext.completeAssertionRequest(using: cred)
+        } catch MobileVaultError.StepUpRequired {
+            pendingStepUpItemId = recordId
+            pendingStepUpOrigin = origin
+            if biometricAvailable && !harvestLocked {
+                attemptBiometricUnlock()
+            } else {
+                presentPasswordFallback(
+                    message: "Step-Up verification is required to sign in with this protected passkey.",
+                    allowInputs: true
+                )
+            }
+        } catch MobileVaultError.HarvestLocked {
+            ExpiringPasteboard.clearNow()
+            pendingStepUpItemId = nil
+            pendingStepUpOrigin = nil
+            handle.lock()
+            harvestLocked = true
+            biometricAvailable = false
+            presentPasswordFallback(
+                message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                allowInputs: true
+            )
+        } catch {
+            pendingPasskeyAssertion = nil
+            cancelWithFailed()
+        }
+    }
+
+    private static func base64UrlNoPad(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func decodeBase64UrlNoPad(_ value: String) -> Data? {
+        var b64 = value
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64 += String(repeating: "=", count: 4 - rem)
+        }
+        return Data(base64Encoded: b64)
     }
 }

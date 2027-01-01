@@ -282,6 +282,10 @@ struct RichItemOptions {
     fingerprint: Option<String>,
     #[arg(long)]
     key_type: Option<String>,
+    #[arg(long, conflicts_with = "no_ssh_agent")]
+    ssh_agent: bool,
+    #[arg(long, conflicts_with = "ssh_agent")]
+    no_ssh_agent: bool,
     #[arg(long)]
     access_key_id: Option<String>,
     #[arg(long)]
@@ -415,6 +419,16 @@ enum Command {
         #[command(subcommand)]
         command: DistressCommand,
     },
+    /// Create or open serverless post-quantum / passphrase Coyote Drop tokens (`CYDP1-`).
+    Drop {
+        #[command(subcommand)]
+        command: DropCommand,
+    },
+    /// Configure and authorize the built-in zero-knowledge OpenSSH agent (`ssh-agent`).
+    SshAgent {
+        #[command(subcommand)]
+        command: SshAgentCommand,
+    },
     /// Start, stop, lock, unlock, and query the local `coyoted` background daemon.
     Daemon {
         #[command(subcommand)]
@@ -446,6 +460,8 @@ enum Command {
         generate_ssh_key: bool,
         #[arg(long, value_enum, default_value_t = SshKeyAlgorithmArg::Ed25519)]
         ssh_key_type: SshKeyAlgorithmArg,
+        #[arg(long)]
+        require_step_up: bool,
     },
     /// Update fields, secrets, folders, tags, or links on an existing vault item.
     Update {
@@ -484,6 +500,10 @@ enum Command {
         clear_tags: bool,
         #[arg(long = "link-field")]
         link_fields: Vec<String>,
+        #[arg(long, conflicts_with = "no_require_step_up")]
+        require_step_up: bool,
+        #[arg(long, conflicts_with = "require_step_up")]
+        no_require_step_up: bool,
     },
     /// List non-trashed vault item summaries with optional folder or item-type filters.
     List {
@@ -596,6 +616,51 @@ enum KeyfileCommand {
     },
 }
 
+/// Subcommands for creating and opening serverless `CYDP1-` Coyote Drop shares.
+#[derive(Debug, Subcommand)]
+enum DropCommand {
+    /// Seal a single vault item into a `CYDP1-` Coyote Drop token or `.coyote-drop` file.
+    Create {
+        item_id: Uuid,
+        #[arg(long, conflicts_with = "passphrase")]
+        to_contact: Option<PathBuf>,
+        #[arg(long, conflicts_with = "to_contact")]
+        passphrase: bool,
+        #[arg(long, default_value = "24h")]
+        ttl: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Decrypt and display an inline `CYDP1-` token or `.coyote-drop` file.
+    Open {
+        token_or_file: String,
+        #[arg(long)]
+        save: bool,
+    },
+}
+
+/// Subcommands for configuring and authorizing the built-in zero-knowledge `ssh-agent`.
+#[derive(Debug, Subcommand)]
+enum SshAgentCommand {
+    /// Display `ssh-agent` configuration, listener state, and `SSH_AUTH_SOCK` endpoint.
+    Status,
+    /// Enable the built-in `ssh-agent` listener (optionally toggling per-sign Step-Up prompts).
+    Enable {
+        #[arg(long, conflicts_with = "no_confirm_every_sign")]
+        confirm_every_sign: bool,
+        #[arg(long, conflicts_with = "confirm_every_sign")]
+        no_confirm_every_sign: bool,
+    },
+    /// Disable and stop the built-in `ssh-agent` listener.
+    Disable,
+    /// Print the shell `export SSH_AUTH_SOCK=...` line for this daemon.
+    Env,
+    /// Grant a `60s` `(profile_id, unlock_epoch, item_id)` Step-Up signing lease for an SSH key item.
+    Authorize { item_id: Uuid },
+}
+
 /// Subcommands for organizing items with private personal folders.
 #[derive(Debug, Subcommand)]
 enum PersonalFolderCommand {
@@ -662,6 +727,8 @@ enum FolderCommand {
     Members { folder_id: Uuid },
     /// Move a shared item out to a personal copy (`folder_id = None`) and tombstone the shared UUID.
     UnshareItem { id: Uuid },
+    /// Move a shared file out to a standalone personal copy (`folder_id = None`, `parent_id = None`).
+    UnshareFile { file_id: Uuid },
     /// Seal a post-quantum shared-folder invitation for a recipient public key bundle.
     Invite {
         folder_id: Uuid,
@@ -1173,6 +1240,8 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         ),
         Command::Biometric { command } => biometric_command(cli, command),
         Command::Distress { command } => distress_command(cli, command),
+        Command::Drop { command } => drop_command(cli, command),
+        Command::SshAgent { command } => ssh_agent_command(cli, command),
         Command::Emergency { command } => emergency_command(cli, command),
         Command::Browser { command } => browser_command(cli, command),
         Command::Daemon { command } => daemon_command(cli, command),
@@ -1235,6 +1304,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             personal_folder,
             generate_ssh_key,
             ssh_key_type,
+            require_step_up,
         } => add_cli_item(
             cli,
             title,
@@ -1249,6 +1319,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             *personal_folder,
             *generate_ssh_key,
             ssh_key_type.core(),
+            *require_step_up,
         ),
         Command::Update {
             id,
@@ -1269,6 +1340,8 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             clear_personal_folder,
             clear_tags,
             link_fields,
+            require_step_up,
+            no_require_step_up,
         } => update_cli_item(
             cli,
             id,
@@ -1289,6 +1362,13 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             *clear_personal_folder,
             *clear_tags,
             link_fields,
+            if *require_step_up {
+                Some(true)
+            } else if *no_require_step_up {
+                Some(false)
+            } else {
+                None
+            },
         ),
         Command::List { folder, item_type } => {
             if cli.key_file.is_empty()
@@ -1312,12 +1392,17 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 })
             {
                 println!(
-                    "{} | rev {} | {}{}{} ({}){}",
+                    "{} | rev {} | {}{}{}{} ({}){}",
                     summary.id,
                     summary.revision,
                     sanitize_terminal_line(&summary.title),
                     item_type_tag(summary.item_type),
                     if summary.has_totp { " [2fa]" } else { "" },
+                    if summary.has_passkey {
+                        " [passkey]"
+                    } else {
+                        ""
+                    },
                     sanitize_terminal_line(&summary.subtitle),
                     if summary.attachment_count > 0 {
                         format!(" [files: {}]", summary.attachment_count)
@@ -1334,7 +1419,7 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             password_only,
         } => {
             if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
-                return print_daemon_item_for_cli_get(&client, id, *reveal, *password_only);
+                return print_daemon_item_for_cli_get(cli, &client, id, *reveal, *password_only);
             }
             let session = unlock_session(cli)?;
             let record = session.vault.get_item(id)?;
@@ -1359,7 +1444,12 @@ fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Command::History { id, reveal, clear } => history_cli_item(cli, id, *reveal, *clear),
         Command::Delete { id } => {
             if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
-                client.request_detailed(&DaemonRequest::DeleteItem { id: *id })?;
+                request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                    DaemonRequest::DeleteItem {
+                        id: *id,
+                        step_up_auth,
+                    }
+                })?;
                 println!("Deleted {id}");
                 return Ok(());
             }
@@ -1635,9 +1725,359 @@ fn resolve_cli_profile(cli: &Cli) -> anyhow::Result<VaultProfileEntry> {
     Ok(entry)
 }
 
-/// Executes `coyote distress` subcommands (`status`, `set`, `verify`, `clear`), delegating to an
-/// unlocked `coyoted` session over IPC when available and falling back to standalone execution
-/// (while cold-locking any soft-locked daemon capsule on mutations) when `coyoted` is locked or offline.
+/// Dispatches a `DaemonRequest` for a vault item and, if `coyoted` responds with
+/// `DaemonErrorKind::StepUpRequired`, prompts the user for Step-Up verification once and retries.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options for interactive Step-Up collection.
+/// * `client` - Authenticated `DaemonClient` connection to `coyoted`.
+/// * `build_req` - Closure constructing the `DaemonRequest` with an optional `StepUpAuth`.
+///
+/// # Returns
+/// `DaemonResponse` from the initial or retried call, or an `anyhow::Error` on failure.
+fn request_with_item_step_up_retry(
+    cli: &Cli,
+    client: &DaemonClient,
+    mut build_req: impl FnMut(Option<StepUpAuth>) -> DaemonRequest,
+) -> anyhow::Result<DaemonResponse> {
+    match client.request_detailed(&build_req(None)) {
+        Ok(resp) => Ok(resp),
+        Err(err)
+            if err.kind()
+                == Some(coyote_vault_daemon::protocol::DaemonErrorKind::StepUpRequired) =>
+        {
+            let auth = collect_daemon_step_up_auth(cli, client, false)?;
+            Ok(client.request_detailed(&build_req(Some(auth)))?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Parses a CLI Coyote Drop TTL string (`1h`, `24h`, `7d`, `30d`).
+///
+/// # Arguments
+/// * `raw` - Raw TTL flag value.
+///
+/// # Returns
+/// Matching `CoyoteDropTtl` variant, or an `anyhow::Error` for unrecognized values.
+fn parse_drop_ttl(raw: &str) -> anyhow::Result<coyote_vault_core::drop_share::CoyoteDropTtl> {
+    use coyote_vault_core::drop_share::CoyoteDropTtl;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1h" => Ok(CoyoteDropTtl::OneHour),
+        "24h" => Ok(CoyoteDropTtl::TwentyFourHours),
+        "7d" => Ok(CoyoteDropTtl::SevenDays),
+        "30d" => Ok(CoyoteDropTtl::ThirtyDays),
+        _ => bail!("invalid --ttl value '{raw}' (expected 1h, 24h, 7d, or 30d)"),
+    }
+}
+
+/// Prints a Coyote Drop text field to stdout while rejecting raw terminal control or BiDi
+/// characters when stdout is an interactive terminal.
+///
+/// # Arguments
+/// * `label` - Human-readable field prefix (e.g., `"Password"`).
+/// * `value` - Decrypted field string value to print.
+///
+/// # Returns
+/// `Ok(())` when printed safely, or an `anyhow::Error` if terminal safety checks reject control/BiDi chars.
+fn print_drop_field(label: &str, value: &str) -> anyhow::Result<()> {
+    if std::io::stdout().is_terminal()
+        && value.chars().any(|ch| {
+            (ch.is_control() && ch != '\n') || coyote_vault_core::envelope::is_bidi_control(ch)
+        })
+    {
+        bail!(
+            "refusing to write control or bidirectional characters in {label} to an interactive terminal; pipe stdout to inspect safely"
+        );
+    }
+    println!("{label}: {value}");
+    Ok(())
+}
+
+/// Handles `coyote ssh-agent status|enable|disable|env|authorize <id>`.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `command` - Selected [`SshAgentCommand`] variant.
+///
+/// # Returns
+/// `Ok(())` on success, or an error if daemon IPC or Step-Up authorization fails.
+fn ssh_agent_command(cli: &Cli, command: &SshAgentCommand) -> anyhow::Result<()> {
+    let client = connect_cli_daemon(cli)?;
+    match command {
+        SshAgentCommand::Status => match client.request(&DaemonRequest::GetSshAgentStatus)? {
+            DaemonResponse::SshAgentStatus {
+                enabled,
+                listening,
+                confirm_every_sign,
+                ref socket_path,
+            } => {
+                println!("enabled: {enabled}");
+                println!("listening: {listening}");
+                println!("confirm_every_sign: {confirm_every_sign}");
+                println!("socket_path: {socket_path}");
+                Ok(())
+            }
+            _ => anyhow::bail!("unexpected daemon response for ssh-agent status"),
+        },
+        SshAgentCommand::Enable {
+            confirm_every_sign,
+            no_confirm_every_sign,
+        } => {
+            let confirm = if *no_confirm_every_sign {
+                false
+            } else if *confirm_every_sign {
+                true
+            } else {
+                match client.request(&DaemonRequest::GetSshAgentStatus)? {
+                    DaemonResponse::SshAgentStatus {
+                        confirm_every_sign: prev,
+                        ..
+                    } => prev,
+                    _ => true,
+                }
+            };
+            match client.request(&DaemonRequest::SetSshAgentConfig {
+                enabled: true,
+                confirm_every_sign: confirm,
+            })? {
+                DaemonResponse::SshAgentStatus {
+                    enabled,
+                    listening,
+                    confirm_every_sign,
+                    ref socket_path,
+                } => {
+                    println!(
+                        "ssh-agent enabled={enabled} listening={listening} confirm_every_sign={confirm_every_sign}"
+                    );
+                    println!("SSH_AUTH_SOCK={socket_path}");
+                    Ok(())
+                }
+                _ => anyhow::bail!("unexpected daemon response for ssh-agent enable"),
+            }
+        }
+        SshAgentCommand::Disable => {
+            let confirm = match client.request(&DaemonRequest::GetSshAgentStatus)? {
+                DaemonResponse::SshAgentStatus {
+                    confirm_every_sign: prev,
+                    ..
+                } => prev,
+                _ => true,
+            };
+            match client.request(&DaemonRequest::SetSshAgentConfig {
+                enabled: false,
+                confirm_every_sign: confirm,
+            })? {
+                DaemonResponse::SshAgentStatus { .. } => {
+                    println!("ssh-agent disabled");
+                    Ok(())
+                }
+                _ => anyhow::bail!("unexpected daemon response for ssh-agent disable"),
+            }
+        }
+        SshAgentCommand::Env => match client.request(&DaemonRequest::GetSshAgentStatus)? {
+            DaemonResponse::SshAgentStatus {
+                ref socket_path, ..
+            } => {
+                #[cfg(windows)]
+                println!("$env:SSH_AUTH_SOCK = \"{socket_path}\"");
+                #[cfg(not(windows))]
+                println!("export SSH_AUTH_SOCK=\"{socket_path}\"");
+                Ok(())
+            }
+            _ => anyhow::bail!("unexpected daemon response for ssh-agent env"),
+        },
+        SshAgentCommand::Authorize { item_id } => {
+            let step_up_auth = collect_daemon_step_up_auth(cli, &client, false)?;
+            match client.request_detailed(&DaemonRequest::AuthorizeSshAgentKey {
+                item_id: *item_id,
+                step_up_auth,
+            })? {
+                DaemonResponse::Ack => {
+                    println!("Authorized SSH key {item_id} for 60 seconds.");
+                    Ok(())
+                }
+                _ => anyhow::bail!("unexpected daemon response for ssh-agent authorize"),
+            }
+        }
+    }
+}
+
+/// Executes `coyote drop create|open` against the running `coyoted` daemon (or offline for
+/// passphrase-mode opens / local vault PQC opens).
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI options.
+/// * `command` - Selected [`DropCommand`] variant.
+///
+/// # Returns
+/// `Ok(())` on success, or an `anyhow::Error` on invalid flags, auth failure, or I/O error.
+fn drop_command(cli: &Cli, command: &DropCommand) -> anyhow::Result<()> {
+    match command {
+        DropCommand::Create {
+            item_id,
+            to_contact,
+            passphrase,
+            ttl,
+            note,
+            out,
+        } => {
+            if to_contact.is_some() == *passphrase {
+                bail!("specify exactly one of --to-contact <path> or --passphrase");
+            }
+            let ttl_val = parse_drop_ttl(ttl)?;
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                    DaemonRequest::CreateCoyoteDrop {
+                        item_id: *item_id,
+                        recipient_contact_path: to_contact.as_deref().map(absolute_path),
+                        use_passphrase: *passphrase,
+                        ttl: ttl_val,
+                        sender_note: note.clone(),
+                        output_path: out.as_deref().map(absolute_path),
+                        step_up_auth,
+                    }
+                })? {
+                    DaemonResponse::CoyoteDropCreated {
+                        ref token,
+                        ref passphrase,
+                        expires_at_unix,
+                        ref output_path,
+                    } => {
+                        if let Some(path) = output_path {
+                            println!("Saved Coyote Drop to {}", path.display());
+                        } else {
+                            println!("{}", token.as_str());
+                        }
+                        if let Some(phrase) = passphrase {
+                            println!("Passphrase: {}", phrase.as_str());
+                        }
+                        println!("Expires at (unix): {expires_at_unix}");
+                        return Ok(());
+                    }
+                    _ => bail!("unexpected Coyote Drop response from daemon"),
+                }
+            }
+            bail!("start and unlock coyoted (coyote daemon unlock) to create a Coyote Drop")
+        }
+        DropCommand::Open {
+            token_or_file,
+            save,
+        } => {
+            let trimmed = token_or_file.trim();
+            let token_buf =
+                if trimmed.starts_with(coyote_vault_core::drop_share::COYOTE_DROP_PREFIX) {
+                    if trimmed.len() > coyote_vault_core::drop_share::MAX_DROP_ARMOR_BYTES {
+                        bail!("Coyote Drop token exceeds maximum allowed size");
+                    }
+                    Zeroizing::new(trimmed.to_owned())
+                } else {
+                    read_bounded_utf8_input(
+                        cli,
+                        Path::new(trimmed),
+                        coyote_vault_core::drop_share::MAX_DROP_ARMOR_BYTES as u64,
+                    )?
+                };
+            let env = coyote_vault_core::drop_share::decode_coyote_drop_armor(&token_buf)?;
+            let passphrase =
+                if env.mode == coyote_vault_core::drop_share::COYOTE_DROP_MODE_PASSPHRASE {
+                    let pw = read_password("Coyote Drop Passphrase: ")?;
+                    Some(coyote_vault_daemon::protocol::SensitiveString::new(
+                        pw.expose_secret(),
+                    ))
+                } else {
+                    None
+                };
+            let daemon_handle = probe_unlocked_daemon_for_cli_profile(cli)?;
+            let payload = if let Some((ref client, _)) = daemon_handle {
+                match client.request_detailed(&DaemonRequest::OpenCoyoteDrop {
+                    token_or_path: coyote_vault_daemon::protocol::SensitiveString::new(
+                        token_buf.as_str(),
+                    ),
+                    passphrase,
+                })? {
+                    DaemonResponse::CoyoteDropOpened { ref payload } => payload.clone(),
+                    _ => bail!("unexpected Coyote Drop open response from daemon"),
+                }
+            } else if env.mode == coyote_vault_core::drop_share::COYOTE_DROP_MODE_PASSPHRASE {
+                let phrase = passphrase.as_ref().map(|p| p.as_str()).unwrap_or_default();
+                let now_unix = current_unix_seconds()?;
+                Box::new(coyote_vault_core::drop_share::open_coyote_drop_passphrase(
+                    &token_buf, phrase, now_unix,
+                )?)
+            } else {
+                let session = unlock_session(cli)?;
+                let now_unix = current_unix_seconds()?;
+                Box::new(session.vault.open_coyote_drop_pqc(&token_buf, now_unix)?)
+            };
+            print_drop_field("Title", &payload.title)?;
+            print_drop_field("Username", &payload.username)?;
+            print_drop_field("Password", &payload.password)?;
+            if let Some(ref url) = payload.url {
+                print_drop_field("URL", url)?;
+            }
+            if let Some(ref note) = payload.notes {
+                print_drop_field("Notes", note)?;
+            }
+            if let Some(ref sender_note) = payload.sender_note {
+                print_drop_field("Sender note", sender_note)?;
+            }
+            if *save {
+                if let Some((ref client, _)) = daemon_handle {
+                    match client.request_detailed(&DaemonRequest::AddItem {
+                        title: payload.title.clone(),
+                        username: payload.username.clone(),
+                        password: coyote_vault_daemon::protocol::SensitiveString::new(
+                            &payload.password,
+                        ),
+                        url: payload.url.clone(),
+                        totp: payload
+                            .totp
+                            .as_deref()
+                            .map(coyote_vault_daemon::protocol::SensitiveString::new),
+                        notes: payload.notes.clone(),
+                        folder_id: None,
+                        item_type: payload.item_type,
+                        favorite: false,
+                        personal_folder_id: None,
+                        tags: Vec::new(),
+                        details: payload.details.as_ref().map(core_details_to_daemon_input),
+                        custom_fields: payload
+                            .custom_fields
+                            .iter()
+                            .map(core_custom_field_to_daemon_input)
+                            .collect(),
+                        require_step_up: false,
+                    })? {
+                        DaemonResponse::ItemAdded { id, .. } => println!("Saved as {id}"),
+                        _ => bail!("unexpected save response from daemon"),
+                    }
+                } else {
+                    let mut session = unlock_session(cli)?;
+                    cold_lock_soft_locked_daemon_for_cli_profile(cli, session.profile.profile_id)?;
+                    let mut rec = make_record(
+                        payload.title.clone(),
+                        payload.username.clone(),
+                        SecretString::from(payload.password.clone()),
+                        payload.url.clone(),
+                        payload.notes.clone(),
+                    )?;
+                    rec.item_type = payload.item_type;
+                    rec.totp = payload.totp.clone();
+                    rec.details = payload.details.clone();
+                    rec.custom_fields = payload.custom_fields.clone();
+                    let saved_id = session.vault.add_item(&rec)?;
+                    flush_cli_mutation_to_data_dir(&mut session)?;
+                    println!("Saved as {saved_id}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Executes `coyote distress` subcommands (configure, verify, status, clear) against `coyoted` or
+/// standalone local state.
 ///
 /// # Arguments
 /// * `cli` - Parsed global CLI flags for profile, keyfile, runtime, and state-directory resolution.
@@ -2167,6 +2607,7 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 client.request_detailed(&DaemonRequest::GetItem {
                     id: *id,
                     reveal: *reveal || *password_only,
+                    step_up_auth: None,
                 })?
             {
                 if *password_only {
@@ -2227,8 +2668,10 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                             ref code,
                             seconds_remaining,
                             ..
-                        } = client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })?
-                        {
+                        } = client.request_detailed(&DaemonRequest::GenerateTotp {
+                            id: *id,
+                            step_up_auth: None,
+                        })? {
                             println!("TOTP: {} (expires in {seconds_remaining}s)", code.as_str());
                         }
                     } else {
@@ -2253,8 +2696,12 @@ fn daemon_command(cli: &Cli, command: &DaemonCommand) -> anyhow::Result<()> {
                 ref code,
                 seconds_remaining,
                 ..
-            } = client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })?
-            {
+            } = request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                DaemonRequest::GenerateTotp {
+                    id: *id,
+                    step_up_auth,
+                }
+            })? {
                 if *code_only {
                     println!("{}", code.as_str());
                 } else {
@@ -2653,6 +3100,7 @@ fn file_command(cli: &Cli, command: &FileCommand) -> anyhow::Result<()> {
                         client.request_detailed(&DaemonRequest::GetItem {
                             id: parent_target,
                             reveal: false,
+                            step_up_auth: None,
                         })?
                 {
                     folder_id = item.folder_id;
@@ -4396,7 +4844,12 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
         }
         FolderCommand::UnshareItem { id } => {
             if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
-                match client.request_detailed(&DaemonRequest::UnshareFolderItem { id: *id })? {
+                match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                    DaemonRequest::UnshareFolderItem {
+                        id: *id,
+                        step_up_auth,
+                    }
+                })? {
                     DaemonResponse::ItemAdded { id: new_id } => {
                         println!("{new_id}");
                         return Ok(());
@@ -4405,50 +4858,27 @@ fn folder_command(cli: &Cli, command: &FolderCommand) -> anyhow::Result<()> {
                 }
             }
             let mut session = unlock_session(cli)?;
-            let existing = session.vault.get_item(id)?;
-            if existing.trashed_at_unix.is_some() {
-                bail!("restore item from Trash before unsharing");
-            }
-            let Some(shared_fid) = existing.folder_id else {
-                bail!("item {id} is not in a shared folder");
-            };
             let now_unix = current_unix_seconds()?;
-            let mut personal_clone = existing;
-            if personal_clone.personal_folder_id.is_some() {
-                personal_clone.personal_folder_id =
-                    session.vault.get_item_summary(id)?.personal_folder_id;
-            }
-            personal_clone.folder_id = None;
-            personal_clone.updated_at_unix = now_unix.max(personal_clone.updated_at_unix);
-            let attachments: Vec<_> = session
-                .vault
-                .list_files_filtered(Some(shared_fid), Some(*id))?
-                .into_iter()
-                .filter(|att| att.trashed_at_unix.is_none())
-                .collect();
-            let new_id = session.vault.add_item(&personal_clone)?;
-            for att in &attachments {
-                let clone_res = (|| -> anyhow::Result<Uuid> {
-                    let dec = session.vault.get_file(&att.id)?;
-                    Ok(session.vault.add_file(NewFileInput {
-                        filename: att.filename.clone(),
-                        mime_type: att.mime_type.clone(),
-                        notes: att.notes.clone(),
-                        updated_at_unix: now_unix,
-                        folder_id: None,
-                        parent_id: Some(new_id),
-                        bytes: &dec.bytes,
-                    })?)
-                })();
-                if let Err(err) = clone_res {
-                    let _ = session.vault.delete_item(&new_id);
-                    return Err(err);
+            let new_id = session.vault.unshare_item(id, now_unix)?;
+            flush_cli_mutation_to_data_dir(&mut session)?;
+            println!("{new_id}");
+            Ok(())
+        }
+        FolderCommand::UnshareFile { file_id } => {
+            if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
+                match client
+                    .request_detailed(&DaemonRequest::UnshareFolderFile { file_id: *file_id })?
+                {
+                    DaemonResponse::FileUnshared { file_id: new_id } => {
+                        println!("{new_id}");
+                        return Ok(());
+                    }
+                    _ => bail!("unexpected unshare-file response from daemon"),
                 }
             }
-            if let Err(err) = session.vault.delete_item(id) {
-                let _ = session.vault.delete_item(&new_id);
-                return Err(err.into());
-            }
+            let mut session = unlock_session(cli)?;
+            let now_unix = current_unix_seconds()?;
+            let new_id = session.vault.unshare_file(file_id, now_unix)?;
             flush_cli_mutation_to_data_dir(&mut session)?;
             println!("{new_id}");
             Ok(())
@@ -6308,6 +6738,74 @@ fn current_unix_seconds() -> anyhow::Result<i64> {
     i64::try_from(seconds).context("system timestamp exceeds supported range")
 }
 
+/// Reads a bounded non-empty regular UTF-8 file up to `max_bytes` into a `Zeroizing<String>`
+/// buffer with symlink/protected-path rejection and Unix `dev`/`ino` TOCTOU verification.
+///
+/// # Arguments
+/// * `cli` - Parsed global CLI arguments used to reject protected Coyote paths.
+/// * `path` - Filesystem path to the UTF-8 input file.
+/// * `max_bytes` - Strict upper bound on accepted byte length.
+///
+/// # Returns
+/// `Ok(Zeroizing<String>)` containing the file text, or an `anyhow::Error` if the file is
+/// missing, a symlink, overlaps protected state, empty, exceeds `max_bytes`, invalid UTF-8, or
+/// swapped during open.
+fn read_bounded_utf8_input(
+    cli: &Cli,
+    path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<Zeroizing<String>> {
+    let pre_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    if pre_metadata.file_type().is_symlink()
+        || !pre_metadata.is_file()
+        || pre_metadata.len() == 0
+        || pre_metadata.len() > max_bytes
+    {
+        bail!("input must be a non-empty regular file no larger than {max_bytes} bytes");
+    }
+    reject_protected_extension(path)?;
+    let resolved = resolve_with_existing_ancestor(path)?;
+    reject_protected_extension(&resolved)?;
+    let registry = match cli.state_dir.clone().or_else(|| default_state_dir().ok()) {
+        Some(state_dir) => VaultProfileRegistry::load(&state_dir)?,
+        None => VaultProfileRegistry::default(),
+    };
+    reject_protected_cli_path(cli, path, &registry, true)?;
+    reject_protected_cli_path(cli, &resolved, &registry, true)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("cannot access input file {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes {
+        bail!("input must be a non-empty regular file no larger than {max_bytes} bytes");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_metadata.dev() != metadata.dev() || pre_metadata.ino() != metadata.ino() {
+            bail!("input file changed during open");
+        }
+    }
+    let capacity = usize::try_from(metadata.len()).context("input exceeds address space")?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        bail!("input is empty or exceeds {max_bytes} bytes after reading");
+    }
+    let text =
+        String::from_utf8(std::mem::take(&mut *bytes)).context("input file is not valid UTF-8")?;
+    Ok(Zeroizing::new(text))
+}
+
 /// Reads a non-empty regular JSON file up to `128 MiB` into a `Zeroizing<Vec<u8>>` buffer with
 /// symlink/protected-path rejection and Unix `dev`/`ino` TOCTOU verification for shared-folder
 /// public-key, invite, and bundle files.
@@ -6840,6 +7338,13 @@ fn build_details(
                     .key_type
                     .clone()
                     .or_else(|| current.and_then(|ssh| ssh.key_type.clone())),
+                ssh_agent_enabled: if options.ssh_agent {
+                    true
+                } else if options.no_ssh_agent {
+                    false
+                } else {
+                    current.is_some_and(|ssh| ssh.ssh_agent_enabled)
+                },
             })))
         }
         ItemType::ApiCredential => {
@@ -7130,6 +7635,7 @@ fn add_cli_item(
     personal_folder: Option<Uuid>,
     generate_ssh_key: bool,
     ssh_algorithm: coyote_vault_core::ssh::SshKeyAlgorithm,
+    require_step_up: bool,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
     validate_tag_list(tags)?;
@@ -7166,6 +7672,7 @@ fn add_cli_item(
                 private_key: generated.private_key.as_str().to_owned(),
                 fingerprint: Some(generated.fingerprint),
                 key_type: Some(generated.key_type),
+                ssh_agent_enabled: options.ssh_agent,
             }))
         } else {
             build_details(cli, item_type, options, None, false, true)?
@@ -7188,6 +7695,7 @@ fn add_cli_item(
             favorite,
             personal_folder_id: personal_folder,
             tags: tags.to_vec(),
+            require_step_up,
         })?;
         if let DaemonResponse::ItemAdded { id } = response {
             println!("{id}");
@@ -7228,6 +7736,7 @@ fn add_cli_item(
             private_key: generated.private_key.as_str().to_owned(),
             fingerprint: Some(generated.fingerprint),
             key_type: Some(generated.key_type),
+            ssh_agent_enabled: options.ssh_agent,
         }))
     } else {
         build_details(cli, item_type, options, None, false, true)?
@@ -7248,6 +7757,7 @@ fn add_cli_item(
     record.favorite = favorite;
     record.personal_folder_id = personal_folder;
     record.tags = tags.to_vec();
+    record.require_step_up = require_step_up;
     let id = session.vault.add_item(&record)?;
     flush_cli_mutation_to_data_dir(&mut session)?;
     println!("{id}");
@@ -7307,6 +7817,7 @@ fn update_cli_item(
     clear_personal_folder: bool,
     clear_tags: bool,
     link_fields: &[String],
+    require_step_up_override: Option<bool>,
 ) -> anyhow::Result<()> {
     validate_rich_item_inputs(cli, options)?;
     validate_tag_list(tags)?;
@@ -7332,11 +7843,15 @@ fn update_cli_item(
         || !options.secret_fields.is_empty()
         || !options.url_fields.is_empty()
         || options.prompt_secrets
+        || require_step_up_override.is_some()
         || rich_metadata_requested(options);
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
-        let existing = match client.request_detailed(&DaemonRequest::GetItem {
-            id: *id,
-            reveal: false,
+        let existing = match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+            DaemonRequest::GetItem {
+                id: *id,
+                reveal: false,
+                step_up_auth,
+            }
         })? {
             DaemonResponse::Item { ref item } => item.clone(),
             _ => bail!("unexpected item response from daemon"),
@@ -7458,34 +7973,62 @@ fn update_cli_item(
         } else {
             None
         };
-        let response = client.request_detailed(&DaemonRequest::UpdateItem {
-            id: *id,
-            title: title.unwrap_or(&existing.title).to_owned(),
-            username: username.unwrap_or(&existing.username).to_owned(),
-            password,
-            item_type: effective_type,
-            totp,
-            details,
-            custom_fields,
-            url: url.clone().or_else(|| existing.url.clone()),
-            notes: notes.clone(),
-            keep_existing_notes: notes.is_none(),
-            folder_id: target_folder_id,
-            favorite: if unfavorite {
-                false
-            } else {
-                favorite || existing.favorite
-            },
-            personal_folder_id: resolved_personal_folder_id,
-            tags: if clear_tags {
-                Vec::new()
-            } else if tags.is_empty() {
-                existing.tags.clone()
-            } else {
-                tags.to_vec()
-            },
-            step_up_auth,
-        })?;
+        let effective_title = title.unwrap_or(&existing.title).to_owned();
+        let effective_username = username.unwrap_or(&existing.username).to_owned();
+        let effective_url = url.clone().or_else(|| existing.url.clone());
+        let effective_favorite = if unfavorite {
+            false
+        } else {
+            favorite || existing.favorite
+        };
+        let effective_tags = if clear_tags {
+            Vec::new()
+        } else if tags.is_empty() {
+            existing.tags.clone()
+        } else {
+            tags.to_vec()
+        };
+        let response = if let Some(existing_auth) = step_up_auth {
+            client.request_detailed(&DaemonRequest::UpdateItem {
+                id: *id,
+                title: effective_title,
+                username: effective_username,
+                password,
+                item_type: effective_type,
+                totp,
+                details,
+                custom_fields,
+                url: effective_url,
+                notes: notes.clone(),
+                keep_existing_notes: notes.is_none(),
+                folder_id: target_folder_id,
+                favorite: effective_favorite,
+                personal_folder_id: resolved_personal_folder_id,
+                tags: effective_tags,
+                step_up_auth: Some(existing_auth),
+                require_step_up: require_step_up_override,
+            })?
+        } else {
+            request_with_item_step_up_retry(cli, &client, |retry_auth| DaemonRequest::UpdateItem {
+                id: *id,
+                title: effective_title.clone(),
+                username: effective_username.clone(),
+                password: password.clone(),
+                item_type: effective_type,
+                totp: totp.clone(),
+                details: details.clone(),
+                custom_fields: custom_fields.clone(),
+                url: effective_url.clone(),
+                notes: notes.clone(),
+                keep_existing_notes: notes.is_none(),
+                folder_id: target_folder_id,
+                favorite: effective_favorite,
+                personal_folder_id: resolved_personal_folder_id,
+                tags: effective_tags.clone(),
+                step_up_auth: retry_auth,
+                require_step_up: require_step_up_override,
+            })?
+        };
         if let DaemonResponse::ItemUpdated { revision } = response {
             println!("Updated {id} to revision {revision}");
         }
@@ -7593,6 +8136,7 @@ fn update_cli_item(
         tags.to_vec()
     };
     record.trashed_at_unix = existing.trashed_at_unix;
+    record.require_step_up = require_step_up_override.unwrap_or(existing.require_step_up);
     let revision = session.vault.update_item(id, &record)?;
     flush_cli_mutation_to_data_dir(&mut session)?;
     println!("Updated {id} to revision {revision}");
@@ -7729,12 +8273,13 @@ fn print_daemon_paged_item_list(
             return;
         }
         println!(
-            "{} | rev {} | {}{}{} ({}){}",
+            "{} | rev {} | {}{}{}{} ({}){}",
             item.id,
             item.revision,
             sanitize_terminal_line(&item.title),
             item_type_tag(item.item_type),
             if item.has_totp { " [2fa]" } else { "" },
+            if item.has_passkey { " [passkey]" } else { "" },
             sanitize_terminal_line(&item.subtitle),
             if item.attachment_count > 0 {
                 format!(" [files: {}]", item.attachment_count)
@@ -7787,7 +8332,12 @@ fn trash_cli_command(cli: &Cli, command: &TrashCommand) -> anyhow::Result<()> {
             }
             TrashCommand::Item { id } => {
                 if let DaemonResponse::ItemUpdated { revision } =
-                    client.request_detailed(&DaemonRequest::TrashItem { id: *id })?
+                    request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                        DaemonRequest::TrashItem {
+                            id: *id,
+                            step_up_auth,
+                        }
+                    })?
                 {
                     println!("Moved {id} to Trash at revision {revision}");
                 }
@@ -8132,6 +8682,13 @@ fn build_daemon_update_details(
                     .key_type
                     .clone()
                     .or_else(|| current.and_then(|ssh| ssh.key_type.clone())),
+                ssh_agent_enabled: if options.ssh_agent {
+                    true
+                } else if options.no_ssh_agent {
+                    false
+                } else {
+                    current.is_some_and(|ssh| ssh.ssh_agent_enabled)
+                },
             })))
         }
         ItemType::ApiCredential => {
@@ -8561,6 +9118,7 @@ fn core_details_to_daemon_input(
             private_key: Some(SensitiveString::new(&ssh.private_key)),
             fingerprint: ssh.fingerprint.clone(),
             key_type: ssh.key_type.clone(),
+            ssh_agent_enabled: ssh.ssh_agent_enabled,
         }),
         ItemDetails::ApiCredential(api) => {
             ItemDetailsInput::ApiCredential(ApiCredentialDetailsInput {
@@ -8846,7 +9404,12 @@ fn import_1pux_cli(
 /// item lacks a valid TOTP secret.
 fn totp_cli_item(cli: &Cli, id: &Uuid, code_only: bool) -> anyhow::Result<()> {
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
-        match client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })? {
+        match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+            DaemonRequest::GenerateTotp {
+                id: *id,
+                step_up_auth,
+            }
+        })? {
             DaemonResponse::TotpCode {
                 ref code,
                 seconds_remaining,
@@ -8897,14 +9460,24 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
     if let Some((client, _profile)) = probe_unlocked_daemon_for_cli_profile(cli)? {
         if clear {
             if let DaemonResponse::ItemUpdated { revision } =
-                client.request_detailed(&DaemonRequest::ClearPasswordHistory { id: *id })?
+                request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                    DaemonRequest::ClearPasswordHistory {
+                        id: *id,
+                        step_up_auth,
+                    }
+                })?
             {
                 println!("Cleared password history for {id} at revision {revision}");
             }
             return Ok(());
         }
         if reveal {
-            match client.request_detailed(&DaemonRequest::GetPasswordHistory { id: *id })? {
+            match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+                DaemonRequest::GetPasswordHistory {
+                    id: *id,
+                    step_up_auth,
+                }
+            })? {
                 DaemonResponse::PasswordHistory { ref entries } => {
                     println!("Password history: {} previous entry(s)", entries.len());
                     for entry in entries {
@@ -8921,9 +9494,12 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
         }
         // When `reveal == false`, inspect `GetPasswordHistory` only when `password_history_count > 0`
         // so `0`-entry history checks never charge a Velocity Guard slot.
-        let count = match client.request_detailed(&DaemonRequest::GetItem {
-            id: *id,
-            reveal: false,
+        let count = match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+            DaemonRequest::GetItem {
+                id: *id,
+                reveal: false,
+                step_up_auth,
+            }
         })? {
             DaemonResponse::Item { ref item } => item.password_history_count,
             _ => bail!("unexpected item response from daemon"),
@@ -8932,7 +9508,12 @@ fn history_cli_item(cli: &Cli, id: &Uuid, reveal: bool, clear: bool) -> anyhow::
             println!("Password history: 0 previous entry(s)");
             return Ok(());
         }
-        match client.request_detailed(&DaemonRequest::GetPasswordHistory { id: *id })? {
+        match request_with_item_step_up_retry(cli, &client, |step_up_auth| {
+            DaemonRequest::GetPasswordHistory {
+                id: *id,
+                step_up_auth,
+            }
+        })? {
             DaemonResponse::PasswordHistory { ref entries } => {
                 println!("Password history: {} previous entry(s)", entries.len());
                 for entry in entries {
@@ -9242,6 +9823,7 @@ fn print_record_details(
 /// control/BiDi safety.
 ///
 /// # Arguments
+/// * `cli` - Parsed global CLI arguments used for interactive Step-Up prompts.
 /// * `client` - Connected `DaemonClient` holding the unlocked target profile.
 /// * `id` - UUID of the vault item to display.
 /// * `reveal` - When `true`, reveals secrets and generates a live TOTP code.
@@ -9250,15 +9832,18 @@ fn print_record_details(
 /// # Returns
 /// `Ok(())` after rendering the item, or an `anyhow::Error` on IPC or terminal safety failure.
 fn print_daemon_item_for_cli_get(
+    cli: &Cli,
     client: &DaemonClient,
     id: &Uuid,
     reveal: bool,
     password_only: bool,
 ) -> anyhow::Result<()> {
-    let DaemonResponse::Item { ref item } = client.request_detailed(&DaemonRequest::GetItem {
-        id: *id,
-        reveal: reveal || password_only,
-    })?
+    let DaemonResponse::Item { ref item } =
+        request_with_item_step_up_retry(cli, client, |step_up_auth| DaemonRequest::GetItem {
+            id: *id,
+            reveal: reveal || password_only,
+            step_up_auth,
+        })?
     else {
         bail!("unexpected item response from daemon");
     };
@@ -9299,14 +9884,26 @@ fn print_daemon_item_for_cli_get(
             println!("{}: [REDACTED]", sanitize_terminal_line(&field.label));
         }
     }
+    if let Some(ref pk) = item.passkey {
+        println!(
+            "Passkey: {} ({}, {})",
+            sanitize_terminal_line(&pk.rp_id),
+            sanitize_terminal_line(&pk.user_name),
+            sanitize_terminal_line(&pk.algorithm)
+        );
+    }
     if item.has_totp {
         if reveal {
             if let DaemonResponse::TotpCode {
                 ref code,
                 seconds_remaining,
                 ..
-            } = client.request_detailed(&DaemonRequest::GenerateTotp { id: *id })?
-            {
+            } = request_with_item_step_up_retry(cli, client, |step_up_auth| {
+                DaemonRequest::GenerateTotp {
+                    id: *id,
+                    step_up_auth,
+                }
+            })? {
                 println!("TOTP: {} (expires in {seconds_remaining}s)", code.as_str());
             }
             if let Some(totp) = &item.totp {
@@ -9384,6 +9981,7 @@ fn make_record(
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -9391,6 +9989,7 @@ fn make_record(
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     })
 }
 
@@ -9998,12 +10597,23 @@ fn export_vault_cli(
 /// * None.
 ///
 /// # Returns
-/// `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/`; `false`
-/// otherwise.
+/// `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/` AND
+/// `/proc/self/cgroup` places the process inside a `snap.*.scope` or `snap.*.service` cgroup;
+/// `false` otherwise.
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn is_confined_linux_snap() -> bool {
     std::fs::canonicalize("/proc/self/exe")
         .is_ok_and(|exe| exe.starts_with("/snap/") || exe.starts_with("/var/lib/snapd/snap/"))
+        && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cg| {
+            cg.lines().any(|line| {
+                line.splitn(3, ':').nth(2).is_some_and(|path| {
+                    path.split('/').any(|seg| {
+                        seg.starts_with("snap.")
+                            && (seg.ends_with(".scope") || seg.ends_with(".service"))
+                    })
+                })
+            })
+        })
 }
 
 /// Hardens the `coyote` CLI process against crash dumps and unprivileged debugger attachment at
@@ -10029,6 +10639,23 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
         },
         ErrorReporting::{
             WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH, WER_FAULT_REPORTING_NO_UI, WerSetFlags,
+        },
+    };
+    #[cfg(all(windows, not(debug_assertions)))]
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, LocalFree},
+        Security::Authorization::{
+            EXPLICIT_ACCESS_W, SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW, SetSecurityInfo,
+            TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        },
+        Security::{
+            ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetTokenInformation,
+            NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinCreatorOwnerRightsSid, WinLocalSystemSid,
+        },
+        System::Threading::{
+            GetCurrentProcess, OpenProcessToken, PROCESS_ALL_ACCESS,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     };
 
@@ -10065,6 +10692,114 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
             );
             let _ =
                 WerSetFlags(WER_FAULT_REPORTING_NO_UI | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH);
+            #[cfg(not(debug_assertions))]
+            {
+                let process = GetCurrentProcess();
+                let mut system_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+                let mut system_sid_len = SECURITY_MAX_SID_SIZE;
+                let mut owner_rights_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+                let mut owner_rights_len = SECURITY_MAX_SID_SIZE;
+
+                let sids_ok = CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    std::ptr::null_mut(),
+                    system_sid.as_mut_ptr().cast(),
+                    &mut system_sid_len,
+                ) != 0
+                    && CreateWellKnownSid(
+                        WinCreatorOwnerRightsSid,
+                        std::ptr::null_mut(),
+                        owner_rights_sid.as_mut_ptr().cast(),
+                        &mut owner_rights_len,
+                    ) != 0;
+
+                if sids_ok {
+                    let mut token_handle: HANDLE = std::ptr::null_mut();
+                    let mut token_user_aligned = [0u64; 32];
+                    let mut user_sid_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if OpenProcessToken(process, TOKEN_QUERY, &mut token_handle) != 0
+                        && !token_handle.is_null()
+                    {
+                        let mut ret_len = 0u32;
+                        let buf_bytes = u32::try_from(std::mem::size_of_val(&token_user_aligned))
+                            .unwrap_or(256);
+                        if GetTokenInformation(
+                            token_handle,
+                            TokenUser,
+                            token_user_aligned.as_mut_ptr().cast(),
+                            buf_bytes,
+                            &mut ret_len,
+                        ) != 0
+                        {
+                            let token_user = &*(token_user_aligned.as_ptr().cast::<TOKEN_USER>());
+                            user_sid_ptr = token_user.User.Sid;
+                        }
+                        let _ = CloseHandle(token_handle);
+                    }
+
+                    let restricted_owner_access =
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+                    let make_entry =
+                        |sid: *mut core::ffi::c_void, permissions: u32| EXPLICIT_ACCESS_W {
+                            grfAccessPermissions: permissions,
+                            grfAccessMode: SET_ACCESS,
+                            grfInheritance: NO_INHERITANCE,
+                            Trustee: TRUSTEE_W {
+                                pMultipleTrustee: std::ptr::null_mut(),
+                                MultipleTrusteeOperation: 0,
+                                TrusteeForm: TRUSTEE_IS_SID,
+                                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                                ptstrName: sid.cast(),
+                            },
+                        };
+
+                    let entries = [
+                        make_entry(system_sid.as_mut_ptr().cast(), PROCESS_ALL_ACCESS),
+                        make_entry(
+                            owner_rights_sid.as_mut_ptr().cast(),
+                            restricted_owner_access,
+                        ),
+                        make_entry(user_sid_ptr, restricted_owner_access),
+                    ];
+                    let entry_count: u32 = if user_sid_ptr.is_null() { 2 } else { 3 };
+                    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+                    let acl_rc = SetEntriesInAclW(
+                        entry_count,
+                        entries.as_ptr(),
+                        std::ptr::null(),
+                        &mut new_dacl,
+                    );
+                    if acl_rc == ERROR_SUCCESS && !new_dacl.is_null() {
+                        let sec_rc = SetSecurityInfo(
+                            process,
+                            SE_KERNEL_OBJECT,
+                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new_dacl,
+                            std::ptr::null(),
+                        );
+                        let _ = LocalFree(new_dacl.cast());
+                        if sec_rc != ERROR_SUCCESS && sec_rc != ERROR_ACCESS_DENIED {
+                            return Err(std::io::Error::from_raw_os_error(
+                                i32::try_from(sec_rc).unwrap_or(5),
+                            ))
+                            .context("failed to apply protected Windows process DACL");
+                        }
+                    } else {
+                        if !new_dacl.is_null() {
+                            let _ = LocalFree(new_dacl.cast());
+                        }
+                        return Err(std::io::Error::from_raw_os_error(
+                            i32::try_from(acl_rc).unwrap_or(5),
+                        ))
+                        .context("failed to construct Windows process DACL");
+                    }
+                } else {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to initialize well-known SIDs for Windows process DACL");
+                }
+            }
         }
     }
     Ok(())
@@ -11933,6 +12668,7 @@ mod daemon_path_tests {
                 favorite: false,
                 personal_folder_id: None,
                 tags: vec!["prod".into()],
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -12024,6 +12760,8 @@ mod daemon_path_tests {
             clear_personal_folder: false,
             clear_tags: false,
             link_fields: Vec::new(),
+            require_step_up: false,
+            no_require_step_up: false,
         }))
         .unwrap();
 
@@ -12047,6 +12785,8 @@ mod daemon_path_tests {
             clear_personal_folder: false,
             clear_tags: false,
             link_fields: Vec::new(),
+            require_step_up: false,
+            no_require_step_up: false,
         }))
         .expect_err("expected --clear-folder on shared item to bail before password prompt");
         assert!(
@@ -12065,6 +12805,7 @@ mod daemon_path_tests {
                 .request(&DaemonRequest::GetItem {
                     id: shared_item_id,
                     reveal: false,
+                    step_up_auth: None,
                 })
                 .is_err(),
             "old shared item UUID must be tombstoned"

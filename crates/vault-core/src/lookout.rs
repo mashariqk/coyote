@@ -350,6 +350,9 @@ pub enum SecretAccessKind {
     PasswordHistory,
     FileRead,
     AutofillFill,
+    DropShare,
+    SshSign,
+    PasskeySign,
 }
 
 /// Velocity threshold that tripped an immediate anti-harvesting cold lock.

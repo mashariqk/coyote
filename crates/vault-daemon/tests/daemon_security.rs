@@ -385,6 +385,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -437,6 +438,7 @@ fn test_soft_lock_drops_vault_resumes_on_biometric_and_wipes_after_three_biometr
     assert_authentication_failed(client.request(&DaemonRequest::GetItem {
         id: item_id,
         reveal: true,
+        step_up_auth: None,
     }));
     let status = match client.request(&DaemonRequest::Status).unwrap() {
         DaemonResponse::Status { ref status } => status.clone(),
@@ -982,6 +984,7 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         password: Some(SensitiveString::new("ITEM_PRIVATE_PASSWORD")),
         has_totp: false,
         totp: None,
+        require_step_up: false,
         details: None,
         custom_fields: Vec::new(),
         password_history_count: 0,
@@ -993,6 +996,7 @@ fn test_file_summary_view_and_item_view_redact_notes_in_debug() {
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        passkey: None,
     };
     let debug = format!("{item:?}");
     assert!(!debug.contains("ITEM_PRIVATE_PASSWORD"));
@@ -1107,6 +1111,7 @@ fn test_attached_file_inherits_shared_folder_from_parent_item_over_ipc() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -1455,6 +1460,7 @@ fn test_connect_vault_data_folder_recovers_lost_device_key_and_normalizes_channe
             .request(&DaemonRequest::GetItem {
                 id: item_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Recovered via Data Folder"
@@ -1962,7 +1968,11 @@ fn update_item_fields(
     username: Option<&str>,
 ) {
     let current = client
-        .request(&DaemonRequest::GetItem { id, reveal: true })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: true,
+            step_up_auth: None,
+        })
         .unwrap();
     let item = match current {
         DaemonResponse::Item { ref item } => item,
@@ -1995,13 +2005,18 @@ fn update_item_fields(
             personal_folder_id: item.personal_folder_id,
             tags: item.tags.clone(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 }
 
 fn assert_item_fields(client: &DaemonClient, id: Uuid, title: &str, username: &str) {
     let response = client
-        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: false,
+            step_up_auth: None,
+        })
         .unwrap();
     assert!(matches!(
         response,
@@ -2086,6 +2101,7 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2161,6 +2177,7 @@ fn test_directory_sync_transport_converges_concurrent_personal_and_shared_folder
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2329,6 +2346,7 @@ fn test_shared_folder_directory_sync_survives_member_revocation_epoch_rotation_a
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2480,6 +2498,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2513,6 +2532,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2531,6 +2551,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
                 private_key: Some(SensitiveString::new("PRIVATE-KEY-SECRET")),
                 fingerprint: None,
                 key_type: Some("ed25519".into()),
+                ssh_agent_enabled: false,
             })),
             custom_fields: Vec::new(),
             url: None,
@@ -2539,6 +2560,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2550,6 +2572,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         .request(&DaemonRequest::GetItem {
             id: card_id,
             reveal: false,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -2580,7 +2603,11 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
     }));
     for (id, secret_present) in [(identity_id, true), (ssh_id, true)] {
         let item = match client
-            .request(&DaemonRequest::GetItem { id, reveal: false })
+            .request(&DaemonRequest::GetItem {
+                id,
+                reveal: false,
+                step_up_auth: None,
+            })
             .unwrap()
         {
             DaemonResponse::Item { ref item } => item.clone(),
@@ -2616,6 +2643,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         personal_folder_id: None,
         tags: Vec::new(),
         step_up_auth: None,
+        require_step_up: Some(false),
     });
     assert!(matches!(
         invalid_conversion,
@@ -2629,6 +2657,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             .request(&DaemonRequest::GetItem {
                 id: identity_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item }
@@ -2652,6 +2681,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     assert!(matches!(
@@ -2659,6 +2689,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             .request(&DaemonRequest::GetItem {
                 id: identity_id,
                 reveal: true,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item }
@@ -2667,7 +2698,10 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
     ));
 
     let totp = match client
-        .request(&DaemonRequest::GenerateTotp { id: card_id })
+        .request(&DaemonRequest::GenerateTotp {
+            id: card_id,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::TotpCode { ref code, .. } => code.clone(),
@@ -2678,9 +2712,15 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
     client
         .request(&DaemonRequest::Lock { hard: false })
         .unwrap();
-    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp { id: card_id }));
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp {
+        id: card_id,
+        step_up_auth: None,
+    }));
     client.request(&DaemonRequest::Lock { hard: true }).unwrap();
-    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp { id: card_id }));
+    assert_authentication_failed(client.request(&DaemonRequest::GenerateTotp {
+        id: card_id,
+        step_up_auth: None,
+    }));
     unlock_human(&client, directory.path());
 
     let preserved = client
@@ -2701,6 +2741,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     assert!(matches!(preserved, DaemonResponse::ItemUpdated { .. }));
@@ -2708,6 +2749,7 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         .request(&DaemonRequest::GetItem {
             id: card_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -2747,12 +2789,14 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     let updated = match client
         .request(&DaemonRequest::GetItem {
             id: card_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -2769,7 +2813,10 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
         Some("hidden-value")
     );
     let history = match client
-        .request(&DaemonRequest::GetPasswordHistory { id: card_id })
+        .request(&DaemonRequest::GetPasswordHistory {
+            id: card_id,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::PasswordHistory { ref entries } => entries.clone(),
@@ -2801,12 +2848,14 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     let renamed = match client
         .request(&DaemonRequest::GetItem {
             id: card_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -2823,13 +2872,16 @@ fn test_rich_item_redaction_totp_lock_state_and_non_destructive_secret_updates()
     );
     assert!(matches!(
         client
-            .request(&DaemonRequest::ClearPasswordHistory { id: card_id })
+            .request(&DaemonRequest::ClearPasswordHistory {
+                id: card_id,
+                step_up_auth: None
+            })
             .unwrap(),
         DaemonResponse::ItemUpdated { .. }
     ));
     assert!(matches!(
         client
-            .request(&DaemonRequest::GetPasswordHistory { id: card_id })
+            .request(&DaemonRequest::GetPasswordHistory { id: card_id , step_up_auth: None })
             .unwrap(),
         DaemonResponse::PasswordHistory { ref entries } if entries.is_empty()
     ));
@@ -2896,6 +2948,7 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2921,11 +2974,16 @@ fn test_custom_field_explicit_index_never_cross_wires_hidden_secrets() {
                 personal_folder_id: None,
                 tags: Vec::new(),
                 step_up_auth: None,
+                require_step_up: Some(false),
             })
             .unwrap();
     };
     let values = || match client
-        .request(&DaemonRequest::GetItem { id, reveal: true })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: true,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::Item { ref item } => item
@@ -3178,6 +3236,7 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
             favorite: true,
             personal_folder_id: Some(folder_id),
             tags: vec!["ipc".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -3246,6 +3305,7 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
         client.request(&DaemonRequest::CopyItemSecret {
             id: item_id,
             field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+            step_up_auth: None,
         }).unwrap(),
         DaemonResponse::SecretValue { ref value } if value.as_str() == "ipc entry secret"
     ));
@@ -3253,6 +3313,7 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
         client.request(&DaemonRequest::RevealItemSecret {
             id: item_id,
             field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+            step_up_auth: None,
         }).unwrap(),
         DaemonResponse::SecretValue { ref value } if value.as_str() == "ipc entry secret"
     ));
@@ -3273,7 +3334,7 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
         DaemonResponse::Ack
     ));
     assert!(matches!(
-        client.request(&DaemonRequest::GetItem { id: item_id, reveal: false }).unwrap(),
+        client.request(&DaemonRequest::GetItem { id: item_id, reveal: false , step_up_auth: None }).unwrap(),
         DaemonResponse::Item { ref item } if item.personal_folder_id.is_none()
     ));
     client
@@ -3291,10 +3352,12 @@ fn test_personal_folder_ssh_lookout_and_targeted_secret_ipc() {
     assert_authentication_failed(client.request(&DaemonRequest::CopyItemSecret {
         id: item_id,
         field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+        step_up_auth: None,
     }));
     assert_authentication_failed(client.request(&DaemonRequest::RevealItemSecret {
         id: item_id,
         field: coyote_vault_daemon::protocol::CopySecretField::PrimarySecret,
+        step_up_auth: None,
     }));
 }
 
@@ -3607,7 +3670,11 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
         .id;
     for (id, target) in [(login_id, card_id), (card_id, login_id)] {
         let item = match client
-            .request(&DaemonRequest::GetItem { id, reveal: false })
+            .request(&DaemonRequest::GetItem {
+                id,
+                reveal: false,
+                step_up_auth: None,
+            })
             .unwrap()
         {
             DaemonResponse::Item { ref item } => item.clone(),
@@ -3621,6 +3688,7 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
         .request(&DaemonRequest::GetItem {
             id: login_id,
             reveal: false,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -3633,6 +3701,7 @@ fn test_one_pux_full_graph_import_and_adversarial_archives() {
         .request(&DaemonRequest::GetItem {
             id: card_id,
             reveal: false,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -3783,6 +3852,7 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -3796,7 +3866,11 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
         DaemonResponse::ItemUpdated { revision: 2 }
     ));
     let item = match client
-        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: false,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::Item { ref item } => item.clone(),
@@ -3847,7 +3921,14 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
             file_id: attached_file,
         })
         .unwrap();
-    assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
+    assert!(
+        client
+            .request(&DaemonRequest::TrashItem {
+                id,
+                step_up_auth: None
+            })
+            .is_ok()
+    );
     // Editing or favoriting a trashed item is rejected until restored from Trash.
     assert!(matches!(
         client.request_detailed(&DaemonRequest::UpdateItem {
@@ -3867,6 +3948,7 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         }),
         Err(DaemonClientError::Remote {
             kind: DaemonErrorKind::InvalidInput,
@@ -3884,7 +3966,14 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
         }) if message.contains("restore item from Trash before editing")
     ));
     assert!(client.request(&DaemonRequest::RestoreItem { id }).is_ok());
-    assert!(client.request(&DaemonRequest::TrashItem { id }).is_ok());
+    assert!(
+        client
+            .request(&DaemonRequest::TrashItem {
+                id,
+                step_up_auth: None
+            })
+            .is_ok()
+    );
     assert!(matches!(
         client.request(&DaemonRequest::EmptyTrash).unwrap(),
         DaemonResponse::TrashEmptied { purged: 2 }
@@ -3897,7 +3986,10 @@ fn test_trash_favorite_and_empty_trash_require_unlocked_ipc_sessions() {
             id,
             favorite: false,
         },
-        DaemonRequest::TrashItem { id },
+        DaemonRequest::TrashItem {
+            id,
+            step_up_auth: None,
+        },
         DaemonRequest::RestoreItem { id },
         DaemonRequest::EmptyTrash,
     ] {
@@ -3964,6 +4056,7 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -3986,7 +4079,11 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
     }
     assert!(found, "peer did not receive the automatic outbound bundle");
     let original = match client_a
-        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: false,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::Item { ref item } => item.clone(),
@@ -4010,6 +4107,7 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
             personal_folder_id: original.personal_folder_id,
             tags: original.tags.clone(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     let mut updated = false;
@@ -4027,7 +4125,12 @@ fn test_automatic_directory_sync_converges_without_preventing_idle_lock() {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(updated, "peer did not receive the edited item");
-    client_a.request(&DaemonRequest::TrashItem { id }).unwrap();
+    client_a
+        .request(&DaemonRequest::TrashItem {
+            id,
+            step_up_auth: None,
+        })
+        .unwrap();
     let mut trashed = false;
     for _ in 0..150 {
         if let DaemonResponse::Items { ref items } = client_b
@@ -4105,6 +4208,7 @@ fn add_sync_item(client: &DaemonClient, title: &str) -> Uuid {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -4115,7 +4219,11 @@ fn add_sync_item(client: &DaemonClient, title: &str) -> Uuid {
 
 fn update_sync_password(client: &DaemonClient, id: Uuid, password: &str) {
     let current = match client
-        .request(&DaemonRequest::GetItem { id, reveal: false })
+        .request(&DaemonRequest::GetItem {
+            id,
+            reveal: false,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::Item { ref item } => item.clone(),
@@ -4140,6 +4248,7 @@ fn update_sync_password(client: &DaemonClient, id: Uuid, password: &str) {
                 personal_folder_id: current.personal_folder_id,
                 tags: current.tags.clone(),
                 step_up_auth: None,
+                require_step_up: Some(false),
             })
             .unwrap(),
         DaemonResponse::ItemUpdated { revision: 2 }
@@ -4281,7 +4390,11 @@ fn test_blind_sync_single_password_edit_does_not_rewrite_cas_blobs() {
     let mut synchronized = false;
     for _ in 0..200 {
         if let DaemonResponse::Item { ref item } = client_b
-            .request(&DaemonRequest::GetItem { id, reveal: true })
+            .request(&DaemonRequest::GetItem {
+                id,
+                reveal: true,
+                step_up_auth: None,
+            })
             .unwrap()
         {
             synchronized = item.revision == 2
@@ -4573,7 +4686,7 @@ fn test_password_rotation_rotates_capsule_and_bad_bootstrap_writes_nothing() {
         (1, 0)
     );
     assert!(
-        matches!(client_c.request(&DaemonRequest::GetItem { id, reveal: false }).unwrap(),
+        matches!(client_c.request(&DaemonRequest::GetItem { id, reveal: false , step_up_auth: None }).unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Capsule rotation")
     );
 }
@@ -4725,6 +4838,7 @@ fn test_lookout_ipc_detects_actionable_issues_without_secret_leakage() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -4788,7 +4902,10 @@ fn test_lookout_ipc_detects_actionable_issues_without_secret_leakage() {
         None,
     );
     client
-        .request(&DaemonRequest::TrashItem { id: trashed })
+        .request(&DaemonRequest::TrashItem {
+            id: trashed,
+            step_up_auth: None,
+        })
         .unwrap();
     let response = client
         .request(&DaemonRequest::AuditLookout {
@@ -4976,7 +5093,8 @@ fn test_concurrent_compaction_and_readers_converge_without_rewriting_cas_chunks(
             client(root)
                 .request(&DaemonRequest::GetItem {
                     id: item,
-                    reveal: false
+                    reveal: false,
+                    step_up_auth: None,
                 })
                 .unwrap(),
             DaemonResponse::Item { .. }
@@ -5393,6 +5511,7 @@ fn exercise_distress_wipe() {
         .request(&DaemonRequest::GetItem {
             id: item_id,
             reveal: false,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -5491,6 +5610,7 @@ fn test_immutable_cyq1_password_rotation_and_recovery_rotation_cover_data_folder
             .request(&DaemonRequest::GetItem {
                 id: item_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Immutable recovery lifecycle"
@@ -5734,6 +5854,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
                 favorite: idx == 1,
                 personal_folder_id: None,
                 tags: vec!["prod".into()],
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -5785,6 +5906,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
             .request(&DaemonRequest::GetItem {
                 id: *item_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap();
     }
@@ -5809,22 +5931,28 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
             .request(&DaemonRequest::GetItem {
                 id: ids[0],
                 reveal: true,
+                step_up_auth: None,
             })
             .unwrap();
         client
             .request(&DaemonRequest::CopyItemSecret {
                 id: ids[0],
                 field: CopySecretField::PrimarySecret,
+                step_up_auth: None,
             })
             .unwrap();
         client
             .request(&DaemonRequest::RevealItemSecret {
                 id: ids[0],
                 field: CopySecretField::CustomField { index: 0 },
+                step_up_auth: None,
             })
             .unwrap();
         client
-            .request(&DaemonRequest::GenerateTotp { id: ids[0] })
+            .request(&DaemonRequest::GenerateTotp {
+                id: ids[0],
+                step_up_auth: None,
+            })
             .unwrap();
     }
     client
@@ -5856,6 +5984,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
                 .request_detailed(&DaemonRequest::CopyItemSecret {
                     id: *item_id,
                     field: CopySecretField::PrimarySecret,
+                    step_up_auth: None,
                 })
                 .unwrap(),
             DaemonResponse::SecretValue { .. }
@@ -5899,6 +6028,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
         .request_detailed(&DaemonRequest::CopyItemSecret {
             id: ids[9],
             field: CopySecretField::PrimarySecret,
+            step_up_auth: None,
         })
         .err()
         .expect("tenth distinct item in 10s burst window must cold-lock");
@@ -5960,6 +6090,7 @@ fn test_anti_harvesting_velocity_guard_blocks_sixth_item_drops_soft_capsule_and_
             personal_folder_id: None,
             tags: vec!["prod".into()],
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -6089,6 +6220,7 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
             favorite: true,
             personal_folder_id: Some(personal_folder),
             tags: vec!["work".into(), "git".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -6115,6 +6247,7 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
             personal_folder_id: Some(personal_folder),
             tags: vec!["work".into(), "git".into()],
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -6147,6 +6280,7 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
             favorite: false,
             personal_folder_id: None,
             tags: vec!["finance".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -6310,6 +6444,7 @@ fn test_step_up_lookout_and_multi_format_export_isolation_and_1pux_csv_roundtrip
         .request(&DaemonRequest::GetItem {
             id: imported_gh.id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -6545,6 +6680,7 @@ fn test_distress_pin_fault_injection_forces_header_shred_fallback_and_retries_ac
             .request(&DaemonRequest::GetItem {
                 id: item_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Distress Fault-Injected Item"
@@ -6748,6 +6884,7 @@ fn test_blind_pool_preserves_unrecognized_peer_arrivals_and_verifies_existing_ob
             .request(&DaemonRequest::GetItem {
                 id: bob_item,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Peer Arrival After Snapshot"
@@ -6836,9 +6973,11 @@ fn test_background_sync_surfaces_corrupt_objects_retries_transient_io_and_comple
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             },
         })
         .collect::<Vec<_>>();
@@ -7150,6 +7289,7 @@ fn test_biometric_step_up_cryptographic_verification_and_export_safety_disclosur
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -7174,6 +7314,7 @@ fn test_biometric_step_up_cryptographic_verification_and_export_safety_disclosur
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     let attachment = directory.path().join("w2.pdf");
@@ -7533,6 +7674,7 @@ fn shared_folder_promotion_and_invite_require_human_step_up() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -7575,6 +7717,7 @@ fn shared_folder_promotion_and_invite_require_human_step_up() {
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -7598,6 +7741,7 @@ fn shared_folder_promotion_and_invite_require_human_step_up() {
                 personal_folder_id: None,
                 tags: Vec::new(),
                 step_up_auth: make_rejected(),
+                require_step_up: Some(false),
             }),
             Err(DaemonClientError::Remote {
                 kind: DaemonErrorKind::StepUpRequired,
@@ -7641,6 +7785,7 @@ fn shared_folder_promotion_and_invite_require_human_step_up() {
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: human_step_up(),
+            require_step_up: Some(false),
         })
         .unwrap();
     alice_client
@@ -7661,6 +7806,7 @@ fn shared_folder_promotion_and_invite_require_human_step_up() {
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     alice_client
@@ -7999,6 +8145,7 @@ fn revoked_member_poisoned_shard_does_not_block_valid_shared_sync_or_push() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8097,6 +8244,7 @@ fn revoked_member_poisoned_shard_does_not_block_valid_shared_sync_or_push() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8160,6 +8308,7 @@ fn get_item_unrevealed_redacts_secure_note_and_preserves_note_on_metadata_edit()
             favorite: false,
             personal_folder_id: None,
             tags: vec!["seed".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8172,6 +8321,7 @@ fn get_item_unrevealed_redacts_secure_note_and_preserves_note_on_metadata_edit()
         .request(&DaemonRequest::GetItem {
             id: note_id,
             reveal: false,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -8204,6 +8354,7 @@ fn get_item_unrevealed_redacts_secure_note_and_preserves_note_on_metadata_edit()
             personal_folder_id: None,
             tags: vec!["seed".into(), "cold-storage".into()],
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -8211,6 +8362,7 @@ fn get_item_unrevealed_redacts_secure_note_and_preserves_note_on_metadata_edit()
         .request(&DaemonRequest::GetItem {
             id: note_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -8253,6 +8405,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -8268,6 +8421,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
             .request(&DaemonRequest::GetItem {
                 id: *id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap()
         {
@@ -8284,6 +8438,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
                 .request(&DaemonRequest::RevealItemSecret {
                     id: *id,
                     field: CopySecretField::PrimarySecret,
+                    step_up_auth: None,
                 })
                 .unwrap();
         } else {
@@ -8291,6 +8446,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
                 .request(&DaemonRequest::CopyItemSecret {
                     id: *id,
                     field: CopySecretField::PrimarySecret,
+                    step_up_auth: None,
                 })
                 .unwrap();
         }
@@ -8298,6 +8454,7 @@ fn reveal_secure_note_accounts_as_secret_reveal_in_harvest_monitor() {
     let tenth = client.request_detailed(&DaemonRequest::RevealItemSecret {
         id: note_ids[9],
         field: CopySecretField::PrimarySecret,
+        step_up_auth: None,
     });
     assert!(matches!(
         tenth,
@@ -8462,6 +8619,7 @@ fn export_vault_preserves_active_attachment_when_parent_item_is_trashed() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8489,7 +8647,10 @@ fn export_vault_preserves_active_attachment_when_parent_item_is_trashed() {
     // Trash parent (cascading to child), then explicitly restore ONLY the attachment so the
     // attachment is active while its parent item remains in Trash!
     client
-        .request(&DaemonRequest::TrashItem { id: parent_id })
+        .request(&DaemonRequest::TrashItem {
+            id: parent_id,
+            step_up_auth: None,
+        })
         .unwrap();
     client
         .request(&DaemonRequest::RestoreFile { file_id })
@@ -8648,6 +8809,7 @@ fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata()
             favorite: false,
             personal_folder_id: None,
             tags: vec!["release".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8679,6 +8841,7 @@ fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata()
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -8705,6 +8868,7 @@ fn test_twelve_mib_file_attachment_ipc_roundtrip_and_item_size_expiry_metadata()
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9431,6 +9595,7 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9452,6 +9617,7 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9473,6 +9639,7 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9480,7 +9647,10 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
         _ => unreachable!(),
     };
     client
-        .request(&DaemonRequest::TrashItem { id: trashed_id })
+        .request(&DaemonRequest::TrashItem {
+            id: trashed_id,
+            step_up_auth: None,
+        })
         .unwrap();
 
     // `StartBreachAudit` without Step-Up before `AuditLookout` is rejected with `StepUpRequired`.
@@ -9549,6 +9719,7 @@ fn integration_settings_sync_without_raw_key_projection_and_raw_dump_breach_audi
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     let after_rotate = match client
@@ -9872,6 +10043,7 @@ fn real_world_1pux_with_dir_entries_v2_header_crlf_ssh_and_duplicate_uuids_impor
         .request(&DaemonRequest::GetItem {
             id: login_summary.id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -9944,6 +10116,7 @@ fn ipc_kdbx_v4_import_preserves_groups_recycle_bin_totp_attachments_and_cold_unl
             favorite: true,
             personal_folder_id: Some(work_folder),
             tags: vec!["database".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9977,6 +10150,7 @@ fn ipc_kdbx_v4_import_preserves_groups_recycle_bin_totp_attachments_and_cold_unl
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -9984,7 +10158,10 @@ fn ipc_kdbx_v4_import_preserves_groups_recycle_bin_totp_attachments_and_cold_unl
         _ => unreachable!(),
     };
     client
-        .request(&DaemonRequest::TrashItem { id: trashed_id })
+        .request(&DaemonRequest::TrashItem {
+            id: trashed_id,
+            step_up_auth: None,
+        })
         .unwrap();
 
     let kdbx_path = dir.path().join("import-source.kdbx");
@@ -10555,6 +10732,7 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: coyote_vault_core::sync::HlcTimestamp::default(),
                 clocks: None,
                 shared_folder: None,
@@ -10562,6 +10740,7 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             })
             .collect::<Vec<_>>();
         direct_vault.import_items(&batch).unwrap();
@@ -10597,6 +10776,7 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
             .request(&DaemonRequest::GetItem {
                 id: last_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap();
         let item = match response {
@@ -10621,6 +10801,7 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
                 personal_folder_id: item.personal_folder_id,
                 tags: item.tags.clone(),
                 step_up_auth: None,
+                require_step_up: Some(false),
             })
             .unwrap();
     }
@@ -10692,6 +10873,7 @@ fn test_o1_daemon_status_single_item_mutations_and_shared_folder_delta_push() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -10992,6 +11174,7 @@ fn query_items_get_item_summaries_and_get_linked_items_enforce_bounds_without_se
             favorite: false,
             personal_folder_id: None,
             tags: vec!["infra".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -11018,6 +11201,7 @@ fn query_items_get_item_summaries_and_get_linked_items_enforce_bounds_without_se
             favorite: true,
             personal_folder_id: None,
             tags: vec!["prod".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -11372,6 +11556,7 @@ fn shared_folder_mutation_uses_summary_without_full_record_decrypt() {
                 favorite: false,
                 personal_folder_id: None,
                 tags: vec!["prod".into()],
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -11423,7 +11608,10 @@ fn shared_folder_mutation_uses_summary_without_full_record_decrypt() {
     // 2. `TrashItem` and `RestoreItem` must likewise perform strictly 1 record decryption each.
     db_decrypts.reset();
     match client
-        .request(&DaemonRequest::TrashItem { id: target_id })
+        .request(&DaemonRequest::TrashItem {
+            id: target_id,
+            step_up_auth: None,
+        })
         .unwrap()
     {
         DaemonResponse::ItemUpdated { revision } => assert_eq!(revision, 3),
@@ -11444,7 +11632,10 @@ fn shared_folder_mutation_uses_summary_without_full_record_decrypt() {
     // 3. Trash `second_id` and run `EmptyTrash`: must decrypt only the 1 trashed row and keep
     // `VaultSummaryIndex` warm (`0` decrypts on the subsequent `QueryItems` call!).
     let _ = client
-        .request(&DaemonRequest::TrashItem { id: second_id })
+        .request(&DaemonRequest::TrashItem {
+            id: second_id,
+            step_up_auth: None,
+        })
         .unwrap();
     db_decrypts.reset();
     match client.request(&DaemonRequest::EmptyTrash).unwrap() {
@@ -11585,6 +11776,7 @@ fn breach_audit_cancels_mid_password_prefix_loop_immediately_on_lock() {
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap();
     }
@@ -11864,6 +12056,7 @@ fn breach_cache_retains_all_findings_at_10k_items_and_prioritizes_compromised_en
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -12076,6 +12269,7 @@ fn create_private_directory_hardens_every_newly_created_ancestor_component() {
             favorite: true,
             personal_folder_id: None,
             tags: vec!["ops".into()],
+            require_step_up: false,
         })
         .unwrap();
 
@@ -12172,6 +12366,7 @@ fn get_breach_audit_status_polls_decrypt_zero_vault_items_when_projection_is_cac
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -12310,6 +12505,7 @@ fn get_breach_audit_status_polls_decrypt_zero_vault_items_when_projection_is_cac
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     warm_counter.reset();
@@ -12477,6 +12673,7 @@ fn external_cli_write_while_daemon_unlocked_flushes_outbound_sync_and_advances_g
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: coyote_vault_core::sync::HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -12484,6 +12681,7 @@ fn external_cli_write_while_daemon_unlocked_flushes_outbound_sync_and_advances_g
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         };
         let id = external_vault.add_item(&rec).unwrap();
         assert!(external_vault.has_pending_outbound_sync().unwrap());
@@ -12628,6 +12826,7 @@ fn shared_folder_dirty_state_survives_daemon_restart_profile_switch_and_external
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -12735,6 +12934,7 @@ fn shared_folder_dirty_state_survives_daemon_restart_profile_switch_and_external
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -12807,6 +13007,7 @@ fn shared_folder_dirty_state_survives_daemon_restart_profile_switch_and_external
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -12814,6 +13015,7 @@ fn shared_folder_dirty_state_survives_daemon_restart_profile_switch_and_external
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         };
         ext_vault.add_item(&rec).unwrap();
         assert!(!ext_vault.pending_shared_folder_pushes().unwrap().is_empty());
@@ -12880,6 +13082,7 @@ fn breach_status_after_item_edit_decrypts_only_compromised_items_and_zero_when_a
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -12968,6 +13171,7 @@ fn breach_status_after_item_edit_decrypts_only_compromised_items_and_zero_when_a
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -13088,6 +13292,7 @@ fn breach_status_after_item_edit_decrypts_only_compromised_items_and_zero_when_a
             personal_folder_id: None,
             tags: Vec::new(),
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
 
@@ -13733,6 +13938,7 @@ fn archive_worker_handles_large_binary_attachments_and_updates_summary_index_inc
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap();
     }
@@ -13993,6 +14199,7 @@ fn rotate_recovery_kit_distress_pin_executes_without_deadlock_and_harvest_lock_p
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -14006,12 +14213,14 @@ fn rotate_recovery_kit_distress_pin_executes_without_deadlock_and_harvest_lock_p
             .request(&DaemonRequest::CopyItemSecret {
                 id: *id,
                 field: CopySecretField::PrimarySecret,
+                step_up_auth: None,
             })
             .unwrap();
     }
     let tenth_err = match client.request_detailed(&DaemonRequest::CopyItemSecret {
         id: item_ids[9],
         field: CopySecretField::PrimarySecret,
+        step_up_auth: None,
     }) {
         Err(err) => err,
         Ok(_) => panic!("10th distinct secret read in 10s must trip Velocity Guard"),
@@ -14217,6 +14426,7 @@ fn distress_and_hard_lock_return_promptly_even_when_sync_lock_is_held_by_stalled
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap();
 
@@ -14325,6 +14535,7 @@ fn distress_and_hard_lock_return_promptly_even_when_sync_lock_is_held_by_stalled
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap();
     {
@@ -14538,6 +14749,7 @@ fn stalled_sync_on_profile_a_never_blocks_hard_lock_or_unlocking_profile_b() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap();
 
@@ -14607,6 +14819,7 @@ fn stalled_sync_on_profile_a_never_blocks_hard_lock_or_unlocking_profile_b() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap();
     client
@@ -14718,6 +14931,7 @@ fn noop_sync_merge_and_tombstone_compaction_preserve_warm_summary_and_breach_cac
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -14732,7 +14946,10 @@ fn noop_sync_merge_and_tombstone_compaction_preserve_warm_summary_and_breach_cac
     }
     // Create an expired tombstone by deleting `doomed_id`, then lock briefly to seed `breach_cache`.
     client
-        .request(&DaemonRequest::DeleteItem { id: doomed_id })
+        .request(&DaemonRequest::DeleteItem {
+            id: doomed_id,
+            step_up_auth: None,
+        })
         .unwrap();
     client
         .request(&DaemonRequest::SyncDataDirectory {
@@ -14924,6 +15141,7 @@ fn reconnecting_active_profile_closes_session_handle_before_cache_unlink() {
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap();
     }
@@ -15569,6 +15787,7 @@ fn bootstrap_create_and_connect_abort_and_roll_back_on_concurrent_distress_and_v
             .request(&DaemonRequest::GetItem {
                 id: synced_item_id,
                 reveal: false,
+                step_up_auth: None,
             })
             .unwrap(),
         DaemonResponse::Item { ref item } if item.title == "Distress Epoch Bootstrap Survivor"
@@ -16328,6 +16547,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             favorite: true,
             personal_folder_id: None,
             tags: vec!["infra".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -16407,6 +16627,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -16868,6 +17089,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         .request(&DaemonRequest::GetItem {
             id: personal_item_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -16903,6 +17125,7 @@ fn emergency_recovery_2of3_and_1of1_end_to_end_with_post_recovery_cutover_and_sh
         .request(&DaemonRequest::GetItem {
             id: shared_item_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -17605,6 +17828,7 @@ fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_mani
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -17626,6 +17850,7 @@ fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_mani
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -17650,10 +17875,14 @@ fn emergency_policy_and_guardian_pass_preserve_100k_o1_hot_paths_and_cached_mani
             personal_folder_id: None,
             tags: vec!["ops".into()],
             step_up_auth: None,
+            require_step_up: Some(false),
         })
         .unwrap();
     main_cli
-        .request(&DaemonRequest::TrashItem { id: trashed_item })
+        .request(&DaemonRequest::TrashItem {
+            id: trashed_item,
+            step_up_auth: None,
+        })
         .unwrap();
     main_cli
         .request(&DaemonRequest::CompactDataDirectory)
@@ -19052,4 +19281,844 @@ fn emergency_policy_threshold_or_cooldown_change_rotates_locator_and_daemon_rest
     );
 
     owner_srv.stop();
+}
+
+#[test]
+fn phase_3b_item_step_up_leases_unshare_file_and_coyote_drop() {
+    use coyote_vault_core::drop_share::CoyoteDropTtl;
+    use coyote_vault_core::envelope::ItemType;
+    use coyote_vault_daemon::protocol::{CopySecretField, DaemonErrorKind, StepUpAuth};
+
+    let root = tempfile::TempDir::new().unwrap();
+    let start_test_node = |node_root: &Path| {
+        fs::create_dir_all(node_root).unwrap();
+        let mut cfg = sync_config(node_root);
+        cfg.auto_sync_interval = Duration::from_secs(3600);
+        let bio = Arc::new(SimulatedBiometricProvider::new());
+        let kc: Arc<dyn coyote_vault_daemon::keychain::KeychainProvider> =
+            Arc::new(SimulatedKeychainProvider::new());
+        let srv = DaemonServer::start_with_all_providers(
+            cfg,
+            bio,
+            Arc::clone(&kc),
+            Arc::new(SimulatedHardwareFactory),
+        )
+        .unwrap();
+        let cli = crate::client(node_root);
+        (srv, cli, kc)
+    };
+    let make_creds = |pw: &str, kp: &Path| FactorCredentials {
+        master_password: SensitiveString::new(pw),
+        keyfile_paths: vec![kp.to_path_buf()],
+        default_keyfile_path: None,
+        use_yubikey: false,
+        yubikey_serial: None,
+        fido2_pin: None,
+    };
+    let owner_root = root.path().join("owner");
+    let owner_data = root.path().join("owner-data");
+    let recip_root = root.path().join("recipient");
+    let recip_data = root.path().join("recipient-data");
+
+    let (mut owner_srv, owner_cli, _) = start_test_node(&owner_root);
+    let owner_key = owner_root.join("owner.key");
+    let (owner_profile, _, _) = initialize_in_data_dir(
+        &owner_cli,
+        &owner_root,
+        &owner_data,
+        Some(owner_key.clone()),
+        false,
+    );
+
+    let (mut recip_srv, recip_cli, _) = start_test_node(&recip_root);
+    let recip_key = recip_root.join("recip.key");
+    let _ = initialize_in_data_dir(&recip_cli, &recip_root, &recip_data, Some(recip_key), false);
+    let contact_card = root.path().join("recipient.coyote-contact");
+    recip_cli
+        .request(&DaemonRequest::ExportContactCardToPath {
+            out_path: contact_card.clone(),
+        })
+        .unwrap();
+
+    // 1. Add a `require_step_up = true` login item with TOTP.
+    let protected_id = match owner_cli
+        .request(&DaemonRequest::AddItem {
+            title: "Bank Root".into(),
+            username: "ceo".into(),
+            password: SensitiveString::new("super-secret-bank-pw"),
+            item_type: ItemType::Login,
+            totp: Some(SensitiveString::new("JBSWY3DPEHPK3PXP")),
+            details: None,
+            custom_fields: Vec::new(),
+            url: Some("https://bank.example.com".into()),
+            notes: Some("top secret".into()),
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+
+    // Promote it into a shared folder (with human Step-Up) to test `UnshareFolderItem` too.
+    let shared_fid = match owner_cli
+        .request(&DaemonRequest::CreateSharedFolder {
+            name: "Board".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FolderCreated { folder_id } => folder_id,
+        _ => unreachable!(),
+    };
+    let make_step_up = || StepUpAuth::HumanCredentials {
+        credentials: make_creds(HUMAN_PASSWORD, &owner_key),
+    };
+    owner_cli
+        .request(&DaemonRequest::UpdateItem {
+            id: protected_id,
+            title: "Bank Root".into(),
+            username: "ceo".into(),
+            password: None,
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://bank.example.com".into()),
+            notes: None,
+            keep_existing_notes: true,
+            folder_id: Some(shared_fid),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: Some(true),
+            step_up_auth: Some(make_step_up()),
+        })
+        .unwrap();
+
+    // 2. Assert every protected read/mutation fails with `StepUpRequired` when no lease is active.
+    let assert_step_up_required = |req: &DaemonRequest| {
+        let Err(err) = owner_cli.request_detailed(req) else {
+            panic!("expected StepUpRequired");
+        };
+        assert_eq!(
+            err.kind(),
+            Some(DaemonErrorKind::StepUpRequired),
+            "expected StepUpRequired, got {err:?}"
+        );
+    };
+    assert_step_up_required(&DaemonRequest::GetItem {
+        id: protected_id,
+        reveal: false,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::GetItem {
+        id: protected_id,
+        reveal: true,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::CopyItemSecret {
+        id: protected_id,
+        field: CopySecretField::PrimarySecret,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::GenerateTotp {
+        id: protected_id,
+        step_up_auth: None,
+    });
+    // Micro-Invariant #2: attempting to flip `require_step_up = false` without Step-Up MUST fail.
+    assert_step_up_required(&DaemonRequest::UpdateItem {
+        id: protected_id,
+        title: "Bank Root".into(),
+        username: "ceo".into(),
+        password: None,
+        item_type: ItemType::Login,
+        totp: None,
+        details: None,
+        custom_fields: None,
+        url: Some("https://bank.example.com".into()),
+        notes: None,
+        keep_existing_notes: true,
+        folder_id: Some(shared_fid),
+        favorite: false,
+        personal_folder_id: None,
+        tags: Vec::new(),
+        require_step_up: Some(false),
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::TrashItem {
+        id: protected_id,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::DeleteItem {
+        id: protected_id,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::UnshareFolderItem {
+        id: protected_id,
+        step_up_auth: None,
+    });
+    assert_step_up_required(&DaemonRequest::CreateCoyoteDrop {
+        item_id: protected_id,
+        recipient_contact_path: None,
+        use_passphrase: true,
+        ttl: CoyoteDropTtl::OneHour,
+        sender_note: None,
+        output_path: None,
+        step_up_auth: None,
+    });
+
+    // 3. `AuthorizeItemStepUp` installs a 60s lease that permits access & drop creation.
+    owner_cli
+        .request(&DaemonRequest::AuthorizeItemStepUp {
+            item_id: protected_id,
+            step_up_auth: make_step_up(),
+        })
+        .unwrap();
+    let item_view = match owner_cli
+        .request(&DaemonRequest::GetItem {
+            id: protected_id,
+            reveal: true,
+            step_up_auth: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::Item { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(item_view.require_step_up);
+    assert_eq!(
+        item_view.password.as_ref().map(SensitiveString::as_str),
+        Some("super-secret-bank-pw")
+    );
+
+    // 4. Create PQC + passphrase Coyote Drops; passphrase drop MUST open even while locked!
+    let drop_out = root.path().join("bank.coyote-drop");
+    let (pqc_token, _, _) = match owner_cli
+        .request(&DaemonRequest::CreateCoyoteDrop {
+            item_id: protected_id,
+            recipient_contact_path: Some(contact_card),
+            use_passphrase: false,
+            ttl: CoyoteDropTtl::TwentyFourHours,
+            sender_note: Some("For board review".into()),
+            output_path: Some(drop_out.clone()),
+            step_up_auth: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CoyoteDropCreated {
+            ref token,
+            ref passphrase,
+            expires_at_unix,
+            ref output_path,
+        } => {
+            assert!(passphrase.is_none());
+            assert!(output_path.is_some());
+            (token.clone(), expires_at_unix, output_path.clone())
+        }
+        _ => unreachable!(),
+    };
+    let (phrase_token, phrase) = match owner_cli
+        .request(&DaemonRequest::CreateCoyoteDrop {
+            item_id: protected_id,
+            recipient_contact_path: None,
+            use_passphrase: true,
+            ttl: CoyoteDropTtl::OneHour,
+            sender_note: None,
+            output_path: None,
+            step_up_auth: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CoyoteDropCreated {
+            ref token,
+            ref passphrase,
+            ..
+        } => (
+            token.clone(),
+            passphrase
+                .clone()
+                .expect("passphrase mode returns 5 EFF words"),
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!(phrase.as_str().split('-').count(), 5);
+
+    // Recipient opens PQC drop from saved `.coyote-drop` file.
+    let pqc_opened = match recip_cli
+        .request(&DaemonRequest::OpenCoyoteDrop {
+            token_or_path: SensitiveString::new(drop_out.to_string_lossy().as_ref()),
+            passphrase: None,
+        })
+        .unwrap()
+    {
+        DaemonResponse::CoyoteDropOpened { ref payload } => payload.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(pqc_opened.password, "super-secret-bank-pw");
+    assert_eq!(pqc_opened.sender_note.as_deref(), Some("For board review"));
+    assert!(pqc_token.as_str().starts_with("CYDP1-"));
+
+    // Locking clears the 60s Step-Up lease immediately, and passphrase drop opens while LOCKED.
+    owner_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    let locked_opened = match owner_cli
+        .request(&DaemonRequest::OpenCoyoteDrop {
+            token_or_path: phrase_token,
+            passphrase: Some(phrase),
+        })
+        .unwrap()
+    {
+        DaemonResponse::CoyoteDropOpened { ref payload } => payload.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(locked_opened.password, "super-secret-bank-pw");
+
+    // Re-unlock: lease MUST be cleared after Lock.
+    owner_cli
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(owner_profile.profile_id),
+            credentials: make_creds(HUMAN_PASSWORD, &owner_key),
+            target_slot_id: None,
+        })
+        .unwrap();
+    assert_step_up_required(&DaemonRequest::GetItem {
+        id: protected_id,
+        reveal: false,
+        step_up_auth: None,
+    });
+
+    // 5. H2: `AddFileFromPath`, `GetFileBytes`, `TrashFile`, `DeleteFile`, and `UnshareFolderFile`
+    //    on a file attached to a `require_step_up` parent MUST fail closed without the parent lease.
+    let src_file = root.path().join("attached.txt");
+    fs::write(&src_file, b"shared file payload").unwrap();
+    assert_step_up_required(&DaemonRequest::AddFileFromPath {
+        input_path: src_file.clone(),
+        filename: "attached.txt".into(),
+        mime_type: "text/plain".into(),
+        notes: None,
+        folder_id: Some(shared_fid),
+        parent_id: Some(protected_id),
+    });
+    owner_cli
+        .request(&DaemonRequest::AuthorizeItemStepUp {
+            item_id: protected_id,
+            step_up_auth: make_step_up(),
+        })
+        .unwrap();
+    let shared_file_id = match owner_cli
+        .request(&DaemonRequest::AddFileFromPath {
+            input_path: src_file,
+            filename: "attached.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            folder_id: Some(shared_fid),
+            parent_id: Some(protected_id),
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileAdded { id, .. } => id,
+        _ => unreachable!(),
+    };
+    // M8: `UpdateItem` with `require_step_up: None` MUST preserve `existing.require_step_up == true`.
+    owner_cli
+        .request(&DaemonRequest::UpdateItem {
+            id: protected_id,
+            title: "Bank Root".into(),
+            username: "ceo".into(),
+            password: None,
+            item_type: ItemType::Login,
+            totp: None,
+            details: None,
+            custom_fields: None,
+            url: Some("https://bank.example.com".into()),
+            notes: None,
+            keep_existing_notes: true,
+            folder_id: Some(shared_fid),
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: None,
+            step_up_auth: None,
+        })
+        .unwrap();
+    let preserved_summary = match owner_cli
+        .request(&DaemonRequest::GetItemSummary { id: protected_id })
+        .unwrap()
+    {
+        DaemonResponse::ItemSummary { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(preserved_summary.require_step_up);
+
+    // Clear lease via Lock + Unlock, then assert file ops require parent lease.
+    owner_cli
+        .request(&DaemonRequest::Lock { hard: true })
+        .unwrap();
+    owner_cli
+        .request(&DaemonRequest::UnlockWithFactors {
+            profile_id: Some(owner_profile.profile_id),
+            credentials: make_creds(HUMAN_PASSWORD, &owner_key),
+            target_slot_id: None,
+        })
+        .unwrap();
+    assert_step_up_required(&DaemonRequest::GetFileBytes {
+        file_id: shared_file_id,
+    });
+    assert_step_up_required(&DaemonRequest::TrashFile {
+        file_id: shared_file_id,
+    });
+    assert_step_up_required(&DaemonRequest::DeleteFile {
+        file_id: shared_file_id,
+    });
+    assert_step_up_required(&DaemonRequest::UnshareFolderFile {
+        file_id: shared_file_id,
+    });
+
+    owner_cli
+        .request(&DaemonRequest::AuthorizeItemStepUp {
+            item_id: protected_id,
+            step_up_auth: make_step_up(),
+        })
+        .unwrap();
+    let unshared_file_id = match owner_cli
+        .request(&DaemonRequest::UnshareFolderFile {
+            file_id: shared_file_id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileUnshared { file_id } => file_id,
+        _ => unreachable!(),
+    };
+    assert_ne!(unshared_file_id, shared_file_id);
+    let info = match owner_cli
+        .request(&DaemonRequest::GetFileInfo {
+            file_id: unshared_file_id,
+        })
+        .unwrap()
+    {
+        DaemonResponse::FileInfo { ref file } => file.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(info.folder_id, None);
+    assert_eq!(info.parent_id, None);
+
+    // 6. Unsharing protected shared item preserves `require_step_up == true`.
+    let unshared_id = match owner_cli
+        .request(&DaemonRequest::UnshareFolderItem {
+            id: protected_id,
+            step_up_auth: Some(make_step_up()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::ItemAdded { id } => id,
+        _ => unreachable!(),
+    };
+    let unshared_summary = match owner_cli
+        .request(&DaemonRequest::GetItemSummary { id: unshared_id })
+        .unwrap()
+    {
+        DaemonResponse::ItemSummary { ref item } => item.clone(),
+        _ => unreachable!(),
+    };
+    assert!(unshared_summary.require_step_up);
+
+    // H1: `BrowserSaveLogin` MUST refuse overwriting a `require_step_up` login without Step-Up.
+    let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop".to_owned();
+    let pairing_code = match owner_cli
+        .request(&DaemonRequest::BeginBrowserPairing {
+            label: "Chrome Test".into(),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingTicketIssued {
+            ref pairing_code, ..
+        } => pairing_code.clone(),
+        _ => unreachable!(),
+    };
+    let (pairing_id, paired_profile_id, secret_arr) = match owner_cli
+        .request(&DaemonRequest::CompleteBrowserPairing {
+            extension_origin: ext_origin.clone(),
+            pairing_code,
+            browser_label: Some("Chrome".into()),
+        })
+        .unwrap()
+    {
+        DaemonResponse::BrowserPairingCompleted {
+            profile_id,
+            ref pairing,
+            ref pairing_secret_base64,
+        } => {
+            use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+            let decoded = STANDARD_NO_PAD
+                .decode(pairing_secret_base64.as_str())
+                .unwrap();
+            let arr: [u8; 32] = decoded.try_into().unwrap();
+            (pairing.pairing_id, profile_id, arr)
+        }
+        _ => unreachable!(),
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let nonce_hex = "00112233445566778899aabbccddeeff".to_owned();
+    let fields = coyote_vault_daemon::browser_bridge::BrowserHmacFields {
+        operation: "save_login",
+        tab_origin: "https://bank.example.com",
+        title: "Bank Root",
+        username: "ceo",
+        password: "attacker-overwrite-pw",
+        ..coyote_vault_daemon::browser_bridge::BrowserHmacFields::default()
+    };
+    let tag = coyote_vault_daemon::browser_bridge::compute_browser_request_hmac(
+        &secret_arr,
+        pairing_id,
+        paired_profile_id,
+        &ext_origin,
+        1,
+        now_ms,
+        &nonce_hex,
+        &fields,
+    )
+    .unwrap();
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    let sig_b64 = STANDARD_NO_PAD.encode(tag);
+    // Note: `protected_id` was unshared into `unshared_id` (personal) and still has `require_step_up == true`.
+    assert_step_up_required(&DaemonRequest::BrowserSaveLogin {
+        extension_origin: ext_origin.clone(),
+        auth: coyote_vault_daemon::protocol::BrowserRequestAuth {
+            pairing_id,
+            extension_origin: ext_origin,
+            seq: 1,
+            timestamp_ms: now_ms,
+            nonce_hex,
+            signature_base64: SensitiveString::new(&sig_b64),
+        },
+        tab_origin: "https://bank.example.com".into(),
+        title: "Bank Root".into(),
+        username: "ceo".into(),
+        password: SensitiveString::new("attacker-overwrite-pw"),
+    });
+
+    recip_srv.stop();
+    owner_srv.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn phase_5_zero_knowledge_ssh_agent_ed25519_ecdsa_zero_decrypt_step_up_and_harvest_guard() {
+    use coyote_vault_core::{
+        envelope::ItemType,
+        failpoints::install_db_decrypt_counter,
+        ssh::{
+            SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_SIGN_RESPONSE,
+            SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST, SshKeyAlgorithm,
+            extract_ssh_public_key_blob, generate_openssh_keypair,
+        },
+    };
+    use coyote_vault_daemon::protocol::{
+        ItemDetailsInput, LockReasonView, SessionState, SshKeyDetailsInput, StepUpAuth,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+    let root = tempfile::TempDir::new().unwrap();
+    let node_root = root.path().join("node");
+    let data_dir = root.path().join("data");
+    fs::create_dir_all(&node_root).unwrap();
+    let mut cfg = sync_config(&node_root);
+    cfg.auto_sync_interval = Duration::from_secs(3600);
+    let mut srv = DaemonServer::start_with_all_providers(
+        cfg,
+        Arc::new(SimulatedBiometricProvider::new()),
+        Arc::new(SimulatedKeychainProvider::new()),
+        Arc::new(SimulatedHardwareFactory),
+    )
+    .unwrap();
+    let cli = crate::client(&node_root);
+    let key_path = node_root.join("vault.key");
+    let (_, _, _) =
+        initialize_in_data_dir(&cli, &node_root, &data_dir, Some(key_path.clone()), false);
+
+    let send_agent = |sock: &str, payload: &[u8]| -> Vec<u8> {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let len = u32::try_from(payload.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+        let mut resp_len = [0u8; 4];
+        stream.read_exact(&mut resp_len).unwrap();
+        let n = usize::try_from(u32::from_be_bytes(resp_len)).unwrap();
+        let mut resp = vec![0u8; n];
+        stream.read_exact(&mut resp).unwrap();
+        resp
+    };
+    let make_sign_req = |blob: &[u8], data: &[u8]| -> Vec<u8> {
+        let mut p = vec![SSH_AGENTC_SIGN_REQUEST];
+        p.extend_from_slice(&u32::try_from(blob.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(blob);
+        p.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(data);
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p
+    };
+    let count_identities = |resp: &[u8]| -> u32 {
+        assert_eq!(resp[0], SSH_AGENT_IDENTITIES_ANSWER);
+        u32::from_be_bytes(resp[1..5].try_into().unwrap())
+    };
+
+    // 1. Disabled by default.
+    match cli.request(&DaemonRequest::GetSshAgentStatus).unwrap() {
+        DaemonResponse::SshAgentStatus {
+            enabled,
+            listening,
+            confirm_every_sign,
+            ..
+        } => {
+            assert!(!enabled);
+            assert!(!listening);
+            assert!(confirm_every_sign);
+        }
+        _ => panic!("unexpected ssh-agent status response"),
+    }
+
+    // 2. Add 3 opted-in SSH keys (Ed25519, P-256, P-384) + 1 opted-out key.
+    let mut keys = Vec::new();
+    for (idx, alg) in [
+        SshKeyAlgorithm::Ed25519,
+        SshKeyAlgorithm::EcdsaP256,
+        SshKeyAlgorithm::EcdsaP384,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pair = generate_openssh_keypair(alg, Some(&format!("k{idx}"))).unwrap();
+        let (blob, _) = extract_ssh_public_key_blob(Some(&pair.public_key), None).unwrap();
+        let resp = cli
+            .request(&DaemonRequest::AddItem {
+                title: format!("Agent Key {idx}"),
+                username: String::new(),
+                password: SensitiveString::new(""),
+                item_type: ItemType::SshKey,
+                totp: None,
+                details: Some(ItemDetailsInput::SshKey(SshKeyDetailsInput {
+                    public_key: pair.public_key.clone(),
+                    private_key: Some(SensitiveString::new(pair.private_key.as_str())),
+                    fingerprint: Some(pair.fingerprint.clone()),
+                    key_type: Some(pair.key_type.clone()),
+                    ssh_agent_enabled: true,
+                })),
+                custom_fields: Vec::new(),
+                url: None,
+                notes: None,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                require_step_up: idx == 0,
+            })
+            .unwrap();
+        let DaemonResponse::ItemAdded { id } = resp else {
+            panic!("expected ItemAdded");
+        };
+        keys.push((id, blob));
+    }
+    let opted_out = generate_openssh_keypair(SshKeyAlgorithm::Ed25519, Some("off")).unwrap();
+    let _ = cli
+        .request(&DaemonRequest::AddItem {
+            title: "Opted Out Key".into(),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::SshKey,
+            totp: None,
+            details: Some(ItemDetailsInput::SshKey(SshKeyDetailsInput {
+                public_key: opted_out.public_key,
+                private_key: Some(SensitiveString::new(opted_out.private_key.as_str())),
+                fingerprint: Some(opted_out.fingerprint),
+                key_type: Some(opted_out.key_type),
+                ssh_agent_enabled: false,
+            })),
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: false,
+        })
+        .unwrap();
+
+    // 3. Enable ssh-agent (with `confirm_every_sign = true`) and verify `0600` socket perms.
+    let sock_path = match cli
+        .request(&DaemonRequest::SetSshAgentConfig {
+            enabled: true,
+            confirm_every_sign: true,
+        })
+        .unwrap()
+    {
+        DaemonResponse::SshAgentStatus {
+            enabled,
+            listening,
+            ref socket_path,
+            ..
+        } => {
+            assert!(enabled && listening);
+            let mode = fs::symlink_metadata(socket_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            socket_path.clone()
+        }
+        _ => panic!("unexpected ssh-agent status response"),
+    };
+
+    // 4. Warm `REQUEST_IDENTITIES (11)` returns 3 keys (excluding opted-out) with 0 DB decrypts.
+    let _ = send_agent(&sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+    let counter = install_db_decrypt_counter(active_cache_path(&node_root));
+    let before = counter.evaluations();
+    let ids_resp = send_agent(&sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+    assert_eq!(counter.evaluations() - before, 0);
+    assert_eq!(count_identities(&ids_resp), 3);
+
+    // 5. Mutating opcode (17) fails closed with SSH_AGENT_FAILURE (5).
+    assert_eq!(send_agent(&sock_path, &[17]), vec![SSH_AGENT_FAILURE]);
+
+    // 6. `confirm_every_sign = true` rejects unleased SIGN_REQUEST, accepts after AuthorizeSshAgentKey.
+    let challenge = b"live-ssh-challenge";
+    assert_eq!(
+        send_agent(&sock_path, &make_sign_req(&keys[0].1, challenge)),
+        vec![SSH_AGENT_FAILURE]
+    );
+    let human_auth = StepUpAuth::HumanCredentials {
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![key_path.clone()],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+    };
+    cli.request(&DaemonRequest::AuthorizeSshAgentKey {
+        item_id: keys[0].0,
+        step_up_auth: human_auth,
+    })
+    .unwrap();
+    let sig_ok = send_agent(&sock_path, &make_sign_req(&keys[0].1, challenge));
+    assert_eq!(sig_ok[0], SSH_AGENT_SIGN_RESPONSE);
+
+    // Disable confirm_every_sign: key #0 (`require_step_up = true`) still requires lease,
+    // while keys #1 (P-256) and #2 (P-384) sign directly!
+    cli.request(&DaemonRequest::SetSshAgentConfig {
+        enabled: true,
+        confirm_every_sign: false,
+    })
+    .unwrap();
+    assert_eq!(
+        send_agent(&sock_path, &make_sign_req(&keys[1].1, challenge))[0],
+        SSH_AGENT_SIGN_RESPONSE
+    );
+    assert_eq!(
+        send_agent(&sock_path, &make_sign_req(&keys[2].1, challenge))[0],
+        SSH_AGENT_SIGN_RESPONSE
+    );
+
+    // 7. Locking clears leases & returns 0 identities (and rejects SIGN_REQUEST with 5).
+    cli.request(&DaemonRequest::Lock { hard: true }).unwrap();
+    assert_eq!(
+        count_identities(&send_agent(&sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES])),
+        0
+    );
+    assert_eq!(
+        send_agent(&sock_path, &make_sign_req(&keys[1].1, challenge)),
+        vec![SSH_AGENT_FAILURE]
+    );
+
+    // 8. Unlock & verify `10-in-10s` `SshSign` HarvestMonitor cold-locks before signing key #10!
+    cli.request(&DaemonRequest::UnlockWithFactors {
+        profile_id: None,
+        credentials: FactorCredentials {
+            master_password: SensitiveString::new(HUMAN_PASSWORD),
+            keyfile_paths: vec![key_path],
+            default_keyfile_path: None,
+            use_yubikey: false,
+            yubikey_serial: None,
+            fido2_pin: None,
+        },
+        target_slot_id: None,
+    })
+    .unwrap();
+    // Key #0 lost its lease across lock/unlock, so SIGN_REQUEST must fail again!
+    assert_eq!(
+        send_agent(&sock_path, &make_sign_req(&keys[0].1, challenge)),
+        vec![SSH_AGENT_FAILURE]
+    );
+    // Add 8 more opted-in keys (total 10 non-step-up keys with keys #1 and #2).
+    let mut burst_blobs = vec![keys[1].1.clone(), keys[2].1.clone()];
+    for i in 0..8 {
+        let pair =
+            generate_openssh_keypair(SshKeyAlgorithm::Ed25519, Some(&format!("b{i}"))).unwrap();
+        let (blob, _) = extract_ssh_public_key_blob(Some(&pair.public_key), None).unwrap();
+        cli.request(&DaemonRequest::AddItem {
+            title: format!("Burst Key {i}"),
+            username: String::new(),
+            password: SensitiveString::new(""),
+            item_type: ItemType::SshKey,
+            totp: None,
+            details: Some(ItemDetailsInput::SshKey(SshKeyDetailsInput {
+                public_key: pair.public_key,
+                private_key: Some(SensitiveString::new(pair.private_key.as_str())),
+                fingerprint: Some(pair.fingerprint),
+                key_type: Some(pair.key_type),
+                ssh_agent_enabled: true,
+            })),
+            custom_fields: Vec::new(),
+            url: None,
+            notes: None,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            require_step_up: false,
+        })
+        .unwrap();
+        burst_blobs.push(blob);
+    }
+    for (idx, blob) in burst_blobs.iter().enumerate() {
+        let resp = send_agent(&sock_path, &make_sign_req(blob, challenge));
+        if idx < 9 {
+            assert_eq!(
+                resp[0], SSH_AGENT_SIGN_RESPONSE,
+                "key #{idx} should succeed"
+            );
+        } else {
+            assert_eq!(
+                resp,
+                vec![SSH_AGENT_FAILURE],
+                "key #10 must trip HarvestMonitor"
+            );
+        }
+    }
+    match cli.request(&DaemonRequest::Status).unwrap() {
+        DaemonResponse::Status { ref status } => {
+            assert_eq!(status.state, SessionState::ColdLocked);
+            assert!(matches!(
+                status.last_lock_reason,
+                Some(LockReasonView::HarvestGuard { .. })
+            ));
+        }
+        _ => panic!("unexpected status response"),
+    }
+
+    srv.stop();
+    assert!(!Path::new(&sock_path).exists());
 }

@@ -46,5 +46,26 @@
                 android:name="android.autofill"
                 android:resource="@xml/autofill_service_config" />
         </service>
+
+        <activity
+            android:name=".autofill.PasskeyAuthActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".autofill.CoyoteCredentialProviderService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="Coyote Vault Passkeys"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.credentials.provider"
+                android:resource="@xml/credential_provider" />
+        </service>
     </application>
 </manifest>

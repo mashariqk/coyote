@@ -32,8 +32,8 @@ use coyote_vault_uniffi::{
     MobileVaultError,
     keystore::{
         MOBILE_DISTRESS_PEPPER_SERVICE, MOBILE_SLOT_KEY_SERVICE, MOBILE_SLOT_STAMP_SERVICE,
-        PRIMARY_DEVICE_KEY_ACCOUNT, PRIMARY_SLOT_STAMP_ACCOUNT,
-        is_local_vault_shredded_or_unopenable, load_device_key_factor,
+        is_local_vault_shredded_or_unopenable, load_device_key_factor, profile_device_key_account,
+        profile_harvest_lock_flag_path, profile_slot_stamp_account, profile_vault_path,
     },
     mobile_sync::DirectoryBlindPoolTransport,
 };
@@ -58,7 +58,7 @@ impl MobileSecureStore for InMemoryMobileKeystore {
     ) -> Result<(), MobileVaultError> {
         if self.fail_device_key_store.load(Ordering::SeqCst)
             && service == MOBILE_SLOT_KEY_SERVICE
-            && account == PRIMARY_DEVICE_KEY_ACCOUNT
+            && account.starts_with("device_key:")
         {
             return Err(MobileVaultError::Storage {
                 reason: "Simulated transient keystore device-key store failure.".to_owned(),
@@ -66,7 +66,7 @@ impl MobileSecureStore for InMemoryMobileKeystore {
         }
         if self.fail_slot_stamp_store.load(Ordering::SeqCst)
             && service == MOBILE_SLOT_STAMP_SERVICE
-            && account == PRIMARY_SLOT_STAMP_ACCOUNT
+            && account.starts_with("slot_stamp:")
         {
             return Err(MobileVaultError::Storage {
                 reason: "Simulated transient keystore stamp store failure.".to_owned(),
@@ -96,7 +96,7 @@ impl MobileSecureStore for InMemoryMobileKeystore {
     fn delete_secret(&self, service: String, account: String) -> Result<(), MobileVaultError> {
         if self.fail_device_key_delete.load(Ordering::SeqCst)
             && service == MOBILE_SLOT_KEY_SERVICE
-            && account == PRIMARY_DEVICE_KEY_ACCOUNT
+            && account.starts_with("device_key:")
         {
             return Err(MobileVaultError::Storage {
                 reason: "Simulated transient keystore delete failure.".to_owned(),
@@ -334,14 +334,17 @@ fn mobile_uniffi_sync_biometric_autofill_apk_isolation_persistent_harvest_lock_a
     for id in extra_ids.iter().take(7) {
         let _ = android.get_login_detail(id.clone()).unwrap();
     }
-    // Target #10 cold-locks immediately and writes `<state_dir>/harvest-lock.flag`!
+    // Target #10 cold-locks immediately and writes the profile's harvest-lock flag!
+    let android_pid =
+        uuid::Uuid::try_parse(&android.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let harvest_flag = profile_harvest_lock_flag_path(&android_state, android_pid);
     let burst_err = android.get_login_detail(extra_ids[7].clone()).unwrap_err();
     assert_eq!(burst_err, MobileVaultError::HarvestLocked);
-    assert!(android_state.join("harvest-lock.flag").is_file());
+    assert!(harvest_flag.is_file());
     assert!(!android.status().unwrap().unlocked);
 
     // Simulate process restart / AutoFill extension launch with a brand-new `CoyoteMobileVault` handle:
-    // `harvest-lock.flag` MUST persist and block `unlock_with_biometric_fast` until human password unlock!
+    // harvest-lock flag MUST persist and block `unlock_with_biometric_fast` until human password unlock!
     drop(android);
     let restarted_android = CoyoteMobileVault::new_for_testing(
         android_state.to_string_lossy().into_owned(),
@@ -363,7 +366,7 @@ fn mobile_uniffi_sync_biometric_autofill_apk_isolation_persistent_harvest_lock_a
     assert!(cleared_status.unlocked);
     assert!(!cleared_status.locked_by_harvest_guard);
     assert!(cleared_status.biometric_enrolled);
-    assert!(!android_state.join("harvest-lock.flag").exists());
+    assert!(!harvest_flag.exists());
     restarted_android.lock();
 
     // 4. Test pre-slot Distress PIN on iPhone!
@@ -425,7 +428,8 @@ fn mobile_uniffi_sync_biometric_autofill_apk_isolation_persistent_harvest_lock_a
     iphone
         .set_distress_pin("MobileMasterPass!2026".into(), "9911-Duress".into())
         .unwrap();
-    let distress_files: Vec<_> = std::fs::read_dir(iphone_state.join("distress"))
+    let iphone_pid = iphone.active_profile().unwrap().unwrap().profile_id;
+    let distress_files: Vec<_> = std::fs::read_dir(iphone_state.join("distress").join(&iphone_pid))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -435,7 +439,7 @@ fn mobile_uniffi_sync_biometric_autofill_apk_isolation_persistent_harvest_lock_a
     assert!(
         !sealed_distress_str.contains("verifier_base64")
             && !sealed_distress_str.contains("m_cost_kib"),
-        "distress/<locator>.bin must be AEAD-sealed under distress_pepper"
+        "distress/<profile_id>/<locator>.bin must be AEAD-sealed under distress_pepper"
     );
     iphone.lock();
 
@@ -516,8 +520,10 @@ fn step_up_distress_quiesces_open_wal_handles_and_preserves_verifier_until_keyst
 
     // Vault MUST be cold-locked immediately, biometrics wiped, and Stage-1 SQLite slots shredded,
     // while Distress pepper + `<locator>.bin` are preserved so a retry can finish deleting the Device Key!
+    let mobile_pid =
+        uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
     assert!(!mobile.status().unwrap().unlocked);
-    assert!(!state_dir.join("biometrics").exists());
+    assert!(!coyote_vault_uniffi::keystore::profile_bio_dir(&state_dir, mobile_pid).exists());
     let has_pepper_still = keystore
         .0
         .entries
@@ -534,7 +540,7 @@ fn step_up_distress_quiesces_open_wal_handles_and_preserves_verifier_until_keyst
             .unlock_with_password("StepUpMaster!2026".into())
             .unwrap_err(),
         MobileVaultError::AuthenticationFailed,
-        "Stage-1 SQLite slot shredding must already render primary.vault un-openable"
+        "Stage-1 SQLite slot shredding must already render vault un-openable"
     );
 
     // 2. Restore normal keystore deletion and retry Distress PIN: Device Key is now verified gone,
@@ -553,7 +559,7 @@ fn step_up_distress_quiesces_open_wal_handles_and_preserves_verifier_until_keyst
         keystore
             .load_secret(
                 MOBILE_SLOT_KEY_SERVICE.into(),
-                PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+                profile_device_key_account(mobile_pid),
                 String::new()
             )
             .unwrap(),
@@ -606,15 +612,19 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
         .unwrap();
 
     // 1. Re-enrolling `enroll_biometric_autofill` revokes the previous biometric slot instead of leaking slots!
+    let alice_pid =
+        uuid::Uuid::try_parse(&alice.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let alice_vault_path = profile_vault_path(&alice_state, alice_pid);
     alice
         .enroll_biometric_autofill("AlicePass!2026".into(), "Alice Phone Re-Enrolled".into())
         .unwrap();
     alice.lock();
     {
-        let factor = load_device_key_factor(&alice_ks, PRIMARY_DEVICE_KEY_ACCOUNT).unwrap();
+        let factor =
+            load_device_key_factor(&alice_ks, &profile_device_key_account(alice_pid)).unwrap();
         let secret_pw = SecretString::from("AlicePass!2026".to_owned());
         let raw_vault = Vault::open_with_factors(
-            &alice_state.join("vaults").join("primary.vault"),
+            &alice_vault_path,
             UnlockFactors {
                 master_password: &secret_pw,
                 keyfile_factor: &factor,
@@ -632,10 +642,11 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
 
     // 2. Insert a SecureNote directly and verify `save_login` refuses to overwrite non-Login records!
     let note_id = {
-        let factor = load_device_key_factor(&alice_ks, PRIMARY_DEVICE_KEY_ACCOUNT).unwrap();
+        let factor =
+            load_device_key_factor(&alice_ks, &profile_device_key_account(alice_pid)).unwrap();
         let secret_pw = SecretString::from("AlicePass!2026".to_owned());
         let mut raw_vault = Vault::open_with_factors(
-            &alice_state.join("vaults").join("primary.vault"),
+            &alice_vault_path,
             UnlockFactors {
                 master_password: &secret_pw,
                 keyfile_factor: &factor,
@@ -664,6 +675,7 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -671,6 +683,7 @@ fn shared_folder_mobile_sync_and_guards_preserve_quantum8_and_slot_hygiene() {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         };
         raw_vault.add_item(&note_rec).unwrap().to_string()
     };
@@ -1176,6 +1189,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: Some("JBSWY3DPEHPK3PXP".into()),
             clear_totp: false,
             favorite: true,
+            require_step_up: false,
             personal_folder_id: Some(work_pf.clone()),
             folder_id: None,
             step_up_master_password: None,
@@ -1242,6 +1256,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: true,
             favorite: true,
+            require_step_up: false,
             personal_folder_id: Some(work_pf.clone()),
             folder_id: None,
             step_up_master_password: None,
@@ -1267,6 +1282,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: Some(work_pf.clone()),
             folder_id: None,
             step_up_master_password: None,
@@ -1297,6 +1313,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: None,
             folder_id: None,
             step_up_master_password: None,
@@ -1336,6 +1353,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: None,
             folder_id: None,
             step_up_master_password: None,
@@ -1375,6 +1393,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: None,
             folder_id: None,
             step_up_master_password: None,
@@ -1387,6 +1406,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
                 private_key: gen_ssh.private_key,
                 fingerprint: Some(gen_ssh.fingerprint),
                 key_type: Some(gen_ssh.key_type),
+                ssh_agent_enabled: false,
             }),
             api_credential: None,
         })
@@ -1404,6 +1424,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: None,
             folder_id: None,
             step_up_master_password: None,
@@ -1556,9 +1577,7 @@ fn mobile_parity_all_six_types_folders_files_lookout_cross_process_velocity_and_
             Some(sf_id.clone()),
         )
         .unwrap();
-    let cloned_personal_id = alice
-        .unshare_item_to_personal("RotatedMaster!2027".into(), login_id.clone())
-        .unwrap();
+    let cloned_personal_id = alice.unshare_item_to_personal(login_id.clone()).unwrap();
     assert_ne!(cloned_personal_id, login_id);
     assert!(
         alice.get_item_detail(login_id).is_err(),
@@ -1878,7 +1897,6 @@ fn non_blocking_lock_preempts_inflight_cloud_sync_and_lazy_index_paginates_clean
 fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_invalidation() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("autofill-stream-state");
-    let vault_path = state_dir.join("vaults").join("primary.vault");
     let ks = SharedKeystore::new();
 
     let mobile = CoyoteMobileVault::new_for_testing(
@@ -1909,6 +1927,7 @@ fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_inv
             totp_uri: None,
             clear_totp: false,
             favorite: true,
+            require_step_up: false,
             personal_folder_id: Some(folder_id),
             folder_id: None,
             step_up_master_password: None,
@@ -1962,6 +1981,7 @@ fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_inv
             totp_uri: None,
             clear_totp: false,
             favorite: false,
+            require_step_up: false,
             personal_folder_id: None,
             folder_id: None,
             step_up_master_password: None,
@@ -1989,10 +2009,12 @@ fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_inv
 
     mobile.lock();
 
+    let pid = uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let vault_path = profile_vault_path(&state_dir, pid);
     // Bulk-import 1,100 background items in a single SQLite transaction so `visit_summaries_streaming`
     // streams across 3 full `512`-row batches in `< 0.2s` test time.
     {
-        let factor = load_device_key_factor(&ks, PRIMARY_DEVICE_KEY_ACCOUNT).unwrap();
+        let factor = load_device_key_factor(&ks, &profile_device_key_account(pid)).unwrap();
         let secret_pw = SecretString::from("StreamAutoFill!2026".to_owned());
         let mut core_vault = Vault::open_with_factors(
             &vault_path,
@@ -2026,6 +2048,7 @@ fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_inv
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: HlcTimestamp::default(),
                 clocks: None,
                 shared_folder: None,
@@ -2033,6 +2056,7 @@ fn mobile_streaming_autofill_origin_cache_zero_second_keystroke_decrypts_and_inv
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             };
             batch_entries.push((uuid::Uuid::new_v4(), rec, Vec::new()));
         }
@@ -2366,7 +2390,6 @@ fn mobile_interleaved_sync_and_external_write_invalidate_summary_index_before_lo
 fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("stamp-fail-state");
-    let vault_path = state_dir.join("vaults").join("primary.vault");
     let ks = SharedKeystore::new();
 
     let mobile = CoyoteMobileVault::new_for_testing(
@@ -2377,19 +2400,20 @@ fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() 
     let _ = mobile
         .create_vault("StampOrig!2026".into(), "Pixel".into(), false, None)
         .unwrap();
+    let pid = uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let vault_path = profile_vault_path(&state_dir, pid);
+    let stamp_acct = profile_slot_stamp_account(pid);
     assert!(
         ks.0.load_secret(
             MOBILE_SLOT_STAMP_SERVICE.into(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            stamp_acct.clone(),
             String::new(),
         )
         .unwrap()
         .is_some(),
-        "Initial vault creation must seal PRIMARY_SLOT_STAMP_ACCOUNT"
+        "Initial vault creation must seal slot stamp"
     );
 
-    // Simulate a transient Keystore write failure on `PRIMARY_SLOT_STAMP_ACCOUNT` during
-    // `rotate_master_password` while `delete_secret` still works.
     ks.0.fail_slot_stamp_store.store(true, Ordering::SeqCst);
     mobile
         .rotate_master_password("StampOrig!2026".into(), "StampRotated!2027".into(), None)
@@ -2399,7 +2423,7 @@ fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() 
     assert!(
         ks.0.load_secret(
             MOBILE_SLOT_STAMP_SERVICE.into(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            stamp_acct.clone(),
             String::new(),
         )
         .unwrap()
@@ -2407,7 +2431,7 @@ fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() 
         "Failed seal_authenticated_slot_stamp must immediately wipe any stale pre-rotation stamp"
     );
     assert!(
-        !is_local_vault_shredded_or_unopenable(&state_dir, &ks, &vault_path).unwrap(),
+        !is_local_vault_shredded_or_unopenable(&state_dir, pid, &ks, &vault_path).unwrap(),
         "Intact rotated vault must never be misclassified as shredded when stamp write failed"
     );
     assert_eq!(
@@ -2416,21 +2440,15 @@ fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() 
         "reset_shredded_local_vault must fail closed on intact rotated vault"
     );
 
-    // Clearing the simulated Keystore failure and unlocking with the new Master Password succeeds
-    // and re-seals the fresh slot stamp.
     ks.0.fail_slot_stamp_store.store(false, Ordering::SeqCst);
     let unlocked = mobile
         .unlock_with_password("StampRotated!2027".into())
         .unwrap();
     assert!(unlocked.unlocked);
     assert!(
-        ks.0.load_secret(
-            MOBILE_SLOT_STAMP_SERVICE.into(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
-            String::new(),
-        )
-        .unwrap()
-        .is_some()
+        ks.0.load_secret(MOBILE_SLOT_STAMP_SERVICE.into(), stamp_acct, String::new(),)
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -2438,7 +2456,6 @@ fn mobile_keystore_stamp_write_failure_during_rotation_wipes_stale_slot_stamp() 
 fn mobile_distress_device_key_delete_failure_preserves_slot_stamp_and_allows_shredded_reset() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("distress-partial-dk-state");
-    let vault_path = state_dir.join("vaults").join("primary.vault");
     let ks = SharedKeystore::new();
 
     let mobile = CoyoteMobileVault::new_for_testing(
@@ -2449,12 +2466,15 @@ fn mobile_distress_device_key_delete_failure_preserves_slot_stamp_and_allows_shr
     let _ = mobile
         .create_vault("PartialDistress!2026".into(), "iPhone".into(), true, None)
         .unwrap();
+    let pid = uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let vault_path = profile_vault_path(&state_dir, pid);
+    let dk_acct = profile_device_key_account(pid);
+    let stamp_acct = profile_slot_stamp_account(pid);
     mobile
         .set_distress_pin("PartialDistress!2026".into(), "9900-Coerced!".into())
         .unwrap();
     mobile.lock();
 
-    // Simulate `PRIMARY_DEVICE_KEY_ACCOUNT` deletion failing while Stage-1 SQLite slot shredding succeeds.
     ks.0.fail_device_key_delete.store(true, Ordering::SeqCst);
     assert_eq!(
         mobile
@@ -2463,60 +2483,46 @@ fn mobile_distress_device_key_delete_failure_preserves_slot_stamp_and_allows_shr
         MobileVaultError::AuthenticationFailed
     );
 
-    // `PRIMARY_DEVICE_KEY_ACCOUNT` is still present due to the simulated deletion error, AND
-    // `PRIMARY_SLOT_STAMP_ACCOUNT` MUST remain intact so `is_local_vault_shredded_or_unopenable`
-    // detects the Stage-1 shredded `vault_key_slots` row!
     assert!(
         ks.0.load_secret(
             MOBILE_SLOT_KEY_SERVICE.into(),
-            PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+            dk_acct.clone(),
             String::new(),
         )
         .unwrap()
         .is_some(),
-        "Simulated failure keeps PRIMARY_DEVICE_KEY_ACCOUNT in keystore"
+        "Simulated failure keeps device key in keystore"
     );
     assert!(
         ks.0.load_secret(
             MOBILE_SLOT_STAMP_SERVICE.into(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
+            stamp_acct.clone(),
             String::new(),
         )
         .unwrap()
         .is_some(),
-        "PRIMARY_SLOT_STAMP_ACCOUNT must be preserved until device_key_verified_gone && biometrics_verified_gone"
+        "slot stamp must be preserved until device_key_verified_gone && biometrics_verified_gone"
     );
     assert!(
-        is_local_vault_shredded_or_unopenable(&state_dir, &ks, &vault_path).unwrap(),
-        "Stage-1 slot shredding must be detected via PRIMARY_SLOT_STAMP_ACCOUNT even when Device Key delete failed"
+        is_local_vault_shredded_or_unopenable(&state_dir, pid, &ks, &vault_path).unwrap(),
+        "Stage-1 slot shredding must be detected via slot stamp even when Device Key delete failed"
     );
 
-    // Once the transient keystore error clears (or directly during `reset_shredded_local_vault`),
-    // `reset_shredded_local_vault()` recovers the bricked container cleanly without trapping the user!
     ks.0.fail_device_key_delete.store(false, Ordering::SeqCst);
     mobile.reset_shredded_local_vault().unwrap();
     assert!(!mobile.status().unwrap().vault_exists);
     assert!(!vault_path.exists());
     assert!(
-        ks.0.load_secret(
-            MOBILE_SLOT_KEY_SERVICE.into(),
-            PRIMARY_DEVICE_KEY_ACCOUNT.into(),
-            String::new(),
-        )
-        .unwrap()
-        .is_none()
+        ks.0.load_secret(MOBILE_SLOT_KEY_SERVICE.into(), dk_acct, String::new())
+            .unwrap()
+            .is_none()
     );
     assert!(
-        ks.0.load_secret(
-            MOBILE_SLOT_STAMP_SERVICE.into(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.into(),
-            String::new(),
-        )
-        .unwrap()
-        .is_none()
+        ks.0.load_secret(MOBILE_SLOT_STAMP_SERVICE.into(), stamp_acct, String::new())
+            .unwrap()
+            .is_none()
     );
 
-    // Creating a fresh vault afterward succeeds cleanly.
     let fresh = mobile
         .create_vault("RecoveredFresh!2027".into(), "iPhone".into(), false, None)
         .unwrap();
@@ -2632,9 +2638,14 @@ fn mobile_complete_emergency_recovery_keystore_error_rolls_back_primary_vault() 
     assert!(
         !replacement_state
             .join("vaults")
-            .join("primary.vault")
-            .exists(),
-        "Failed complete_emergency_recovery must remove primary.vault on keystore error"
+            .read_dir()
+            .unwrap()
+            .any(|e| {
+                e.ok().is_some_and(|entry| {
+                    entry.path().extension().and_then(|s| s.to_str()) == Some("vault")
+                })
+            }),
+        "Failed complete_emergency_recovery must remove staged .vault on keystore error"
     );
     assert!(!replacement.status().unwrap().vault_exists);
 }
@@ -2839,14 +2850,17 @@ fn saf_and_mobile_prefix_scanner_preserve_existing_object_on_rename_failure_and_
 
     // Verify Item 6: revoking the biometric slot directly in SQLite *without* re-sealing
     // `PRIMARY_SLOT_STAMP_ACCOUNT` NEVER falsely classifies the intact human-slot vault as shredded!
+    let alice_pid =
+        uuid::Uuid::try_parse(&alice.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let alice_vault_path = profile_vault_path(&alice_state, alice_pid);
+    let alice_dk_acct = profile_device_key_account(alice_pid);
     alice.lock();
-    let alice_vault_path = alice_state.join("vaults").join("primary.vault");
     {
         let raw_dk = alice_ks
             .0
             .load_secret(
                 MOBILE_SLOT_KEY_SERVICE.into(),
-                PRIMARY_DEVICE_KEY_ACCOUNT.into(),
+                alice_dk_acct.clone(),
                 String::new(),
             )
             .unwrap()
@@ -2884,19 +2898,21 @@ fn saf_and_mobile_prefix_scanner_preserve_existing_object_on_rename_failure_and_
             .unwrap();
     }
     assert!(
-        !is_local_vault_shredded_or_unopenable(&alice_state, &alice_ks, &alice_vault_path).unwrap(),
-        "All-slot PRIMARY_SLOT_STAMP_ACCOUNT must keep vault intact when secondary biometric slot is revoked before re-sealing"
+        !is_local_vault_shredded_or_unopenable(
+            &alice_state,
+            alice_pid,
+            &alice_ks,
+            &alice_vault_path
+        )
+        .unwrap(),
+        "All-slot stamp must keep vault intact when secondary biometric slot is revoked before re-sealing"
     );
 
     // Record all decoy chaff IDs from Alice's `local_chaff_ids` across personal & shared channels!
     let (personal_chaff_hex, forbidden_chaff) = {
         let raw_dk = alice_ks
             .0
-            .load_secret(
-                MOBILE_SLOT_KEY_SERVICE.into(),
-                PRIMARY_DEVICE_KEY_ACCOUNT.into(),
-                String::new(),
-            )
+            .load_secret(MOBILE_SLOT_KEY_SERVICE.into(), alice_dk_acct, String::new())
             .unwrap()
             .unwrap();
         let canonical = format!("{}\n", raw_dk.trim_ascii());
@@ -3356,4 +3372,679 @@ fn saf_and_mobile_prefix_scanner_preserve_existing_object_on_rename_failure_and_
         0,
         "1 MiB 0x07 UpdateRequired probe must only read 64-byte prefix, never full object"
     );
+}
+
+#[test]
+fn phase_3d_mobile_step_up_leases_adr006_unshare_and_coyote_drop() {
+    use coyote_vault_uniffi::models::MobileCoyoteDropTtl;
+
+    let tmp = TempDir::new().unwrap();
+    let owner_store = Box::new(InMemoryMobileKeystore::default());
+    let owner = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("owner-state")
+            .to_string_lossy()
+            .into_owned(),
+        owner_store,
+    )
+    .unwrap();
+    let _ = owner
+        .create_vault("OwnerPass!2027".into(), "Owner".into(), false, None)
+        .unwrap();
+
+    let recip_store = Box::new(InMemoryMobileKeystore::default());
+    let recip = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("recip-state")
+            .to_string_lossy()
+            .into_owned(),
+        recip_store,
+    )
+    .unwrap();
+    let _ = recip
+        .create_vault("RecipPass!2027".into(), "Recip".into(), false, None)
+        .unwrap();
+    let recip_card = recip.export_contact_card_json().unwrap();
+
+    // 1. Add a normal shared item + a `require_step_up = true` shared item.
+    let shared_fid = owner.create_shared_folder("Team".into()).unwrap();
+    let normal_id = owner
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Login,
+            title: "Normal Shared".into(),
+            username: "u".into(),
+            password: "normal-pw".into(),
+            url: Some("https://normal.example.com".into()),
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            require_step_up: false,
+            personal_folder_id: None,
+            folder_id: Some(shared_fid.clone()),
+            step_up_master_password: Some("OwnerPass!2027".into()),
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let protected_id = owner
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Login,
+            title: "Protected Root".into(),
+            username: "root".into(),
+            password: "ultra-secret-mobile-pw".into(),
+            url: Some("https://root.example.com".into()),
+            notes: Some("critical".into()),
+            totp_uri: Some("JBSWY3DPEHPK3PXP".into()),
+            clear_totp: false,
+            favorite: true,
+            require_step_up: true,
+            personal_folder_id: None,
+            folder_id: Some(shared_fid.clone()),
+            step_up_master_password: Some("OwnerPass!2027".into()),
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+
+    // 2. `ADR-006`: unsharing a normal shared item needs NO password!
+    let unshared_normal = owner.unshare_item_to_personal(normal_id.clone()).unwrap();
+    assert_ne!(unshared_normal, normal_id);
+    assert!(owner.get_item_detail(normal_id).is_err());
+    assert!(
+        owner
+            .get_item_detail(unshared_normal)
+            .unwrap()
+            .folder_id
+            .is_none()
+    );
+
+    // 3. `require_step_up = true` MUST block reads, autofill, edits (including `save_login`),
+    //    trash, delete, unshare, and Coyote Drop creation with `StepUpRequired`.
+    assert_eq!(
+        owner.get_item_detail(protected_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .autofill_fill_credential("https://root.example.com".into(), protected_id.clone())
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner.generate_totp(protected_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .save_login(
+                Some(protected_id.clone()),
+                "Hijack".into(),
+                "root".into(),
+                "new".into(),
+                Some("https://root.example.com".into()),
+                None,
+                true,
+                None,
+                true,
+                Vec::new(),
+            )
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .set_item_trashed(protected_id.clone(), true)
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner.delete_item(protected_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .unshare_item_to_personal(protected_id.clone())
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .create_coyote_drop_with_passphrase(
+                protected_id.clone(),
+                MobileCoyoteDropTtl::OneHour,
+                None,
+            )
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+
+    // 4. Authorize 60s lease -> reads, `save_login` (preserving `require_step_up`!), and drops work!
+    owner
+        .authorize_item_step_up_with_password(protected_id.clone(), "OwnerPass!2027".into())
+        .unwrap();
+    owner
+        .save_login(
+            Some(protected_id.clone()),
+            "Protected Root v2".into(),
+            "root".into(),
+            "ultra-secret-mobile-pw".into(),
+            Some("https://root.example.com".into()),
+            None,
+            true,
+            Some("critical".into()),
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(
+        owner
+            .get_item_detail(protected_id.clone())
+            .unwrap()
+            .require_step_up,
+        "save_login must preserve require_step_up"
+    );
+
+    // 5. PQC + passphrase Coyote Drops round-trip; passphrase drop opens while locked!
+    let pqc_drop = owner
+        .create_coyote_drop_for_contact(
+            protected_id.clone(),
+            recip_card,
+            MobileCoyoteDropTtl::TwentyFourHours,
+            Some("For you".into()),
+        )
+        .unwrap();
+    let phrase_drop = owner
+        .create_coyote_drop_with_passphrase(
+            protected_id.clone(),
+            MobileCoyoteDropTtl::OneHour,
+            None,
+        )
+        .unwrap();
+    let pqc_opened = recip.open_coyote_drop(pqc_drop.token, None).unwrap();
+    assert_eq!(pqc_opened.password, "ultra-secret-mobile-pw");
+    assert_eq!(pqc_opened.sender_note.as_deref(), Some("For you"));
+
+    // Locking clears the 60s lease immediately, and passphrase drop still opens!
+    owner.lock();
+    let locked_opened = owner
+        .open_coyote_drop(phrase_drop.token, phrase_drop.passphrase)
+        .unwrap();
+    assert_eq!(locked_opened.password, "ultra-secret-mobile-pw");
+
+    owner.unlock_with_password("OwnerPass!2027".into()).unwrap();
+    assert_eq!(
+        owner.get_item_detail(protected_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+
+    // 6. H2: `add_file_bytes`, `get_file_bytes`, `delete_file`, and `unshare_file_to_personal`
+    //    on a file attached to a `require_step_up` parent MUST fail closed without the parent lease.
+    assert_eq!(
+        owner
+            .add_file_bytes(
+                "runbook.txt".into(),
+                "text/plain".into(),
+                b"mobile-detach".to_vec(),
+                Some(protected_id.clone()),
+                Some(shared_fid.clone()),
+            )
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    owner
+        .authorize_item_step_up_with_password(protected_id.clone(), "OwnerPass!2027".into())
+        .unwrap();
+    let shared_file_id = owner
+        .add_file_bytes(
+            "runbook.txt".into(),
+            "text/plain".into(),
+            b"mobile-detach".to_vec(),
+            Some(protected_id.clone()),
+            Some(shared_fid),
+        )
+        .unwrap();
+    // Drop lease via lock + unlock and confirm file ops enforce parent `require_step_up`.
+    owner.lock();
+    owner.unlock_with_password("OwnerPass!2027".into()).unwrap();
+    assert_eq!(
+        owner.get_file_bytes(shared_file_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner.delete_file(shared_file_id.clone()).unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    assert_eq!(
+        owner
+            .unshare_file_to_personal(shared_file_id.clone())
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    owner
+        .authorize_item_step_up_with_password(protected_id.clone(), "OwnerPass!2027".into())
+        .unwrap();
+    let detached_file_id = owner.unshare_file_to_personal(shared_file_id).unwrap();
+    let personal_files = owner.list_files(None, false).unwrap();
+    let detached = personal_files
+        .iter()
+        .find(|f| f.file_id == detached_file_id)
+        .unwrap();
+    assert_eq!(detached.folder_id, None);
+    assert_eq!(detached.attached_to_item_id, None);
+
+    // 7. Unsharing protected shared item preserves `require_step_up` (and does NOT transfer the
+    //    old UUID's 60s lease to the newly minted personal UUID).
+    let unshared_protected = owner.unshare_item_to_personal(protected_id).unwrap();
+    assert_eq!(
+        owner
+            .get_item_detail(unshared_protected.clone())
+            .unwrap_err(),
+        MobileVaultError::StepUpRequired
+    );
+    owner
+        .authorize_item_step_up_with_password(unshared_protected.clone(), "OwnerPass!2027".into())
+        .unwrap();
+    assert!(
+        owner
+            .get_item_detail(unshared_protected)
+            .unwrap()
+            .require_step_up
+    );
+}
+
+#[test]
+fn phase_4_multi_vault_profiles_isolated_distress_and_autofill_quick_sync() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("multi-state");
+    let work_dir = tmp.path().join("work-data");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let ks = SharedKeystore::new();
+    let mobile = CoyoteMobileVault::new_for_testing(
+        state_dir.to_string_lossy().into_owned(),
+        Box::new(ks.clone()),
+    )
+    .unwrap();
+
+    // 1. Create two independent profiles (`Personal` and `Work`).
+    let _personal_created = mobile
+        .create_vault_profile(
+            "Personal".into(),
+            "PersonalPass!2027".into(),
+            "iPhone".into(),
+            true,
+            None,
+        )
+        .unwrap();
+    let personal_id = mobile.active_profile().unwrap().unwrap().profile_id;
+    let personal_item = mobile
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::Login,
+            title: "Personal Bank".into(),
+            username: "me@example.com".into(),
+            password: "personal-secret-password".into(),
+            url: Some("https://personal-bank.example.com".into()),
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            require_step_up: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+
+    let work_created = mobile
+        .create_vault_profile(
+            "Work".into(),
+            "WorkPass!2027".into(),
+            "iPhone".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(work_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let work_id = mobile.active_profile().unwrap().unwrap().profile_id;
+    assert_ne!(personal_id, work_id);
+    assert_eq!(mobile.list_profiles().unwrap().len(), 2);
+
+    // Rename `Work` -> `Corp`.
+    let renamed = mobile
+        .rename_profile(work_id.clone(), "Corp".into())
+        .unwrap();
+    assert_eq!(renamed.display_name, "Corp");
+
+    // 2. Enroll Distress PIN on `Corp` and trigger it -> ONLY `Corp` is bricked!
+    mobile
+        .set_distress_pin("WorkPass!2027".into(), "8899-Coerced!".into())
+        .unwrap();
+    mobile.lock();
+    assert_eq!(
+        mobile
+            .unlock_with_password("8899-Coerced!".into())
+            .unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+    let work_uuid = uuid::Uuid::try_parse(&work_id).unwrap();
+    assert!(
+        is_local_vault_shredded_or_unopenable(
+            &state_dir,
+            work_uuid,
+            &ks,
+            &profile_vault_path(&state_dir, work_uuid),
+        )
+        .unwrap(),
+        "Distress PIN must shred targeted Corp profile"
+    );
+    // Switch back to `Personal` and confirm all secrets & biometric slot survived untouched!
+    let switched = mobile.switch_profile(personal_id.clone()).unwrap();
+    assert!(!switched.unlocked);
+    assert!(switched.biometric_enrolled);
+    mobile
+        .unlock_with_biometric_fast("Confirm Personal survived".into())
+        .unwrap();
+    assert_eq!(
+        mobile.get_item_detail(personal_item).unwrap().password,
+        "personal-secret-password"
+    );
+    // Removing shredded `Corp` requires `confirm_shredded_removal = true`.
+    assert!(
+        mobile
+            .delete_local_profile(work_id.clone(), None, false)
+            .is_err()
+    );
+    mobile.delete_local_profile(work_id, None, true).unwrap();
+    assert_eq!(mobile.list_profiles().unwrap().len(), 1);
+
+    // 3. Test `autofill_quick_sync` shard cap using a second device publishing 6 updates.
+    let device2_state = tmp.path().join("device2-state");
+    let device2 = CoyoteMobileVault::new_for_testing(
+        device2_state.to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let work_sync_dir = tmp.path().join("quick-sync-data");
+    std::fs::create_dir_all(&work_sync_dir).unwrap();
+    let created_sync = device2
+        .create_vault_profile(
+            "SyncSrc".into(),
+            "QuickSync!2027".into(),
+            "Phone1".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(work_sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let phone2_state = tmp.path().join("phone2-state");
+    let phone2 = CoyoteMobileVault::new_for_testing(
+        phone2_state.to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = phone2
+        .connect_vault_profile_with_cyq1(
+            "Synced".into(),
+            Box::new(DirectoryBlindPoolTransport::new(work_sync_dir.clone()).unwrap()),
+            created_sync.recovery_compact_code,
+            "QuickSync!2027".into(),
+            false,
+        )
+        .unwrap();
+    for i in 0..6 {
+        let _ = device2
+            .save_item(MobileItemInput {
+                item_id: None,
+                item_type: MobileItemType::Login,
+                title: format!("Quick Item {i}"),
+                username: format!("u{i}@example.com"),
+                password: format!("pw-{i}-secret"),
+                url: Some(format!("https://q{i}.example.com")),
+                notes: None,
+                totp_uri: None,
+                clear_totp: false,
+                favorite: false,
+                require_step_up: false,
+                personal_folder_id: None,
+                folder_id: None,
+                step_up_master_password: None,
+                tags: Vec::new(),
+                custom_fields: Vec::new(),
+                card: None,
+                identity: None,
+                ssh_key: None,
+                api_credential: None,
+            })
+            .unwrap();
+        let _ = device2
+            .sync_with_transport(Box::new(
+                DirectoryBlindPoolTransport::new(work_sync_dir.clone()).unwrap(),
+            ))
+            .unwrap();
+    }
+    let quick_report = phone2
+        .autofill_quick_sync(
+            Box::new(DirectoryBlindPoolTransport::new(work_sync_dir).unwrap()),
+            2,
+        )
+        .unwrap();
+    assert!(
+        quick_report.pulled_objects <= 2,
+        "autofill_quick_sync must strictly honor max_new_shards cap"
+    );
+    assert_eq!(quick_report.pushed_objects, 0);
+    assert!(!work_created.blind_channel_id.is_empty());
+
+    // 4. Verify `16`-profile cap rejects profile `#17`.
+    for i in 1..16 {
+        let _ = mobile
+            .create_vault_profile(
+                format!("Extra {i}"),
+                "ExtraPass!2027".into(),
+                "iPhone".into(),
+                false,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(mobile.list_profiles().unwrap().len(), 16);
+    assert!(
+        mobile
+            .create_vault_profile(
+                "Overflow".into(),
+                "ExtraPass!2027".into(),
+                "iPhone".into(),
+                false,
+                None
+            )
+            .is_err()
+    );
+
+    // 5. Verify `connect_vault_profile_with_cyq1` pairs a 2nd profile when an active profile exists,
+    //    AND Distress PINs on two profiles sharing the same `identity_commitment` stay isolated!
+    let paired_report = phone2
+        .connect_vault_profile_with_cyq1(
+            "Paired Copy".into(),
+            Box::new(DirectoryBlindPoolTransport::new(work_dir.clone()).unwrap()),
+            work_created.recovery_compact_code.clone(),
+            "WorkPass!2027".into(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(phone2.list_profiles().unwrap().len(), 2);
+    let paired_id = phone2.active_profile().unwrap().unwrap().profile_id;
+    assert_eq!(
+        phone2.active_profile().unwrap().unwrap().display_name,
+        "Paired Copy"
+    );
+    assert!(paired_report.pulled_objects <= 16);
+
+    let twin_id = {
+        let _ = phone2
+            .connect_vault_profile_with_cyq1(
+                "Paired Twin".into(),
+                Box::new(DirectoryBlindPoolTransport::new(work_dir).unwrap()),
+                work_created.recovery_compact_code,
+                "WorkPass!2027".into(),
+                false,
+            )
+            .unwrap();
+        phone2.active_profile().unwrap().unwrap().profile_id
+    };
+    phone2
+        .set_distress_pin("WorkPass!2027".into(), "Twin-Duress-99!".into())
+        .unwrap();
+    phone2.switch_profile(paired_id.clone()).unwrap();
+    phone2.unlock_with_password("WorkPass!2027".into()).unwrap();
+    assert!(
+        !phone2.status().unwrap().distress_configured,
+        "sibling profile sharing identity_commitment must NOT see Twin's Distress PIN"
+    );
+    phone2
+        .set_distress_pin("WorkPass!2027".into(), "Copy-Duress-77!".into())
+        .unwrap();
+    // Delete `Paired Copy` and verify `Paired Twin`'s Distress PIN is still armed!
+    phone2
+        .delete_local_profile(paired_id, Some("WorkPass!2027".into()), false)
+        .unwrap();
+    phone2.switch_profile(twin_id).unwrap();
+    phone2.unlock_with_password("WorkPass!2027".into()).unwrap();
+    assert!(
+        phone2.status().unwrap().distress_configured,
+        "deleting sibling profile sharing identity_commitment must NOT disarm Twin's Distress PIN"
+    );
+    assert!(
+        phone2
+            .verify_distress_pin("Twin-Duress-99!".into())
+            .unwrap()
+    );
+    phone2.lock();
+    assert_eq!(
+        phone2
+            .unlock_with_password("Twin-Duress-99!".into())
+            .unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+}
+
+#[test]
+fn phase_6_synced_passkeys_create_assert_preserve_and_reject_phishing() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sync_dir = tmp.path().join("sync");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let store: Box<dyn MobileSecureStore> = Box::new(SharedKeystore::new());
+    let transport: Box<dyn MobileBlindPoolTransport> =
+        Box::new(DirectoryBlindPoolTransport::new(sync_dir).unwrap());
+    let mobile = CoyoteMobileVault::new(state_dir.to_string_lossy().into_owned(), store).unwrap();
+    let _ = mobile
+        .create_vault(
+            "Passkeys".into(),
+            "MobilePass!2027".into(),
+            false,
+            Some(transport),
+        )
+        .unwrap();
+
+    let chal = URL_SAFE_NO_PAD.encode([0x31u8; 32]);
+    let user_handle = URL_SAFE_NO_PAD.encode([0x44u8; 16]);
+    let created = mobile
+        .create_passkey_credential(
+            "https://accounts.example.com".into(),
+            "example.com".into(),
+            "Example".into(),
+            user_handle,
+            "alice@example.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(created.algorithm, "es256");
+
+    // 0-decrypt candidate match on sibling subdomain; phishing origin rejected.
+    let cands = mobile
+        .passkey_candidates_for_rp(
+            "https://app.example.com".into(),
+            Some("example.com".into()),
+            vec![created.credential_id_b64url.clone()],
+        )
+        .unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].item_id, created.item_id);
+    assert!(
+        mobile
+            .passkey_candidates_for_rp(
+                "https://evil-example.com".into(),
+                Some("example.com".into()),
+                Vec::new(),
+            )
+            .is_err()
+    );
+
+    // Editing Login metadata via `save_item` preserves the enrolled passkey.
+    let detail = mobile.get_item_detail(created.item_id.clone()).unwrap();
+    assert!(detail.has_passkey);
+    assert_eq!(detail.passkey_rp_id.as_deref(), Some("example.com"));
+    mobile
+        .save_item(MobileItemInput {
+            item_id: Some(created.item_id.clone()),
+            item_type: MobileItemType::Login,
+            title: "Example Updated".into(),
+            username: detail.username,
+            password: detail.password,
+            url: detail.url,
+            notes: Some("edited note".into()),
+            totp_uri: None,
+            clear_totp: false,
+            favorite: true,
+            require_step_up: false,
+            personal_folder_id: None,
+            folder_id: None,
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+            step_up_master_password: None,
+        })
+        .unwrap();
+    let after = mobile.get_item_detail(created.item_id.clone()).unwrap();
+    assert!(after.has_passkey);
+
+    // Sign assertion against sibling subdomain.
+    let assertion = mobile
+        .assert_passkey_credential(
+            created.item_id,
+            "https://app.example.com".into(),
+            "example.com".into(),
+            chal,
+        )
+        .unwrap();
+    assert_eq!(assertion.credential_id_b64url, created.credential_id_b64url);
+    assert!(!assertion.signature_b64url.is_empty());
 }

@@ -127,10 +127,14 @@ pub fn inspect_autofill_tab_url(tab_url: &str) -> Option<(String, String)> {
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    }) {
         return None;
     }
     let (raw_scheme, rest) = trimmed.split_once("://")?;
@@ -154,13 +158,22 @@ pub fn inspect_autofill_tab_url(tab_url: &str) -> Option<(String, String)> {
         if addr.to_ipv4_mapped().is_some() {
             return None;
         }
+        let segs = addr.segments();
+        let canonical_v6 = if segs == [0, 0, 0, 0, 0, 0, 0, 1] {
+            "::1".to_owned()
+        } else if segs == [0; 8] {
+            "::".to_owned()
+        } else {
+            let [h0, h1, h2, h3, h4, h5, h6, h7] = segs;
+            format!("{h0:x}:{h1:x}:{h2:x}:{h3:x}:{h4:x}:{h5:x}:{h6:x}:{h7:x}")
+        };
         let port = if tail.is_empty() {
             None
         } else {
             let p_str = tail.strip_prefix(':')?;
             Some(parse_port(p_str)?)
         };
-        (format!("[{addr}]"), port)
+        (format!("[{canonical_v6}]"), port)
     } else if let Some((h, p_str)) = authority.split_once(':') {
         if p_str.contains(':') {
             return None;
@@ -978,20 +991,60 @@ fn has_token_or_phrase(tokens: &[String], single_tokens: &[&str], phrases: &[&[&
     false
 }
 
-/// Validates and lowercases a DNS hostname or 4-octet decimal IPv4 literal.
+/// Checks whether an ASCII hostname contains an `xn--` punycode prefix (case-insensitively).
+///
+/// # Arguments
+/// * `ascii_host` - Pure-ASCII candidate hostname slice.
+///
+/// # Returns
+/// * `true` if `ascii_host` contains `"xn--"` in any ASCII letter casing; `false` otherwise.
+fn contains_ascii_punycode_prefix(ascii_host: &str) -> bool {
+    ascii_host
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"xn--"))
+}
+
+/// Validates and lowercases a DNS hostname (via UTS #46 IDNA2008 punycode normalization) or strict
+/// 4-octet decimal IPv4 literal, matching `coyote-vault-core::autofill`.
 ///
 /// # Arguments
 /// * `raw` - Raw authority hostname.
 ///
 /// # Returns
-/// * `Some(String)` normalized lowercase hostname, or `None` if malformed or hex/octal IPv4 alias.
+/// * `Some(String)` normalized lowercase ASCII hostname, or `None` if malformed, non-canonical
+///   IDNA, trailing-dot, all-numeric TLD, or hex/octal/shorthand IPv4 alias.
 fn validate_host(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > 253 {
+    if raw.is_empty() || raw.len() > 2048 || raw.ends_with('.') || raw.contains('@') {
+        return None;
+    }
+    let lower = if raw.is_ascii() && !contains_ascii_punycode_prefix(raw) {
+        if raw.len() > 253 {
+            return None;
+        }
+        raw.to_ascii_lowercase()
+    } else {
+        let ascii = idna::uts46::Uts46::new()
+            .to_ascii(
+                raw.as_bytes(),
+                idna::uts46::AsciiDenyList::STD3,
+                idna::uts46::Hyphens::CheckFirstLast,
+                idna::uts46::DnsLength::Verify,
+            )
+            .ok()?
+            .into_owned();
+        if ascii.bytes().any(|b| b.is_ascii_uppercase()) {
+            ascii.to_ascii_lowercase()
+        } else {
+            ascii
+        }
+    };
+    if lower.is_empty() || lower.len() > 253 || lower.ends_with('.') {
         return None;
     }
     let mut labels = 0usize;
     let mut last_label = "";
-    for label in raw.split('.') {
+    for label in lower.split('.') {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -1005,14 +1058,12 @@ fn validate_host(raw: &str) -> Option<String> {
         labels = labels.saturating_add(1);
         last_label = label;
     }
-    let lower = raw.to_ascii_lowercase();
-    let last_lower = last_label.to_ascii_lowercase();
-    if let Some(hex_tail) = last_lower.strip_prefix("0x")
+    if let Some(hex_tail) = last_label.strip_prefix("0x")
         && (hex_tail.is_empty() || hex_tail.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return None;
     }
-    if !last_lower.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if !last_label.bytes().any(|b| b.is_ascii_alphabetic()) {
         if labels != 4 {
             return None;
         }
@@ -1252,8 +1303,8 @@ mod tests {
         assert_eq!(
             inspect_autofill_tab_url("https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443/auth"),
             Some((
-                "https://[2001:db8::1]:8443".to_owned(),
-                "[2001:db8::1]".to_owned()
+                "https://[2001:db8:0:0:0:0:0:1]:8443".to_owned(),
+                "[2001:db8:0:0:0:0:0:1]".to_owned()
             ))
         );
 
@@ -1273,5 +1324,34 @@ mod tests {
                 "expected {invalid} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn canonicalizes_unicode_idn_hostnames_via_uts46() {
+        assert_eq!(
+            inspect_autofill_tab_url("https://münchen.de/login"),
+            Some((
+                "https://xn--mnchen-3ya.de".to_owned(),
+                "xn--mnchen-3ya.de".to_owned()
+            ))
+        );
+        assert_eq!(
+            inspect_autofill_tab_url("https://例え.jp:8443/"),
+            Some((
+                "https://xn--r8jz45g.jp:8443".to_owned(),
+                "xn--r8jz45g.jp".to_owned()
+            ))
+        );
+        assert_eq!(
+            inspect_autofill_tab_url("https://XN--MNCHEN-3YA.DE/"),
+            Some((
+                "https://xn--mnchen-3ya.de".to_owned(),
+                "xn--mnchen-3ya.de".to_owned()
+            ))
+        );
+        assert_eq!(inspect_autofill_tab_url("https://münchen.de./"), None);
+        assert_eq!(inspect_autofill_tab_url("http://münchen.de/"), None);
+        assert_eq!(inspect_autofill_tab_url("https://127.1/"), None);
+        assert_eq!(inspect_autofill_tab_url("https://0x7f000001/"), None);
     }
 }

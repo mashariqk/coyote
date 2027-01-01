@@ -23,6 +23,13 @@ OUT_WASM="${OUT_DIR}/coyote_browser_wasm.wasm"
 
 mkdir -p "${OUT_DIR}"
 
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+REMAP_SEP=$'\x1f'
+ENCODED_REMAP="--remap-path-prefix=${REPO_ROOT}=/coyote${REMAP_SEP}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  ENCODED_REMAP="${CARGO_ENCODED_RUSTFLAGS}${REMAP_SEP}${ENCODED_REMAP}"
+fi
+CARGO_ENCODED_RUSTFLAGS="${ENCODED_REMAP}" \
 cargo build \
   --manifest-path "${REPO_ROOT}/Cargo.toml" \
   -p coyote-vault-browser-wasm \

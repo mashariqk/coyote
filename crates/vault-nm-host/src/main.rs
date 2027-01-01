@@ -33,12 +33,23 @@ use coyote_vault_nm_host::{parse_nm_host_args, run_nm_stdio_loop};
 /// * None.
 ///
 /// # Returns
-/// * `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/`; `false`
-///   otherwise.
+/// * `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/` AND
+///   `/proc/self/cgroup` places the process inside a `snap.*.scope` or `snap.*.service` cgroup;
+///   `false` otherwise.
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn is_confined_linux_snap() -> bool {
     std::fs::canonicalize("/proc/self/exe")
         .is_ok_and(|exe| exe.starts_with("/snap/") || exe.starts_with("/var/lib/snapd/snap/"))
+        && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cg| {
+            cg.lines().any(|line| {
+                line.splitn(3, ':').nth(2).is_some_and(|path| {
+                    path.split('/').any(|seg| {
+                        seg.starts_with("snap.")
+                            && (seg.ends_with(".scope") || seg.ends_with(".service"))
+                    })
+                })
+            })
+        })
 }
 
 /// Hardens `coyote-nm-host` against core dumps, Windows Error Reporting crash snapshots, and
@@ -59,6 +70,23 @@ fn harden_process_at_startup() -> io::Result<()> {
         },
         ErrorReporting::{
             WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH, WER_FAULT_REPORTING_NO_UI, WerSetFlags,
+        },
+    };
+    #[cfg(all(windows, not(debug_assertions)))]
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, LocalFree},
+        Security::Authorization::{
+            EXPLICIT_ACCESS_W, SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW, SetSecurityInfo,
+            TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        },
+        Security::{
+            ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetTokenInformation,
+            NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinCreatorOwnerRightsSid, WinLocalSystemSid,
+        },
+        System::Threading::{
+            GetCurrentProcess, OpenProcessToken, PROCESS_ALL_ACCESS,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     };
 
@@ -94,6 +122,111 @@ fn harden_process_at_startup() -> io::Result<()> {
             );
             let _ =
                 WerSetFlags(WER_FAULT_REPORTING_NO_UI | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_CRASH);
+            #[cfg(not(debug_assertions))]
+            {
+                let process = GetCurrentProcess();
+                let mut system_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+                let mut system_sid_len = SECURITY_MAX_SID_SIZE;
+                let mut owner_rights_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+                let mut owner_rights_len = SECURITY_MAX_SID_SIZE;
+
+                let sids_ok = CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    std::ptr::null_mut(),
+                    system_sid.as_mut_ptr().cast(),
+                    &mut system_sid_len,
+                ) != 0
+                    && CreateWellKnownSid(
+                        WinCreatorOwnerRightsSid,
+                        std::ptr::null_mut(),
+                        owner_rights_sid.as_mut_ptr().cast(),
+                        &mut owner_rights_len,
+                    ) != 0;
+
+                if sids_ok {
+                    let mut token_handle: HANDLE = std::ptr::null_mut();
+                    let mut token_user_aligned = [0u64; 32];
+                    let mut user_sid_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if OpenProcessToken(process, TOKEN_QUERY, &mut token_handle) != 0
+                        && !token_handle.is_null()
+                    {
+                        let mut ret_len = 0u32;
+                        let buf_bytes = u32::try_from(std::mem::size_of_val(&token_user_aligned))
+                            .unwrap_or(256);
+                        if GetTokenInformation(
+                            token_handle,
+                            TokenUser,
+                            token_user_aligned.as_mut_ptr().cast(),
+                            buf_bytes,
+                            &mut ret_len,
+                        ) != 0
+                        {
+                            let token_user = &*(token_user_aligned.as_ptr().cast::<TOKEN_USER>());
+                            user_sid_ptr = token_user.User.Sid;
+                        }
+                        let _ = CloseHandle(token_handle);
+                    }
+
+                    let restricted_owner_access =
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+                    let make_entry =
+                        |sid: *mut core::ffi::c_void, permissions: u32| EXPLICIT_ACCESS_W {
+                            grfAccessPermissions: permissions,
+                            grfAccessMode: SET_ACCESS,
+                            grfInheritance: NO_INHERITANCE,
+                            Trustee: TRUSTEE_W {
+                                pMultipleTrustee: std::ptr::null_mut(),
+                                MultipleTrusteeOperation: 0,
+                                TrusteeForm: TRUSTEE_IS_SID,
+                                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                                ptstrName: sid.cast(),
+                            },
+                        };
+
+                    let entries = [
+                        make_entry(system_sid.as_mut_ptr().cast(), PROCESS_ALL_ACCESS),
+                        make_entry(
+                            owner_rights_sid.as_mut_ptr().cast(),
+                            restricted_owner_access,
+                        ),
+                        make_entry(user_sid_ptr, restricted_owner_access),
+                    ];
+                    let entry_count: u32 = if user_sid_ptr.is_null() { 2 } else { 3 };
+                    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+                    let acl_rc = SetEntriesInAclW(
+                        entry_count,
+                        entries.as_ptr(),
+                        std::ptr::null(),
+                        &mut new_dacl,
+                    );
+                    if acl_rc == ERROR_SUCCESS && !new_dacl.is_null() {
+                        let sec_rc = SetSecurityInfo(
+                            process,
+                            SE_KERNEL_OBJECT,
+                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new_dacl,
+                            std::ptr::null(),
+                        );
+                        let _ = LocalFree(new_dacl.cast());
+                        if sec_rc != ERROR_SUCCESS && sec_rc != ERROR_ACCESS_DENIED {
+                            return Err(io::Error::from_raw_os_error(
+                                i32::try_from(sec_rc).unwrap_or(5),
+                            ));
+                        }
+                    } else {
+                        if !new_dacl.is_null() {
+                            let _ = LocalFree(new_dacl.cast());
+                        }
+                        return Err(io::Error::from_raw_os_error(
+                            i32::try_from(acl_rc).unwrap_or(5),
+                        ));
+                    }
+                } else {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
     }
     Ok(())

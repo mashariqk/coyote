@@ -62,14 +62,8 @@ pub const MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE: &str = "coyote.mobile.emergency
 pub const MOBILE_VELOCITY_KEY_SERVICE: &str = "coyote.mobile.velocity-window.v1";
 /// OS credential service identifier storing the authenticated pre-auth slot integrity stamp.
 pub const MOBILE_SLOT_STAMP_SERVICE: &str = "coyote.mobile.slot-stamp.v1";
-/// Account name used for the primary mobile profile's 512-bit Device Key.
-pub const PRIMARY_DEVICE_KEY_ACCOUNT: &str = "primary-device-key";
 /// Account name used for the active mobile Trusted Contact recovery ceremony sealing key.
 pub const PRIMARY_EMERGENCY_CEREMONY_ACCOUNT: &str = "active-emergency-ceremony";
-/// Account name used for the cross-process Velocity Guard window sealing key.
-pub const PRIMARY_VELOCITY_KEY_ACCOUNT: &str = "primary-velocity-key";
-/// Account name used for the primary slot pre-auth integrity stamp.
-pub const PRIMARY_SLOT_STAMP_ACCOUNT: &str = "primary-slot-stamp";
 /// Hard pre-KDF byte ceiling (`1,024` bytes) enforced on password and Distress PIN inputs.
 pub const MAX_MOBILE_PASSWORD_BYTES: usize = 1024;
 /// Minimum Unicode scalar length (`8` characters) enforced on mobile Emergency Distress PINs.
@@ -80,12 +74,125 @@ const DISTRESS_ENROLLMENT_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:distress-enroll
 const DISTRESS_ENROLLMENT_AAD_PREFIX: &[u8] = b"coyote:v1:cnsa2:distress-enrollment-aad:";
 const VELOCITY_WINDOW_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-window-subkey";
 const VELOCITY_WINDOW_AAD: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-window-aad:v1";
-/// Filename of the persistent Velocity Guard cold-lock flag inside `<state_dir>/`.
-const HARVEST_LOCK_FLAG_FILE: &str = "harvest-lock.flag";
-/// Filename of the AEAD-sealed cross-process `10-in-10s` Velocity Guard sliding window inside `<state_dir>/`.
-const VELOCITY_WINDOW_FILE: &str = "velocity-window.bin";
-/// Maximum encrypted byte length (`64 KiB`) accepted for `<state_dir>/velocity-window.bin`.
+/// Maximum encrypted byte length (`64 KiB`) accepted for a profile's velocity window file.
 const MAX_VELOCITY_WINDOW_FILE_BYTES: u64 = 64 * 1024;
+
+/// Returns the `MobileSecureStore` account name for `profile_id`'s 512-bit Device Key.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * Canonical `device_key:<profile_id>` account string.
+pub fn profile_device_key_account(profile_id: Uuid) -> String {
+    format!("device_key:{profile_id}")
+}
+
+/// Returns the `MobileSecureStore` account name for `profile_id`'s authenticated slot stamp.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * Canonical `slot_stamp:<profile_id>` account string.
+pub fn profile_slot_stamp_account(profile_id: Uuid) -> String {
+    format!("slot_stamp:{profile_id}")
+}
+
+/// Returns the `MobileSecureStore` account name for `profile_id`'s Velocity Guard window key.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * Canonical `velocity_key:<profile_id>` account string.
+pub fn profile_velocity_key_account(profile_id: Uuid) -> String {
+    format!("velocity_key:{profile_id}")
+}
+
+/// Returns the `MobileSecureStore` account name for `(profile_id, slot_id)`'s biometric half.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+/// * `slot_id` - Enrolled biometric slot UUID.
+///
+/// # Returns
+/// * Canonical `biometric_half:<profile_id>:<slot_id>` account string.
+pub fn profile_bio_half_account(profile_id: Uuid, slot_id: Uuid) -> String {
+    format!("biometric_half:{profile_id}:{slot_id}")
+}
+
+/// Returns the local SQLite `.vault` cache path for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/vaults/<profile_id>.vault`.
+pub fn profile_vault_path(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join("vaults").join(format!("{profile_id}.vault"))
+}
+
+/// Returns the private biometric split-secret directory for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/biometrics/<profile_id>`.
+pub fn profile_bio_dir(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join("biometrics").join(profile_id.to_string())
+}
+
+/// Returns the persistent Velocity Guard cold-lock flag path for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/harvest-locked-<profile_id>.flag`.
+pub fn profile_harvest_lock_flag_path(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join(format!("harvest-locked-{profile_id}.flag"))
+}
+
+/// Returns the isolated Emergency Distress PIN verifier directory for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/distress/<profile_id>`.
+pub fn profile_distress_dir(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join("distress").join(profile_id.to_string())
+}
+
+/// Returns the `MobileSecureStore` account name for `(profile_id, locator)`'s Distress pepper.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+/// * `locator` - 32-hex Distress locator derived from the vault's `identity_commitment`.
+///
+/// # Returns
+/// * Canonical `distress_pepper:<profile_id>:<locator>` account string.
+pub fn profile_distress_pepper_account(profile_id: Uuid, locator: &str) -> String {
+    format!("distress_pepper:{profile_id}:{locator}")
+}
+
+/// Returns the encrypted Velocity Guard sliding-window file path for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/velocity-window-<profile_id>.bin`.
+pub fn profile_velocity_window_path(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join(format!("velocity-window-{profile_id}.bin"))
+}
 
 type HmacSha384 = Hmac<Sha384>;
 
@@ -267,18 +374,22 @@ pub fn load_device_key_factor(
 /// * `Ok(())` once both halves are persisted, or `Err(MobileVaultError)`.
 pub fn persist_biometric_split_halves(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     slot_id: Uuid,
     os_password_half: &str,
     file_half_material: &str,
 ) -> Result<(), MobileVaultError> {
-    let bio_dir = state_dir.join("biometrics");
+    let bio_root = state_dir.join("biometrics");
+    create_private_dir(&bio_root)?;
+    let bio_dir = profile_bio_dir(state_dir, profile_id);
     create_private_dir(&bio_dir)?;
     let bio_path = bio_dir.join(format!("{slot_id}.bio"));
+    let account = profile_bio_half_account(profile_id, slot_id);
     write_private_file_atomic(&bio_path, file_half_material.as_bytes())?;
     if let Err(err) = store.store_secret(
         MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(),
-        slot_id.to_string(),
+        account.clone(),
         os_password_half.to_owned(),
         true,
     ) {
@@ -289,10 +400,7 @@ pub fn persist_biometric_split_halves(
         &bio_dir.join("active-slot.txt"),
         slot_id.to_string().as_bytes(),
     ) {
-        let _ = store.delete_secret(
-            MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(),
-            slot_id.to_string(),
-        );
+        let _ = store.delete_secret(MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(), account);
         let _ = zero_wipe_and_unlink(&bio_path);
         return Err(err);
     }
@@ -304,6 +412,7 @@ pub fn persist_biometric_split_halves(
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 /// * `prompt` - Localized biometric prompt string.
 ///
@@ -312,15 +421,17 @@ pub fn persist_biometric_split_halves(
 ///   `Err(MobileVaultError::AuthenticationFailed)`.
 pub fn load_biometric_split_halves(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     prompt: &str,
 ) -> Result<(Uuid, SecretString, LockedKey), MobileVaultError> {
-    let active_path = state_dir.join("biometrics").join("active-slot.txt");
+    let bio_dir = profile_bio_dir(state_dir, profile_id);
+    let active_path = bio_dir.join("active-slot.txt");
     let slot_text =
         fs::read_to_string(&active_path).map_err(|_| MobileVaultError::AuthenticationFailed)?;
     let slot_id =
         Uuid::try_parse(slot_text.trim()).map_err(|_| MobileVaultError::AuthenticationFailed)?;
-    let bio_path = state_dir.join("biometrics").join(format!("{slot_id}.bio"));
+    let bio_path = bio_dir.join(format!("{slot_id}.bio"));
     let meta =
         fs::symlink_metadata(&bio_path).map_err(|_| MobileVaultError::AuthenticationFailed)?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > 4096 {
@@ -333,23 +444,24 @@ pub fn load_biometric_split_halves(
     let os_half = store
         .load_secret(
             MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(),
-            slot_id.to_string(),
+            profile_bio_half_account(profile_id, slot_id),
             prompt.to_owned(),
         )?
         .ok_or(MobileVaultError::AuthenticationFailed)?;
     Ok((slot_id, SecretString::from(os_half), file_factor))
 }
 
-/// Returns all biometric slot [`Uuid`]s currently recorded inside `<state_dir>/biometrics/` so
+/// Returns all biometric slot [`Uuid`]s currently recorded inside `profile_id`'s biometric dir so
 /// re-enrollment can revoke superseded `vault_key_slots` rows before wiping `.bio` files.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `Vec<Uuid>` of discovered biometric slot identifiers.
-pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
-    let bio_dir = state_dir.join("biometrics");
+pub fn enrolled_biometric_slot_ids(state_dir: &Path, profile_id: Uuid) -> Vec<Uuid> {
+    let bio_dir = profile_bio_dir(state_dir, profile_id);
     let mut ids = BTreeSet::new();
     if let Ok(slot_text) = fs::read_to_string(bio_dir.join("active-slot.txt"))
         && let Ok(slot_id) = Uuid::try_parse(slot_text.trim())
@@ -368,76 +480,84 @@ pub fn enrolled_biometric_slot_ids(state_dir: &Path) -> Vec<Uuid> {
     ids.into_iter().collect()
 }
 
-/// Checks whether a biometric split-secret slot file is currently enrolled on this mobile device.
+/// Checks whether a biometric split-secret slot file is currently enrolled for `profile_id`.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `true` if `active-slot.txt` and `<slot_id>.bio` exist; `false` otherwise.
-pub fn has_enrolled_biometric_slot(state_dir: &Path) -> bool {
-    let active_path = state_dir.join("biometrics").join("active-slot.txt");
+pub fn has_enrolled_biometric_slot(state_dir: &Path, profile_id: Uuid) -> bool {
+    let bio_dir = profile_bio_dir(state_dir, profile_id);
+    let active_path = bio_dir.join("active-slot.txt");
     let Ok(slot_text) = fs::read_to_string(active_path) else {
         return false;
     };
     let Ok(slot_id) = Uuid::try_parse(slot_text.trim()) else {
         return false;
     };
-    state_dir
-        .join("biometrics")
-        .join(format!("{slot_id}.bio"))
-        .is_file()
+    bio_dir.join(format!("{slot_id}.bio")).is_file()
 }
 
-/// Persists `<state_dir>/harvest-lock.flag` (`0600`) when the `10-in-10s` Velocity Guard trips so
-/// process restarts and extension processes remain locked behind human Master Password unlock.
+/// Persists `<state_dir>/harvest-locked-<profile_id>.flag` (`0600`) when the `10-in-10s` Velocity
+/// Guard trips so process restarts and extension processes remain locked behind human unlock.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `Ok(())` once durably written, or `Err(MobileVaultError)`.
-pub fn persist_harvest_lock_flag(state_dir: &Path) -> Result<(), MobileVaultError> {
-    let flag_path = state_dir.join(HARVEST_LOCK_FLAG_FILE);
+pub fn persist_harvest_lock_flag(
+    state_dir: &Path,
+    profile_id: Uuid,
+) -> Result<(), MobileVaultError> {
+    let flag_path = profile_harvest_lock_flag_path(state_dir, profile_id);
     write_private_file_atomic(&flag_path, b"harvest-locked\n")
 }
 
-/// Checks whether `<state_dir>/harvest-lock.flag` is present on disk.
+/// Checks whether `<state_dir>/harvest-locked-<profile_id>.flag` is present on disk.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
-/// * `true` when `<state_dir>/harvest-lock.flag` exists; `false` otherwise.
-pub fn has_harvest_lock_flag(state_dir: &Path) -> bool {
-    fs::symlink_metadata(state_dir.join(HARVEST_LOCK_FLAG_FILE)).is_ok()
+/// * `true` when the profile's harvest-lock flag exists; `false` otherwise.
+pub fn has_harvest_lock_flag(state_dir: &Path, profile_id: Uuid) -> bool {
+    fs::symlink_metadata(profile_harvest_lock_flag_path(state_dir, profile_id)).is_ok()
 }
 
-/// Clears `<state_dir>/harvest-lock.flag` after verified Master Password unlock or vault reset.
+/// Clears `<state_dir>/harvest-locked-<profile_id>.flag` after verified Master Password unlock or reset.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `Ok(())` once removed or already absent, or `Err(MobileVaultError)`.
-pub fn clear_harvest_lock_flag(state_dir: &Path) -> Result<(), MobileVaultError> {
-    zero_wipe_and_unlink(&state_dir.join(HARVEST_LOCK_FLAG_FILE))
+pub fn clear_harvest_lock_flag(state_dir: &Path, profile_id: Uuid) -> Result<(), MobileVaultError> {
+    zero_wipe_and_unlink(&profile_harvest_lock_flag_path(state_dir, profile_id))
 }
 
-/// Loads or creates the 256-bit Velocity Guard window sealing key in [`MobileSecureStore`].
+/// Loads or creates `profile_id`'s 256-bit Velocity Guard window sealing key in [`MobileSecureStore`].
 ///
 /// # Arguments
 /// * `store` - Platform [`MobileSecureStore`].
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `Ok(LockedKey)` 32-byte sealing key, or `Err(MobileVaultError)`.
 fn load_or_create_velocity_window_key(
     store: &dyn MobileSecureStore,
+    profile_id: Uuid,
 ) -> Result<LockedKey, MobileVaultError> {
+    let account = profile_velocity_key_account(profile_id);
     if let Some(existing_b64) = store
         .load_secret(
             MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
-            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+            account.clone(),
             String::new(),
         )?
         .map(Zeroizing::new)
@@ -457,27 +577,29 @@ fn load_or_create_velocity_window_key(
     let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(fresh.expose()));
     store.store_secret(
         MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
-        PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+        account,
         encoded.as_str().to_owned(),
         false,
     )?;
     Ok(fresh)
 }
 
-/// Loads and authenticates `<state_dir>/velocity-window.bin` across app and AutoFill processes,
+/// Loads and authenticates `profile_id`'s velocity window file across app and AutoFill processes,
 /// failing closed with [`MobileVaultError::HarvestLocked`] if the window file was tampered with.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 ///
 /// # Returns
 /// * `Ok(Vec<PersistedVelocityEntry>)` on valid read or absent file, or `Err(MobileVaultError)`.
 pub fn load_velocity_window(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
 ) -> Result<Vec<PersistedVelocityEntry>, MobileVaultError> {
-    let path = state_dir.join(VELOCITY_WINDOW_FILE);
+    let path = profile_velocity_window_path(state_dir, profile_id);
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -491,36 +613,36 @@ pub fn load_velocity_window(
         || !meta.is_file()
         || meta.len() > MAX_VELOCITY_WINDOW_FILE_BYTES
     {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     }
     let raw = Zeroizing::new(fs::read(&path).map_err(|err| MobileVaultError::Storage {
         reason: err.to_string(),
     })?);
     let Ok(envelope) = serde_json::from_slice::<DerivedAeadEnvelope>(&raw) else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     let Some(key_b64) = store
         .load_secret(
             MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
-            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+            profile_velocity_key_account(profile_id),
             String::new(),
         )?
         .map(Zeroizing::new)
     else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     let Ok(decoded) = STANDARD_NO_PAD
         .decode(key_b64.trim_ascii().as_bytes())
         .map(Zeroizing::new)
     else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     let Ok(key_arr) = <[u8; 32]>::try_from(decoded.as_slice()) else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     let mut key_zero = Zeroizing::new(key_arr);
@@ -531,24 +653,25 @@ pub fn load_velocity_window(
         &envelope,
         VELOCITY_WINDOW_AAD,
     ) else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     let Ok(mut window) = serde_json::from_slice::<PersistedVelocityWindow>(&plaintext) else {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     };
     if window.version != 1 || window.entries.len() > 64 {
-        let _ = persist_harvest_lock_flag(state_dir);
+        let _ = persist_harvest_lock_flag(state_dir, profile_id);
         return Err(MobileVaultError::HarvestLocked);
     }
     Ok(core::mem::take(&mut window.entries))
 }
 
-/// Seals and atomically persists `entries` to `<state_dir>/velocity-window.bin` (`0600`).
+/// Seals and atomically persists `entries` to `profile_id`'s velocity window file (`0600`).
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 /// * `entries` - Bounded active sliding-window entries (`<= 16`).
 ///
@@ -556,10 +679,11 @@ pub fn load_velocity_window(
 /// * `Ok(())` once durably written, or `Err(MobileVaultError)`.
 pub fn save_velocity_window(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     entries: &[PersistedVelocityEntry],
 ) -> Result<(), MobileVaultError> {
-    let key = load_or_create_velocity_window_key(store)?;
+    let key = load_or_create_velocity_window_key(store, profile_id)?;
     let payload = PersistedVelocityWindow {
         version: 1,
         entries: entries.to_vec(),
@@ -574,24 +698,33 @@ pub fn save_velocity_window(
     )?;
     let wire =
         Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| VaultError::Serialization)?);
-    write_private_file_atomic(&state_dir.join(VELOCITY_WINDOW_FILE), wire.as_slice())
+    write_private_file_atomic(
+        &profile_velocity_window_path(state_dir, profile_id),
+        wire.as_slice(),
+    )
 }
 
-/// Zero-wipes `<state_dir>/velocity-window.bin` and optionally removes its OS keystore key.
+/// Zero-wipes `profile_id`'s velocity window file and optionally removes its OS keystore key.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
-/// * `delete_key` - Whether to also delete `(MOBILE_VELOCITY_KEY_SERVICE, PRIMARY_VELOCITY_KEY_ACCOUNT)`.
+/// * `delete_key` - Whether to also delete the profile's velocity window key from `store`.
 ///
 /// # Returns
 /// * `()`.
-pub fn wipe_velocity_window(state_dir: &Path, store: &dyn MobileSecureStore, delete_key: bool) {
-    let _ = zero_wipe_and_unlink(&state_dir.join(VELOCITY_WINDOW_FILE));
+pub fn wipe_velocity_window(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+    delete_key: bool,
+) {
+    let _ = zero_wipe_and_unlink(&profile_velocity_window_path(state_dir, profile_id));
     if delete_key {
         let _ = store.delete_secret(
             MOBILE_VELOCITY_KEY_SERVICE.to_owned(),
-            PRIMARY_VELOCITY_KEY_ACCOUNT.to_owned(),
+            profile_velocity_key_account(profile_id),
         );
     }
 }
@@ -601,12 +734,14 @@ pub fn wipe_velocity_window(state_dir: &Path, store: &dyn MobileSecureStore, del
 ///
 /// # Arguments
 /// * `store` - Platform [`MobileSecureStore`].
+/// * `profile_id` - Vault profile UUID.
 /// * `vault` - Authenticated unlocked [`Vault`].
 ///
 /// # Returns
 /// * `Ok(())` once sealed in `store`, or `Err(MobileVaultError)`.
 pub fn seal_authenticated_slot_stamp(
     store: &dyn MobileSecureStore,
+    profile_id: Uuid,
     vault: &Vault,
 ) -> Result<(), MobileVaultError> {
     let summaries = vault.list_slots()?;
@@ -642,24 +777,25 @@ pub fn seal_authenticated_slot_stamp(
         Zeroizing::new(serde_json::to_string(&record).map_err(|_| VaultError::Serialization)?);
     store.store_secret(
         MOBILE_SLOT_STAMP_SERVICE.to_owned(),
-        PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+        profile_slot_stamp_account(profile_id),
         json.as_str().to_owned(),
         false,
     )
 }
 
-/// Deletes any stored primary slot stamp from [`MobileSecureStore`].
+/// Deletes any stored slot stamp for `profile_id` from [`MobileSecureStore`].
 ///
 /// # Arguments
 /// * `store` - Platform [`MobileSecureStore`].
+/// * `profile_id` - Vault profile UUID.
 ///
 /// # Returns
 /// * `true` if deleted or already absent; `false` on keystore error.
-pub fn wipe_authenticated_slot_stamp(store: &dyn MobileSecureStore) -> bool {
+pub fn wipe_authenticated_slot_stamp(store: &dyn MobileSecureStore, profile_id: Uuid) -> bool {
     store
         .delete_secret(
             MOBILE_SLOT_STAMP_SERVICE.to_owned(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+            profile_slot_stamp_account(profile_id),
         )
         .is_ok()
 }
@@ -673,14 +809,16 @@ pub fn wipe_authenticated_slot_stamp(store: &dyn MobileSecureStore) -> bool {
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
-/// * `vault_path` - Path to `primary.vault` on disk (caller must verify existence first).
+/// * `vault_path` - Path to `<profile_id>.vault` on disk (caller must verify existence first).
 ///
 /// # Returns
 /// * `Ok(true)` strictly when `vault_path` is proven shredded/unopenable, `Ok(false)` when intact,
 ///   or `Err(MobileVaultError)` on transient I/O or keystore errors.
 pub fn is_local_vault_shredded_or_unopenable(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
 ) -> Result<bool, MobileVaultError> {
@@ -722,7 +860,7 @@ pub fn is_local_vault_shredded_or_unopenable(
     if let Some(raw_stamp) = store
         .load_secret(
             MOBILE_SLOT_STAMP_SERVICE.to_owned(),
-            PRIMARY_SLOT_STAMP_ACCOUNT.to_owned(),
+            profile_slot_stamp_account(profile_id),
             String::new(),
         )?
         .map(Zeroizing::new)
@@ -782,7 +920,7 @@ pub fn is_local_vault_shredded_or_unopenable(
     let raw_device_key = store
         .load_secret(
             MOBILE_SLOT_KEY_SERVICE.to_owned(),
-            PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
+            profile_device_key_account(profile_id),
             String::new(),
         )?
         .map(Zeroizing::new);
@@ -794,21 +932,23 @@ pub fn is_local_vault_shredded_or_unopenable(
         let canonical = Zeroizing::new(format!("{trimmed}\n"));
         derive_keyfile_slices_factor(&[canonical.as_bytes()]).is_ok()
     });
-    Ok(!device_key_valid && !has_enrolled_biometric_slot(state_dir))
+    Ok(!device_key_valid && !has_enrolled_biometric_slot(state_dir, profile_id))
 }
 
 /// Checks in `O(1)` whether an Emergency Distress PIN verifier and OS pepper are currently enrolled
-/// for `vault_path` (called strictly on unlocked sessions so locked `status()` remains opaque).
+/// for `(profile_id, vault_path)` (called strictly on unlocked sessions so locked `status()` remains opaque).
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
-/// * `vault_path` - Path to `primary.vault`.
+/// * `vault_path` - Path to `<profile_id>.vault`.
 ///
 /// # Returns
-/// * `true` when both `<state_dir>/distress/<locator>.bin` and its OS pepper exist; `false` otherwise.
+/// * `true` when both `<state_dir>/distress/<profile_id>/<locator>.bin` and its OS pepper exist; `false` otherwise.
 pub fn has_enrolled_distress_pin(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
 ) -> bool {
@@ -818,7 +958,7 @@ pub fn has_enrolled_distress_pin(
     let Ok(locator) = compute_distress_locator(&commitment) else {
         return false;
     };
-    let enroll_path = state_dir.join("distress").join(format!("{locator}.bin"));
+    let enroll_path = profile_distress_dir(state_dir, profile_id).join(format!("{locator}.bin"));
     let file_ok = fs::symlink_metadata(&enroll_path)
         .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0);
     if !file_ok {
@@ -827,7 +967,7 @@ pub fn has_enrolled_distress_pin(
     store
         .load_secret(
             MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
-            locator,
+            profile_distress_pepper_account(profile_id, &locator),
             String::new(),
         )
         .ok()
@@ -862,10 +1002,11 @@ pub fn wipe_mobile_emergency_ceremony_artifacts(
 }
 
 /// Enrolls a one-way `Argon2id` + `HKDF-SHA384` Emergency Distress PIN verifier bound to
-/// `vault_path`'s pre-auth `identity_commitment` and a 256-bit `MobileSecureStore`-sealed pepper.
+/// `(profile_id, vault_path)`'s pre-auth `identity_commitment` and a 256-bit `MobileSecureStore`-sealed pepper.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 /// * `vault_path` - Path to the local `.vault` SQLite cache.
 /// * `current_master_password` - Active Master Password (must differ from `distress_pin`).
@@ -874,8 +1015,10 @@ pub fn wipe_mobile_emergency_ceremony_artifacts(
 ///
 /// # Returns
 /// * `Ok(())` once enrolled, or `Err(MobileVaultError)`.
+#[allow(clippy::too_many_arguments)]
 pub fn enroll_mobile_distress_pin(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
     current_master_password: &str,
@@ -897,16 +1040,17 @@ pub fn enroll_mobile_distress_pin(
 
     let commitment = Vault::inspect_preauth_identity_commitment(vault_path)?;
     let locator = compute_distress_locator(&commitment)?;
+    let pepper_account = profile_distress_pepper_account(profile_id, &locator);
     let mut pepper = Zeroizing::new([0u8; 32]);
     getrandom::fill(pepper.as_mut_slice()).map_err(|_| VaultError::Rng)?;
     let verifier = derive_distress_verifier(distress_pin, &pepper, &kdf_params)?;
 
-    let distress_dir = state_dir.join("distress");
+    let distress_dir = profile_distress_dir(state_dir, profile_id);
     create_private_dir(&distress_dir)?;
     let pepper_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(pepper.as_slice()));
     store.store_secret(
         MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
-        locator.clone(),
+        pepper_account.clone(),
         pepper_b64.as_str().to_owned(),
         false,
     )?;
@@ -935,8 +1079,24 @@ pub fn enroll_mobile_distress_pin(
         Ok(())
     })();
     if let Err(err) = persist_res {
-        let _ = store.delete_secret(MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(), locator);
+        let _ = store.delete_secret(MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(), pepper_account);
         return Err(err);
+    }
+    let keep_name = format!("{locator}.bin");
+    if let Ok(entries) = fs::read_dir(&distress_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some(keep_name.as_str()) {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let _ = store.delete_secret(
+                    MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
+                    profile_distress_pepper_account(profile_id, stem),
+                );
+            }
+            let _ = zero_wipe_and_unlink(&path);
+        }
     }
     Ok(())
 }
@@ -1053,10 +1213,60 @@ fn unicode_levenshtein_bounded(left: &[char], right: &[char], cap: usize) -> usi
     prev.get(right.len()).copied().unwrap_or(cap)
 }
 
-/// Clears any enrolled mobile Emergency Distress PIN verifier and keychain pepper for `vault_path`.
+/// Enumerates `profile_distress_dir(state_dir, profile_id)`, deletes every associated
+/// `distress_pepper:<profile_id>:<locator>` keystore entry, zero-wipes and unlinks each
+/// `<locator>.bin` file, and removes the empty profile distress directory.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+/// * `store` - Platform [`MobileSecureStore`].
+///
+/// # Returns
+/// * `Ok(())` when cleaned up or already absent, or `Err(MobileVaultError)` if deletion fails.
+fn clear_profile_distress_dir(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+) -> Result<(), MobileVaultError> {
+    let dir = profile_distress_dir(state_dir, profile_id);
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|err| MobileVaultError::Storage {
+                    reason: err.to_string(),
+                })?;
+                let path = entry.path();
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    store.delete_secret(
+                        MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
+                        profile_distress_pepper_account(profile_id, stem),
+                    )?;
+                }
+                zero_wipe_and_unlink(&path)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(MobileVaultError::Storage {
+                reason: err.to_string(),
+            });
+        }
+    }
+    match fs::remove_dir(&dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MobileVaultError::Storage {
+            reason: err.to_string(),
+        }),
+    }
+}
+
+/// Clears any enrolled mobile Emergency Distress PIN verifier and keychain pepper for `(profile_id, vault_path)`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 /// * `vault_path` - Path to the local `.vault` SQLite cache.
 ///
@@ -1064,16 +1274,19 @@ fn unicode_levenshtein_bounded(left: &[char], right: &[char], cap: usize) -> usi
 /// * `Ok(())` when removed or already absent, or `Err(MobileVaultError)` if deletion fails.
 pub fn clear_mobile_distress_pin(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
 ) -> Result<(), MobileVaultError> {
     if let Ok(commitment) = Vault::inspect_preauth_identity_commitment(vault_path)
         && let Ok(locator) = compute_distress_locator(&commitment)
     {
-        store.delete_secret(MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(), locator.clone())?;
-        zero_wipe_and_unlink(&state_dir.join("distress").join(format!("{locator}.bin")))?;
+        let pepper_account = profile_distress_pepper_account(profile_id, &locator);
+        store.delete_secret(MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(), pepper_account)?;
+        let dir = profile_distress_dir(state_dir, profile_id);
+        zero_wipe_and_unlink(&dir.join(format!("{locator}.bin")))?;
     }
-    Ok(())
+    clear_profile_distress_dir(state_dir, profile_id, store)
 }
 
 /// Screens `candidate_password` against any enrolled Emergency Distress PIN **before** normal slot
@@ -1082,6 +1295,7 @@ pub fn clear_mobile_distress_pin(
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 /// * `vault_path` - Path to the local `.vault` SQLite cache.
 /// * `candidate_password` - Submitted password/PIN candidate.
@@ -1091,6 +1305,7 @@ pub fn clear_mobile_distress_pin(
 ///   `Ok(None)` if no Distress PIN is enrolled, `candidate_password.len() > 1024`, or no match.
 pub fn verify_mobile_distress_candidate(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
     candidate_password: &str,
@@ -1104,7 +1319,7 @@ pub fn verify_mobile_distress_candidate(
     let Ok(locator) = compute_distress_locator(&commitment) else {
         return Ok(None);
     };
-    let enroll_path = state_dir.join("distress").join(format!("{locator}.bin"));
+    let enroll_path = profile_distress_dir(state_dir, profile_id).join(format!("{locator}.bin"));
     let Ok(meta) = fs::symlink_metadata(&enroll_path) else {
         return Ok(None);
     };
@@ -1123,7 +1338,7 @@ pub fn verify_mobile_distress_candidate(
     let Some(pepper_b64) = store
         .load_secret(
             MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
-            locator.clone(),
+            profile_distress_pepper_account(profile_id, &locator),
             String::new(),
         )
         .ok()
@@ -1231,40 +1446,40 @@ pub fn verify_mobile_distress_candidate(
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Target vault profile UUID whose local credentials and `.vault` cache are shredded.
 /// * `store` - Platform [`MobileSecureStore`].
-/// * `vault_path` - Quiesced path to the local `.vault` SQLite cache (zero open connections).
+/// * `vault_path` - Quiesced path to the profile's `.vault` SQLite cache (zero open connections).
 /// * `locator` - Matched 32-hex Distress locator returned by [`verify_mobile_distress_candidate`].
 ///
 /// # Returns
 /// * Always [`MobileVaultError::AuthenticationFailed`].
 pub fn execute_verified_mobile_distress(
     state_dir: &Path,
+    profile_id: Uuid,
     store: &dyn MobileSecureStore,
     vault_path: &Path,
     locator: &str,
 ) -> MobileVaultError {
+    let dk_account = profile_device_key_account(profile_id);
     let delete_dk_ok = store
-        .delete_secret(
-            MOBILE_SLOT_KEY_SERVICE.to_owned(),
-            PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-        )
+        .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account.clone())
         .is_ok();
     let probe_dk_gone = matches!(
         store.load_secret(
             MOBILE_SLOT_KEY_SERVICE.to_owned(),
-            PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
+            dk_account,
             String::new(),
         ),
         Ok(None)
     );
     let device_key_verified_gone = delete_dk_ok && probe_dk_gone;
-    let biometrics_verified_gone = wipe_biometric_directory_verified(state_dir, store);
+    let biometrics_verified_gone = wipe_biometric_directory_verified(state_dir, profile_id, store);
     if device_key_verified_gone && biometrics_verified_gone {
-        let _ = wipe_authenticated_slot_stamp(store);
+        let _ = wipe_authenticated_slot_stamp(store, profile_id);
     }
-    wipe_velocity_window(state_dir, store, true);
-    let _ = clear_harvest_lock_flag(state_dir);
-    let _ = wipe_mobile_emergency_ceremony_artifacts(state_dir, store);
+    wipe_velocity_window(state_dir, profile_id, store, true);
+    let _ = clear_harvest_lock_flag(state_dir, profile_id);
+    // Preserve any active recovery ceremony if sibling profiles remain intact.
 
     let stage1_ok = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
     let stage2_ok = device_key_verified_gone
@@ -1273,33 +1488,43 @@ pub fn execute_verified_mobile_distress(
         && Vault::shred_unlock_headers_at_path(vault_path).is_ok();
 
     if device_key_verified_gone && biometrics_verified_gone && stage1_ok && stage2_ok {
-        let enroll_path = state_dir.join("distress").join(format!("{locator}.bin"));
+        let dir = profile_distress_dir(state_dir, profile_id);
+        let enroll_path = dir.join(format!("{locator}.bin"));
         let _ = store.delete_secret(
             MOBILE_DISTRESS_PEPPER_SERVICE.to_owned(),
-            locator.to_owned(),
+            profile_distress_pepper_account(profile_id, locator),
         );
         let _ = zero_wipe_and_unlink(&enroll_path);
+        let _ = fs::remove_dir(&dir);
     }
     MobileVaultError::AuthenticationFailed
 }
 
-/// Wipes all enrolled biometric split-secret files and Keychain/Keystore biometric entries and
-/// verifies that `<state_dir>/biometrics` no longer exists on disk.
+/// Wipes all enrolled biometric split-secret files and Keychain/Keystore biometric entries for
+/// `profile_id` and verifies that its biometric directory no longer exists on disk.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 ///
 /// # Returns
 /// * `true` if every keystore entry deletion, file wipe, and directory removal succeeded.
-pub fn wipe_biometric_directory_verified(state_dir: &Path, store: &dyn MobileSecureStore) -> bool {
-    let bio_dir = state_dir.join("biometrics");
+pub fn wipe_biometric_directory_verified(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+) -> bool {
+    let bio_dir = profile_bio_dir(state_dir, profile_id);
     let mut all_ok = true;
     if let Ok(active_slot) = fs::read_to_string(bio_dir.join("active-slot.txt")) {
         let trimmed = active_slot.trim();
-        if !trimmed.is_empty()
+        if let Ok(slot_uuid) = Uuid::try_parse(trimmed)
             && store
-                .delete_secret(MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(), trimmed.to_owned())
+                .delete_secret(
+                    MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(),
+                    profile_bio_half_account(profile_id, slot_uuid),
+                )
                 .is_err()
         {
             all_ok = false;
@@ -1314,9 +1539,12 @@ pub fn wipe_biometric_directory_verified(state_dir: &Path, store: &dyn MobileSec
                 };
                 let path = entry.path();
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && Uuid::try_parse(stem).is_ok()
+                    && let Ok(slot_uuid) = Uuid::try_parse(stem)
                     && store
-                        .delete_secret(MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(), stem.to_owned())
+                        .delete_secret(
+                            MOBILE_BIOMETRIC_HALF_SERVICE.to_owned(),
+                            profile_bio_half_account(profile_id, slot_uuid),
+                        )
                         .is_err()
                 {
                     all_ok = false;
@@ -1341,16 +1569,17 @@ pub fn wipe_biometric_directory_verified(state_dir: &Path, store: &dyn MobileSec
     all_ok && !bio_dir.exists()
 }
 
-/// Wipes all enrolled biometric split-secret files and Keychain/Keystore biometric entries.
+/// Wipes all enrolled biometric split-secret files and Keychain/Keystore entries for `profile_id`.
 ///
 /// # Arguments
 /// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
 /// * `store` - Platform [`MobileSecureStore`].
 ///
 /// # Returns
 /// * `()`.
-pub fn wipe_biometric_directory(state_dir: &Path, store: &dyn MobileSecureStore) {
-    let _ = wipe_biometric_directory_verified(state_dir, store);
+pub fn wipe_biometric_directory(state_dir: &Path, profile_id: Uuid, store: &dyn MobileSecureStore) {
+    let _ = wipe_biometric_directory_verified(state_dir, profile_id, store);
 }
 
 /// Computes the 32-character lowercase hex Distress locator from `identity_commitment`.

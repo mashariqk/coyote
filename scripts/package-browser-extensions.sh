@@ -33,6 +33,7 @@ COMMON_FILES=(
   "popup.css"
   "popup.js"
   "wasm_loader.js"
+  "webauthn_page.js"
 )
 
 for file in "${COMMON_FILES[@]}"; do

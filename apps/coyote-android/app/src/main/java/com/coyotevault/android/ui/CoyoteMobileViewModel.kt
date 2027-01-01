@@ -44,6 +44,7 @@ import uniffi.coyote_mobile.MobileItemSummary
 import uniffi.coyote_mobile.MobileItemType
 import uniffi.coyote_mobile.MobileLookoutReport
 import uniffi.coyote_mobile.MobilePersonalFolderView
+import uniffi.coyote_mobile.MobileProfileSummary
 import uniffi.coyote_mobile.MobileRecoveryKitView
 import uniffi.coyote_mobile.MobileSecretField
 import uniffi.coyote_mobile.MobileSharedFolderMemberView
@@ -79,6 +80,8 @@ object CoyoteVaultRuntime {
 }
 
 data class CoyoteUiState(
+    val profiles: List<MobileProfileSummary> = emptyList(),
+    val activeProfile: MobileProfileSummary? = null,
     val status: MobileVaultStatus = MobileVaultStatus(
         vaultExists = false,
         unlocked = false,
@@ -166,8 +169,6 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         val seq = querySequence.incrementAndGet()
         viewModelScope.launch {
             val appCtx = getApplication<Application>()
-            val folderLabel = SafBlindPoolTransport.savedFolderDisplayName(appCtx)
-            val hasSaf = folderLabel != null
             val current = _state.value
             val queryOpt = current.searchQuery.trim().ifEmpty { null }
             val cat = current.selectedCategory
@@ -179,6 +180,12 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) {
                     val st = vault.status()
+                    val profileList = runCatching { vault.listProfiles() }.getOrDefault(emptyList())
+                    val activeProf = runCatching { vault.activeProfile() }.getOrNull()
+                    val folderLabel = SafBlindPoolTransport.savedFolderDisplayName(
+                        appCtx,
+                        activeProf?.profileId,
+                    )
                     val firstPage = if (st.unlocked) {
                         vault.queryItems(
                             searchQuery = queryOpt,
@@ -230,6 +237,9 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     RefreshSnapshot(
                         status = st,
+                        profiles = profileList,
+                        activeProfile = activeProf,
+                        syncFolderLabel = folderLabel,
                         items = firstPage,
                         personalFolders = pFolders,
                         sharedFolders = sFolders,
@@ -249,6 +259,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { prev ->
                     prev.copy(
                         status = snap.status,
+                        profiles = snap.profiles,
+                        activeProfile = snap.activeProfile,
                         items = snap.items,
                         hasMoreItems = snap.status.unlocked && snap.items.size.toUInt() >= PAGE_SIZE,
                         isLoadingMore = false,
@@ -259,8 +271,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                         guardianPasses = snap.passes,
                         ceremonyStatus = snap.ceremony,
                         ceremonyChallenges = snap.challenges,
-                        hasSyncFolder = hasSaf,
-                        syncFolderLabel = folderLabel,
+                        hasSyncFolder = snap.syncFolderLabel != null,
+                        syncFolderLabel = snap.syncFolderLabel,
                         selectedDetail = if (snap.status.unlocked) prev.selectedDetail else null,
                         itemAttachments = if (snap.status.unlocked) prev.itemAttachments else emptyList(),
                         liveTotp = if (snap.status.unlocked) prev.liveTotp else null,
@@ -272,17 +284,13 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Cold-locks `CoyoteMobileVault` without destroying an unacknowledged `createdKit` (which stays
-     * protected by `FLAG_SECURE` until the user explicitly confirms offline `CYQ1` storage).
-     */
-    fun lockNow() {
+    private fun clearProfileSessionState() {
         searchDebounceJob?.cancel()
+        searchDebounceJob = null
         totpCountdownJob?.cancel()
         totpCountdownJob = null
         clearExternalDocumentPickerGuard()
         querySequence.incrementAndGet()
-        vault.lock()
         _state.update {
             it.copy(
                 items = emptyList(),
@@ -294,12 +302,33 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 viewedRecoveryKit = null,
                 lookoutReport = null,
                 harvestIncidents = emptyList(),
+                personalFolders = emptyList(),
+                sharedFolders = emptyList(),
                 sharedFolderMembers = emptyMap(),
+                issuedInvites = emptyList(),
+                inspectedRequest = null,
                 exportedSharedInviteJson = null,
                 exportedReplyToken = null,
                 generatedOutput = "",
+                emergencyStatus = null,
+                guardianPasses = emptyList(),
+                searchQuery = "",
+                selectedCategory = null,
+                selectedPersonalFolderId = null,
+                selectedSharedFolderId = null,
+                favoritesOnly = false,
+                showTrash = false,
             )
         }
+    }
+
+    /**
+     * Cold-locks `CoyoteMobileVault` without destroying an unacknowledged `createdKit` (which stays
+     * protected by `FLAG_SECURE` until the user explicitly confirms offline `CYQ1` storage).
+     */
+    fun lockNow() {
+        vault.lock()
+        clearProfileSessionState()
         refresh()
     }
 
@@ -450,7 +479,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     // --- Onboarding, Unlock & Post-Distress Shredded Reset ---
 
     fun clearSavedSyncFolder() {
-        SafBlindPoolTransport.clearSavedTransport(getApplication())
+        val profileId = _state.value.activeProfile?.profileId
+        SafBlindPoolTransport.clearSavedTransport(getApplication(), profileId)
         _state.update {
             it.copy(
                 hasSyncFolder = false,
@@ -466,12 +496,12 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         initialTreeUri: Uri?,
     ) {
         val appCtx = getApplication<Application>()
-        if (initialTreeUri != null) {
-            SafBlindPoolTransport.persistTreeUri(appCtx, initialTreeUri)
-        }
+        val priorProfileId = _state.value.activeProfile?.profileId
         runIo {
-            val transport = if (initialTreeUri != null || _state.value.hasSyncFolder) {
-                SafBlindPoolTransport.loadSavedTransport(appCtx)
+            val transport = if (initialTreeUri != null) {
+                SafBlindPoolTransport(appCtx, initialTreeUri)
+            } else if (_state.value.hasSyncFolder) {
+                SafBlindPoolTransport.loadSavedTransport(appCtx, priorProfileId)
             } else {
                 null
             }
@@ -481,6 +511,14 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 enrollBiometric = enrollBiometric,
                 initialTransport = transport,
             )
+            val newPid = runCatching { vault.activeProfile()?.profileId }.getOrNull()
+            if (newPid != null) {
+                if (initialTreeUri != null) {
+                    SafBlindPoolTransport.persistTreeUri(appCtx, initialTreeUri, newPid)
+                } else {
+                    SafBlindPoolTransport.migrateSavedTransportIfNeeded(appCtx, priorProfileId, newPid)
+                }
+            }
             _state.update { it.copy(createdKit = created, errorMessage = null) }
         }
     }
@@ -492,19 +530,54 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         enrollBiometric: Boolean,
     ) {
         val appCtx = getApplication<Application>()
-        SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(appCtx)
-                ?: SafBlindPoolTransport(appCtx, treeUri)
+            val transport = SafBlindPoolTransport(appCtx, treeUri)
             val report = vault.connectVaultWithCyq1(
                 transport = transport,
                 recoveryQrCode = cyq1Code,
                 masterPassword = masterPassword,
                 enrollBiometric = enrollBiometric,
             )
+            val newPid = runCatching { vault.activeProfile()?.profileId }.getOrNull()
+            if (newPid != null) {
+                SafBlindPoolTransport.persistTreeUri(appCtx, treeUri, newPid)
+            }
             _state.update {
                 it.copy(
                     bannerMessage = "Paired synced folder (${report.appliedItems} items).",
+                    errorMessage = null,
+                )
+            }
+        }
+    }
+
+    fun connectVaultProfile(
+        displayName: String,
+        treeUri: Uri,
+        cyq1Code: String,
+        masterPassword: String,
+        enrollBiometric: Boolean,
+    ) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val transport = SafBlindPoolTransport(appCtx, treeUri)
+            val report = vault.connectVaultProfileWithCyq1(
+                displayName = displayName,
+                transport = transport,
+                recoveryQrCode = cyq1Code,
+                masterPassword = masterPassword,
+                enrollBiometric = enrollBiometric,
+            )
+            val newPid = runCatching { vault.activeProfile()?.profileId }.getOrNull()
+            if (newPid != null) {
+                SafBlindPoolTransport.persistTreeUri(appCtx, treeUri, newPid)
+            }
+            withContext(Dispatchers.Main) {
+                clearProfileSessionState()
+            }
+            _state.update {
+                it.copy(
+                    bannerMessage = "Paired profile \"$displayName\" (${report.appliedItems} items).",
                     errorMessage = null,
                 )
             }
@@ -560,12 +633,14 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveSyncFolderAndSync(treeUri: Uri) {
         val appCtx = getApplication<Application>()
-        SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
+        val profileId = _state.value.activeProfile?.profileId
+        SafBlindPoolTransport.persistTreeUri(appCtx, treeUri, profileId)
         syncNow()
     }
 
     fun syncNow() {
-        val transport = SafBlindPoolTransport.loadSavedTransport(getApplication()) ?: run {
+        val profileId = _state.value.activeProfile?.profileId
+        val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId) ?: run {
             _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
             return
         }
@@ -748,13 +823,173 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun unshareItemToPersonal(itemId: String, masterPassword: String) {
+    fun unshareItemToPersonal(itemId: String, stepUpPassword: String? = null) {
         runIo {
-            vault.unshareItemToPersonal(masterPassword, itemId)
+            if (!stepUpPassword.isNullOrEmpty()) {
+                vault.authorizeItemStepUpWithPassword(itemId, stepUpPassword)
+            }
+            vault.unshareItemToPersonal(itemId)
             dismissDetail()
             _state.update {
                 it.copy(bannerMessage = "Cloned item to Personal vault and tombstoned shared copy.")
             }
+        }
+    }
+
+    fun unshareFileToPersonal(fileId: String) {
+        runIo {
+            vault.unshareFileToPersonal(fileId)
+            _state.update {
+                it.copy(bannerMessage = "Moved file to Personal vault and tombstoned shared copy.")
+            }
+        }
+    }
+
+    fun authorizeItemStepUpWithPassword(itemId: String, masterPassword: String, onSuccess: () -> Unit = {}) {
+        runIo {
+            vault.authorizeItemStepUpWithPassword(itemId, masterPassword)
+            onSuccess()
+        }
+    }
+
+    fun authorizeItemStepUpWithBiometric(itemId: String, onSuccess: () -> Unit = {}) {
+        runIo {
+            vault.authorizeItemStepUpWithBiometric(itemId)
+            onSuccess()
+        }
+    }
+
+    fun createCoyoteDropWithPassphrase(
+        itemId: String,
+        ttl: MobileCoyoteDropTtl = MobileCoyoteDropTtl.TWENTY_FOUR_HOURS,
+        senderNote: String? = null,
+        onCreated: (MobileCoyoteDropCreated) -> Unit,
+    ) {
+        runIo {
+            val created = vault.createCoyoteDropWithPassphrase(itemId, ttl, senderNote)
+            onCreated(created)
+        }
+    }
+
+    fun refreshProfiles() {
+        runIo {
+            val list = vault.listProfiles()
+            val active = vault.activeProfile()
+            _state.update { it.copy(profiles = list, activeProfile = active) }
+        }
+    }
+
+    fun switchProfile(profileId: String) {
+        clearProfileSessionState()
+        runIo {
+            vault.lock()
+            val updated = vault.switchProfile(profileId)
+            val list = vault.listProfiles()
+            val active = vault.activeProfile()
+            _state.update {
+                it.copy(
+                    status = updated,
+                    profiles = list,
+                    activeProfile = active,
+                    bannerMessage = "Switched vault profile.",
+                )
+            }
+        }
+    }
+
+    fun renameProfile(profileId: String, newDisplayName: String) {
+        runIo {
+            vault.renameProfile(profileId, newDisplayName)
+            val list = vault.listProfiles()
+            val active = vault.activeProfile()
+            _state.update { it.copy(profiles = list, activeProfile = active, bannerMessage = "Profile renamed.") }
+        }
+    }
+
+    fun createVaultProfile(
+        displayName: String,
+        masterPassword: String,
+        deviceLabel: String = "Android",
+        enrollBiometric: Boolean = false,
+    ) {
+        runIo {
+            val created = vault.createVaultProfile(
+                displayName,
+                masterPassword,
+                deviceLabel,
+                enrollBiometric,
+                null,
+            )
+            withContext(Dispatchers.Main) {
+                clearProfileSessionState()
+            }
+            val st = vault.status()
+            val list = vault.listProfiles()
+            val active = vault.activeProfile()
+            _state.update {
+                it.copy(
+                    status = st,
+                    profiles = list,
+                    activeProfile = active,
+                    createdKit = created,
+                    bannerMessage = "Created vault profile \"$displayName\".",
+                )
+            }
+        }
+    }
+
+    fun deleteLocalProfile(
+        profileId: String,
+        masterPassword: String?,
+        confirmShreddedRemoval: Boolean = false,
+    ) {
+        val appCtx = getApplication<Application>()
+        val wasActive = _state.value.activeProfile?.profileId == profileId
+        val wasUnlocked = _state.value.status.unlocked
+        runIo(refreshOnFailure = wasUnlocked) {
+            vault.deleteLocalProfile(profileId, masterPassword, confirmShreddedRemoval)
+            SafBlindPoolTransport.clearSavedTransport(appCtx, profileId)
+            val list = vault.listProfiles()
+            if (list.isEmpty()) {
+                SafBlindPoolTransport.clearSavedTransport(appCtx, null)
+            }
+            if (wasActive || list.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    clearProfileSessionState()
+                }
+            }
+            val st = vault.status()
+            val active = vault.activeProfile()
+            _state.update {
+                it.copy(
+                    status = st,
+                    profiles = list,
+                    activeProfile = active,
+                    bannerMessage = "Local profile removed. Cloud data folder was not touched.",
+                )
+            }
+        }
+    }
+
+    fun autofillQuickSync(maxNewShards: UInt = 16u) {
+        val appCtx = getApplication<Application>()
+        runIo {
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(appCtx, profileId)
+                ?: throw MobileVaultException.InvalidInput("Select a Synced Data Folder first.")
+            val report = vault.autofillQuickSync(transport, maxNewShards)
+            _state.update { it.copy(bannerMessage = "Synced ${report.pulledObjects} update(s).") }
+        }
+    }
+
+    fun openCoyoteDrop(
+        token: String,
+        passphrase: String? = null,
+        onOpened: (MobileCoyoteDropOpened) -> Unit,
+    ) {
+        runIo {
+            val opened = vault.openCoyoteDrop(token, passphrase)
+            onOpened(opened)
         }
     }
 
@@ -1078,7 +1313,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         memberFingerprint: String,
     ) {
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId)
             vault.revokeSharedFolderMember(
                 currentMasterPassword = masterPassword,
                 folderId = folderId,
@@ -1118,7 +1354,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         guardians: List<MobileGuardianInput>,
     ) {
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId)
             val invites = vault.configureEmergencyRecovery(
                 currentMasterPassword = masterPassword,
                 ownerDisplayName = ownerDisplayName.trim(),
@@ -1139,7 +1376,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disableTrustedContacts(masterPassword: String) {
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId)
             vault.disableEmergencyRecovery(masterPassword, transport)
             _state.update {
                 it.copy(
@@ -1165,15 +1403,20 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun applyTrustedContactLocator(treeUri: Uri?, locatorToken: String) {
         val appCtx = getApplication<Application>()
-        if (treeUri != null) {
-            SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
-        }
-        val transport = SafBlindPoolTransport.loadSavedTransport(appCtx) ?: run {
+        val profileId = _state.value.activeProfile?.profileId
+        val transport = if (treeUri != null) {
+            SafBlindPoolTransport(appCtx, treeUri)
+        } else {
+            SafBlindPoolTransport.loadSavedTransport(appCtx, profileId)
+        } ?: run {
             _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
             return
         }
         runIo {
             val ceremony = vault.applyEmergencyLocator(transport, locatorToken.trim())
+            if (treeUri != null) {
+                SafBlindPoolTransport.persistTreeUri(appCtx, treeUri, profileId)
+            }
             val challenges = vault.issueEmergencyShareChallenges()
             _state.update {
                 it.copy(
@@ -1212,10 +1455,12 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         enrollBiometric: Boolean,
     ) {
         val appCtx = getApplication<Application>()
-        if (treeUri != null) {
-            SafBlindPoolTransport.persistTreeUri(appCtx, treeUri)
-        }
-        val transport = SafBlindPoolTransport.loadSavedTransport(appCtx) ?: run {
+        val profileId = _state.value.activeProfile?.profileId
+        val transport = if (treeUri != null) {
+            SafBlindPoolTransport(appCtx, treeUri)
+        } else {
+            SafBlindPoolTransport.loadSavedTransport(appCtx, profileId)
+        } ?: run {
             _state.update { it.copy(errorMessage = "Select a Synced Data Folder first.") }
             return
         }
@@ -1226,6 +1471,14 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 deviceLabel = deviceLabel,
                 enrollBiometric = enrollBiometric,
             )
+            val newPid = runCatching { vault.activeProfile()?.profileId }.getOrNull()
+            if (newPid != null) {
+                if (treeUri != null) {
+                    SafBlindPoolTransport.persistTreeUri(appCtx, treeUri, newPid)
+                } else {
+                    SafBlindPoolTransport.migrateSavedTransportIfNeeded(appCtx, profileId, newPid)
+                }
+            }
             _state.update {
                 it.copy(
                     createdKit = recoveredKit,
@@ -1382,7 +1635,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun rotateRecoveryKit(masterPassword: String) {
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId)
             val rotated = vault.rotateRecoveryKit(masterPassword, transport)
             _state.update {
                 it.copy(
@@ -1395,7 +1649,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun rotateMasterPassword(currentMasterPassword: String, newMasterPassword: String) {
         runIo {
-            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication())
+            val profileId = vault.activeProfile()?.profileId
+            val transport = SafBlindPoolTransport.loadSavedTransport(getApplication(), profileId)
             vault.rotateMasterPassword(currentMasterPassword, newMasterPassword, transport)
             _state.update {
                 it.copy(
@@ -1455,6 +1710,8 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
                 "Authentication failed. Verify your credentials."
             is MobileVaultException.HarvestLocked ->
                 "Rapid secret reads tripped Velocity Guard. Unlock with your Master Password."
+            is MobileVaultException.StepUpRequired ->
+                "Step-Up authentication is required before accessing or modifying this item."
             is MobileVaultException.InvalidInput -> err.reason
             is MobileVaultException.NotFound -> "Requested record was not found."
             is MobileVaultException.UpdateRequired ->
@@ -1468,6 +1725,9 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
 
     private data class RefreshSnapshot(
         val status: MobileVaultStatus,
+        val profiles: List<MobileProfileSummary>,
+        val activeProfile: MobileProfileSummary?,
+        val syncFolderLabel: String?,
         val items: List<MobileItemSummary>,
         val personalFolders: List<MobilePersonalFolderView>,
         val sharedFolders: List<MobileSharedFolderView>,

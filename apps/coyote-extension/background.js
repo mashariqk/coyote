@@ -1578,14 +1578,147 @@ async function clearAllVolatileTabState() {
   });
 }
 
+const NATIVE_PORT_REQUEST_TIMEOUT_MS = 45_000;
+let persistentNativePortState = null;
+
 /**
- * Sends a single one-shot JSON request to `coyote-nm-host` via `runtime.sendNativeMessage`,
- * respecting Firefox's strict 2-argument Promise API and Chrome's `runtime.lastError`.
+ * Tears down any cached persistent Native Messaging port and resolves queued callers belonging
+ * strictly to that port instance so stale disconnects never disrupt a replacement port.
+ * @param {string} code - Stable snake_case error code.
+ * @param {string} message - User-safe error description.
+ * @param {object|null} [targetState] - Specific port state to tear down, or `null` for active port.
+ * @returns {void}
+ */
+function resetPersistentNativePort(code, message, targetState = null) {
+  const state = targetState || persistentNativePortState;
+  if (!state) {
+    return;
+  }
+  if (persistentNativePortState === state) {
+    persistentNativePortState = null;
+  }
+  if (state.port && typeof state.port.disconnect === "function") {
+    try {
+      state.port.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+  }
+  const waiters = state.pending.splice(0, state.pending.length);
+  for (const waiter of waiters) {
+    if (waiter.timerId !== null) {
+      clearTimeout(waiter.timerId);
+    }
+    waiter.resolve({ status: "error", code, message });
+  }
+}
+
+/**
+ * Ensures a warm persistent `runtime.connectNative` port exists for `api` when supported,
+ * scoping FIFO response matching and disconnect cleanup strictly per port instance across both
+ * Chrome and Firefox MV3.
+ * @param {object} api - Browser extension runtime namespace (`browser` or `chrome`).
+ * @returns {object|null} Connected port state (`{ port, api, pending }`), or `null` when unavailable.
+ */
+function ensurePersistentNativePort(api) {
+  if (!api?.runtime || typeof api.runtime.connectNative !== "function") {
+    return null;
+  }
+  if (persistentNativePortState && persistentNativePortState.api === api) {
+    return persistentNativePortState;
+  }
+  resetPersistentNativePort("native_host_reset", "Native Messaging port reset.");
+  let port;
+  try {
+    port = api.runtime.connectNative(NATIVE_HOST_NAME);
+  } catch {
+    return null;
+  }
+  if (!port || typeof port.postMessage !== "function") {
+    return null;
+  }
+  const state = { port, api, pending: [] };
+  persistentNativePortState = state;
+  port.onMessage.addListener((resp) => {
+    const waiter = state.pending.shift();
+    if (!waiter) {
+      return;
+    }
+    if (waiter.timerId !== null) {
+      clearTimeout(waiter.timerId);
+    }
+    waiter.resolve(
+      resp || {
+        status: "error",
+        code: "empty_response",
+        message: "Empty reply from Coyote Native Messaging host.",
+      }
+    );
+  });
+  port.onDisconnect.addListener(() => {
+    const lastErr = globalThis.chrome?.runtime?.lastError || port.error;
+    const message =
+      lastErr?.message ||
+      "Coyote Native Messaging host disconnected. Ensure Coyote Vault is running.";
+    resetPersistentNativePort("native_host_missing", message, state);
+  });
+  return state;
+}
+
+/**
+ * Sends a single JSON request to `coyote-nm-host`, reusing a persistent `runtime.connectNative`
+ * port with bounded per-request timeout when available and falling back seamlessly to
+ * `runtime.sendNativeMessage` otherwise (respecting Firefox's strict 2-argument Promise API and
+ * Chrome's `runtime.lastError`).
  * @param {object} nmPayload - Serialized `NmRequest` object.
  * @returns {Promise<object>} Parsed `NmResponse` object.
  */
 async function sendNativeHostRequest(nmPayload) {
+  if (new TextEncoder().encode(JSON.stringify(nmPayload)).byteLength > 65_536) {
+    return {
+      status: "error",
+      code: "request_too_large",
+      message: "Request exceeds Native Messaging size limit (64 KiB).",
+    };
+  }
   const api = extApi();
+  const state = ensurePersistentNativePort(api);
+  if (state) {
+    return await new Promise((resolve) => {
+      const waiter = { resolve, timerId: null };
+      waiter.timerId = setTimeout(() => {
+        resetPersistentNativePort(
+          "native_host_timeout",
+          "Coyote Native Messaging host timed out waiting for a reply.",
+          state
+        );
+      }, NATIVE_PORT_REQUEST_TIMEOUT_MS);
+      state.pending.push(waiter);
+      try {
+        state.port.postMessage(nmPayload);
+      } catch (err) {
+        const idx = state.pending.indexOf(waiter);
+        if (idx !== -1) {
+          state.pending.splice(idx, 1);
+        }
+        if (waiter.timerId !== null) {
+          clearTimeout(waiter.timerId);
+        }
+        resetPersistentNativePort(
+          "native_host_missing",
+          err?.message || "Unable to post message to Coyote Native Messaging host.",
+          state
+        );
+        resolve({
+          status: "error",
+          code: "native_host_missing",
+          message:
+            err?.message ||
+            "Coyote Native Messaging host is not registered. Register manifests in Coyote Preferences -> Integrations.",
+        });
+      }
+    });
+  }
   if (!api?.runtime?.sendNativeMessage) {
     return {
       status: "error",
@@ -1850,13 +1983,30 @@ function callAuthenticatedNative(hmacFields, buildPayload) {
     }
     const seq =
       Number.isSafeInteger(pairing.nextSeq) && pairing.nextSeq >= 1 ? pairing.nextSeq : 1;
+    const extensionOrigin = resolveCanonicalExtensionOrigin();
+    const candidatePayload = buildPayload({
+      pairing_id: pairing.pairingId,
+      profile_id: pairing.profileId,
+      extension_origin: extensionOrigin,
+      timestamp_ms: Date.now(),
+      seq,
+      nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      hmac_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    });
+    const estBytes = new TextEncoder().encode(JSON.stringify(candidatePayload)).byteLength;
+    if (estBytes > 65_536) {
+      return {
+        status: "error",
+        code: "request_too_large",
+        message: "Request exceeds Native Messaging size limit (64 KiB).",
+      };
+    }
     await saveStoredPairingMetadata({
       pairingId: pairing.pairingId,
       profileId: pairing.profileId,
       label: pairing.label,
       nextSeq: seq + 1,
     });
-    const extensionOrigin = resolveCanonicalExtensionOrigin();
     const auth = await signBrowserRequest({
       pairingId: pairing.pairingId,
       profileId: pairing.profileId,
@@ -2456,6 +2606,128 @@ export async function handleExtensionMessage(message, sender) {
       );
     }
 
+    case "passkey_list_candidates": {
+      const tabOrigin = verifySenderTabOrigin(sender);
+      if (!tabOrigin) {
+        return {
+          status: "error",
+          code: "ineligible_tab",
+          message: "Cannot query passkeys from an untrusted or non-TLS origin.",
+        };
+      }
+      const cleanRpId = String(message.rpId || "").trim().slice(0, 253);
+      const cleanAllowIds = Array.isArray(message.allowCredentialIds)
+        ? message.allowCredentialIds
+            .map((v) => String(v || "").trim())
+            .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(","))
+            .slice(0, 64)
+        : [];
+      return callAuthenticatedNative(
+        {
+          operation: "list_passkey_candidates",
+          tabOrigin,
+          searchQuery: cleanRpId,
+          generatorSpec: cleanAllowIds.join(","),
+        },
+        (auth) => ({
+          op: "list_passkey_candidates",
+          auth,
+          tab_origin: tabOrigin,
+          rp_id: cleanRpId || null,
+          allow_credential_ids: cleanAllowIds,
+        })
+      );
+    }
+
+    case "passkey_create": {
+      const tabOrigin = verifySenderTabOrigin(sender);
+      if (!tabOrigin) {
+        return {
+          status: "error",
+          code: "ineligible_tab",
+          message: "Cannot create passkeys from an untrusted or non-TLS origin.",
+        };
+      }
+      const cleanRpId = String(message.rpId || "").trim().slice(0, 253);
+      const cleanRpName = String(message.rpName || "").slice(0, 256);
+      const cleanUserHandle = String(message.userHandleB64Url || "").trim().slice(0, 128);
+      const cleanUserName = String(message.userName || "").slice(0, 256);
+      const cleanUserDisplayName = String(message.userDisplayName || "")
+        .replace(/\0/g, "")
+        .slice(0, 256);
+      const cleanChallenge = String(message.challengeB64Url || "").trim().slice(0, 256);
+      const cleanAlg = message.algorithm === "eddsa" ? "eddsa" : "es256";
+      const rawExcludeIds = Array.isArray(message.excludeCredentialIds)
+        ? message.excludeCredentialIds
+        : [];
+      if (rawExcludeIds.length > 64) {
+        return {
+          status: "error",
+          code: "invalid_request",
+          message: "Too many excludeCredentials entries.",
+        };
+      }
+      const cleanExcludeIds = rawExcludeIds
+        .map((v) => String(v || "").trim())
+        .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(",") && !s.includes("\0"));
+      return callAuthenticatedNative(
+        {
+          operation: "create_passkey",
+          tabOrigin,
+          searchQuery: cleanRpId,
+          generatorSpec: cleanChallenge,
+          aliasKind: cleanUserHandle,
+          title: cleanRpName,
+          username: cleanUserName,
+          password: `${cleanUserDisplayName}\0${cleanAlg}\0${cleanExcludeIds.join(",")}`,
+        },
+        (auth) => ({
+          op: "create_passkey",
+          auth,
+          tab_origin: tabOrigin,
+          rp_id: cleanRpId,
+          rp_name: cleanRpName,
+          user_handle_b64url: cleanUserHandle,
+          user_name: cleanUserName,
+          user_display_name: cleanUserDisplayName,
+          challenge_b64url: cleanChallenge,
+          algorithm: cleanAlg,
+          exclude_credential_ids: cleanExcludeIds,
+        })
+      );
+    }
+
+    case "passkey_get_assertion": {
+      const tabOrigin = verifySenderTabOrigin(sender);
+      if (!tabOrigin) {
+        return {
+          status: "error",
+          code: "ineligible_tab",
+          message: "Cannot sign passkey assertions from an untrusted or non-TLS origin.",
+        };
+      }
+      const cleanItemId = String(message.itemId || "").trim();
+      const cleanRpId = String(message.rpId || "").trim().slice(0, 253);
+      const cleanChallenge = String(message.challengeB64Url || "").trim().slice(0, 256);
+      return callAuthenticatedNative(
+        {
+          operation: "get_passkey_assertion",
+          tabOrigin,
+          targetId: cleanItemId,
+          searchQuery: cleanRpId,
+          generatorSpec: cleanChallenge,
+        },
+        (auth) => ({
+          op: "get_passkey_assertion",
+          auth,
+          tab_origin: tabOrigin,
+          item_id: cleanItemId,
+          rp_id: cleanRpId,
+          challenge_b64url: cleanChallenge,
+        })
+      );
+    }
+
     case "stage_submitted_login": {
       const senderOrigin = verifySenderTabOrigin(sender);
       const tabId = sender?.tab?.id;
@@ -2475,6 +2747,9 @@ export async function handleExtensionMessage(message, sender) {
       const cleanTitle = String(message.title || hostname).slice(0, 256);
       const cleanUsername = String(message.username || "").trim().slice(0, 512);
       const rawPassword = typeof message.password === "string" ? message.password : "";
+      if (new TextEncoder().encode(rawPassword).byteLength > 16_384) {
+        return { status: "ignored" };
+      }
 
       const prior = await getOrHydrateStagedTab(tabId);
       // Step-1 username-only submission (multi-step login wizard):

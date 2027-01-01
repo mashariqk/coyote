@@ -102,6 +102,7 @@ pub mod keychain;
 pub mod profiles;
 pub mod protocol;
 pub mod session;
+pub mod ssh_agent;
 pub mod subprocess;
 pub mod summary_index;
 pub mod sync_transport;

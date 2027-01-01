@@ -104,7 +104,10 @@ struct VaultWorkspaceView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let first = urls.first {
-                try? viewModel.folderStore.saveSecurityScopedFolder(first)
+                try? viewModel.folderStore.saveSecurityScopedFolder(
+                    first,
+                    forProfileId: viewModel.activeProfile?.profileId
+                )
                 Task { await viewModel.syncNow() }
             }
         }
@@ -471,6 +474,12 @@ private struct ItemDetailSheet: View {
                                 )
                             }
                         }
+                        if detail.itemType == .login, detail.hasPasskey {
+                            LabeledContent(
+                                "Passkey",
+                                value: "\(detail.passkeyRpId ?? "") (\(detail.passkeyUserName ?? "account"))"
+                            )
+                        }
                     case .secureNote:
                         if let bodyText = detail.notes, !bodyText.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
@@ -566,6 +575,10 @@ private struct ItemDetailSheet: View {
                                 LabeledContent("Fingerprint", value: fp)
                                     .font(.caption.monospaced())
                             }
+                            LabeledContent(
+                                "SSH Agent",
+                                value: ssh.sshAgentEnabled ? "Enabled (opted in)" : "Disabled"
+                            )
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Public Key")
                                     .font(.caption)
@@ -730,10 +743,14 @@ private struct ItemDetailSheet: View {
                                 unsharePassword = ""
                                 showUnsharePrompt = false
                                 Task {
-                                    await viewModel.unshareItem(masterPassword: pw, itemId: detail.itemId)
+                                    if detail.requireStepUp && !pw.isEmpty {
+                                        let ok = await viewModel.authorizeItemStepUp(itemId: detail.itemId, masterPassword: pw)
+                                        if !ok { return }
+                                    }
+                                    await viewModel.unshareItem(itemId: detail.itemId)
                                 }
                             }
-                            .disabled(unsharePassword.isEmpty)
+                            .disabled(detail.requireStepUp && unsharePassword.isEmpty)
                         }
                     }
 
@@ -873,6 +890,7 @@ private struct ItemEditorSheet: View {
     @State private var sshPrivateKey: String = ""
     @State private var sshFingerprint: String = ""
     @State private var sshKeyType: String = ""
+    @State private var sshAgentEnabled: Bool = false
 
     // API Credential fields
     @State private var apiAccessKeyId: String = ""
@@ -1143,10 +1161,14 @@ private struct ItemEditorSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.asciiCapable)
+                    .textContentType(.password)
+                    .privacySensitive()
                 if !sshFingerprint.isEmpty {
                     LabeledContent("Fingerprint", value: sshFingerprint)
                         .font(.caption2.monospaced())
                 }
+                Toggle("Serve over Desktop ssh-agent", isOn: $sshAgentEnabled)
+                    .font(.subheadline)
             }
 
         case .apiCredential:
@@ -1219,6 +1241,7 @@ private struct ItemEditorSheet: View {
             sshPrivateKey = ssh.privateKey
             sshFingerprint = ssh.fingerprint ?? ""
             sshKeyType = ssh.keyType ?? ""
+            sshAgentEnabled = ssh.sshAgentEnabled
         }
         if let api = item.apiCredential {
             apiAccessKeyId = api.accessKeyId
@@ -1345,6 +1368,7 @@ private struct ItemEditorSheet: View {
             totpUri: itemType == .login ? (cleanTotp.isEmpty ? nil : cleanTotp) : nil,
             clearTotp: itemType == .login && clearExistingTotp,
             favorite: favorite,
+            requireStepUp: existing?.requireStepUp ?? false,
             personalFolderId: personalFolderId.isEmpty ? nil : personalFolderId,
             folderId: sharedFolderId.isEmpty ? nil : sharedFolderId,
             stepUpMasterPassword: stepPw.isEmpty ? nil : stepPw,
@@ -1377,7 +1401,8 @@ private struct ItemEditorSheet: View {
                 publicKey: sshPublicKey,
                 privateKey: sshPrivateKey,
                 fingerprint: sshFingerprint.isEmpty ? nil : sshFingerprint,
-                keyType: sshKeyType.isEmpty ? nil : sshKeyType
+                keyType: sshKeyType.isEmpty ? nil : sshKeyType,
+                sshAgentEnabled: sshAgentEnabled
             ) : nil,
             apiCredential: itemType == .apiCredential ? MobileApiCredentialDetails(
                 accessKeyId: apiAccessKeyId,
@@ -1626,7 +1651,6 @@ struct SecurityAndSyncTabView: View {
     @State private var sharedInviteFolderId = ""
     @State private var sharedMemberLabel = ""
     @State private var sharedContactCardJson = ""
-    @State private var generatedSharedInviteJson: String?
     @State private var incomingSharedInviteJson = ""
     @State private var sharedStepUpPassword = ""
 
@@ -1653,8 +1677,6 @@ private struct GuardianDraft: Identifiable {
     @State private var guardianStepUpPassword = ""
     @State private var requestTokenInput = ""
     @State private var challengeTokenInput = ""
-    @State private var inspectedRequest: MobileEmergencyRequestInspection?
-    @State private var exportedReplyToken: String?
 
     // Auth, Biometrics, Distress, Rotations & Reset
     @State private var authStepUpPassword = ""
@@ -1665,6 +1687,22 @@ private struct GuardianDraft: Identifiable {
     @State private var verifyDistressCandidate = ""
     @State private var resetVaultPassword = ""
 
+    // Vault Profiles
+    @State private var newProfileName = ""
+    @State private var newProfilePassword = ""
+    @State private var newProfileEnrollBiometric = false
+    @State private var showPairProfilePicker = false
+    @State private var pairProfileName = ""
+    @State private var pairProfileCyq1 = ""
+    @State private var pairProfilePassword = ""
+    @State private var pairProfileEnrollBiometric = false
+    @State private var pairProfileFolderURL: URL?
+    @State private var renameProfileTargetId: String?
+    @State private var renameProfileName = ""
+    @State private var deleteProfileTargetId: String?
+    @State private var deleteProfilePassword = ""
+    @State private var deleteProfileConfirmShredded = false
+
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -1673,6 +1711,7 @@ private struct GuardianDraft: Identifiable {
                 if !viewModel.harvestIncidents.isEmpty {
                     velocityIncidentsSection
                 }
+                vaultProfilesSection
                 blindPoolSyncSection
                 personalAndSharedFoldersSection
                 simpleLoginSection
@@ -1726,8 +1765,178 @@ private struct GuardianDraft: Identifiable {
         }
     }
 
+    private var vaultProfilesSection: some View {
+        Section("Vault Profiles (\(viewModel.profiles.count)/16)") {
+            ForEach(viewModel.profiles, id: \.profileId) { entry in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.isActive ? "\(entry.displayName) (Active)" : entry.displayName)
+                                .font(.subheadline.weight(entry.isActive ? .semibold : .regular))
+                            if entry.harvestLocked {
+                                Text("Cold-locked by Velocity Guard")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer()
+                        if !entry.isActive {
+                            Button("Switch") {
+                                Task { await viewModel.switchProfile(profileId: entry.profileId) }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Button("Rename") {
+                            renameProfileTargetId = entry.profileId
+                            renameProfileName = entry.displayName
+                        }
+                        .buttonStyle(.borderless)
+                        Button("Remove", role: .destructive) {
+                            deleteProfileTargetId = entry.profileId
+                            deleteProfilePassword = ""
+                            deleteProfileConfirmShredded = !entry.vaultExists
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if renameProfileTargetId == entry.profileId {
+                        HStack {
+                            TextField("Profile name", text: $renameProfileName)
+                            Button("Save") {
+                                let name = renameProfileName
+                                renameProfileTargetId = nil
+                                renameProfileName = ""
+                                Task { await viewModel.renameProfile(profileId: entry.profileId, displayName: name) }
+                            }
+                            .disabled(renameProfileName.trimmingCharacters(in: .whitespaces).isEmpty)
+                            Button("Cancel") { renameProfileTargetId = nil }
+                        }
+                    }
+                    if deleteProfileTargetId == entry.profileId {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if entry.vaultExists && !deleteProfileConfirmShredded {
+                                CoyoteRevealableSecureField(
+                                    placeholder: "Master Password for \(entry.displayName)",
+                                    text: $deleteProfilePassword
+                                )
+                            }
+                            Toggle("Confirm shredded/missing cache removal", isOn: $deleteProfileConfirmShredded)
+                                .font(.caption)
+                            HStack {
+                                Button("Delete Local Profile", role: .destructive) {
+                                    let pw = deleteProfilePassword
+                                    let confirmShred = deleteProfileConfirmShredded
+                                    deleteProfileTargetId = nil
+                                    deleteProfilePassword = ""
+                                    Task {
+                                        await viewModel.deleteLocalProfile(
+                                            profileId: entry.profileId,
+                                            masterPassword: confirmShred ? nil : pw,
+                                            confirmShreddedRemoval: confirmShred
+                                        )
+                                    }
+                                }
+                                .disabled(!deleteProfileConfirmShredded && deleteProfilePassword.isEmpty)
+                                Button("Cancel") { deleteProfileTargetId = nil }
+                            }
+                        }
+                    }
+                }
+            }
+            if viewModel.profiles.count < 16 {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("New profile name (e.g. Work)", text: $newProfileName)
+                    CoyoteRevealableSecureField(
+                        placeholder: "New profile Master Password",
+                        text: $newProfilePassword
+                    )
+                    Toggle("Enable \(viewModel.biometryLabel) on new profile", isOn: $newProfileEnrollBiometric)
+                        .font(.caption)
+                    Button("Create Profile") {
+                        let name = newProfileName.trimmingCharacters(in: .whitespaces)
+                        let pw = newProfilePassword
+                        let bio = newProfileEnrollBiometric
+                        newProfileName = ""
+                        newProfilePassword = ""
+                        newProfileEnrollBiometric = false
+                        Task {
+                            await viewModel.createVaultProfile(
+                                displayName: name,
+                                masterPassword: pw,
+                                enrollBiometric: bio
+                            )
+                        }
+                    }
+                    .disabled(
+                        viewModel.isBusy
+                            || newProfileName.trimmingCharacters(in: .whitespaces).isEmpty
+                            || newProfilePassword.isEmpty
+                    )
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Pair Existing Folder as Profile")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("Profile name (e.g. Family)", text: $pairProfileName)
+                    TextField("CYQ1-... Recovery Kit Code", text: $pairProfileCyq1)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    CoyoteRevealableSecureField(
+                        placeholder: "Existing vault Master Password",
+                        text: $pairProfilePassword
+                    )
+                    Button(
+                        pairProfileFolderURL?.lastPathComponent.map { "Folder: \($0)" }
+                            ?? "Select Vault Data Folder..."
+                    ) {
+                        showPairProfilePicker = true
+                    }
+                    .fileImporter(
+                        isPresented: $showPairProfilePicker,
+                        allowedContentTypes: [.folder],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let picked = urls.first {
+                            pairProfileFolderURL = picked
+                        }
+                    }
+                    Toggle("Enable \(viewModel.biometryLabel)", isOn: $pairProfileEnrollBiometric)
+                        .font(.caption)
+                    Button("Pair Profile") {
+                        guard let folderURL = pairProfileFolderURL else { return }
+                        let name = pairProfileName.trimmingCharacters(in: .whitespaces)
+                        let cyq1 = pairProfileCyq1
+                        let pw = pairProfilePassword
+                        let bio = pairProfileEnrollBiometric
+                        pairProfileName = ""
+                        pairProfileCyq1 = ""
+                        pairProfilePassword = ""
+                        pairProfileFolderURL = nil
+                        pairProfileEnrollBiometric = false
+                        Task {
+                            await viewModel.connectVaultProfileWithCyq1(
+                                displayName: name,
+                                folderURL: folderURL,
+                                cyq1Code: cyq1,
+                                masterPassword: pw,
+                                enrollBiometric: bio
+                            )
+                        }
+                    }
+                    .disabled(
+                        viewModel.isBusy
+                            || pairProfileFolderURL == nil
+                            || pairProfileName.trimmingCharacters(in: .whitespaces).isEmpty
+                            || pairProfileCyq1.trimmingCharacters(in: .whitespaces).isEmpty
+                            || pairProfilePassword.isEmpty
+                    )
+                }
+            }
+        }
+    }
+
     private var blindPoolSyncSection: some View {
-        Section("Blind-Pool Cloud Sync (512 KiB Quantum-8 Objects)") {
+        let activeProfileId = viewModel.activeProfile?.profileId
+        return Section("Blind-Pool Cloud Sync (512 KiB Quantum-8 Objects)") {
             if let ch = viewModel.status.blindChannelId {
                 LabeledContent("Channel Prefix", value: String(ch.prefix(16)) + "...")
                     .font(.caption.monospaced())
@@ -1737,11 +1946,11 @@ private struct GuardianDraft: Identifiable {
                     .font(.caption.monospaced())
             }
             Button(
-                viewModel.folderStore.savedFolderDisplayName().map { "Folder: \($0) (Change...)" }
+                viewModel.folderStore.savedFolderDisplayName(forProfileId: activeProfileId).map { "Folder: \($0) (Change...)" }
                     ?? "Select iCloud / Files Vault Data Folder",
                 action: onPickSyncFolder
             )
-            if viewModel.folderStore.hasSavedFolder {
+            if viewModel.folderStore.hasSavedFolder(forProfileId: activeProfileId) {
                 Button("Sync Now") {
                     Task { await viewModel.syncNow() }
                 }
@@ -1857,7 +2066,7 @@ private struct GuardianDraft: Identifiable {
                     TextField("Paste Member .coyote-contact JSON", text: $sharedContactCardJson, axis: .vertical)
                         .lineLimit(2...4)
                     Button("Generate Shared Folder Invite") {
-                        generatedSharedInviteJson = viewModel.inviteSharedFolderMember(
+                        viewModel.exportedSharedInviteJson = viewModel.inviteSharedFolderMember(
                             folderId: sharedInviteFolderId,
                             memberLabel: sharedMemberLabel,
                             contactCardJson: sharedContactCardJson
@@ -1865,7 +2074,7 @@ private struct GuardianDraft: Identifiable {
                         sharedContactCardJson = ""
                     }
                     .disabled(sharedContactCardJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if let inv = generatedSharedInviteJson {
+                    if let inv = viewModel.exportedSharedInviteJson {
                         Button("Copy Shared Folder Invite JSON") {
                             ExpiringPasteboard.copyPublicText(inv)
                             viewModel.bannerMessage = "Copied Shared Folder invite JSON."
@@ -2044,9 +2253,9 @@ private struct GuardianDraft: Identifiable {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .onChange(of: requestTokenInput) { _, next in
-                    inspectedRequest = viewModel.inspectRecoveryRequest(token: next)
+                    viewModel.inspectedRequest = viewModel.inspectRecoveryRequest(token: next)
                 }
-            if let info = inspectedRequest {
+            if let info = viewModel.inspectedRequest {
                 LabeledContent("4-Word Safety Phrase", value: info.sasPhrase)
                     .font(.caption.monospaced())
                 if let note = info.requesterNote {
@@ -2090,7 +2299,7 @@ private struct GuardianDraft: Identifiable {
                             let pw = guardianStepUpPassword
                             guardianStepUpPassword = ""
                             Task {
-                                exportedReplyToken = await viewModel.startOrExportLocatorToken(
+                                viewModel.exportedReplyToken = await viewModel.startOrExportLocatorToken(
                                     passId: pass.passId,
                                     requestToken: requestTokenInput,
                                     masterPassword: pw
@@ -2104,7 +2313,7 @@ private struct GuardianDraft: Identifiable {
                             guardianStepUpPassword = ""
                             let req = requestTokenInput
                             Task {
-                                exportedReplyToken = await viewModel.approveShareChallenge(
+                                viewModel.exportedReplyToken = await viewModel.approveShareChallenge(
                                     passId: pass.passId,
                                     challengeToken: challengeTokenInput,
                                     masterPassword: pw,
@@ -2130,7 +2339,7 @@ private struct GuardianDraft: Identifiable {
                     }
                 }
             }
-            if let reply = exportedReplyToken {
+            if let reply = viewModel.exportedReplyToken {
                 Button("Copy Reply Token (\(String(reply.prefix(10)))...)") {
                     ExpiringPasteboard.copyPublicText(reply)
                     viewModel.bannerMessage = "Copied recovery reply token."
@@ -2267,7 +2476,7 @@ private struct GuardianDraft: Identifiable {
 
     private var resetLocalVaultSection: some View {
         Section("Reset Local Device Cache") {
-            Text("Wipes local device keys and primary.vault cache after authenticating your Master Password without deleting your synced Vault Data Folder.")
+            Text("Wipes local device keys and local .vault cache after authenticating your Master Password without deleting your synced Vault Data Folder.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             CoyoteRevealableSecureField(

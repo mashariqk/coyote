@@ -213,7 +213,9 @@ jobs:
           cargo doc --workspace --no-deps --all-features --document-private-items --locked
           cargo test --workspace --all-features --locked --release
           cargo clippy -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-          cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked --release
+          remap_sep=$'\x1f'
+          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${PWD}=/coyote${remap_sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+            cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked --release
       - name: Mobile UniFFI Rust controller build, docs, and tests
         shell: bash
         env:
@@ -248,23 +250,59 @@ jobs:
             tr -d '\r' < "$generated" > "$tmp_uniffi/expected/generated"
             diff -u "$tmp_uniffi/expected/committed" "$tmp_uniffi/expected/generated"
           done
-      - name: iOS Swift & entitlements check
-        if: runner.os == 'macOS'
+
+  ios-app:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$REPO"
+          git config --local credential.helper ""
+          trap 'git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git -c protocol.version=2 -c protocol.file.allow=never fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*:refs/remotes/origin/pull/*'
+          git checkout --force "$CHECKOUT_SHA"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+      - name: Build iOS Simulator staticlib and typecheck Swift targets
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --manifest-path crates/vault-uniffi/Cargo.toml --target aarch64-apple-ios-sim --locked
           /usr/bin/plutil -lint \
             apps/coyote-ios/CoyoteVault/CoyoteVault.entitlements \
             apps/coyote-ios/AutoFillExtension/CoyoteAutoFill.entitlements
-          /usr/bin/swiftc -parse \
+          ios_sdk="$(/usr/bin/xcrun --sdk iphonesimulator --show-sdk-path)"
+          tmp_hdr="$(mktemp -d)"
+          trap 'rm -rf "$tmp_hdr"' EXIT
+          cp apps/coyote-ios/Generated/coyote_mobileFFI.h "$tmp_hdr/coyote_mobileFFI.h"
+          cp apps/coyote-ios/Generated/coyote_mobileFFI.modulemap "$tmp_hdr/module.modulemap"
+          /usr/bin/xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$ios_sdk" -target arm64-apple-ios17.0-simulator \
+            -I "$tmp_hdr" -module-cache-path "$RUNNER_TEMP/swift-modcache" \
             apps/coyote-ios/Generated/coyote_mobile.swift \
             apps/coyote-ios/CoyoteVault/Security/*.swift \
             apps/coyote-ios/CoyoteVault/Sync/*.swift \
             apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
             apps/coyote-ios/CoyoteVault/Views/*.swift
-          /usr/bin/swiftc -parse \
+          /usr/bin/xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$ios_sdk" -target arm64-apple-ios17.0-simulator \
+            -I "$tmp_hdr" -module-cache-path "$RUNNER_TEMP/swift-modcache" \
             apps/coyote-ios/Generated/coyote_mobile.swift \
             apps/coyote-ios/CoyoteVault/Security/*.swift \
+            apps/coyote-ios/CoyoteVault/Sync/*.swift \
             apps/coyote-ios/AutoFillExtension/*.swift
 
   desktop-ui:
@@ -307,7 +345,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-          cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --release --locked
+          remap_sep=$'\x1f'
+          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${PWD}=/coyote${remap_sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+            cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --release --locked
           test -s target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm
       - name: Check frontend ES modules, browser extension, and curated wordlist
         working-directory: apps/coyote-desktop/ui
@@ -315,16 +355,23 @@ jobs:
         run: |
           set -euo pipefail
           node --check app.js
+          if [ -d modules ]; then
+            for mod_js in modules/*.js; do
+              [ -f "$mod_js" ] && node --check "$mod_js"
+            done
+          fi
           node --check wordlist.js
           node --check coyote-icon.js
           node --check ../../coyote-extension/background.js
           node --check ../../coyote-extension/content.js
+          node --check ../../coyote-extension/webauthn_page.js
           node --check ../../coyote-extension/popup.js
           node --check ../../coyote-extension/wasm_loader.js
           wasm_path="$(node -p 'require("node:path").resolve("../../../target/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm")')"
           packaged_wasm_path="$(node -p 'require("node:path").resolve("../../coyote-extension/wasm/coyote_browser_wasm.wasm")')"
           test -s "$wasm_path"
           test -s "$packaged_wasm_path"
+          cmp -s "$wasm_path" "$packaged_wasm_path"
           node --input-type=module --eval '
             import fs from "node:fs";
             for (const p of process.argv.slice(1)) {
@@ -377,7 +424,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Configure Android SDK and accept API 35 licenses
+      - name: Configure Android SDK and accept API 36 licenses
         shell: bash
         run: |
           set -euo pipefail
@@ -390,7 +437,7 @@ jobs:
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           yes | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
-          "$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          "$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"

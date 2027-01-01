@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-desktop"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "coyote-vault-daemon",
  "libc",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-daemon"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "coyote-vault-integrations"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "coyote-vault-core",
  "getrandom 0.4.4",

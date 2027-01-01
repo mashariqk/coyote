@@ -180,6 +180,26 @@ struct OnboardingAndUnlockView: View {
 
     private var unlockCard: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if viewModel.profiles.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(viewModel.profiles, id: \.profileId) { entry in
+                            Button {
+                                if !entry.isActive {
+                                    masterPassword = ""
+                                    Task { await viewModel.switchProfile(profileId: entry.profileId) }
+                                }
+                            } label: {
+                                Text(entry.displayName)
+                                    .font(.caption.weight(entry.isActive ? .semibold : .regular))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(entry.isActive ? .yellow : .secondary)
+                        }
+                    }
+                }
+            }
+
             CoyoteRevealableSecureField(
                 placeholder: "Master Password",
                 text: $masterPassword,
@@ -265,7 +285,7 @@ struct OnboardingAndUnlockView: View {
                 } label: {
                     Label(
                         createFolderURL?.lastPathComponent
-                            ?? viewModel.folderStore.savedFolderDisplayName()
+                            ?? viewModel.folderStore.savedFolderDisplayName(forProfileId: viewModel.activeProfile?.profileId)
                             ?? "Optional: Select Synced Data Folder...",
                         systemImage: "folder.badge.plus"
                     )
@@ -273,7 +293,7 @@ struct OnboardingAndUnlockView: View {
                 }
                 .buttonStyle(.bordered)
 
-                if createFolderURL != nil || viewModel.folderStore.hasSavedFolder {
+                if createFolderURL != nil || viewModel.folderStore.hasSavedFolder(forProfileId: viewModel.activeProfile?.profileId) {
                     Button("Clear") {
                         createFolderURL = nil
                         viewModel.clearSavedSyncFolder()
@@ -418,7 +438,7 @@ struct OnboardingAndUnlockView: View {
                     } label: {
                         Label(
                             recoveryFolderURL?.lastPathComponent
-                                ?? viewModel.folderStore.savedFolderDisplayName()
+                                ?? viewModel.folderStore.savedFolderDisplayName(forProfileId: viewModel.activeProfile?.profileId)
                                 ?? "Select Synced Vault Data Folder...",
                             systemImage: "folder"
                         )
@@ -447,7 +467,7 @@ struct OnboardingAndUnlockView: View {
                     .disabled(
                         viewModel.isBusy
                             || locatorTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder)
+                            || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder(forProfileId: viewModel.activeProfile?.profileId))
                     )
                 }
                 .padding(12)
@@ -548,7 +568,7 @@ struct OnboardingAndUnlockView: View {
                             viewModel.isBusy
                                 || masterPassword.isEmpty
                                 || masterPassword != confirmPassword
-                                || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder)
+                                || (recoveryFolderURL == nil && !viewModel.folderStore.hasSavedFolder(forProfileId: viewModel.activeProfile?.profileId))
                         )
                     }
                     .padding(12)

@@ -1419,8 +1419,8 @@ mod imp {
             MAX_ITEM_USERNAME_CHARS,
             truncated_fields,
         );
-        let password = clamp_password(entry.get_password().unwrap_or(""), truncated_fields);
-        let (totp, mut consumed_fields) = extract_totp(entry);
+        let mut password = clamp_password(entry.get_password().unwrap_or(""), truncated_fields);
+        let (mut totp, mut consumed_fields) = extract_totp(entry);
         let (tags, favorite) = extract_tags_and_favorite(entry);
         let password_history = extract_password_history(entry, &password, updated_at_unix);
 
@@ -1552,6 +1552,7 @@ mod imp {
                                 .filter(|kt| !kt.is_empty())
                         },
                     ),
+                    ssh_agent_enabled: false,
                 }));
             }
             "api_credential" => {
@@ -1621,10 +1622,13 @@ mod imp {
                     clamp_chars(cleaned, 128, truncated_fields)
                 }
             };
-            let single_line_val =
+            let mut single_line_val =
                 clamp_chars(sanitize_single_line(raw_val), 16_384, truncated_fields);
             if is_protected {
                 if custom_fields.len() >= MAX_CUSTOM_FIELDS {
+                    single_line_val.zeroize();
+                    password.zeroize();
+                    totp.zeroize();
                     return Err(VaultError::Crypto(
                         "KDBX entry exceeds maximum custom field limit (32)",
                     ));
@@ -1685,6 +1689,7 @@ mod imp {
             personal_folder_id,
             tags,
             trashed_at_unix: in_recycle_bin.then_some(updated_at_unix),
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -1692,6 +1697,7 @@ mod imp {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         })
     }
 }
@@ -2123,6 +2129,7 @@ mod tests {
             personal_folder_id: Some(folder_id),
             tags: vec!["ops".into()],
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: None,
             shared_folder: None,
@@ -2130,6 +2137,7 @@ mod tests {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         };
         let item_id = vault.add_item(&login).expect("add login");
         vault

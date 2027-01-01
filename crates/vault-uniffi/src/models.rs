@@ -23,6 +23,9 @@ pub enum MobileVaultError {
     /// `10` distinct secret-bearing items were accessed within `10` seconds, cold-locking the vault.
     #[error("Rapid secret access tripped Coyote's Velocity Guard and cold-locked the vault.")]
     HarvestLocked,
+    /// Item requires per-item Step-Up authentication before access, mutation, or sharing.
+    #[error("Step-Up authentication is required for this item.")]
+    StepUpRequired,
     /// Caller supplied malformed parameters, paths, or origin strings.
     #[error("Invalid input: {reason}")]
     InvalidInput { reason: String },
@@ -254,6 +257,25 @@ pub trait MobileBlindPoolTransport: Send + Sync {
     ) -> Result<(), MobileVaultError>;
 }
 
+/// FFI-safe summary of a locally registered mobile vault profile (`<state_dir>/profiles.json`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileProfileSummary {
+    /// Stable profile UUID identifying `<state_dir>/vaults/<profile_id>.vault` and keystore keys.
+    pub profile_id: String,
+    /// Human-readable profile label (`1..=64` characters).
+    pub display_name: String,
+    /// Active 64-character lowercase hex blind sync channel ID, if known.
+    pub blind_channel_id: Option<String>,
+    /// Unix timestamp (seconds) recording when this profile was last opened or unlocked.
+    pub last_opened_unix: i64,
+    /// Whether the profile's local `.vault` cache file currently exists and is non-empty.
+    pub vault_exists: bool,
+    /// Whether this profile is currently locked behind the Velocity Guard flag.
+    pub harvest_locked: bool,
+    /// Whether this profile is the currently active profile in `profiles.json`.
+    pub is_active: bool,
+}
+
 /// FFI-safe vault item category enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileItemType {
@@ -412,6 +434,41 @@ pub struct MobileRecoveryKitView {
     pub public_key_fingerprint: String,
 }
 
+/// Non-secret WebAuthn passkey candidate matched with `0` SQLite decrypts for mobile AutoFill.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobilePasskeyCandidate {
+    pub item_id: String,
+    pub title: String,
+    pub username: String,
+    pub rp_id: String,
+    pub credential_id_b64url: String,
+    pub user_name: String,
+    pub require_step_up: bool,
+}
+
+/// Output produced by [`crate::CoyoteMobileVault::create_passkey_credential`].
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobileCreatedPasskey {
+    pub item_id: String,
+    pub credential_id_b64url: String,
+    pub user_handle_b64url: String,
+    pub client_data_json_b64url: String,
+    pub attestation_object_b64url: String,
+    pub authenticator_data_b64url: String,
+    pub public_key_cose_b64url: String,
+    pub algorithm: String,
+}
+
+/// Output produced by [`crate::CoyoteMobileVault::assert_passkey_credential`].
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
+pub struct MobilePasskeyAssertion {
+    pub credential_id_b64url: String,
+    pub user_handle_b64url: String,
+    pub authenticator_data_b64url: String,
+    pub client_data_json_b64url: String,
+    pub signature_b64url: String,
+}
+
 /// Non-secret item summary projected from unlocked RAM for 60fps mobile list scrolling.
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, uniffi::Record)]
 pub struct MobileItemSummary {
@@ -427,6 +484,10 @@ pub struct MobileItemSummary {
     pub favorite: bool,
     pub has_password: bool,
     pub has_totp: bool,
+    pub has_passkey: bool,
+    pub passkey_rp_id: Option<String>,
+    pub passkey_user_name: Option<String>,
+    pub require_step_up: bool,
     pub personal_folder_id: Option<String>,
     pub folder_id: Option<String>,
     pub attachment_count: u32,
@@ -479,6 +540,7 @@ pub struct MobileSshKeyDetails {
     pub private_key: String,
     pub fingerprint: Option<String>,
     pub key_type: Option<String>,
+    pub ssh_agent_enabled: bool,
 }
 
 /// Structured API credential fields (`MobileItemType::ApiCredential`; secret token lives in `password`).
@@ -503,6 +565,10 @@ pub struct MobileItemDetail {
     pub url: Option<String>,
     pub notes: Option<String>,
     pub has_totp: bool,
+    pub has_passkey: bool,
+    pub passkey_rp_id: Option<String>,
+    pub passkey_user_name: Option<String>,
+    pub require_step_up: bool,
     pub favorite: bool,
     pub personal_folder_id: Option<String>,
     pub folder_id: Option<String>,
@@ -531,6 +597,7 @@ pub struct MobileItemInput {
     pub totp_uri: Option<String>,
     pub clear_totp: bool,
     pub favorite: bool,
+    pub require_step_up: bool,
     pub personal_folder_id: Option<String>,
     pub folder_id: Option<String>,
     pub step_up_master_password: Option<String>,
@@ -553,6 +620,7 @@ pub struct MobileLoginDetail {
     pub url: Option<String>,
     pub notes: Option<String>,
     pub has_totp: bool,
+    pub require_step_up: bool,
     pub favorite: bool,
     pub tags: Vec<String>,
     pub custom_fields: Vec<MobileCustomField>,
@@ -653,6 +721,7 @@ pub struct MobileAutofillCandidate {
     pub username: String,
     pub url: Option<String>,
     pub has_totp: bool,
+    pub require_step_up: bool,
     pub favorite: bool,
     pub match_rank: String,
 }
@@ -665,6 +734,39 @@ pub struct MobileAutofillCredential {
     pub username: String,
     pub password: String,
     pub totp_code: Option<String>,
+}
+
+/// Expiry lifetime options for serverless `CYDP1-` Coyote Drop shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileCoyoteDropTtl {
+    OneHour,
+    TwentyFourHours,
+    SevenDays,
+    ThirtyDays,
+}
+
+/// Sealed `CYDP1-` Coyote Drop output returned to iOS and Android callers.
+#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+pub struct MobileCoyoteDropCreated {
+    pub token: String,
+    pub passphrase: Option<String>,
+    pub expires_at_unix: i64,
+}
+
+/// Decrypted `CYDP1-` Coyote Drop payload opened on iOS or Android.
+#[derive(Clone, Debug, Zeroize, uniffi::Record)]
+pub struct MobileCoyoteDropOpened {
+    #[zeroize(skip)]
+    pub item_type: MobileItemType,
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub totp: Option<String>,
+    pub url: Option<String>,
+    pub notes: Option<String>,
+    pub sender_note: Option<String>,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
 }
 
 /// Live TOTP verification code snapshot.

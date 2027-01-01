@@ -152,4 +152,82 @@ class BrowserSignerVerificationTest {
             ),
         )
     }
+
+    @Test
+    fun canonicalize_browser_web_origin_supports_idn_and_blocks_insecure_or_malformed_hosts() {
+        CoyoteAutofillStructureParser.allowJvmOriginFallbackForTesting = true
+        try {
+            assertEquals(
+                "https://xn--mnchen-3ya.de",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "münchen.de"),
+            )
+            assertEquals(
+                "https://xn--r8jz45g.jp:8443",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("HTTPS", "例え.jp:8443"),
+            )
+            assertEquals(
+                "https://example.com",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "Example.COM:443"),
+            )
+            assertEquals(
+                "http://[::1]:8080",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("http", "[::1]:8080"),
+            )
+            assertEquals(
+                "http://localhost",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("http", "localhost:80"),
+            )
+            assertEquals(
+                "https://[2001:db8:0:0:0:0:0:1]",
+                CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "[2001:db8::1]"),
+            )
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("http", "münchen.de"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "evil.com@bank.com"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "example.com/login"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "example.com."))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("android", "com.android.chrome"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "127.1"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "0x7f000001"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "2130706433"))
+            assertEquals(null, CoyoteAutofillStructureParser.canonicalizeBrowserWebOrigin("https", "evil.123"))
+        } finally {
+            CoyoteAutofillStructureParser.allowJvmOriginFallbackForTesting = false
+        }
+    }
+
+    @Test
+    fun privileged_allowlist_json_is_generated_from_verified_browser_signers() {
+        val allowlist = CoyoteAutofillStructureParser.buildVerifiedBrowserPrivilegedAllowlistJson()
+        val chromeDigest =
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83"
+        val expectedColon = CoyoteAutofillStructureParser.formatColonSha256(chromeDigest)
+        assertEquals(95, expectedColon.length)
+        assertEquals(
+            "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83",
+            expectedColon,
+        )
+        assertTrue(allowlist.contains("\"package_name\":\"com.android.chrome\""))
+        assertTrue(allowlist.contains(expectedColon))
+        assertTrue(
+            CoyoteAutofillStructureParser.verifyPasskeyBrowserCaller(
+                callerPackage = "com.android.chrome",
+                selfPackage = "com.coyotevault.android",
+                certSha256Hex = chromeDigest,
+            ),
+        )
+        assertFalse(
+            CoyoteAutofillStructureParser.verifyPasskeyBrowserCaller(
+                callerPackage = "com.android.chrome",
+                selfPackage = "com.coyotevault.android",
+                certSha256Hex = "0".repeat(64),
+            ),
+        )
+        assertFalse(
+            CoyoteAutofillStructureParser.verifyPasskeyBrowserCaller(
+                callerPackage = "com.evil.browser",
+                selfPackage = "com.coyotevault.android",
+                certSha256Hex = chromeDigest,
+            ),
+        )
+    }
 }

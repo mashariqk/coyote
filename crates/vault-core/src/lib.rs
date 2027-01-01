@@ -41,6 +41,7 @@
 //! | :--- | :--- |
 //! | [`autofill`] | Phishing-resistant web/Android origin matching (`eTLD+1`, HTTPS/port guards) and unbiased CSPRNG password/EFF-passphrase generators. |
 //! | [`crypto`] | `Argon2id` slot KDF, `BLAKE3` session subkeys/commitments, `XChaCha20-Poly1305` record sealing, and `HKDF-SHA384` + `AES-256-GCM` slot/sync envelopes. |
+//! | [`drop_share`] | Serverless post-quantum (`X25519` + `ML-KEM-1024`) and passphrase (`Argon2id` + `XChaCha20-Poly1305`) one-off `CYDP1-` secret drops. |
 //! | [`emergency`] | Trusted Contact Emergency Recovery (`0x07` blind capsules, table-free `GF(2^8)` Shamir Secret Sharing, 4-word EFF SAS, and `CY*1-` exchange tokens). |
 //! | [`envelope`] | `VaultRecord`, `ItemType`, `ItemDetails`, `SlotsManifest`, and 512-byte uniform plaintext block padding. |
 //! | [`error`] | Opaque [`VaultError`] hierarchy collapsing all cryptographic or integrity mismatches to [`VaultError::AuthenticationFailed`]. |
@@ -107,6 +108,7 @@
 //!     personal_folder_id: None,
 //!     tags: Vec::new(),
 //!     trashed_at_unix: None,
+//!     require_step_up: false,
 //!     hlc: HlcTimestamp::default(),
 //!     clocks: None,
 //!     shared_folder: None,
@@ -114,6 +116,7 @@
 //!     integration_settings: None,
 //!     emergency_policy: None,
 //!     guardian_pass: None,
+//!     passkey: None,
 //! };
 //! let item_id = vault.add_item(&login)?;
 //! drop(vault);
@@ -151,6 +154,7 @@
 
 pub mod autofill;
 pub mod crypto;
+pub mod drop_share;
 pub mod emergency;
 pub mod envelope;
 pub mod error;
@@ -161,6 +165,7 @@ pub mod hardware;
 pub mod keyfile;
 pub mod lookout;
 pub mod memory;
+pub mod passkey;
 pub mod pqc;
 pub mod recovery_qr;
 pub mod sharing;

@@ -131,12 +131,23 @@ fn main() -> anyhow::Result<()> {
 /// * None.
 ///
 /// # Returns
-/// `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/`; `false`
-/// otherwise.
+/// `true` when `/proc/self/exe` canonicalizes beneath `/snap/` or `/var/lib/snapd/snap/` AND
+/// `/proc/self/cgroup` places the process inside a `snap.*.scope` or `snap.*.service` cgroup;
+/// `false` otherwise.
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn is_confined_linux_snap() -> bool {
     std::fs::canonicalize("/proc/self/exe")
         .is_ok_and(|exe| exe.starts_with("/snap/") || exe.starts_with("/var/lib/snapd/snap/"))
+        && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cg| {
+            cg.lines().any(|line| {
+                line.splitn(3, ':').nth(2).is_some_and(|path| {
+                    path.split('/').any(|seg| {
+                        seg.starts_with("snap.")
+                            && (seg.ends_with(".scope") || seg.ends_with(".service"))
+                    })
+                })
+            })
+        })
 }
 
 /// Hardens the `coyoted` process against crash dumps and unprivileged same-UID memory inspection
@@ -177,8 +188,7 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
         Security::{
             ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetTokenInformation,
             NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE,
-            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-            WinCreatorOwnerRightsSid, WinLocalSystemSid,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinCreatorOwnerRightsSid, WinLocalSystemSid,
         },
         System::Threading::{
             GetCurrentProcess, OpenProcessToken, PROCESS_ALL_ACCESS,
@@ -224,8 +234,6 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
                 let process = GetCurrentProcess();
                 let mut system_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
                 let mut system_sid_len = SECURITY_MAX_SID_SIZE;
-                let mut admins_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-                let mut admins_sid_len = SECURITY_MAX_SID_SIZE;
                 let mut owner_rights_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
                 let mut owner_rights_len = SECURITY_MAX_SID_SIZE;
 
@@ -235,12 +243,6 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
                     system_sid.as_mut_ptr().cast(),
                     &mut system_sid_len,
                 ) != 0
-                    && CreateWellKnownSid(
-                        WinBuiltinAdministratorsSid,
-                        std::ptr::null_mut(),
-                        admins_sid.as_mut_ptr().cast(),
-                        &mut admins_sid_len,
-                    ) != 0
                     && CreateWellKnownSid(
                         WinCreatorOwnerRightsSid,
                         std::ptr::null_mut(),
@@ -290,14 +292,13 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
 
                     let entries = [
                         make_entry(system_sid.as_mut_ptr().cast(), PROCESS_ALL_ACCESS),
-                        make_entry(admins_sid.as_mut_ptr().cast(), PROCESS_ALL_ACCESS),
                         make_entry(
                             owner_rights_sid.as_mut_ptr().cast(),
                             restricted_owner_access,
                         ),
                         make_entry(user_sid_ptr, restricted_owner_access),
                     ];
-                    let entry_count: u32 = if user_sid_ptr.is_null() { 3 } else { 4 };
+                    let entry_count: u32 = if user_sid_ptr.is_null() { 2 } else { 3 };
                     let mut new_dacl: *mut ACL = std::ptr::null_mut();
                     let acl_rc = SetEntriesInAclW(
                         entry_count,
@@ -320,9 +321,18 @@ fn harden_process_at_startup() -> anyhow::Result<()> {
                             return Err(std::io::Error::from_raw_os_error(sec_rc as i32))
                                 .context("failed to apply protected Windows daemon process DACL");
                         }
-                    } else if !new_dacl.is_null() {
-                        let _ = LocalFree(new_dacl.cast());
+                    } else {
+                        if !new_dacl.is_null() {
+                            let _ = LocalFree(new_dacl.cast());
+                        }
+                        return Err(std::io::Error::from_raw_os_error(
+                            i32::try_from(acl_rc).unwrap_or(5),
+                        ))
+                        .context("failed to construct protected Windows daemon process DACL");
                     }
+                } else {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to initialize well-known SIDs for Windows daemon DACL");
                 }
             }
         }

@@ -955,6 +955,7 @@ fn explicit_profile_b_export_and_lookout_switch_from_unlocked_profile_a() {
                 favorite: false,
                 personal_folder_id: None,
                 tags: Vec::new(),
+                require_step_up: false,
             })
             .unwrap()
         {
@@ -1512,6 +1513,7 @@ fn cli_emergency_recovery_end_to_end_ceremony_across_subprocesses() {
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {

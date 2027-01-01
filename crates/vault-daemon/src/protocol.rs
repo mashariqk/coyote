@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 
 pub use coyote_vault_core::{
+    drop_share::{CoyoteDropPayload, CoyoteDropTtl},
     envelope::{CustomFieldKind, ItemType, ProviderMode},
     lookout::{CompromisedItemRef, HarvestIncident, HarvestTriggerReason, SecretAccessKind},
     pqc::RecipientKeyBundle,
@@ -255,6 +256,9 @@ pub struct BrowserAutofillCandidateView {
     pub has_password: bool,
     #[zeroize(skip)]
     pub has_totp: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub require_step_up: bool,
     #[zeroize(skip)]
     pub favorite: bool,
     pub match_rank: String,
@@ -294,6 +298,35 @@ pub enum BrowserCopyField {
     Password,
     /// Generate and copy the origin-matched login item's current TOTP code (`operation = "copy_totp"`).
     Totp,
+}
+
+/// Non-secret WebAuthn passkey metadata exposed on `ItemView` (never contains private key seeds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeySummaryView {
+    pub credential_id_b64url: String,
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub algorithm: String,
+    #[zeroize(skip)]
+    pub created_at_unix: i64,
+}
+
+/// Non-secret WebAuthn passkey assertion candidate matched with `0` SQLite decrypts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPasskeyCandidateView {
+    #[zeroize(skip)]
+    pub item_id: Uuid,
+    pub title: String,
+    pub username: String,
+    pub rp_id: String,
+    pub credential_id_b64url: String,
+    pub user_name: String,
+    #[zeroize(skip)]
+    pub require_step_up: bool,
 }
 
 /// Enrolled trusted contact entry submitted when configuring `ADR-036` Emergency Recovery.
@@ -733,6 +766,8 @@ pub struct SshKeyDetailsInput {
     pub private_key: Option<SensitiveString>,
     pub fingerprint: Option<String>,
     pub key_type: Option<String>,
+    #[serde(default)]
+    pub ssh_agent_enabled: bool,
 }
 
 /// Write-side API token/credential metadata supplied to `AddItem` or `UpdateItem`.
@@ -809,6 +844,8 @@ pub struct SshKeyDetailsView {
     pub private_key: Option<SensitiveString>,
     pub fingerprint: Option<String>,
     pub key_type: Option<String>,
+    #[serde(default)]
+    pub ssh_agent_enabled: bool,
 }
 
 /// Read-side API credential metadata projection.
@@ -860,6 +897,8 @@ pub struct ItemSummaryView {
     pub item_type: ItemType,
     pub subtitle: String,
     pub has_totp: bool,
+    #[serde(default)]
+    pub require_step_up: bool,
     pub has_password: bool,
     pub favorite: bool,
     #[zeroize(skip)]
@@ -883,6 +922,20 @@ pub struct ItemSummaryView {
     pub trashed_at_unix: Option<i64>,
     #[zeroize(skip)]
     pub linked_item_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub ssh_public_key_blob_base64: Option<String>,
+    #[serde(default)]
+    pub ssh_fingerprint: Option<String>,
+    #[serde(default)]
+    pub ssh_agent_enabled: bool,
+    #[serde(default)]
+    pub has_passkey: bool,
+    #[serde(default)]
+    pub passkey_rp_id: Option<String>,
+    #[serde(default)]
+    pub passkey_credential_id_b64url: Option<String>,
+    #[serde(default)]
+    pub passkey_user_name: Option<String>,
 }
 
 /// Scope discriminator for paged [`DaemonRequest::QueryItems`] requests.
@@ -1025,6 +1078,8 @@ pub struct ItemView {
     pub password: Option<SensitiveString>,
     pub has_totp: bool,
     pub totp: Option<SensitiveString>,
+    #[serde(default)]
+    pub require_step_up: bool,
     pub details: Option<ItemDetailsView>,
     pub custom_fields: Vec<CustomFieldView>,
     pub password_history_count: usize,
@@ -1038,6 +1093,8 @@ pub struct ItemView {
     pub personal_folder_id: Option<Uuid>,
     pub tags: Vec<String>,
     pub trashed_at_unix: Option<i64>,
+    #[serde(default)]
+    pub passkey: Option<PasskeySummaryView>,
 }
 
 impl std::fmt::Debug for ItemView {
@@ -1459,6 +1516,21 @@ pub enum DaemonRequest {
     GetItem {
         id: Uuid,
         reveal: bool,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
+    },
+    AuthorizeItemStepUp {
+        item_id: Uuid,
+        step_up_auth: StepUpAuth,
+    },
+    GetSshAgentStatus,
+    SetSshAgentConfig {
+        enabled: bool,
+        confirm_every_sign: bool,
+    },
+    AuthorizeSshAgentKey {
+        item_id: Uuid,
+        step_up_auth: StepUpAuth,
     },
     AddItem {
         title: String,
@@ -1474,6 +1546,8 @@ pub enum DaemonRequest {
         favorite: bool,
         personal_folder_id: Option<Uuid>,
         tags: Vec<String>,
+        #[serde(default)]
+        require_step_up: bool,
     },
     UpdateItem {
         id: Uuid,
@@ -1493,19 +1567,29 @@ pub enum DaemonRequest {
         personal_folder_id: Option<Uuid>,
         tags: Vec<String>,
         #[serde(default)]
+        require_step_up: Option<bool>,
+        #[serde(default)]
         step_up_auth: Option<StepUpAuth>,
     },
     DeleteItem {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     GenerateTotp {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     GetPasswordHistory {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     ClearPasswordHistory {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     ListFiles {
         folder_id: Option<Uuid>,
@@ -1589,6 +1673,29 @@ pub enum DaemonRequest {
     },
     UnshareFolderItem {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
+    },
+    UnshareFolderFile {
+        file_id: Uuid,
+    },
+    CreateCoyoteDrop {
+        item_id: Uuid,
+        recipient_contact_path: Option<PathBuf>,
+        #[serde(default)]
+        use_passphrase: bool,
+        ttl: coyote_vault_core::drop_share::CoyoteDropTtl,
+        #[serde(default)]
+        sender_note: Option<String>,
+        #[serde(default)]
+        output_path: Option<PathBuf>,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
+    },
+    OpenCoyoteDrop {
+        token_or_path: SensitiveString,
+        #[serde(default)]
+        passphrase: Option<SensitiveString>,
     },
     CreateSharedFolder {
         name: String,
@@ -1658,13 +1765,19 @@ pub enum DaemonRequest {
     CopyItemSecret {
         id: Uuid,
         field: CopySecretField,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     RevealItemSecret {
         id: Uuid,
         field: CopySecretField,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     TrashItem {
         id: Uuid,
+        #[serde(default)]
+        step_up_auth: Option<StepUpAuth>,
     },
     RestoreItem {
         id: Uuid,
@@ -1916,6 +2029,37 @@ pub enum DaemonRequest {
         title: String,
         username: String,
         password: SensitiveString,
+    },
+    BrowserListPasskeyCandidates {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        #[serde(default)]
+        rp_id: Option<String>,
+        #[serde(default)]
+        allow_credential_ids: Vec<String>,
+    },
+    BrowserCreatePasskey {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        rp_id: String,
+        rp_name: String,
+        user_handle_b64url: String,
+        user_name: String,
+        user_display_name: String,
+        challenge_b64url: String,
+        algorithm: coyote_vault_core::passkey::PasskeyAlgorithm,
+        #[serde(default)]
+        exclude_credential_ids: Vec<String>,
+    },
+    BrowserGetPasskeyAssertion {
+        extension_origin: String,
+        auth: BrowserRequestAuth,
+        tab_origin: String,
+        item_id: Uuid,
+        rp_id: String,
+        challenge_b64url: String,
     },
 }
 
@@ -2209,6 +2353,46 @@ pub enum DaemonResponse {
         username: String,
         password: SensitiveString,
         totp_code: Option<SensitiveString>,
+    },
+    FileUnshared {
+        file_id: Uuid,
+    },
+    CoyoteDropCreated {
+        token: SensitiveString,
+        passphrase: Option<SensitiveString>,
+        expires_at_unix: i64,
+        output_path: Option<PathBuf>,
+    },
+    CoyoteDropOpened {
+        payload: Box<coyote_vault_core::drop_share::CoyoteDropPayload>,
+    },
+    SshAgentStatus {
+        enabled: bool,
+        listening: bool,
+        confirm_every_sign: bool,
+        socket_path: String,
+    },
+    BrowserPasskeyCandidates {
+        origin: String,
+        rp_id: String,
+        candidates: Vec<BrowserPasskeyCandidateView>,
+    },
+    BrowserPasskeyCreated {
+        item_id: Uuid,
+        credential_id_b64url: String,
+        user_handle_b64url: String,
+        client_data_json_b64url: String,
+        attestation_object_b64url: String,
+        authenticator_data_b64url: String,
+        public_key_cose_b64url: String,
+        algorithm: String,
+    },
+    BrowserPasskeyAssertion {
+        credential_id_b64url: String,
+        user_handle_b64url: String,
+        authenticator_data_b64url: String,
+        client_data_json_b64url: String,
+        signature_b64url: String,
     },
     Ack,
     Shutdown,
@@ -2690,6 +2874,88 @@ impl Drop for DaemonRequest {
                 username.zeroize();
                 password.zeroize();
             }
+            Self::BrowserListPasskeyCandidates {
+                extension_origin,
+                auth,
+                tab_origin,
+                rp_id,
+                allow_credential_ids,
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                allow_credential_ids.zeroize();
+            }
+            Self::BrowserCreatePasskey {
+                extension_origin,
+                auth,
+                tab_origin,
+                rp_id,
+                rp_name,
+                user_handle_b64url,
+                user_name,
+                user_display_name,
+                challenge_b64url,
+                exclude_credential_ids,
+                ..
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                rp_name.zeroize();
+                user_handle_b64url.zeroize();
+                user_name.zeroize();
+                user_display_name.zeroize();
+                challenge_b64url.zeroize();
+                exclude_credential_ids.zeroize();
+            }
+            Self::BrowserGetPasskeyAssertion {
+                extension_origin,
+                auth,
+                tab_origin,
+                rp_id,
+                challenge_b64url,
+                ..
+            } => {
+                extension_origin.zeroize();
+                auth.zeroize();
+                tab_origin.zeroize();
+                rp_id.zeroize();
+                challenge_b64url.zeroize();
+            }
+            Self::GetItem { step_up_auth, .. }
+            | Self::DeleteItem { step_up_auth, .. }
+            | Self::GenerateTotp { step_up_auth, .. }
+            | Self::GetPasswordHistory { step_up_auth, .. }
+            | Self::ClearPasswordHistory { step_up_auth, .. }
+            | Self::UnshareFolderItem { step_up_auth, .. }
+            | Self::CopyItemSecret { step_up_auth, .. }
+            | Self::RevealItemSecret { step_up_auth, .. }
+            | Self::TrashItem { step_up_auth, .. } => {
+                step_up_auth.zeroize();
+            }
+            Self::AuthorizeItemStepUp { step_up_auth, .. }
+            | Self::AuthorizeSshAgentKey { step_up_auth, .. } => {
+                step_up_auth.zeroize();
+            }
+            Self::GetSshAgentStatus | Self::SetSshAgentConfig { .. } => {}
+            Self::CreateCoyoteDrop {
+                sender_note,
+                step_up_auth,
+                ..
+            } => {
+                sender_note.zeroize();
+                step_up_auth.zeroize();
+            }
+            Self::OpenCoyoteDrop {
+                token_or_path,
+                passphrase,
+            } => {
+                token_or_path.zeroize();
+                passphrase.zeroize();
+            }
             Self::Ping
             | Self::Status
             | Self::ListProfiles
@@ -2704,11 +2970,6 @@ impl Drop for DaemonRequest {
             | Self::GetItemSummaries { .. }
             | Self::GetLinkedItems { .. }
             | Self::GetItemSummary { .. }
-            | Self::GetItem { .. }
-            | Self::DeleteItem { .. }
-            | Self::GenerateTotp { .. }
-            | Self::GetPasswordHistory { .. }
-            | Self::ClearPasswordHistory { .. }
             | Self::GetDistressStatus
             | Self::ListFiles { .. }
             | Self::GetFileInfo { .. }
@@ -2719,16 +2980,13 @@ impl Drop for DaemonRequest {
             | Self::ExportPubkey
             | Self::ListSharedFolders
             | Self::ListFolderMembers { .. }
-            | Self::UnshareFolderItem { .. }
+            | Self::UnshareFolderFile { .. }
             | Self::AcceptFolderInviteFromPath { .. }
             | Self::SyncDataDirectory { .. }
             | Self::ClearRelayToken
             | Self::ListPersonalFolders
             | Self::DeletePersonalFolder { .. }
             | Self::SnoozeLookoutNudge
-            | Self::CopyItemSecret { .. }
-            | Self::RevealItemSecret { .. }
-            | Self::TrashItem { .. }
             | Self::RestoreItem { .. }
             | Self::TrashFile { .. }
             | Self::RestoreFile { .. }
@@ -2952,6 +3210,46 @@ impl Drop for DaemonResponse {
                 origin.zeroize();
                 candidates.zeroize();
             }
+            Self::BrowserPasskeyCandidates {
+                origin,
+                rp_id,
+                candidates,
+            } => {
+                origin.zeroize();
+                rp_id.zeroize();
+                candidates.zeroize();
+            }
+            Self::BrowserPasskeyCreated {
+                credential_id_b64url,
+                user_handle_b64url,
+                client_data_json_b64url,
+                attestation_object_b64url,
+                authenticator_data_b64url,
+                public_key_cose_b64url,
+                algorithm,
+                ..
+            } => {
+                credential_id_b64url.zeroize();
+                user_handle_b64url.zeroize();
+                client_data_json_b64url.zeroize();
+                attestation_object_b64url.zeroize();
+                authenticator_data_b64url.zeroize();
+                public_key_cose_b64url.zeroize();
+                algorithm.zeroize();
+            }
+            Self::BrowserPasskeyAssertion {
+                credential_id_b64url,
+                user_handle_b64url,
+                authenticator_data_b64url,
+                client_data_json_b64url,
+                signature_b64url,
+            } => {
+                credential_id_b64url.zeroize();
+                user_handle_b64url.zeroize();
+                authenticator_data_b64url.zeroize();
+                client_data_json_b64url.zeroize();
+                signature_b64url.zeroize();
+            }
             Self::BrowserAutofillPayload {
                 title,
                 username,
@@ -2964,6 +3262,15 @@ impl Drop for DaemonResponse {
                 password.zeroize();
                 totp_code.zeroize();
             }
+            Self::CoyoteDropCreated {
+                token, passphrase, ..
+            } => {
+                token.zeroize();
+                passphrase.zeroize();
+            }
+            Self::CoyoteDropOpened { payload } => {
+                payload.zeroize();
+            }
             Self::Error { message, .. } => message.zeroize(),
             Self::PasswordRotated { .. }
             | Self::RecoveryQrInspection { .. }
@@ -2972,6 +3279,7 @@ impl Drop for DaemonResponse {
             | Self::ItemUpdated { .. }
             | Self::FileAdded { .. }
             | Self::FileUpdated { .. }
+            | Self::FileUnshared { .. }
             | Self::SlotAdded { .. }
             | Self::BiometricEnrolled { .. }
             | Self::FolderCreated { .. }
@@ -2992,6 +3300,7 @@ impl Drop for DaemonResponse {
             | Self::IntegrationCapabilities { .. }
             | Self::BrowserNativeHostInstalled { .. }
             | Self::BrowserPairingRevoked
+            | Self::SshAgentStatus { .. }
             | Self::SecretCopied
             | Self::Ack
             | Self::Shutdown => {}

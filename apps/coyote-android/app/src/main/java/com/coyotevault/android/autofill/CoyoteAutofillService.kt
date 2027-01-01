@@ -533,6 +533,52 @@ internal object CoyoteAutofillStructureParser {
     private fun isLowerHex64(value: String): Boolean =
         value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
+    /**
+     * Converts a lowercase 64-hex SHA-256 certificate digest into colon-separated uppercase
+     * `AA:BB:...` format required by Android Credential Manager `privilegedAllowlist`.
+     */
+    internal fun formatColonSha256(hex64: String): String {
+        val upper = hex64.trim().uppercase()
+        require(upper.length == 64) { "SHA-256 hex digest must be 64 characters" }
+        return buildString(95) {
+            var i = 0
+            while (i < 64) {
+                if (i > 0) append(':')
+                append(upper, i, i + 2)
+                i += 2
+            }
+        }
+    }
+
+    /**
+     * Generates the Android Credential Manager `privilegedAllowlist` JSON directly from
+     * [VERIFIED_BROWSER_SIGNERS] so passkey browser origin checks share the exact same pinned
+     * signer trust root as AutoFill.
+     */
+    internal fun buildVerifiedBrowserPrivilegedAllowlistJson(): String {
+        val appsJson = VERIFIED_BROWSER_SIGNERS.entries.joinToString(",") { (pkg, digests) ->
+            val fingerprintsJson = digests.sorted().joinToString(",") { digest ->
+                """{"build":"user","cert_fingerprint_sha256":"${formatColonSha256(digest)}"}"""
+            }
+            """{"type":"android","info":{"package_name":"$pkg","signatures":[$fingerprintsJson]}}"""
+        }
+        return """{"apps":[$appsJson]}"""
+    }
+
+    /**
+     * Returns `true` strictly when [callerPackage] matches an official pinned browser entry in
+     * [VERIFIED_BROWSER_SIGNERS] and [certSha256Hex] matches its pinned APK signing certificate.
+     */
+    internal fun verifyPasskeyBrowserCaller(
+        callerPackage: String,
+        selfPackage: String,
+        certSha256Hex: String?,
+    ): Boolean = classifyCallerPackageTrust(
+        callerPackage = callerPackage,
+        selfPackage = selfPackage,
+        certSha256Hex = certSha256Hex,
+    ) is CallerPackageTrust.VerifiedBrowser
+
     fun parseAndResolve(
         context: Context,
         structure: AssistStructure,
@@ -584,7 +630,6 @@ internal object CoyoteAutofillStructureParser {
                 if (uOrigin != null && pOrigin != null && uOrigin != pOrigin) return null
                 val verifiedOrigin = pOrigin ?: uOrigin ?: return null
                 val verifiedDomain = acc.passwordDomain ?: acc.usernameDomain ?: return null
-                if (!isSanitizedWebDomain(verifiedDomain)) return null
                 ResolvedAutofillStructure(
                     origin = verifiedOrigin,
                     displayTitle = verifiedDomain,
@@ -630,15 +675,16 @@ internal object CoyoteAutofillStructureParser {
                 return
             }
             if (rawDomain.isNotBlank()) {
-                val cleaned = rawDomain.trim().lowercase()
-                val normalizedScheme = normalizeAllowedWebScheme(rawScheme, cleaned)
-                if (normalizedScheme == null) {
+                val cleaned = rawDomain.trim()
+                val canonical = canonicalizeBrowserWebOrigin(rawScheme, cleaned)
+                if (canonical == null) {
                     acc.sawInsecureWebScheme = true
-                    effectiveDomain = cleaned
+                    effectiveDomain = cleaned.lowercase()
                     effectiveScheme = rawScheme.orEmpty()
                 } else {
-                    effectiveDomain = cleaned
-                    effectiveScheme = normalizedScheme
+                    val schemeSplit = canonical.indexOf("://")
+                    effectiveScheme = canonical.substring(0, schemeSplit)
+                    effectiveDomain = canonical.substring(schemeSplit + 3)
                 }
             }
         } else if (!rawScheme.isNullOrBlank()) {
@@ -646,18 +692,20 @@ internal object CoyoteAutofillStructureParser {
                 acc.sawUntrustedWebDomain = true
                 return
             }
-            val normalizedScheme = if (!effectiveDomain.isNullOrBlank()) {
-                normalizeAllowedWebScheme(rawScheme, effectiveDomain)
-            } else if (rawScheme.equals("https", ignoreCase = true)) {
-                "https"
+            val canonical = if (!effectiveDomain.isNullOrBlank()) {
+                canonicalizeBrowserWebOrigin(rawScheme, effectiveDomain)
             } else {
                 null
             }
-            if (normalizedScheme == null) {
+            if (canonical != null) {
+                val schemeSplit = canonical.indexOf("://")
+                effectiveScheme = canonical.substring(0, schemeSplit)
+                effectiveDomain = canonical.substring(schemeSplit + 3)
+            } else if (effectiveDomain.isNullOrBlank() && rawScheme.equals("https", ignoreCase = true)) {
+                effectiveScheme = "https"
+            } else {
                 acc.sawInsecureWebScheme = true
                 effectiveScheme = rawScheme
-            } else {
-                effectiveScheme = normalizedScheme
             }
         }
 
@@ -676,17 +724,12 @@ internal object CoyoteAutofillStructureParser {
                     hintText.contains("email") || hintText.contains("username")
                 )
 
-            val verifiedScheme = if (!effectiveDomain.isNullOrBlank()) {
-                normalizeAllowedWebScheme(effectiveScheme, effectiveDomain)
+            val verifiedSubtreeOrigin = if (!effectiveDomain.isNullOrBlank()) {
+                canonicalizeBrowserWebOrigin(effectiveScheme, effectiveDomain)
             } else {
                 null
             }
-            val verifiedSubtreeDomain = if (verifiedScheme != null) effectiveDomain else null
-            val verifiedSubtreeOrigin = if (verifiedScheme != null && verifiedSubtreeDomain != null) {
-                "$verifiedScheme://$verifiedSubtreeDomain"
-            } else {
-                null
-            }
+            val verifiedSubtreeDomain = verifiedSubtreeOrigin?.substringAfter("://")
 
             if (isPassword) {
                 if (isVerifiedBrowser && verifiedSubtreeOrigin == null) {
@@ -725,64 +768,125 @@ internal object CoyoteAutofillStructureParser {
         }
     }
 
-    private fun normalizeAllowedWebScheme(rawScheme: String?, cleanedDomain: String): String? {
-        if (rawScheme.equals("https", ignoreCase = true)) {
-            return "https"
+    /**
+     * Enables the pure-JVM fallback inside unit tests where the native Rust JNI library is absent.
+     * Production Android builds always fail closed if JNI fails to load.
+     */
+    internal var allowJvmOriginFallbackForTesting: Boolean = false
+
+    /**
+     * Canonicalizes a verified browser `(webScheme, webDomain)` pair via Rust's
+     * `uniffi.coyote_mobile.canonicalizeAutofillOrigin` (UTS #46 IDNA2008, strictly web origins
+     * only), failing closed in production if JNI is unavailable.
+     */
+    internal fun canonicalizeBrowserWebOrigin(rawScheme: String?, rawDomain: String): String? {
+        val scheme = rawScheme?.trim()?.lowercase() ?: return null
+        if (scheme != "https" && scheme != "http") return null
+        val cleaned = rawDomain.trim()
+        if (cleaned.isEmpty() || cleaned.length > 2048 || cleaned.endsWith('.')) return null
+        for (ch in cleaned) {
+            if (ch.isWhitespace() || ch.isISOControl() || ch == '/' || ch == '@' || ch == '?' || ch == '#' || ch == '\\' || ch == '%' || ch == ';') {
+                return null
+            }
         }
-        if (rawScheme.equals("http", ignoreCase = true) && isLoopbackWebDomain(cleanedDomain)) {
-            return "http"
+        val candidate = "$scheme://$cleaned"
+        return try {
+            uniffi.coyote_mobile.canonicalizeAutofillOrigin(candidate)
+        } catch (_: UnsatisfiedLinkError) {
+            if (allowJvmOriginFallbackForTesting) canonicalizeBrowserWebOriginJvmFallback(scheme, cleaned) else null
+        } catch (_: NoClassDefFoundError) {
+            if (allowJvmOriginFallbackForTesting) canonicalizeBrowserWebOriginJvmFallback(scheme, cleaned) else null
         }
-        return null
     }
 
-    private fun isLoopbackWebDomain(domain: String): Boolean {
-        if (!isSanitizedWebDomain(domain)) return false
-        val host: String
+    private fun canonicalizeBrowserWebOriginJvmFallback(scheme: String, cleaned: String): String? {
+        val hostPart: String
         val portPart: String?
-        if (domain.startsWith("[")) {
-            val closeIdx = domain.indexOf(']')
-            if (closeIdx <= 1) return false
-            host = domain.substring(0, closeIdx + 1)
-            val rest = domain.substring(closeIdx + 1)
+        if (cleaned.startsWith("[")) {
+            val closeIdx = cleaned.indexOf(']')
+            if (closeIdx <= 1) return null
+            val ipv6 = cleaned.substring(1, closeIdx)
+            val parsedAddr = try {
+                val addr = java.net.InetAddress.getByName(ipv6)
+                if (addr !is java.net.Inet6Address) return null
+                addr
+            } catch (_: Exception) {
+                return null
+            }
+            if (ipv6.contains('.') || ipv6.contains('%')) return null
+            val rawBytes = parsedAddr.address
+            val isLoopback = rawBytes.take(15).all { it == 0.toByte() } && rawBytes[15] == 1.toByte()
+            val isV4Mapped = rawBytes.take(10).all { it == 0.toByte() } && rawBytes[10] == 0xff.toByte() && rawBytes[11] == 0xff.toByte()
+            if (isV4Mapped) return null
+            hostPart = if (isLoopback) {
+                "[::1]"
+            } else {
+                val hextets = (0 until 8).map { i ->
+                    (((rawBytes[i * 2].toInt() and 0xff) shl 8) or (rawBytes[i * 2 + 1].toInt() and 0xff)).toString(16)
+                }
+                "[${hextets.joinToString(":")}]"
+            }
+            val rest = cleaned.substring(closeIdx + 1)
             portPart = when {
                 rest.isEmpty() -> null
                 rest.startsWith(":") -> rest.substring(1)
-                else -> return false
+                else -> return null
             }
         } else {
-            val colonIdx = domain.indexOf(':')
+            val colonIdx = cleaned.indexOf(':')
             if (colonIdx == -1) {
-                host = domain
+                hostPart = cleaned
                 portPart = null
             } else {
-                if (domain.indexOf(':', colonIdx + 1) != -1) return false
-                host = domain.substring(0, colonIdx)
-                portPart = domain.substring(colonIdx + 1)
+                if (cleaned.indexOf(':', colonIdx + 1) != -1) return null
+                hostPart = cleaned.substring(0, colonIdx)
+                portPart = cleaned.substring(colonIdx + 1)
             }
         }
-        if (portPart != null) {
-            val port = portPart.toIntOrNull() ?: return false
-            if (port !in 1..65535) return false
-        }
-        return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
-    }
-
-    private fun isSanitizedWebDomain(domain: String): Boolean {
-        if (domain.isEmpty() || domain.length > 253) return false
-        if (domain.startsWith('.') || domain.endsWith('.') || domain.contains("..")) return false
-        for (ch in domain) {
-            val isAllowed = (ch in 'a'..'z') ||
-                (ch in '0'..'9') ||
-                ch == '-' ||
-                ch == '.' ||
-                ch == ':' ||
-                ch == '[' ||
-                ch == ']'
-            if (!isAllowed || ch == '/' || ch == '@' || ch == '?' || ch == '#' || ch.isWhitespace()) {
-                return false
+        val port: Int? = if (portPart != null) {
+            if (portPart.isEmpty() || portPart.length > 5 || portPart.startsWith('0') || !portPart.all { it in '0'..'9' }) {
+                return null
             }
+            val parsed = portPart.toIntOrNull() ?: return null
+            if (parsed !in 1..65535) return null
+            parsed
+        } else {
+            null
         }
-        return true
+        val normalizedHost = if (hostPart.startsWith("[")) {
+            hostPart
+        } else {
+            val ascii = try {
+                java.net.IDN.toASCII(hostPart, java.net.IDN.USE_STD3_ASCII_RULES).lowercase()
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            if (ascii.isEmpty() || ascii.length > 253 || ascii.startsWith('.') || ascii.endsWith('.') || ascii.contains("..")) {
+                return null
+            }
+            val labels = ascii.split('.')
+            for (label in labels) {
+                if (label.isEmpty() || label.length > 63 || label.startsWith('-') || label.endsWith('-')) return null
+                if (!label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) return null
+            }
+            val lastLabel = labels.last()
+            if (lastLabel.all { it in '0'..'9' } || (lastLabel.startsWith("0x") && labels.size == 1)) {
+                val isStrictIpv4 = labels.size == 4 && labels.all { seg ->
+                    seg.isNotEmpty() && seg.all { it in '0'..'9' } && !(seg.length > 1 && seg.startsWith('0')) && (seg.toIntOrNull() in 0..255)
+                }
+                if (!isStrictIpv4) return null
+            }
+            ascii
+        }
+        if (scheme == "http" && normalizedHost != "localhost" && normalizedHost != "127.0.0.1" && normalizedHost != "[::1]") {
+            return null
+        }
+        val defaultPort = if (scheme == "https") 443 else 80
+        return if (port != null && port != defaultPort) {
+            "$scheme://$normalizedHost:$port"
+        } else {
+            "$scheme://$normalizedHost"
+        }
     }
 
     private fun computeSingleSignerSha256Hex(

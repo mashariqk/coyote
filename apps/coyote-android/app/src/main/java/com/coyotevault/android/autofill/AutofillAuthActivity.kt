@@ -21,6 +21,7 @@ import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -59,10 +61,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.coyotevault.android.security.AndroidKeystoreStore
 import com.coyotevault.android.security.SensitiveClipboard
+import com.coyotevault.android.sync.SafBlindPoolTransport
 import com.coyotevault.android.ui.CoyoteVaultRuntime
 import uniffi.coyote_mobile.CoyoteMobileVault
 import uniffi.coyote_mobile.MobileAutofillCandidate
 import uniffi.coyote_mobile.MobileAutofillCredential
+import uniffi.coyote_mobile.MobileProfileSummary
 import uniffi.coyote_mobile.MobileVaultException
 import java.util.concurrent.atomic.AtomicLong
 
@@ -80,7 +84,11 @@ class AutofillAuthActivity : FragmentActivity() {
     private var unlockedForPicker by mutableStateOf(false)
     private var passwordInput by mutableStateOf("")
     private var passwordVisible by mutableStateOf(false)
+    private var pendingStepUpItemId by mutableStateOf<String?>(null)
     private var searchQuery by mutableStateOf("")
+    private var profiles by mutableStateOf<List<MobileProfileSummary>>(emptyList())
+    private var syncStatusText by mutableStateOf<String?>(null)
+    private var ignoreDirectCandidate by mutableStateOf(false)
 
     private var searchJob: Job? = null
     private val searchSequence = AtomicLong(0L)
@@ -134,6 +142,7 @@ class AutofillAuthActivity : FragmentActivity() {
         }
         biometricAvailable = st.biometricEnrolled && !st.lockedByHarvestGuard
         requiresMasterPassword = st.lockedByHarvestGuard || !st.biometricEnrolled
+        profiles = runCatching { vault.listProfiles() }.getOrDefault(emptyList())
 
         val isSaveFlow = consumedSave != null
 
@@ -161,6 +170,94 @@ class AutofillAuthActivity : FragmentActivity() {
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
+                        if (!isSaveFlow && profiles.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (profiles.size > 1) {
+                                    profiles.forEach { entry ->
+                                        OutlinedButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                searchJob?.cancel()
+                                                searchJob = null
+                                                searchSequence.incrementAndGet()
+                                                lifecycleScope.launch {
+                                                    isBusy = true
+                                                    val switchRes = withContext(Dispatchers.IO) {
+                                                        runCatching {
+                                                            val updated = vault.switchProfile(entry.profileId)
+                                                            updated to vault.listProfiles()
+                                                        }
+                                                    }
+                                                    isBusy = false
+                                                    switchRes.onSuccess { (updated, refreshed) ->
+                                                        profiles = refreshed
+                                                        biometricAvailable = updated.biometricEnrolled && !updated.lockedByHarvestGuard
+                                                        requiresMasterPassword = updated.lockedByHarvestGuard || !updated.biometricEnrolled
+                                                        unlockedForPicker = false
+                                                        unlockedByThisActivity = false
+                                                        pendingStepUpItemId = null
+                                                        ignoreDirectCandidate = true
+                                                        searchQuery = ""
+                                                        passwordInput = ""
+                                                        candidates = emptyList()
+                                                        errorMessage = null
+                                                        syncStatusText = "Switched to ${entry.displayName}."
+                                                    }.onFailure { err ->
+                                                        errorMessage = err.message ?: "Failed to switch vault profile."
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text(if (entry.isActive) "• ${entry.displayName}" else entry.displayName)
+                                        }
+                                    }
+                                }
+                                if (unlockedForPicker && consumedFill != null) {
+                                    TextButton(
+                                        enabled = !isBusy,
+                                        onClick = {
+                                            val activeId = profiles.firstOrNull { it.isActive }?.profileId
+                                            lifecycleScope.launch {
+                                                isBusy = true
+                                                val result = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        val transport = SafBlindPoolTransport.loadSavedTransport(applicationContext, activeId)
+                                                            ?: throw MobileVaultException.InvalidInput("Select a Synced Data Folder first.")
+                                                        vault.autofillQuickSync(transport, 16u)
+                                                    }
+                                                }
+                                                isBusy = false
+                                                result.onSuccess { report ->
+                                                    val currentActiveId = profiles.firstOrNull { it.isActive }?.profileId
+                                                    if (currentActiveId == activeId && unlockedForPicker) {
+                                                        syncStatusText = "Synced ${report.pulledObjects} update(s)."
+                                                        scheduleCandidateSearch(consumedFill.origin, searchQuery)
+                                                    }
+                                                }.onFailure { err ->
+                                                    val currentActiveId = profiles.firstOrNull { it.isActive }?.profileId
+                                                    if (currentActiveId == activeId) {
+                                                        errorMessage = err.message ?: "Quick sync failed."
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text("Sync Latest Changes")
+                                    }
+                                }
+                            }
+                        }
+                        syncStatusText?.let { statusText ->
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
                         errorMessage?.let { msg ->
                             Text(
                                 text = msg,
@@ -169,7 +266,7 @@ class AutofillAuthActivity : FragmentActivity() {
                             )
                         }
 
-                        if (!isSaveFlow && unlockedForPicker && consumedFill != null) {
+                        if (!isSaveFlow && unlockedForPicker && consumedFill != null && pendingStepUpItemId == null) {
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { next ->
@@ -231,7 +328,15 @@ class AutofillAuthActivity : FragmentActivity() {
                             OutlinedTextField(
                                 value = passwordInput,
                                 onValueChange = { passwordInput = it },
-                                label = { Text("Master Password") },
+                                label = {
+                                    Text(
+                                        if (pendingStepUpItemId != null) {
+                                            "Master Password (Step-Up Verification)"
+                                        } else {
+                                            "Master Password"
+                                        }
+                                    )
+                                },
                                 singleLine = true,
                                 visualTransformation = if (passwordVisible) {
                                     VisualTransformation.None
@@ -254,14 +359,21 @@ class AutofillAuthActivity : FragmentActivity() {
                                     val submitted = passwordInput
                                     passwordInput = ""
                                     passwordVisible = false
-                                    authenticateWithPassword(submitted)
+                                    val stepUpId = pendingStepUpItemId
+                                    if (stepUpId != null && consumedFill != null) {
+                                        authorizeStepUpWithPassword(consumedFill, stepUpId, submitted)
+                                    } else {
+                                        authenticateWithPassword(submitted)
+                                    }
                                 },
                                 enabled = !isBusy && passwordInput.isNotEmpty(),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 val buttonText = when {
+                                    isBusy && pendingStepUpItemId != null -> "Verifying..."
                                     isBusy && isSaveFlow -> "Saving..."
                                     isBusy -> "Unlocking..."
+                                    pendingStepUpItemId != null -> "Verify & Fill Credential"
                                     isSaveFlow -> "Unlock & Save Credential"
                                     else -> "Unlock with Master Password"
                                 }
@@ -269,15 +381,22 @@ class AutofillAuthActivity : FragmentActivity() {
                             }
                             if (biometricAvailable && !requiresMasterPassword) {
                                 OutlinedButton(
-                                    onClick = { authenticateWithBiometrics() },
+                                    onClick = {
+                                        val stepUpId = pendingStepUpItemId
+                                        if (stepUpId != null && consumedFill != null) {
+                                            authorizeStepUpWithBiometrics(consumedFill, stepUpId)
+                                        } else {
+                                            authenticateWithBiometrics()
+                                        }
+                                    },
                                     enabled = !isBusy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        if (isSaveFlow) {
-                                            "Save with Biometrics"
-                                        } else {
-                                            "Unlock with Biometrics"
+                                        when {
+                                            pendingStepUpItemId != null -> "Verify with Biometrics"
+                                            isSaveFlow -> "Save with Biometrics"
+                                            else -> "Unlock with Biometrics"
                                         }
                                     )
                                 }
@@ -448,6 +567,8 @@ class AutofillAuthActivity : FragmentActivity() {
             } catch (_: MobileVaultException.HarvestLocked) {
                 SensitiveClipboard.clearNow(this@AutofillAuthActivity)
                 lockIfOwnedOrHarvested(forceLock = true)
+                requiresMasterPassword = true
+                biometricAvailable = false
                 errorMessage =
                     "Rapid secret reads tripped Velocity Guard. Enter your Master Password."
             } catch (_: Throwable) {
@@ -471,7 +592,7 @@ class AutofillAuthActivity : FragmentActivity() {
             cancelAndLock()
             return
         }
-        val targetItem = activeFill.candidateItemId
+        val targetItem = if (ignoreDirectCandidate) null else activeFill.candidateItemId
         if (targetItem != null) {
             fulfillSingleItemInternal(activeFill, targetItem)
             return
@@ -548,6 +669,8 @@ class AutofillAuthActivity : FragmentActivity() {
         itemId: String,
     ) {
         isBusy = true
+        var keepSessionOpen = false
+        var triggerStepUpBiometric = false
         try {
             val credential: MobileAutofillCredential = withContext(Dispatchers.IO) {
                 vault.autofillFillCredential(activeTicket.origin, itemId)
@@ -596,12 +719,19 @@ class AutofillAuthActivity : FragmentActivity() {
                 }
                 setResult(Activity.RESULT_OK, replyIntent)
             }
+            pendingStepUpItemId = null
             unlockedForPicker = false
             releaseActiveTickets()
             finish()
+        } catch (_: MobileVaultException.StepUpRequired) {
+            keepSessionOpen = true
+            pendingStepUpItemId = itemId
+            errorMessage = "Step-Up verification is required to fill this protected login."
+            triggerStepUpBiometric = biometricAvailable && !requiresMasterPassword
         } catch (_: MobileVaultException.HarvestLocked) {
             SensitiveClipboard.clearNow(this@AutofillAuthActivity)
             lockIfOwnedOrHarvested(forceLock = true)
+            pendingStepUpItemId = null
             candidates = emptyList()
             unlockedForPicker = false
             requiresMasterPassword = true
@@ -609,13 +739,89 @@ class AutofillAuthActivity : FragmentActivity() {
             errorMessage =
                 "Velocity Guard locked the session. Unlock with your Master Password to continue."
         } catch (_: Throwable) {
+            pendingStepUpItemId = null
             unlockedForPicker = false
             releaseActiveTickets()
             setResult(Activity.RESULT_CANCELED)
             finish()
         } finally {
             isBusy = false
-            lockIfOwnedOrHarvested(forceLock = false)
+            if (!keepSessionOpen) {
+                lockIfOwnedOrHarvested(forceLock = false)
+            }
+        }
+        if (triggerStepUpBiometric) {
+            authorizeStepUpWithBiometrics(activeTicket, itemId)
+        }
+    }
+
+    private fun authorizeStepUpWithBiometrics(
+        activeTicket: AutofillPendingTicket,
+        itemId: String,
+    ) {
+        lifecycleScope.launch {
+            isBusy = true
+            errorMessage = null
+            var retryFill = false
+            try {
+                withContext(Dispatchers.IO) {
+                    vault.authorizeItemStepUpWithBiometric(itemId)
+                }
+                pendingStepUpItemId = null
+                retryFill = true
+            } catch (_: MobileVaultException.HarvestLocked) {
+                SensitiveClipboard.clearNow(this@AutofillAuthActivity)
+                lockIfOwnedOrHarvested(forceLock = true)
+                pendingStepUpItemId = null
+                unlockedForPicker = false
+                requiresMasterPassword = true
+                biometricAvailable = false
+                errorMessage =
+                    "Velocity Guard locked the session. Unlock with your Master Password to continue."
+            } catch (_: Throwable) {
+                errorMessage =
+                    "Biometric verification canceled. Enter your Master Password to fill this protected login."
+            } finally {
+                isBusy = false
+            }
+            if (retryFill) {
+                fulfillSingleItemInternal(activeTicket, itemId)
+            }
+        }
+    }
+
+    private fun authorizeStepUpWithPassword(
+        activeTicket: AutofillPendingTicket,
+        itemId: String,
+        submittedPassword: String,
+    ) {
+        lifecycleScope.launch {
+            isBusy = true
+            errorMessage = null
+            var retryFill = false
+            try {
+                withContext(Dispatchers.IO) {
+                    vault.authorizeItemStepUpWithPassword(itemId, submittedPassword)
+                }
+                pendingStepUpItemId = null
+                retryFill = true
+            } catch (_: MobileVaultException.HarvestLocked) {
+                SensitiveClipboard.clearNow(this@AutofillAuthActivity)
+                lockIfOwnedOrHarvested(forceLock = true)
+                pendingStepUpItemId = null
+                unlockedForPicker = false
+                requiresMasterPassword = true
+                biometricAvailable = false
+                errorMessage =
+                    "Velocity Guard locked the session. Unlock with your Master Password to continue."
+            } catch (_: Throwable) {
+                errorMessage = "Step-Up verification failed. Verify your Master Password."
+            } finally {
+                isBusy = false
+            }
+            if (retryFill) {
+                fulfillSingleItemInternal(activeTicket, itemId)
+            }
         }
     }
 

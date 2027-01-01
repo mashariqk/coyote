@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::summary_index::VaultSummaryIndex;
 use coyote_vault_core::{
     VaultError,
     crypto::{DerivedAeadEnvelope, aead_open_with_subkey, aead_seal_with_subkey},
@@ -1575,10 +1576,12 @@ impl Default for AntiHarvestPolicy {
     }
 }
 
-/// Error returned when a monitored item/file read either fails in `Vault` or trips the anti-harvest guard.
+/// Error returned when a monitored item/file read either fails in `Vault`, trips the anti-harvest
+/// guard, or encounters a `require_step_up` item without an active `60s` authorization lease.
 pub enum MonitoredAccessError {
     Vault(VaultError),
     HarvestLocked,
+    StepUpRequired(&'static str),
 }
 
 impl From<VaultError> for MonitoredAccessError {
@@ -1854,6 +1857,7 @@ enum State {
         soft_capsule: Option<SoftCapsule>,
         harvest_monitor: HarvestMonitor,
         lookout_step_up_verified: bool,
+        item_step_up_leases: BTreeMap<Uuid, Instant>,
         summary_index: Option<Box<crate::summary_index::VaultSummaryIndex>>,
         breach_projection: Option<Box<CachedBreachProjection>>,
         last_observed_sqlite_data_version: i64,
@@ -3161,6 +3165,7 @@ impl Session {
             soft_capsule,
             harvest_monitor: HarvestMonitor::default(),
             lookout_step_up_verified: false,
+            item_step_up_leases: BTreeMap::new(),
             summary_index: None,
             breach_projection: None,
             last_observed_sqlite_data_version: initial_dv,
@@ -3463,6 +3468,7 @@ impl Session {
                 soft_capsule: new_capsule,
                 harvest_monitor: HarvestMonitor::default(),
                 lookout_step_up_verified: false,
+                item_step_up_leases: BTreeMap::new(),
                 summary_index: None,
                 breach_projection: None,
                 last_observed_sqlite_data_version: initial_dv,
@@ -3809,6 +3815,219 @@ impl Session {
         )
     }
 
+    /// Monotonic TTL (`60` seconds) granted after verifying Step-Up auth for a protected item.
+    pub const ITEM_STEP_UP_LEASE_TTL: Duration = Duration::from_secs(60);
+
+    /// Reports `(profile_id, unlock_epoch, require_step_up, lease_active)` for `item_id` using the
+    /// warm `summary_index` in `O(1)` when available (falling back to `vault.get_item_summary`).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `item_id` - Target item UUID.
+    ///
+    /// # Returns
+    /// Tuple `(profile_id, unlock_epoch, require_step_up, lease_active)` or [`VaultError`] if
+    /// locked or the item is missing.
+    pub fn item_step_up_status(
+        &mut self,
+        now: Instant,
+        item_id: &Uuid,
+    ) -> Result<(Uuid, u64, bool, bool), VaultError> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            unlock_epoch,
+            item_step_up_leases,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return Err(VaultError::AuthenticationFailed);
+        };
+        item_step_up_leases.retain(|_, expiry| now < *expiry);
+        let lease_active = item_step_up_leases.contains_key(item_id);
+        let require_step_up = if let Some(idx) = summary_index.as_deref()
+            && idx.is_fresh(
+                vault.items_mutation_epoch(),
+                vault.current_sqlite_data_version()?,
+            )
+            && let Some(summary) = idx.get_summaries(&[*item_id]).into_iter().next()
+        {
+            summary.require_step_up
+        } else {
+            vault.get_item_summary(item_id)?.require_step_up
+        };
+        Ok((
+            profile.profile_id,
+            *unlock_epoch,
+            require_step_up,
+            lease_active,
+        ))
+    }
+
+    /// Records a `60s` monotonic Step-Up authorization lease for `item_id` if and only if the
+    /// session remains `State::Unlocked` on `(expected_profile_id, expected_unlock_epoch)`.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `expected_profile_id` - Active profile UUID captured before verification.
+    /// * `expected_unlock_epoch` - Unlock epoch captured before verification.
+    /// * `item_id` - Item UUID whose Step-Up lease is granted.
+    ///
+    /// # Returns
+    /// `true` when the lease was stored, or `false` if the session locked or switched epochs.
+    pub fn grant_item_step_up_lease(
+        &mut self,
+        now: Instant,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+        item_id: Uuid,
+    ) -> bool {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            profile,
+            unlock_epoch,
+            item_step_up_leases,
+            ..
+        } = &mut self.state
+        else {
+            return false;
+        };
+        if profile.profile_id != expected_profile_id || *unlock_epoch != expected_unlock_epoch {
+            return false;
+        }
+        item_step_up_leases.retain(|_, expiry| now < *expiry);
+        item_step_up_leases.insert(item_id, now + Self::ITEM_STEP_UP_LEASE_TTL);
+        true
+    }
+
+    /// Lists all active `ssh-agent`-enabled SSH key identities from `summary_index` (`0` SQLite decrypts),
+    /// returning an empty vector whenever the session is `ColdLocked` or `SoftLocked`.
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    ///
+    /// # Returns
+    /// Non-secret [`coyote_vault_core::ssh::SshAgentIdentity`] entries.
+    pub fn list_ssh_agent_identities(
+        &mut self,
+        now: Instant,
+    ) -> Vec<coyote_vault_core::ssh::SshAgentIdentity> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return Vec::new();
+        };
+        let needs_rebuild = match summary_index.as_deref() {
+            Some(idx) => !idx.is_fresh(
+                vault.items_mutation_epoch(),
+                vault.current_sqlite_data_version().unwrap_or(-1),
+            ),
+            None => true,
+        };
+        if needs_rebuild {
+            let epoch = vault.items_mutation_epoch();
+            let Ok(rebuilt) = VaultSummaryIndex::hydrate(vault, epoch) else {
+                return Vec::new();
+            };
+            *summary_index = Some(Box::new(rebuilt));
+        }
+        summary_index
+            .as_deref()
+            .map(VaultSummaryIndex::list_ssh_agent_identities)
+            .unwrap_or_default()
+    }
+
+    /// Locates an active `ssh-agent`-enabled SSH key matching `target_blob` in constant time
+    /// inside `summary_index` (`0` SQLite decrypts on a warm index).
+    ///
+    /// # Arguments
+    /// * `now` - Current monotonic [`Instant`].
+    /// * `target_blob` - Raw OpenSSH binary public-key blob from `SSH_AGENTC_SIGN_REQUEST`.
+    ///
+    /// # Returns
+    /// `Some((profile_id, unlock_epoch, item_id, require_step_up))` or `None`.
+    pub fn find_ssh_agent_key_by_blob(
+        &mut self,
+        now: Instant,
+        target_blob: &[u8],
+    ) -> Option<(Uuid, u64, Uuid, bool)> {
+        self.enforce_timeouts(now);
+        let State::Unlocked {
+            vault,
+            profile,
+            unlock_epoch,
+            summary_index,
+            ..
+        } = &mut self.state
+        else {
+            return None;
+        };
+        let needs_rebuild = match summary_index.as_deref() {
+            Some(idx) => !idx.is_fresh(
+                vault.items_mutation_epoch(),
+                vault.current_sqlite_data_version().unwrap_or(-1),
+            ),
+            None => true,
+        };
+        if needs_rebuild {
+            let epoch = vault.items_mutation_epoch();
+            let Ok(rebuilt) = VaultSummaryIndex::hydrate(vault, epoch) else {
+                return None;
+            };
+            *summary_index = Some(Box::new(rebuilt));
+        }
+        let (item_id, require_step_up) = summary_index
+            .as_deref()
+            .and_then(|idx| idx.find_ssh_agent_key_by_blob(target_blob))?;
+        Some((profile.profile_id, *unlock_epoch, item_id, require_step_up))
+    }
+
+    /// Returns the active [`VaultProfileEntry`] if and only if the session is `State::Unlocked`
+    /// on `(expected_profile_id, expected_unlock_epoch)`.
+    ///
+    /// # Arguments
+    /// * `expected_profile_id` - Expected active profile UUID.
+    /// * `expected_unlock_epoch` - Expected active unlock epoch.
+    ///
+    /// # Returns
+    /// `Some(VaultProfileEntry)` on exact match, or `None`.
+    pub fn active_profile_if_unlocked_epoch(
+        &self,
+        expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
+    ) -> Option<VaultProfileEntry> {
+        match &self.state {
+            State::Unlocked {
+                profile,
+                unlock_epoch,
+                ..
+            } if profile.profile_id == expected_profile_id
+                && *unlock_epoch == expected_unlock_epoch =>
+            {
+                Some(profile.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Reports whether `profile_id` currently requires Master Password re-entry before biometric
+    /// unlock or biometric Step-Up operations are permitted.
+    ///
+    /// # Arguments
+    /// * `profile_id` - Profile UUID to inspect.
+    ///
+    /// # Returns
+    /// `true` when biometric auth is locked out for `profile_id`; `false` otherwise.
+    pub fn is_biometric_locked_for_profile(&self, profile_id: Uuid) -> bool {
+        self.biometric_locked_profiles.contains(&profile_id)
+    }
+
     /// Returns the active or soft-locked `VaultProfileEntry`.
     ///
     /// # Arguments
@@ -3959,15 +4178,17 @@ impl Session {
         Ok(result)
     }
 
-    /// Decrypts `item_id` inside an unlocked session bound to `expected_profile_id`, checking the
-    /// anti-harvesting velocity guard before decryption and recording secret access strictly after
-    /// `pre_monitor_check` confirms the decrypted [`VaultRecord`] is eligible for release.
+    /// Decrypts `item_id` inside an unlocked session bound to
+    /// `(expected_profile_id, expected_unlock_epoch)`, checking the anti-harvesting velocity guard
+    /// before decryption and recording secret access strictly after `pre_monitor_check` confirms
+    /// the decrypted [`VaultRecord`] is eligible for release.
     ///
     /// # Arguments
     /// * `now` - Current monotonic [`Instant`].
     /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
     /// * `item_id` - Target item [`Uuid`] about to be decrypted.
     /// * `expected_profile_id` - Profile [`Uuid`] bound to the authenticated caller pairing.
+    /// * `expected_unlock_epoch` - Unlock epoch captured during pre-decryption authorization.
     /// * `access_kind` - [`SecretAccessKind`] classifying the secret access.
     /// * `pre_monitor_check` - Eligibility gate evaluated on `&VaultRecord` before charging `HarvestMonitor` or firing secret-access notifications.
     /// * `operation` - Closure receiving the open `&Vault` and verified [`VaultRecord`].
@@ -3981,11 +4202,16 @@ impl Session {
         now_unix: i64,
         item_id: Uuid,
         expected_profile_id: Uuid,
+        expected_unlock_epoch: u64,
         access_kind: SecretAccessKind,
         pre_monitor_check: impl FnOnce(&VaultRecord) -> Result<(), VaultError>,
         operation: impl FnOnce(&Vault, VaultRecord) -> Result<T, VaultError>,
     ) -> Result<T, MonitoredAccessError> {
-        self.enforce_timeouts(now);
+        if !self.matches_unlocked_epoch(now, expected_profile_id, expected_unlock_epoch) {
+            return Err(MonitoredAccessError::Vault(
+                VaultError::AuthenticationFailed,
+            ));
+        }
         let policy = self.anti_harvest_policy;
         let target = HarvestKey {
             kind: SecretTargetKind::Item,
@@ -3995,6 +4221,7 @@ impl Session {
             vault,
             profile,
             harvest_monitor,
+            item_step_up_leases,
             ..
         } = &mut self.state
         else {
@@ -4006,6 +4233,14 @@ impl Session {
         if active_profile_id != expected_profile_id {
             return Err(MonitoredAccessError::Vault(
                 VaultError::AuthenticationFailed,
+            ));
+        }
+        item_step_up_leases.retain(|_, expiry| now < *expiry);
+        if vault.get_item_summary(&item_id)?.require_step_up
+            && !item_step_up_leases.contains_key(&item_id)
+        {
+            return Err(MonitoredAccessError::StepUpRequired(
+                "This item requires Step-Up authentication before access or modification.",
             ));
         }
         if let Err(incident) =
@@ -4072,6 +4307,7 @@ impl Session {
             vault,
             profile,
             harvest_monitor,
+            item_step_up_leases,
             ..
         } = &mut self.state
         else {
@@ -4086,6 +4322,16 @@ impl Session {
                 VaultError::FileNotFound(id) => VaultError::ItemNotFound(id),
                 other => other,
             })?;
+        if let Some(parent_id) = summary.parent_id {
+            item_step_up_leases.retain(|_, expiry| now < *expiry);
+            if vault.get_item_summary(&parent_id)?.require_step_up
+                && !item_step_up_leases.contains_key(&parent_id)
+            {
+                return Err(MonitoredAccessError::StepUpRequired(
+                    "This item requires Step-Up authentication before access or modification.",
+                ));
+            }
+        }
         let target = match summary.parent_id {
             Some(parent_id) => HarvestKey {
                 kind: SecretTargetKind::Item,

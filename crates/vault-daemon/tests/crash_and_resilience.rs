@@ -131,6 +131,7 @@ fn add_login_item(client: &DaemonClient, title: &str, username: &str, secret: &s
             favorite: false,
             personal_folder_id: None,
             tags: Vec::new(),
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -160,6 +161,7 @@ fn sample_core_record(title: &str, secret: &str) -> VaultRecord {
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: HlcTimestamp::default(),
         clocks: Some(FieldClocks::default()),
         shared_folder: None,
@@ -167,6 +169,7 @@ fn sample_core_record(title: &str, secret: &str) -> VaultRecord {
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     }
 }
 
@@ -979,6 +982,7 @@ fn crash_mid_quantization_and_post_commit_checkpoint_failures_converge_cleanly()
         .request(&DaemonRequest::GetItem {
             id: added_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -1556,6 +1560,7 @@ fn malformed_kdbx_or_1pux_worker_abort_never_kills_coyoted() {
         .request(&DaemonRequest::GetItem {
             id: baseline_id,
             reveal: true,
+            step_up_auth: None,
         })
         .unwrap()
     {
@@ -1629,6 +1634,7 @@ fn malformed_kdbx_or_1pux_worker_abort_never_kills_coyoted() {
             .request(&DaemonRequest::GetItem {
                 id: baseline_id,
                 reveal: true,
+                step_up_auth: None,
             })
             .unwrap()
         {
@@ -1672,6 +1678,7 @@ fn harvest_warning_at_7_and_human_only_incident_dismissal() {
             .request(&DaemonRequest::CopyItemSecret {
                 id: *id,
                 field: CopySecretField::PrimarySecret,
+                step_up_auth: None,
             })
             .unwrap();
         let count = match client.request(&DaemonRequest::Status).unwrap() {
@@ -1685,6 +1692,7 @@ fn harvest_warning_at_7_and_human_only_incident_dismissal() {
     let Err(tenth_err) = client.request_detailed(&DaemonRequest::CopyItemSecret {
         id: ids[9],
         field: CopySecretField::PrimarySecret,
+        step_up_auth: None,
     }) else {
         panic!("expected 10th distinct secret read in 10s to trigger HarvestLocked");
     };
@@ -2145,6 +2153,7 @@ fn paged_query_items_linked_edges_incremental_mutations_and_lock_scrub() {
             favorite: false,
             personal_folder_id: None,
             tags: vec!["prod".into()],
+            require_step_up: false,
         })
         .unwrap()
     {
@@ -2224,10 +2233,16 @@ fn paged_query_items_linked_edges_incremental_mutations_and_lock_scrub() {
     }
 
     client
-        .request(&DaemonRequest::TrashItem { id: app_id })
+        .request(&DaemonRequest::TrashItem {
+            id: app_id,
+            step_up_auth: None,
+        })
         .unwrap();
     client
-        .request(&DaemonRequest::DeleteItem { id: ssh_id })
+        .request(&DaemonRequest::DeleteItem {
+            id: ssh_id,
+            step_up_auth: None,
+        })
         .unwrap();
     let mut trash_q = ItemQueryParams::default();
     trash_q.scope = ItemQueryScope::Trash;

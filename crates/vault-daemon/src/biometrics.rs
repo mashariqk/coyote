@@ -2834,6 +2834,9 @@ mod platform {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use self::platform::system_powershell_path;
+
 /// Windows Hello (`KeyCredentialManager`) presence and `CurrentUser` DPAPI biometric secret backend.
 #[cfg(target_os = "windows")]
 mod platform {

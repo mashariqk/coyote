@@ -1128,6 +1128,7 @@ fn base_record(title: String) -> VaultRecord {
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -1135,6 +1136,7 @@ fn base_record(title: String) -> VaultRecord {
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     }
 }
 
@@ -1347,6 +1349,7 @@ fn apply_category(
                     })
                     .map(|kt| sanitize_text(&kt, 64, false))
                     .filter(|kt| !kt.is_empty()),
+                ssh_agent_enabled: false,
             }));
             for key in [
                 "sshKey",

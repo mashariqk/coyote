@@ -38,6 +38,26 @@
 
 import { PASSPHRASE_WORDS } from "./wordlist.js";
 import { COYOTE_ICON_DATA } from "./coyote-icon.js";
+import {
+  DOMAIN_MONOGRAM_PALETTES,
+  KNOWN_WEBSITE_BRANDS,
+  applySeedVariantToDescriptor,
+  defaultTypeSymbol,
+  deriveMonogramFromLabel,
+  fnv1aHash,
+  registrableBrandToken
+} from "./modules/brand_icons.js";
+import { breachPhaseLabel, lookoutItemMatchesFilter } from "./modules/lookout_ui.js";
+import {
+  createBlankEmergencySlots,
+  formatGroupedFingerprint,
+  formatWaitingCountdown
+} from "./modules/emergency_ui.js";
+import {
+  formatPasskeySummaryLabel,
+  sshAlgorithmFromKeyType,
+  sshAlgorithmLabel
+} from "./modules/passkeys_ssh_ui.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const byId = (id) => document.getElementById(id);
@@ -120,6 +140,7 @@ let stepUpAuthMode = "password";
 let stepUpInFlight = false;
 let historyLoaded = false;
 let detailGeneration = 0;
+let coyoteDropModalGeneration = 0;
 let startupComplete = false;
 let lastVaultGeneration = null;
 let largeTypeState = null;
@@ -782,31 +803,6 @@ function setSecretField(id, value, present) {
 }
 
 /**
- * Formats an internal OpenSSH key generation algorithm identifier (`ed25519`, `ecdsa_p256`, or
- * `ecdsa_p384`) as a display label.
- * @param {string} algorithm - SSH algorithm code selected in `#ssh-algorithm`.
- * @returns {string} Human-readable OpenSSH algorithm name.
- */
-function sshAlgorithmLabel(algorithm) {
-  if (algorithm === "ecdsa_p256") return "ECDSA P-256";
-  if (algorithm === "ecdsa_p384") return "ECDSA P-384";
-  return "Ed25519";
-}
-
-/**
- * Infers the `#ssh-algorithm` selector value (`ed25519`, `ecdsa_p256`, or `ecdsa_p384`) from an
- * OpenSSH public-key type prefix such as `ssh-ed25519` or `ecdsa-sha2-nistp256`.
- * @param {string|null|undefined} keyType - OpenSSH key type header string.
- * @returns {string} Matching internal algorithm identifier.
- */
-function sshAlgorithmFromKeyType(keyType) {
-  const normalized = String(keyType || "").trim().toLocaleLowerCase();
-  if (normalized.startsWith("ecdsa-sha2-nistp256")) return "ecdsa_p256";
-  if (normalized.startsWith("ecdsa-sha2-nistp384")) return "ecdsa_p384";
-  return "ed25519";
-}
-
-/**
  * Synchronizes the SSH keypair generator button caption and `#ssh-key-type` / `#ssh-public-key`
  * placeholders with the currently selected `#ssh-algorithm` option.
  * Inputs: None.
@@ -1144,7 +1140,7 @@ function detailsInput() {
   switch (byId("item-type").value) {
     case "payment_card": return { kind: "payment_card", cardholder_name: byId("card-holder").value, brand: optional(byId("card-brand").value), card_number: secretArgument("card-number"), expiry_month: parseOptionalInt("card-exp-month", "Expiry month", 1, 12), expiry_year: parseOptionalInt("card-exp-year", "Expiry year", 2000, 2200), cvv: secretArgument("card-cvv"), pin: secretArgument("card-pin"), billing_zip: optional(byId("card-billing-zip").value) };
     case "identity": return { kind: "identity", full_name: byId("identity-full-name").value, email: optional(byId("identity-email").value), phone: optional(byId("identity-phone").value), company: optional(byId("identity-company").value), address_line1: optional(byId("identity-address1").value), address_line2: optional(byId("identity-address2").value), city: optional(byId("identity-city").value), state_or_region: optional(byId("identity-region").value), postal_code: optional(byId("identity-postal").value), country: optional(byId("identity-country").value), id_number: secretArgument("identity-id") };
-    case "ssh_key": return { kind: "ssh_key", public_key: byId("ssh-public-key").value, private_key: secretArgument("ssh-private-key"), fingerprint: optional(byId("ssh-fingerprint").value), key_type: optional(byId("ssh-key-type").value) };
+    case "ssh_key": return { kind: "ssh_key", public_key: byId("ssh-public-key").value, private_key: secretArgument("ssh-private-key"), fingerprint: optional(byId("ssh-fingerprint").value), key_type: optional(byId("ssh-key-type").value), ssh_agent_enabled: Boolean(byId("item-ssh-agent-enabled")?.checked) };
     case "api_credential": return { kind: "api_credential", access_key_id: byId("api-access-key-id").value, scope: optional(byId("api-scope").value), expires_at_unix: apiExpiryInput() };
     default: return null;
   }
@@ -1184,7 +1180,8 @@ function scrubDetail() {
   if (needFormScrub) {
     byId("item-folder").disabled = false;
     byId("item-folder").title = "";
-    for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires-date", "item-tag-entry"]) {
+    if (byId("item-ssh-agent-enabled")) byId("item-ssh-agent-enabled").checked = false;
+  for (const id of ["item-id", "item-title", "item-username", "item-password", "item-totp", "item-url", "item-notes", "card-holder", "card-brand", "card-exp-month", "card-exp-year", "card-number", "card-cvv", "card-pin", "card-billing-zip", "identity-full-name", "identity-email", "identity-phone", "identity-company", "identity-address1", "identity-address2", "identity-city", "identity-region", "identity-postal", "identity-country", "identity-id", "ssh-public-key", "ssh-private-key", "ssh-fingerprint", "ssh-key-type", "api-access-key-id", "api-scope", "api-expires-date", "item-tag-entry"]) {
       const input = byId(id);
       input.value = "";
       input.dataset.present = "false";
@@ -1203,6 +1200,7 @@ function scrubDetail() {
     scrubDynamicFieldInputs(byId("custom-field-list"));
     clearChildren(byId("custom-field-list"));
     byId("item-favorite").checked = false;
+    if (byId("item-require-step-up")) byId("item-require-step-up").checked = false;
     byId("item-personal-folder").value = "";
     if (formEl) formEl.hidden = true;
     setTagChips([]);
@@ -1233,6 +1231,7 @@ function scrubDetail() {
   if (byId("inspector-trash-banner")) byId("inspector-trash-banner").hidden = true;
   if (byId("inspector-trash-date")) byId("inspector-trash-date").textContent = "";
   byId("item-tech-details").hidden = false;
+  if (byId("menu-authorize-ssh-agent")) byId("menu-authorize-ssh-agent").hidden = true;
   byId("inspector-export-public").hidden = true;
   itemFormDirty = false;
   syncSelectedItemRowHighlight(null);
@@ -1626,6 +1625,7 @@ function scrubAllSecrets() {
   clearLargeType();
   scrubLookoutDom();
   scrubHarvestIncidentModal();
+  scrubCoyoteDropModals();
   revealedInspectorFields.clear();
   allItems = [];
   allFiles = [];
@@ -3074,6 +3074,7 @@ function fillCurrentItemForm(options = {}) {
   }
   byId("item-folder").value = currentItem.folder_id || "";
   byId("item-favorite").checked = Boolean(currentItem.favorite);
+  if (byId("item-require-step-up")) byId("item-require-step-up").checked = Boolean(currentItem.require_step_up);
   byId("item-personal-folder").value = currentItem.personal_folder_id || "";
   setTagChips(currentItem.tags || []);
   const lockedToSharedFolder = Boolean(currentItem.folder_id);
@@ -3110,6 +3111,7 @@ function fillCurrentItemForm(options = {}) {
   byId("ssh-public-key").value = details?.public_key || "";
   byId("ssh-fingerprint").value = details?.fingerprint || "";
   byId("ssh-key-type").value = details?.key_type || "";
+  if (byId("item-ssh-agent-enabled")) byId("item-ssh-agent-enabled").checked = Boolean(details?.ssh_agent_enabled);
   if (byId("ssh-algorithm")) {
     byId("ssh-algorithm").value = sshAlgorithmFromKeyType(details?.key_type);
     syncSshAlgorithmLabel();
@@ -3163,7 +3165,13 @@ async function selectItem(id, skipUnsavedGuard = false) {
     startTotp();
     renderInspector();
     syncSelectedItemRowHighlight(currentItem.id);
-  } catch (error) { notify(friendlyError(error), true); }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(id, () => selectItem(id, true));
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
 }
 
 /**
@@ -3202,6 +3210,10 @@ async function revealSelected(inputId) {
     revealCleanInput(inputId, value);
     return true;
   } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(targetId, () => revealSelected(inputId));
+      return false;
+    }
     notify(friendlyError(error), true);
     return false;
   }
@@ -3283,6 +3295,10 @@ async function refreshTotpCode() {
     if (totpRevealed) renderTotpSnapshot();
     return true;
   } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(id, () => refreshTotpCode());
+      return false;
+    }
     notify(friendlyError(error), true);
     if (!totpRevealed || sessionState !== "unlocked" || !currentItem?.has_totp) {
       stopTotp();
@@ -3410,7 +3426,13 @@ async function loadPasswordHistory() {
       list.append(container);
     }
     historyLoaded = true;
-  } catch (error) { notify(friendlyError(error), true); }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(targetId, () => loadPasswordHistory());
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
 }
 
 byId("password-history-panel").addEventListener("toggle", () => {
@@ -3433,7 +3455,23 @@ byId("clear-password-history").addEventListener("click", () => {
       byId("password-history-panel").hidden = true;
       historyLoaded = false;
       notify("Password history cleared and securely scrubbed.");
-    } catch (error) { notify(friendlyError(error), true); }
+    } catch (error) {
+      if (isStepUpRequiredError(error)) {
+        const targetId = currentItem.id;
+        openItemStepUpPrompt(targetId, async () => {
+          await invoke("clear_password_history", { id: targetId });
+          if (currentItem?.id === targetId) currentItem.password_history_count = 0;
+          scrubDynamicFieldInputs(byId("password-history-list"));
+          clearChildren(byId("password-history-list"));
+          byId("password-history-panel").open = false;
+          byId("password-history-panel").hidden = true;
+          historyLoaded = false;
+          notify("Password history cleared and securely scrubbed.");
+        });
+        return;
+      }
+      notify(friendlyError(error), true);
+    }
   });
 });
 
@@ -3524,6 +3562,9 @@ function renderFilesTable() {
         input.focus();
         input.select();
       }),
+      ...(file.folder_id ? [makeButton("Unshare to Personal", async () => {
+        try { await unshareSharedFile(file.id, file.parent_id); } catch (error) { notify(friendlyError(error), true); }
+      })] : []),
       makeButton("Delete", (event) => {
         requestDelete(event.currentTarget, async () => {
           try { await invoke("delete_file", { fileId: file.id }); await Promise.all([refreshFiles(), refreshItems(), refreshStatus()]); } catch (error) { notify(friendlyError(error), true); }
@@ -3985,6 +4026,7 @@ function closeModal(transitioningToAnotherModal = false, preserveNotices = false
   if (activeModal === "import-1pux-modal") importPreviewGeneration += 1;
   if (activeModal === "import-kdbx-modal") kdbxPreviewGeneration += 1;
   if (activeModal === "harvest-incident-modal") scrubHarvestIncidentModal();
+  if (activeModal === "coyote-drop-create-modal" || activeModal === "coyote-drop-open-modal") scrubCoyoteDropModals();
   if (!preserveNotices) clearNotices();
   stopRecoveryCamera();
   if (!activeModal) return;
@@ -4140,6 +4182,227 @@ function closeEmergency() {
   if (shouldPromptDistress) {
     openDistressPinModal(true);
   }
+}
+
+/**
+ * Detects whether an IPC error string returned by the Tauri bridge encodes
+ * `DaemonErrorKind::StepUpRequired`.
+ * @param {unknown} error - Rejected value from `invoke(...)`.
+ * @returns {boolean} `true` when per-item Step-Up authorization is required.
+ */
+function isStepUpRequiredError(error) {
+  return String(error || "").includes("STEP_UP_REQUIRED:");
+}
+
+/**
+ * Requests a 60-second Step-Up authorization lease for `itemId` using human Master Password
+ * verification and runs `onAuthorized` once `coyoted` accepts.
+ * @param {string} itemId - UUID of the Step-Up protected vault item.
+ * @param {Function} onAuthorized - Callback invoked after `authorize_item_step_up` succeeds.
+ * @returns {void}
+ */
+function openItemStepUpPrompt(itemId, onAuthorized) {
+  const epoch = workspaceEpoch;
+  openSharedStepUpModal(
+    "Step-Up Authentication Required",
+    "This item requires Step-Up verification before accessing, copying, editing, deleting, or sharing it. Confirm your Master Password to authorize access for 60 seconds.",
+    "Authorize (60s)",
+    "Verifying…",
+    async (authArgs) => {
+      await invoke("authorize_item_step_up", { itemId, biometric: false, ...authArgs });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      closeModal();
+      if (typeof onAuthorized === "function") await onAuthorized();
+    }
+  );
+}
+
+/**
+ * Unshares a shared-folder file into standalone personal scope (`parent_id = null`), prompting
+ * for parent-item Step-Up verification if required, and refreshes the file list.
+ * @param {string} fileId - UUID of the shared-folder file to unshare.
+ * @param {string|null} [parentItemId=null] - Optional parent item UUID for Step-Up retries.
+ * @returns {Promise<void>} Resolves once the file is moved to personal scope.
+ */
+async function unshareSharedFile(fileId, parentItemId = null) {
+  const epoch = workspaceEpoch;
+  try {
+    const response = await invoke("unshare_folder_file", { fileId });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    await Promise.all([refreshFiles(), syncGenerationAfterLocalMutation()]);
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    notify(`Moved file to Personal Vault (${response.file_id || "done"}).`);
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    if (isStepUpRequiredError(error) && parentItemId) {
+      openItemStepUpPrompt(parentItemId, () => unshareSharedFile(fileId, parentItemId));
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Unshares a shared-folder item into Personal Vault scope (prompting for Step-Up auth when
+ * `require_step_up` is enabled) and selects the newly minted personal copy.
+ * @param {string} itemId - UUID of the shared-folder item to unshare.
+ * @returns {Promise<void>} Resolves once the personal clone is created and displayed.
+ */
+async function unshareCurrentSharedItem(itemId) {
+  if (!itemId || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  closeInspectorMenu();
+  try {
+    const response = await invoke("unshare_folder_item", { id: itemId });
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    const newId = response.id;
+    await Promise.all([refreshItems(), refreshFiles(), syncGenerationAfterLocalMutation()]);
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    if (newId) await selectItem(newId, true);
+    notify("Moved item to Personal Vault.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(itemId, () => unshareCurrentSharedItem(itemId));
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Clears all inputs, tokens, generated passphrases, and decrypted payload DOM nodes inside the
+ * Coyote Drop create and open modals so no secret persists after close or lock.
+ * Inputs: None.
+ * @returns {void}
+ */
+function scrubCoyoteDropModals() {
+  coyoteDropModalGeneration += 1;
+  for (const id of [
+    "drop-create-token-output",
+    "drop-create-passphrase-output",
+    "drop-create-note",
+    "drop-open-token",
+    "drop-open-passphrase"
+  ]) {
+    const el = byId(id);
+    if (el) el.value = "";
+  }
+  if (byId("drop-create-contact-path")) setPathInput("drop-create-contact-path", "");
+  if (byId("drop-create-result")) byId("drop-create-result").hidden = true;
+  if (byId("drop-create-passphrase-row")) byId("drop-create-passphrase-row").hidden = true;
+  if (byId("drop-open-result")) {
+    clearChildren(byId("drop-open-result"));
+    byId("drop-open-result").hidden = true;
+  }
+}
+
+/**
+ * Opens `#coyote-drop-create-modal` initialized for `currentItem`.
+ * Inputs: None.
+ * @returns {void}
+ */
+function openCoyoteDropCreateModal() {
+  if (!currentItem || currentItem.trashed_at_unix != null || sessionState !== "unlocked") return;
+  closeInspectorMenu();
+  scrubCoyoteDropModals();
+  byId("drop-create-mode").value = "passphrase";
+  byId("drop-create-contact-row").hidden = true;
+  byId("drop-create-ttl").value = "twenty_four_hours";
+  openModal("coyote-drop-create-modal");
+}
+
+/**
+ * Submits the active Coyote Drop creation form for `itemId`, preserving the caller's selected
+ * mode, contact path, TTL, and note across Step-Up retries while rejecting stale post-`await`
+ * responses if the modal closed or session locked.
+ * @param {string} itemId - UUID of the item to seal.
+ * @param {Object} draft - Captured form parameters (`usePassphrase`, `contactPath`, `ttl`, `note`).
+ * @returns {Promise<void>} Resolves once the drop token is rendered or retry prompt opened.
+ */
+async function submitCoyoteDropCreate(itemId, draft) {
+  const epoch = workspaceEpoch;
+  const gen = coyoteDropModalGeneration;
+  try {
+    const res = await createCoyoteDropShare(
+      itemId,
+      draft.usePassphrase,
+      draft.contactPath,
+      draft.ttl,
+      draft.note
+    );
+    if (gen !== coyoteDropModalGeneration || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "coyote-drop-create-modal") {
+      return;
+    }
+    byId("drop-create-token-output").value = res.token || "";
+    byId("drop-create-passphrase-row").hidden = !res.passphrase;
+    byId("drop-create-passphrase-output").value = res.passphrase || "";
+    byId("drop-create-result").hidden = false;
+    notify("Coyote Drop created.");
+  } catch (error) {
+    if (gen !== coyoteDropModalGeneration || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "coyote-drop-create-modal") {
+      return;
+    }
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(itemId, () => {
+        if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+        openModal("coyote-drop-create-modal");
+        byId("drop-create-mode").value = draft.usePassphrase ? "passphrase" : "pqc";
+        byId("drop-create-contact-row").hidden = draft.usePassphrase;
+        setPathInput("drop-create-contact-path", draft.contactPath || "");
+        byId("drop-create-ttl").value = draft.ttl;
+        byId("drop-create-note").value = draft.note || "";
+        return submitCoyoteDropCreate(itemId, draft);
+      });
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Opens `#coyote-drop-open-modal` in a clean reset state.
+ * Inputs: None.
+ * @returns {void}
+ */
+function openCoyoteDropOpenModal() {
+  scrubCoyoteDropModals();
+  openModal("coyote-drop-open-modal");
+}
+
+/**
+ * Seals `itemId` into a serverless `CYDP1-` Coyote Drop token using either PQC Contact Card mode
+ * or a freshly generated 5-word EFF passphrase.
+ * @param {string} itemId - UUID of the active vault item to share.
+ * @param {boolean} usePassphrase - `true` for 5-word EFF passphrase mode, `false` for PQC Contact Card.
+ * @param {string|null} recipientContactPath - `.coyote-contact` path when `usePassphrase` is `false`.
+ * @param {string} ttl - Drop TTL (`one_hour`, `twenty_four_hours`, `seven_days`, `thirty_days`).
+ * @param {string|null} senderNote - Optional note for the recipient (`<= 512` chars).
+ * @returns {Promise<object>} Daemon `CoyoteDropCreated` response payload.
+ */
+async function createCoyoteDropShare(itemId, usePassphrase, recipientContactPath, ttl, senderNote) {
+  return invoke("create_coyote_drop", {
+    itemId,
+    recipientContactPath: recipientContactPath || null,
+    usePassphrase: Boolean(usePassphrase),
+    ttl: ttl || "twenty_four_hours",
+    senderNote: senderNote || null,
+    outputPath: null
+  });
+}
+
+/**
+ * Decrypts an inline `CYDP1-` Coyote Drop token or `.coyote-drop` file via `coyoted`.
+ * Passphrase-mode drops decrypt even while the vault is locked.
+ * @param {string} tokenOrPath - Inline `CYDP1-...` token or path to a `.coyote-drop` file.
+ * @param {string|null} passphrase - Optional passphrase for `mode = 2` drops.
+ * @returns {Promise<object>} Daemon `CoyoteDropOpened` response payload.
+ */
+async function openCoyoteDropShare(tokenOrPath, passphrase) {
+  return invoke("open_coyote_drop", {
+    tokenOrPath,
+    passphrase: passphrase || null
+  });
 }
 
 /**
@@ -4939,6 +5202,7 @@ byId("item-form").addEventListener("submit", async (event) => {
       keepExistingNotes,
       folderId: (byId("item-folder").disabled ? currentItem?.folder_id : byId("item-folder").value) || null,
       favorite: byId("item-favorite").checked,
+      requireStepUp: Boolean(byId("item-require-step-up")?.checked),
       personalFolderId: byId("item-personal-folder").value || null,
       tags: tagsInput()
     };
@@ -4961,8 +5225,24 @@ byId("item-form").addEventListener("submit", async (event) => {
       return;
     }
     let savedId = id;
-    if (id) await invoke("update_item", { id, ...args });
-    else {
+    if (id) {
+      try {
+        await invoke("update_item", { id, ...args });
+      } catch (error) {
+        if (isStepUpRequiredError(error)) {
+          openItemStepUpPrompt(id, async () => {
+            await invoke("update_item", { id, ...args });
+            itemFormDirty = false;
+            await Promise.all([refreshSingleItemSummary(id), syncGenerationAfterLocalMutation()]);
+            await selectItem(id, true);
+            resetAllPasswordVisibility();
+            notify("Item saved with fresh encryption.");
+          });
+          return;
+        }
+        throw error;
+      }
+    } else {
       const response = await invoke("add_item", args);
       savedId = response.id;
     }
@@ -4990,7 +5270,25 @@ byId("delete-item").addEventListener("click", () => {
         renderItems();
       }
       await syncGenerationAfterLocalMutation();
-    } catch (error) { notify(friendlyError(error), true); }
+    } catch (error) {
+      if (isStepUpRequiredError(error)) {
+        openItemStepUpPrompt(deletedId, async () => {
+          await invoke("delete_item", { id: deletedId });
+          scrubDetail();
+          if (pagedVaultMode) {
+            itemsById.delete(deletedId);
+            await queryPagedVaultViewport({ includeSidebarMetrics: true, resetScroll: false });
+          } else {
+            removeLocalItemSummary(deletedId);
+            renderSidebar();
+            renderItems();
+          }
+          await syncGenerationAfterLocalMutation();
+        });
+        return;
+      }
+      notify(friendlyError(error), true);
+    }
   });
 });
 
@@ -6247,138 +6545,6 @@ function personalFolderName(id) {
     || "Unfiled";
 }
 
-const KNOWN_WEBSITE_BRANDS = [
-  [["github.com", "githubusercontent.com"], { symbol: "brand-github-symbol", monogram: "GH", keywords: ["github"], bg: "rgba(36, 41, 47, 0.92)", fg: "#f0f6fc", border: "rgba(240, 246, 252, 0.24)" }],
-  [["youtube.com", "youtu.be"], { symbol: "brand-youtube-symbol", monogram: "YT", keywords: ["youtube"], bg: "rgba(239, 68, 68, 0.2)", fg: "#f87171", border: "rgba(248, 113, 113, 0.34)" }],
-  [["google.com", "gmail.com", "googleapis.com"], { symbol: "brand-google-symbol", monogram: "G", keywords: ["google", "gmail"], bg: "rgba(66, 133, 244, 0.18)", fg: "#8ab4f8", border: "rgba(138, 180, 248, 0.32)" }],
-  [["apple.com", "icloud.com", "me.com"], { symbol: "brand-apple-symbol", monogram: "AP", keywords: ["apple", "icloud"], bg: "rgba(31, 35, 43, 0.94)", fg: "#f5f5f7", border: "rgba(245, 245, 247, 0.24)" }],
-  [["microsoft.com", "live.com", "outlook.com", "office.com", "azure.com", "hotmail.com"], { symbol: "brand-microsoft-symbol", monogram: "MS", keywords: ["microsoft", "outlook", "azure"], bg: "rgba(0, 164, 239, 0.18)", fg: "#63c7ff", border: "rgba(99, 199, 255, 0.32)" }],
-  [["cloudflare.com", "workers.dev", "pages.dev"], { symbol: "brand-cloudflare-symbol", monogram: "CF", keywords: ["cloudflare"], bg: "rgba(246, 130, 31, 0.18)", fg: "#fb923c", border: "rgba(251, 146, 60, 0.32)" }],
-  [["gitlab.com"], { symbol: "brand-gitlab-symbol", monogram: "GL", keywords: ["gitlab"], bg: "rgba(252, 109, 38, 0.18)", fg: "#fb923c", border: "rgba(251, 146, 60, 0.32)" }],
-  [["amazon.com", "amazon.co.uk", "amazon.de", "amazon.ca", "aws.amazon.com"], { symbol: "brand-amazon-symbol", monogram: "AW", keywords: ["amazon", "aws"], bg: "rgba(255, 153, 0, 0.18)", fg: "#fbbf24", border: "rgba(251, 191, 36, 0.32)" }],
-  [["stripe.com"], { symbol: "brand-stripe-symbol", monogram: "S", keywords: ["stripe"], bg: "rgba(99, 91, 255, 0.2)", fg: "#a5b4fc", border: "rgba(165, 180, 252, 0.34)" }],
-  [["proton.me", "protonmail.com", "protonvpn.com"], { symbol: "brand-proton-symbol", monogram: "P", keywords: ["proton", "protonmail"], bg: "rgba(109, 74, 255, 0.2)", fg: "#c4b5fd", border: "rgba(196, 181, 253, 0.34)" }],
-  [["simplelogin.io", "8shield.net", "slmail.me"], { monogram: "SL", keywords: ["simplelogin"], bg: "rgba(236, 72, 153, 0.18)", fg: "#f472b6", border: "rgba(244, 114, 182, 0.32)" }],
-  [["discord.com", "discordapp.com"], { symbol: "brand-discord-symbol", monogram: "DC", keywords: ["discord"], bg: "rgba(88, 101, 242, 0.2)", fg: "#93c5fd", border: "rgba(147, 197, 253, 0.32)" }],
-  [["slack.com"], { symbol: "brand-slack-symbol", monogram: "SL", keywords: ["slack"], bg: "rgba(224, 30, 90, 0.18)", fg: "#f472b6", border: "rgba(244, 114, 182, 0.3)" }],
-  [["openai.com", "chatgpt.com"], { symbol: "brand-openai-symbol", monogram: "AI", keywords: ["openai", "chatgpt"], bg: "rgba(16, 163, 127, 0.18)", fg: "#34d399", border: "rgba(52, 211, 153, 0.32)" }],
-  [["anthropic.com", "claude.ai"], { monogram: "CL", keywords: ["anthropic", "claude"], bg: "rgba(217, 119, 87, 0.2)", fg: "#fdba74", border: "rgba(253, 186, 116, 0.32)" }],
-  [["netflix.com"], { monogram: "N", keywords: ["netflix"], bg: "rgba(229, 9, 20, 0.2)", fg: "#f87171", border: "rgba(248, 113, 113, 0.34)" }],
-  [["spotify.com"], { symbol: "brand-spotify-symbol", monogram: "SP", keywords: ["spotify"], bg: "rgba(29, 185, 84, 0.18)", fg: "#4ade80", border: "rgba(74, 222, 128, 0.32)" }],
-  [["linear.app"], { monogram: "LN", keywords: ["linear"], bg: "rgba(94, 106, 210, 0.2)", fg: "#a5b4fc", border: "rgba(165, 180, 252, 0.32)" }],
-  [["figma.com"], { monogram: "FG", keywords: ["figma"], bg: "rgba(162, 89, 255, 0.18)", fg: "#c4b5fd", border: "rgba(196, 181, 253, 0.32)" }],
-  [["notion.so"], { monogram: "N", keywords: ["notion"], bg: "rgba(148, 163, 184, 0.18)", fg: "#e2e8f0", border: "rgba(226, 232, 240, 0.28)" }],
-  [["dropbox.com"], { monogram: "DB", keywords: ["dropbox"], bg: "rgba(0, 97, 255, 0.19)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" }],
-  [["vercel.com"], { monogram: "▲", keywords: ["vercel"], bg: "rgba(23, 25, 34, 0.94)", fg: "#f8fafc", border: "rgba(248, 250, 252, 0.22)" }],
-  [["tailscale.com"], { monogram: "TS", keywords: ["tailscale"], bg: "rgba(56, 189, 248, 0.18)", fg: "#7dd3fc", border: "rgba(125, 211, 252, 0.3)" }],
-  [["docker.com"], { monogram: "DK", keywords: ["docker"], bg: "rgba(13, 183, 237, 0.18)", fg: "#38bdf8", border: "rgba(56, 189, 248, 0.32)" }],
-  [["paypal.com"], { monogram: "PP", keywords: ["paypal"], bg: "rgba(0, 112, 186, 0.2)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" }],
-  [["reddit.com"], { symbol: "brand-reddit-symbol", monogram: "RD", keywords: ["reddit"], bg: "rgba(255, 69, 0, 0.19)", fg: "#fb923c", border: "rgba(251, 146, 60, 0.32)" }],
-  [["linkedin.com"], { monogram: "in", keywords: ["linkedin"], bg: "rgba(10, 102, 194, 0.22)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.34)" }],
-  [["x.com", "twitter.com"], { symbol: "brand-x-symbol", monogram: "X", keywords: ["twitter"], bg: "rgba(24, 27, 34, 0.94)", fg: "#f1f5f9", border: "rgba(241, 245, 249, 0.22)" }],
-  [["fastmail.com"], { monogram: "FM", keywords: ["fastmail"], bg: "rgba(59, 130, 246, 0.2)", fg: "#93c5fd", border: "rgba(147, 197, 253, 0.32)" }],
-  [["bitbucket.org"], { monogram: "BB", keywords: ["bitbucket"], bg: "rgba(38, 132, 255, 0.19)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" }],
-  [["digitalocean.com"], { monogram: "DO", keywords: ["digitalocean"], bg: "rgba(0, 128, 255, 0.19)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" }],
-  [["instagram.com"], { monogram: "IG", keywords: ["instagram"], bg: "rgba(225, 48, 108, 0.2)", fg: "#f472b6", border: "rgba(244, 114, 182, 0.34)" }],
-  [["facebook.com", "meta.com"], { monogram: "FB", keywords: ["facebook", "meta"], bg: "rgba(24, 119, 242, 0.2)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.34)" }],
-  [["twitch.tv"], { monogram: "TW", keywords: ["twitch"], bg: "rgba(145, 70, 255, 0.2)", fg: "#c084fc", border: "rgba(192, 132, 252, 0.34)" }],
-  [["steampowered.com", "steamcommunity.com"], { monogram: "ST", keywords: ["steam"], bg: "rgba(30, 58, 95, 0.85)", fg: "#93c5fd", border: "rgba(147, 197, 253, 0.3)" }],
-  [["chase.com"], { monogram: "CH", keywords: ["chase"], bg: "rgba(17, 122, 202, 0.22)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.34)" }],
-  [["coinbase.com"], { monogram: "CB", keywords: ["coinbase"], bg: "rgba(0, 82, 255, 0.22)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.34)" }],
-  [["supabase.com"], { monogram: "SB", keywords: ["supabase"], bg: "rgba(62, 207, 142, 0.18)", fg: "#34d399", border: "rgba(52, 211, 153, 0.32)" }],
-  [["crates.io", "rust-lang.org"], { monogram: "RS", keywords: ["crates", "rust"], bg: "rgba(217, 119, 6, 0.2)", fg: "#fbbf24", border: "rgba(251, 191, 36, 0.32)" }],
-  [["npmjs.com"], { monogram: "NP", keywords: ["npm"], bg: "rgba(203, 56, 55, 0.2)", fg: "#f87171", border: "rgba(248, 113, 113, 0.32)" }],
-  [["atlassian.com", "jira.com"], { monogram: "AT", keywords: ["atlassian", "jira"], bg: "rgba(0, 82, 204, 0.22)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.34)" }],
-  [["zoom.us"], { monogram: "ZM", keywords: ["zoom"], bg: "rgba(45, 140, 255, 0.2)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" }],
-  [["adobe.com"], { monogram: "Ad", keywords: ["adobe"], bg: "rgba(250, 15, 0, 0.2)", fg: "#f87171", border: "rgba(248, 113, 113, 0.32)" }]
-];
-
-const DOMAIN_MONOGRAM_PALETTES = [
-  { bg: "rgba(99, 102, 241, 0.2)", fg: "#a5b4fc", border: "rgba(165, 180, 252, 0.32)" },
-  { bg: "rgba(16, 185, 129, 0.18)", fg: "#34d399", border: "rgba(52, 211, 153, 0.3)" },
-  { bg: "rgba(245, 158, 11, 0.18)", fg: "#fbbf24", border: "rgba(251, 191, 36, 0.3)" },
-  { bg: "rgba(139, 92, 246, 0.2)", fg: "#c4b5fd", border: "rgba(196, 181, 253, 0.32)" },
-  { bg: "rgba(14, 165, 233, 0.18)", fg: "#38bdf8", border: "rgba(56, 189, 248, 0.3)" },
-  { bg: "rgba(244, 63, 94, 0.18)", fg: "#fb7185", border: "rgba(251, 113, 133, 0.3)" },
-  { bg: "rgba(59, 130, 246, 0.2)", fg: "#60a5fa", border: "rgba(96, 165, 250, 0.32)" },
-  { bg: "rgba(20, 184, 166, 0.18)", fg: "#2dd4bf", border: "rgba(45, 212, 191, 0.3)" },
-  { bg: "rgba(236, 72, 153, 0.19)", fg: "#f472b6", border: "rgba(244, 114, 182, 0.32)" },
-  { bg: "rgba(249, 115, 22, 0.19)", fg: "#fb923c", border: "rgba(251, 146, 60, 0.32)" },
-  { bg: "rgba(6, 182, 212, 0.19)", fg: "#22d3ee", border: "rgba(34, 211, 238, 0.32)" },
-  { bg: "rgba(132, 204, 22, 0.18)", fg: "#a3e635", border: "rgba(163, 230, 53, 0.3)" },
-  { bg: "rgba(168, 85, 247, 0.2)", fg: "#d8b4fe", border: "rgba(216, 180, 254, 0.32)" },
-  { bg: "rgba(234, 179, 8, 0.18)", fg: "#fde047", border: "rgba(253, 224, 71, 0.3)" },
-  { bg: "rgba(56, 189, 248, 0.22)", fg: "#bae6fd", border: "rgba(186, 230, 253, 0.34)" },
-  { bg: "rgba(244, 114, 182, 0.2)", fg: "#fbcfe8", border: "rgba(251, 207, 232, 0.34)" }
-];
-
-const GENERIC_SUBDOMAINS = new Set([
-  "www", "accounts", "account", "login", "signin", "sso", "id", "auth",
-  "app", "my", "portal", "mail", "webmail", "api", "console", "dashboard", "admin"
-]);
-
-/**
- * Computes deterministic 32-bit FNV-1a unsigned hash over `text` for stable offline domain-monogram
- * palette assignment and icon-seed variation.
- * @param {string} text - Input string to hash.
- * @returns {number} Unsigned 32-bit FNV-1a hash integer.
- */
-function fnv1aHash(text) {
-  let hash = 2166136261;
-  const str = String(text || "");
-  for (let i = 0; i < str.length; i += 1) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 16777619) >>> 0;
-  }
-  return hash >>> 0;
-}
-
-/**
- * Extracts a 1- or 2-character uppercase Unicode monogram from a title or brand token (first
- * letters of the first two words, or leading characters of a single word).
- * @param {string} rawLabel - Item title or registrable domain token.
- * @returns {string} Uppercase 1–2 character monogram, or `""` when no alphanumeric characters exist.
- */
-function deriveMonogramFromLabel(rawLabel) {
-  const words = String(rawLabel || "")
-    .trim()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean);
-  if (words.length >= 2) {
-    const first = [...words[0]][0] || "";
-    const second = [...words[1]][0] || "";
-    const pair = `${first}${second}`.toUpperCase();
-    if (pair) return pair;
-  }
-  if (words.length === 1) {
-    const chars = [...words[0]];
-    if (chars.length >= 2) return `${chars[0]}${chars[1]}`.toUpperCase();
-    if (chars.length === 1) return chars[0].toUpperCase();
-  }
-  return "";
-}
-
-/**
- * Extracts the primary brand label from a hostname by stripping common generic subdomains (`www`,
- * `login`, `auth`, `app`, `api`, etc.) and handling two-part country-code suffixes (such as `.co.uk`).
- * @param {string} host - Lowercased URL hostname.
- * @returns {string} Core registrable brand label, or `""` if empty.
- */
-function registrableBrandToken(host) {
-  const labels = String(host || "")
-    .split(".")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  while (labels.length > 2 && GENERIC_SUBDOMAINS.has(labels[0])) {
-    labels.shift();
-  }
-  if (labels.length === 0) return "";
-  if (labels.length >= 3 && labels[labels.length - 1].length === 2 && labels[labels.length - 2].length <= 3) {
-    return labels[labels.length - 3];
-  }
-  return labels.length >= 2 ? labels[labels.length - 2] : labels[0];
-}
-
 /**
  * Reads the persisted user-regenerated avatar style seed (`1..16`, or `0` for default) for
  * `itemId` from `desktopPreferences.item_icon_seeds`.
@@ -6389,44 +6555,6 @@ function itemIconVariantSeed(itemId) {
   if (!itemId) return 0;
   const raw = desktopPreferences?.item_icon_seeds?.[itemId];
   return Number.isInteger(raw) && raw > 0 ? raw : 0;
-}
-
-/**
- * Transforms a base brand or monogram avatar descriptor using a positive user-selected `seed`,
- * cycling deterministically across `DOMAIN_MONOGRAM_PALETTES` and 4 visual phases (SVG symbol,
- * two-letter monogram, single initial, or title-case/fallback symbol).
- * @param {Object} base - Base avatar descriptor (`host`, `symbol`/`monogram`, `bg`, `fg`, `border`).
- * @param {number} seed - Variant seed integer (`0` keeps `base` unchanged).
- * @param {string} [fallbackTitle=""] - Item title used to derive fallback initials.
- * @param {string} [fallbackSymbol="globe-symbol"] - Sprite symbol used in phase-0 fallback for monogram-only items.
- * @returns {Object} Styled brand/monogram descriptor with palette colors applied.
- */
-function applySeedVariantToDescriptor(base, seed, fallbackTitle = "", fallbackSymbol = "globe-symbol") {
-  if (!seed || seed <= 0) return base;
-  const paletteIdx = (fnv1aHash(base.host || fallbackTitle || base.monogram || "coyote") + seed * 5) % DOMAIN_MONOGRAM_PALETTES.length;
-  const palette = DOMAIN_MONOGRAM_PALETTES[paletteIdx];
-  const baseTwo = base.monogram || deriveMonogramFromLabel(fallbackTitle || base.host) || "★";
-  const singleInitial = [...baseTwo][0] || "★";
-  const titleCasePair = baseTwo.length >= 2 ? `${baseTwo[0]}${baseTwo.slice(1).toLowerCase()}` : baseTwo;
-  const stylePhase = seed % 4;
-  if (stylePhase === 1) {
-    return {
-      host: base.host,
-      ...(base.symbol ? { symbol: base.symbol } : { monogram: baseTwo }),
-      ...palette
-    };
-  }
-  if (stylePhase === 2) {
-    return { host: base.host, monogram: baseTwo, ...palette };
-  }
-  if (stylePhase === 3) {
-    return { host: base.host, monogram: singleInitial, ...palette };
-  }
-  return {
-    host: base.host,
-    ...(base.symbol ? { monogram: titleCasePair } : { symbol: fallbackSymbol }),
-    ...palette
-  };
 }
 
 /**
@@ -6486,23 +6614,6 @@ function resolveWebsiteBrand(rawUrl, allowGenericDomainMonogram = true, itemTitl
     variantSeed,
     itemTitle
   );
-}
-
-/**
- * Maps a vault item category (`login`, `payment_card`, `secure_note`, `identity`, `ssh_key`,
- * `api_credential`) to its default SVG sprite symbol ID.
- * @param {string} type - Vault item category identifier.
- * @returns {string} Sprite `<symbol>` ID for the item category.
- */
-function defaultTypeSymbol(type) {
-  return ({
-    login: "login-symbol",
-    payment_card: "card-symbol",
-    secure_note: "note-symbol",
-    identity: "identity-symbol",
-    ssh_key: "key-symbol",
-    api_credential: "api-symbol"
-  })[type] || "file-symbol";
 }
 
 /**
@@ -7132,7 +7243,14 @@ async function copyItemSecret(id, field, label) {
     notify(`${label}. Clipboard clears in ${countdown.clear_after_secs} seconds.`);
     checkVelocityAfterSecretAccess();
     return true;
-  } catch (error) { notify(friendlyError(error), true); return false; }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(id, () => copyItemSecret(id, field, label));
+      return false;
+    }
+    notify(friendlyError(error), true);
+    return false;
+  }
 }
 
 /**
@@ -7190,7 +7308,13 @@ async function copyTotpFor(id) {
     if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
     await copy_secret(snapshot.code, `2FA code copied; clipboard clears in ${desktopPreferences.clipboard_clear_seconds} seconds.`);
     checkVelocityAfterSecretAccess();
-  } catch (error) { notify(friendlyError(error), true); }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(id, () => copyTotpFor(id));
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
 }
 
 /**
@@ -7340,7 +7464,23 @@ function inspectorField(label, options = {}) {
         use?.setAttribute("href", "#eye-off-symbol");
         eye.setAttribute("aria-label", `Hide ${label}`);
         eye.title = `Hide ${label}`;
-      } catch (error) { notify(friendlyError(error), true); }
+      } catch (error) {
+        if (isStepUpRequiredError(error)) {
+          openItemStepUpPrompt(itemId, async () => {
+            const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+            checkVelocityAfterSecretAccess();
+            if (generation !== detailGeneration || currentItem?.id !== itemId || sessionState !== "unlocked") return;
+            revealedInspectorFields.set(options.fieldKey, secret);
+            value.textContent = secret;
+            value.classList.remove("masked");
+            use?.setAttribute("href", "#eye-off-symbol");
+            eye.setAttribute("aria-label", `Hide ${label}`);
+            eye.title = `Hide ${label}`;
+          });
+          return;
+        }
+        notify(friendlyError(error), true);
+      }
     }, "field-eye");
     eye.append(svgIcon(revealed ? "eye-off-symbol" : "eye-open-symbol"));
     eye.setAttribute("aria-label", revealed ? `Hide ${label}` : `Reveal ${label}`);
@@ -7400,6 +7540,7 @@ function renderInspectorFields() {
   if (item.item_type === "login") {
     if (item.username) add("Username", { value: item.username });
     if (item.has_password) add("Password", { secret: true, field: "primary_secret", fieldKey: "password" });
+    if (item.passkey) add("Passkey", { value: `${formatPasskeySummaryLabel({ passkey_rp_id: item.passkey.rp_id, passkey_algorithm: item.passkey.algorithm })} (${item.passkey.user_name || "account"})` });
   } else if (item.item_type === "payment_card") {
     if (details.cardholder_name) add("Cardholder", { value: details.cardholder_name });
     if (details.has_card_number || details.card_last4) add("Card number", { secret: true, field: "primary_secret", fieldKey: "card_number", display: `${details.brand ? `${details.brand} ` : ""}•••• •••• •••• ${details.card_last4 || "••••"}`, code: true });
@@ -7413,6 +7554,7 @@ function renderInspectorFields() {
   } else if (item.item_type === "ssh_key") {
     if (details.key_type) add("Key type", { value: details.key_type });
     if (details.fingerprint) add("Fingerprint", { value: details.fingerprint, code: true });
+    add("SSH Agent", { value: details.ssh_agent_enabled ? "Enabled (opted in)" : "Disabled" });
     if (details.public_key) add("Public key", { value: details.public_key, code: true });
     if (details.has_private_key) add("Private key", { secret: true, field: "primary_secret", fieldKey: "private_key" });
   } else if (item.item_type === "api_credential") {
@@ -7468,7 +7610,16 @@ function renderInspectorAttachments() {
       const destPath = await invoke("choose_save_file", { defaultName: file.filename, prompt: "Save a verified copy", enforceDefaultExtension: false });
       if (!destPath || epoch !== workspaceEpoch || sessionState !== "unlocked") return;
       try { await invoke("save_file", { fileId: file.id, destPath }); notify("Verified file saved."); } catch (error) { notify(friendlyError(error), true); }
-    }), makeButton("Remove", (event) => requestDelete(event.currentTarget, async () => {
+    }));
+    if (file.folder_id) {
+      row.append(makeButton("Unshare to Personal", async () => {
+        try {
+          await unshareSharedFile(file.id, itemId);
+          if (generation === detailGeneration && currentItem?.id === itemId && sessionState === "unlocked") renderInspectorAttachments();
+        } catch (error) { notify(friendlyError(error), true); }
+      }));
+    }
+    row.append(makeButton("Remove", (event) => requestDelete(event.currentTarget, async () => {
       try {
         await invoke("delete_file", { fileId: file.id });
         await Promise.all([refreshFiles(), refreshSingleItemSummary(itemId), syncGenerationAfterLocalMutation()]);
@@ -7515,6 +7666,11 @@ function renderInspector() {
   }
   if (currentItem.personal_folder_id) badges.append(makeBadge(personalFolderName(currentItem.personal_folder_id)));
   if (currentItem.folder_id) badges.append(makeBadge(folderName(currentItem.folder_id)));
+  if (currentItem.require_step_up) {
+    const stepUpBadge = makeBadge("Step-Up");
+    stepUpBadge.classList.add("step-up-badge");
+    badges.append(stepUpBadge);
+  }
   for (const tag of currentItem.tags || []) badges.append(makeButton(formatTag(tag), () => setActiveScope("tag", tag), "tag-pill-link"));
   const isTrashed = currentItem.trashed_at_unix != null;
   if (byId("inspector-regenerate-icon")) byId("inspector-regenerate-icon").hidden = isTrashed;
@@ -7522,6 +7678,9 @@ function renderInspector() {
   byId("inspector-favorite").hidden = isTrashed;
   byId("inspector-favorite").setAttribute("aria-pressed", String(Boolean(currentItem.favorite)));
   byId("inspector-favorite").title = currentItem.favorite ? "Remove from Favorites" : "Add to Favorites";
+  if (byId("menu-authorize-ssh-agent")) {
+    byId("menu-authorize-ssh-agent").hidden = isTrashed || currentItem.item_type !== "ssh_key" || !currentItem.details?.ssh_agent_enabled;
+  }
   byId("inspector-export-public").hidden = currentItem.item_type !== "ssh_key" || !currentItem.details?.public_key;
   byId("inspector-trash-banner").hidden = !isTrashed;
   const primaryLabel = !isTrashed && primarySecretFieldKeyForItem(currentItem) ? primarySecretMenuLabel(currentItem) : null;
@@ -7546,6 +7705,8 @@ function renderInspector() {
   byId("menu-open-browser").hidden = isTrashed || !currentItem.url;
   byId("menu-open-mini").hidden = isTrashed;
   byId("menu-attach-file").hidden = isTrashed;
+  if (byId("menu-share-drop")) byId("menu-share-drop").hidden = isTrashed;
+  if (byId("menu-unshare-item")) byId("menu-unshare-item").hidden = isTrashed || !currentItem.folder_id;
   byId("attach-current-file").hidden = isTrashed;
   byId("large-type-menu").hidden = !itemHasLargeTypeValue();
   byId("inspector-trash-date").textContent = isTrashed ? `Moved to Trash on ${new Date(currentItem.trashed_at_unix * 1000).toLocaleString()}` : "";
@@ -7706,7 +7867,7 @@ async function applyMasterPasswordCadenceSelection(cadenceSecs) {
     if (
       msg.includes("Confirm your Master Password") ||
       msg.includes("Step-Up") ||
-      msg.includes("step_up_required")
+      isStepUpRequiredError(error)
     ) {
       openReverifyMasterPasswordModal(normalized);
       return;
@@ -7747,24 +7908,7 @@ function issueLabel(issue) {
  * @returns {boolean} `true` if `item` belongs in the active Lookout filter view.
  */
 function lookoutMatches(item) {
-  return lookoutFilter === "all" || (lookoutFilter === "expiring_or_expired" ? ["expired", "expiring_soon"].some((issue) => item.issues.includes(issue)) : item.issues.includes(lookoutFilter));
-}
-
-/**
- * Translates a background `BreachAuditPhase` identifier into a live progress caption for
- * `#breach-audit-pill`.
- * @param {string} phase - Daemon breach-audit phase string.
- * @returns {string} Human-readable progress status caption.
- */
-function breachPhaseLabel(phase) {
-  return ({
-    checking_passwords: "Checking passwords via k-anonymity / local dump…",
-    checking_site_catalog: "Checking login domains against site breach catalog…",
-    checking_accounts: "Checking account email addresses (paced)…",
-    completed: "Data breach check complete",
-    cancelled: "Data breach check cancelled",
-    failed: "Data breach check stopped"
-  })[phase] || "Checking data breaches…";
+  return lookoutItemMatchesFilter(item, lookoutFilter);
 }
 
 /**
@@ -8181,6 +8325,7 @@ function accessKindLabel(kind) {
     password_history: "Password history",
     file_read: "Encrypted file",
     autofill_fill: "Browser or OS autofill",
+    drop_share: "Coyote Drop share",
     metadata_scrape: "Item details (no password returned)"
   })[kind] || "Accessed";
 }
@@ -9127,7 +9272,22 @@ function quickDetailFieldRow(itemId, label, options = {}) {
         value.classList.remove("masked");
         use?.setAttribute("href", "#eye-off-symbol");
         eye.setAttribute("aria-label", `Hide ${label}`);
-      } catch (error) { notify(friendlyError(error), true); }
+      } catch (error) {
+        if (isStepUpRequiredError(error)) {
+          openItemStepUpPrompt(itemId, async () => {
+            const secret = await invoke("reveal_item_secret", { id: itemId, field: options.field });
+            checkVelocityAfterSecretAccess();
+            if (generation !== quickDetailGeneration || quickDetailItem?.id !== itemId || sessionState !== "unlocked") return;
+            revealedQuickFields.set(options.fieldKey, secret);
+            value.textContent = secret;
+            value.classList.remove("masked");
+            use?.setAttribute("href", "#eye-off-symbol");
+            eye.setAttribute("aria-label", `Hide ${label}`);
+          });
+          return;
+        }
+        notify(friendlyError(error), true);
+      }
     }, "field-eye");
     eye.append(svgIcon("eye-open-symbol"));
     eye.setAttribute("aria-label", `Reveal ${label}`);
@@ -9201,6 +9361,7 @@ function renderQuickAccessDetailCard(item) {
   if (item.item_type === "login") {
     if (item.username) add("Username", { value: item.username });
     if (item.has_password) add("Password", { secret: true, field: "primary_secret", fieldKey: "password" });
+    if (item.passkey) add("Passkey", { value: `${formatPasskeySummaryLabel({ passkey_rp_id: item.passkey.rp_id, passkey_algorithm: item.passkey.algorithm })} (${item.passkey.user_name || "account"})` });
   } else if (item.item_type === "payment_card") {
     if (details.cardholder_name) add("Cardholder", { value: details.cardholder_name });
     if (details.has_card_number || details.card_last4) add("Card number", { secret: true, field: "primary_secret", fieldKey: "card_number", display: `${details.brand ? `${details.brand} ` : ""}•••• •••• •••• ${details.card_last4 || "••••"}`, code: true });
@@ -9444,6 +9605,10 @@ async function refreshQuickDetailTotpCode() {
     if (quickDetailTotpRevealed) renderQuickDetailTotpSnapshot();
     return true;
   } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(itemId, () => refreshQuickDetailTotpCode());
+      return false;
+    }
     notify(friendlyError(error), true);
     return false;
   }
@@ -11997,7 +12162,13 @@ async function trashCurrentItem() {
     await Promise.all([refreshSingleItemSummary(id), refreshFiles(), syncGenerationAfterLocalMutation()]);
     await selectItem(id, true);
     notify("Item moved to Trash. Its attachments moved with it.");
-  } catch (error) { notify(friendlyError(error), true); }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(id, () => trashCurrentItem());
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
 }
 
 /**
@@ -12125,7 +12296,13 @@ async function showLargeType(label, options = {}) {
     byId("large-type-grouped").checked = true;
     openModal("large-type-modal");
     renderLargeType();
-  } catch (error) { notify(friendlyError(error), true); }
+  } catch (error) {
+    if (isStepUpRequiredError(error)) {
+      openItemStepUpPrompt(itemId, () => showLargeType(label, options));
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
 }
 
 // --- 1Password (.1pux) Migration, Unified CYQ1 Connect, Sync & Distress PIN ---
@@ -12647,6 +12824,71 @@ async function copyItemSecondaryField(item) {
 byId("inspector-more-button").addEventListener("click", toggleInspectorMenu);
 byId("menu-attach-file").addEventListener("click", attachToCurrentItem);
 byId("attach-current-file").addEventListener("click", attachToCurrentItem);
+byId("menu-share-drop")?.addEventListener("click", openCoyoteDropCreateModal);
+byId("menu-unshare-item")?.addEventListener("click", () => {
+  if (currentItem?.id) unshareCurrentSharedItem(currentItem.id);
+});
+byId("open-coyote-drop-nav")?.addEventListener("click", openCoyoteDropOpenModal);
+byId("drop-create-mode")?.addEventListener("change", () => {
+  byId("drop-create-contact-row").hidden = byId("drop-create-mode").value !== "pqc";
+});
+byId("choose-drop-contact")?.addEventListener("click", async () => {
+  const epoch = workspaceEpoch;
+  const gen = coyoteDropModalGeneration;
+  const selected = await invoke("choose_file", { prompt: "Choose recipient .coyote-contact card" });
+  if (!selected || gen !== coyoteDropModalGeneration || epoch !== workspaceEpoch || sessionState !== "unlocked" || activeModal !== "coyote-drop-create-modal") {
+    return;
+  }
+  setPathInput("drop-create-contact-path", selected);
+});
+byId("coyote-drop-create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!currentItem || sessionState !== "unlocked") return;
+  const draft = {
+    usePassphrase: byId("drop-create-mode").value !== "pqc",
+    contactPath: pathValue("drop-create-contact-path") || null,
+    ttl: byId("drop-create-ttl").value || "twenty_four_hours",
+    note: byId("drop-create-note").value || null
+  };
+  await submitCoyoteDropCreate(currentItem.id, draft);
+});
+byId("coyote-drop-open-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const epoch = workspaceEpoch;
+  const gen = coyoteDropModalGeneration;
+  const tokenOrPath = byId("drop-open-token").value.trim();
+  const passphrase = byId("drop-open-passphrase").value || null;
+  try {
+    const res = await openCoyoteDropShare(tokenOrPath, passphrase);
+    if (epoch !== workspaceEpoch || gen !== coyoteDropModalGeneration || activeModal !== "coyote-drop-open-modal") {
+      return;
+    }
+    const payload = res.payload || {};
+    const box = byId("drop-open-result");
+    clearChildren(box);
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = payload.title || "Coyote Drop";
+    const metaEl = document.createElement("p");
+    metaEl.className = "muted";
+    metaEl.textContent = [payload.username, payload.url, payload.sender_note].filter(Boolean).join(" · ");
+    box.append(titleEl, metaEl);
+    if (payload.password) {
+      const pwRow = document.createElement("div");
+      pwRow.className = "row";
+      const copyBtn = makeButton("Copy Password", () => copy_secret(payload.password, "Drop password copied."), "secondary");
+      pwRow.append(copyBtn);
+      box.append(pwRow);
+    }
+    box.hidden = false;
+    byId("drop-open-passphrase").value = "";
+    notify("Coyote Drop decrypted.");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || gen !== coyoteDropModalGeneration || activeModal !== "coyote-drop-open-modal") {
+      return;
+    }
+    notify(friendlyError(error), true);
+  }
+});
 byId("menu-move-trash").addEventListener("click", trashCurrentItem);
 byId("restore-item-action").addEventListener("click", restoreCurrentItem);
 byId("empty-trash").addEventListener("click", emptyCurrentTrash);
@@ -12986,34 +13228,6 @@ byId("clear-distress-pin-form").addEventListener("submit", async (event) => {
 // --- Trusted Contact Emergency Recovery (ADR-036) ---
 
 /**
- * Formats a 32-character hex public-key fingerprint into 4-character monospace groups.
- * @param {string|null|undefined} raw - Hex fingerprint string.
- * @returns {string} Space-grouped fingerprint string or empty string.
- */
-function formatGroupedFingerprint(raw) {
-  const cleaned = String(raw || "").trim().replace(/\s+/g, "");
-  if (!cleaned) return "";
-  const groups = cleaned.match(/.{1,4}/g);
-  return groups ? groups.join(" ") : cleaned;
-}
-
-/**
- * Formats a non-negative countdown duration in seconds into a calm `"Xh Ym"` (or `"Ym Zs"` under
- * 1 hour) readout for the guardian waiting-timer banner.
- * @param {number} seconds - Remaining seconds until timer unlock.
- * @returns {string} Human-readable countdown duration string.
- */
-function formatWaitingCountdown(seconds) {
-  const clamped = Math.max(0, Math.floor(Number(seconds) || 0));
-  const hours = Math.floor(clamped / 3600);
-  const minutes = Math.floor((clamped % 3600) / 60);
-  const secs = clamped % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${secs}s`;
-  return `${secs}s`;
-}
-
-/**
  * Stops any active 1-second guardian waiting-timer interval in `#guardian-approval-modal`.
  * Inputs: None.
  * @returns {void} Clears `guardianCountdownTimer`.
@@ -13023,20 +13237,6 @@ function stopGuardianCountdownTimer() {
     clearInterval(guardianCountdownTimer);
     guardianCountdownTimer = null;
   }
-}
-
-/**
- * Creates a clean 8-slot array of contact draft slots for `#emergency-setup-modal`.
- * Inputs: None.
- * @returns {Array<{label: string, fingerprint: string, publicKey: Object|null, verified: boolean}>} Fresh contact slot descriptors (`8` slots).
- */
-function createBlankEmergencySlots() {
-  return Array.from({ length: 8 }, () => ({
-    label: "",
-    fingerprint: "",
-    publicKey: null,
-    verified: false
-  }));
 }
 
 /**
@@ -14894,6 +15094,7 @@ function renderBrowserPairingsCard() {
  * @returns {Promise<void>} Resolves once `browserPairingsState` and `#browser-pairings-list` update.
  */
 async function refreshBrowserPairings() {
+  void refreshSshAgentStatus();
   if (sessionState !== "unlocked") return;
   const epoch = workspaceEpoch;
   const seq = ++browserPairingsRefreshSeq;
@@ -15069,9 +15270,103 @@ byId("emergency-use-keychain").addEventListener("change", () => {
 byId("emergency-new-password").addEventListener("input", syncEmergencyCompleteSubmitState);
 byId("emergency-confirm-password").addEventListener("input", syncEmergencyCompleteSubmitState);
 byId("emergency-complete-form").addEventListener("submit", handleCompleteEmergencyRecoverySubmit);
+let sshAgentStatusReqSeq = 0;
+
+/**
+ * Loads the built-in zero-knowledge `ssh-agent` status into `#ssh-agent-card`.
+ * Inputs: None.
+ * @returns {Promise<void>} Updates `#ssh-agent-enabled-toggle`, `#ssh-agent-confirm-toggle`, `#ssh-agent-socket-path`, and `#ssh-agent-status-badge`.
+ */
+async function refreshSshAgentStatus() {
+  if (!byId("ssh-agent-card") || sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++sshAgentStatusReqSeq;
+  try {
+    const st = await invoke("get_ssh_agent_status");
+    if (!st || epoch !== workspaceEpoch || seq !== sshAgentStatusReqSeq || sessionState !== "unlocked") return;
+    if (byId("ssh-agent-enabled-toggle")) byId("ssh-agent-enabled-toggle").checked = Boolean(st.enabled);
+    if (byId("ssh-agent-confirm-toggle")) byId("ssh-agent-confirm-toggle").checked = Boolean(st.confirm_every_sign);
+    if (byId("ssh-agent-socket-path")) byId("ssh-agent-socket-path").value = st.socket_path || "";
+    if (byId("ssh-agent-status-badge")) byId("ssh-agent-status-badge").textContent = st.listening ? "Listening" : st.enabled ? "Enabled" : "Disabled";
+  } catch {
+    // Non-blocking background refresh.
+  }
+}
+
+/**
+ * Persists `ssh-agent` enable and per-sign confirmation settings via `set_ssh_agent_config`.
+ * Inputs: None.
+ * @returns {Promise<void>} Updates the Preferences card status badge and socket endpoint.
+ */
+async function handleUpdateSshAgentConfig() {
+  if (sessionState !== "unlocked") return;
+  const epoch = workspaceEpoch;
+  const seq = ++sshAgentStatusReqSeq;
+  const enabled = Boolean(byId("ssh-agent-enabled-toggle")?.checked);
+  const confirmEverySign = Boolean(byId("ssh-agent-confirm-toggle")?.checked);
+  try {
+    const st = await invoke("set_ssh_agent_config", { enabled, confirmEverySign });
+    if (epoch !== workspaceEpoch || seq !== sshAgentStatusReqSeq || sessionState !== "unlocked") return;
+    if (byId("ssh-agent-socket-path")) byId("ssh-agent-socket-path").value = st?.socket_path || "";
+    if (byId("ssh-agent-status-badge")) byId("ssh-agent-status-badge").textContent = st?.listening ? "Listening" : st?.enabled ? "Enabled" : "Disabled";
+    notify(enabled ? (confirmEverySign ? "Built-in ssh-agent enabled (confirm every sign)." : "Built-in ssh-agent enabled.") : "Built-in ssh-agent settings saved (disabled).");
+  } catch (error) {
+    if (epoch !== workspaceEpoch || seq !== sshAgentStatusReqSeq || sessionState !== "unlocked") return;
+    notify(friendlyError(error), true);
+    await refreshSshAgentStatus();
+  }
+}
+
+/**
+ * Copies the daemon `SSH_AUTH_SOCK` endpoint path from `#ssh-agent-socket-path`.
+ * Inputs: None.
+ * @returns {Promise<void>} Copies the socket path to the clipboard via `copy_public_text`.
+ */
+async function copySshAgentSocket() {
+  const path = byId("ssh-agent-socket-path")?.value || "";
+  if (!path) return;
+  try {
+    await invoke("copy_public_text", { text: path });
+    notify("Copied SSH_AUTH_SOCK path.");
+  } catch (error) {
+    notify(friendlyError(error), true);
+  }
+}
+
+/**
+ * Opens the shared Step-Up confirmation modal to authorize the selected opted-in SSH key for
+ * `60s` on the built-in zero-knowledge `ssh-agent` (`authorize_ssh_agent_key`).
+ * Inputs: None.
+ * @returns {void}
+ */
+function openAuthorizeSshAgentPrompt() {
+  if (!currentItem || currentItem.item_type !== "ssh_key" || !currentItem.details?.ssh_agent_enabled || sessionState !== "unlocked") return;
+  const itemId = currentItem.id;
+  const epoch = workspaceEpoch;
+  openSharedStepUpModal(
+    "Authorize SSH Agent (60s)",
+    "Confirm your Master Password (and Device Key / YubiKey if enabled) to authorize this SSH key for signing requests over the built-in ssh-agent for 60 seconds.",
+    "Authorize (60s)",
+    "Authorizing…",
+    async (authArgs) => {
+      await invoke("authorize_ssh_agent_key", { itemId, useBiometric: false, ...authArgs });
+      if (epoch !== workspaceEpoch || sessionState !== "unlocked") return;
+      closeModal();
+      notify("SSH key authorized for ssh-agent signing for 60 seconds.");
+    }
+  );
+}
+
 byId("browser-pairing-form").addEventListener("submit", handleBeginBrowserPairingSubmit);
 byId("copy-browser-pairing-code").addEventListener("click", copyActiveBrowserPairingCode);
 byId("browser-native-host-form").addEventListener("submit", handleInstallBrowserNativeHostSubmit);
+if (byId("ssh-agent-enabled-toggle")) byId("ssh-agent-enabled-toggle").addEventListener("change", handleUpdateSshAgentConfig);
+if (byId("ssh-agent-confirm-toggle")) byId("ssh-agent-confirm-toggle").addEventListener("change", handleUpdateSshAgentConfig);
+if (byId("copy-ssh-agent-socket")) byId("copy-ssh-agent-socket").addEventListener("click", copySshAgentSocket);
+if (byId("menu-authorize-ssh-agent")) byId("menu-authorize-ssh-agent").addEventListener("click", () => {
+  closeInspectorMenu();
+  openAuthorizeSshAgentPrompt();
+});
 
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;

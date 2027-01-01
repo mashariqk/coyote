@@ -172,6 +172,7 @@ fn item_summary_to_view_with_labels(mut summary: ItemSummary) -> (ItemSummaryVie
         item_type: summary.item_type,
         subtitle: std::mem::take(&mut summary.subtitle),
         has_totp: summary.has_totp,
+        require_step_up: summary.require_step_up,
         has_password: summary.has_password,
         favorite: summary.favorite,
         personal_folder_id: summary.personal_folder_id,
@@ -187,6 +188,13 @@ fn item_summary_to_view_with_labels(mut summary: ItemSummary) -> (ItemSummaryVie
         custom_field_labels: std::mem::take(&mut summary.custom_field_labels),
         trashed_at_unix: summary.trashed_at_unix,
         linked_item_ids: std::mem::take(&mut summary.linked_item_ids),
+        ssh_public_key_blob_base64: summary.ssh_public_key_blob_base64.take(),
+        ssh_fingerprint: summary.ssh_fingerprint.take(),
+        ssh_agent_enabled: summary.ssh_agent_enabled,
+        has_passkey: summary.has_passkey,
+        passkey_rp_id: summary.passkey_rp_id.take(),
+        passkey_credential_id_b64url: summary.passkey_credential_id_b64url.take(),
+        passkey_user_name: summary.passkey_user_name.take(),
     };
     (view, labels)
 }
@@ -1910,6 +1918,7 @@ impl VaultSummaryIndex {
                 item_type: entry.summary.item_type,
                 subtitle: String::new(),
                 has_totp: entry.summary.has_totp,
+                require_step_up: entry.summary.require_step_up,
                 has_password: entry.summary.has_password,
                 favorite: entry.summary.favorite,
                 personal_folder_id: entry.summary.personal_folder_id,
@@ -1926,6 +1935,13 @@ impl VaultSummaryIndex {
                 trashed_at_unix: entry.summary.trashed_at_unix,
                 linked_item_ids: Vec::new(),
                 linked_item_labels: Vec::new(),
+                ssh_public_key_blob_base64: None,
+                ssh_fingerprint: None,
+                ssh_agent_enabled: false,
+                has_passkey: false,
+                passkey_rp_id: None,
+                passkey_credential_id_b64url: None,
+                passkey_user_name: None,
             });
         }
         out
@@ -2182,6 +2198,7 @@ impl VaultSummaryIndex {
                 url: entry.summary.url.clone(),
                 has_password: entry.summary.has_password,
                 has_totp: entry.summary.has_totp,
+                require_step_up: entry.summary.require_step_up,
                 favorite: entry.summary.favorite,
                 match_rank: rank_str.to_owned(),
             });
@@ -2570,6 +2587,162 @@ impl VaultSummaryIndex {
             sidebar_metrics,
         }
     }
+
+    /// Lists all active, non-trashed SSH key items opted into `ssh-agent` directly from the
+    /// in-memory `VaultSummaryIndex` (`0` SQLite decrypts).
+    ///
+    /// # Arguments
+    /// * `&self` - Unlocked summary index.
+    ///
+    /// # Returns
+    /// Non-secret [`coyote_vault_core::ssh::SshAgentIdentity`] entries ready for `SSH_AGENT_IDENTITIES_ANSWER`.
+    pub fn list_ssh_agent_identities(&self) -> Vec<coyote_vault_core::ssh::SshAgentIdentity> {
+        crate::ssh_agent::identities_from_summary_iter(self.entries.iter().filter_map(|entry| {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_none() && s.item_type == ItemType::SshKey && s.ssh_agent_enabled
+            {
+                s.ssh_public_key_blob_base64
+                    .as_deref()
+                    .map(|blob| (blob, s.title.as_str()))
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// Locates an active, non-trashed `ssh-agent`-enabled SSH key item matching `target_blob`
+    /// in constant time directly inside `VaultSummaryIndex` (`0` SQLite decrypts).
+    ///
+    /// # Arguments
+    /// * `&self` - Unlocked summary index.
+    /// * `target_blob` - Raw OpenSSH binary public-key blob from `SSH_AGENTC_SIGN_REQUEST`.
+    ///
+    /// # Returns
+    /// `Some((item_id, require_step_up))` on exact constant-time match, or `None`.
+    pub fn find_ssh_agent_key_by_blob(&self, target_blob: &[u8]) -> Option<(Uuid, bool)> {
+        let mut matched: Option<(Uuid, bool)> = None;
+        for entry in &self.entries {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_none()
+                && s.item_type == ItemType::SshKey
+                && s.ssh_agent_enabled
+                && let Some(ref blob_b64) = s.ssh_public_key_blob_base64
+                && crate::ssh_agent::summary_blob_matches(blob_b64, target_blob)
+            {
+                matched = Some(match matched {
+                    Some((id, req)) => (id, req || s.require_step_up),
+                    None => (s.id, s.require_step_up),
+                });
+            }
+        }
+        matched
+    }
+
+    /// Matches non-trashed `Login` passkey credentials authorized for `request_origin` and
+    /// `rp_id` in `0` SQLite decrypts.
+    ///
+    /// # Arguments
+    /// * `&self` - Unlocked summary index.
+    /// * `request_origin` - Verified caller web origin.
+    /// * `rp_id` - Optional Relying Party ID (defaults to `request_origin.web_host()`).
+    /// * `allow_credential_ids` - Optional WebAuthn `allowCredentials` filter list (empty = any).
+    ///
+    /// # Returns
+    /// `(effective_rp_id, candidates)` verified via `verify_rp_id_for_origin`.
+    pub fn match_passkey_candidates(
+        &self,
+        request_origin: &coyote_vault_core::autofill::ParsedAutofillOrigin,
+        rp_id: Option<&str>,
+        allow_credential_ids: &[String],
+    ) -> Result<
+        (String, Vec<crate::protocol::BrowserPasskeyCandidateView>),
+        coyote_vault_core::VaultError,
+    > {
+        let raw_rp = match rp_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => v,
+            None => request_origin
+                .web_host()
+                .ok_or(coyote_vault_core::VaultError::Serialization)?,
+        };
+        let effective_rp =
+            coyote_vault_core::passkey::verify_rp_id_for_origin(raw_rp, request_origin)?;
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_some() || s.item_type != ItemType::Login || !s.has_passkey {
+                continue;
+            }
+            let (Some(cred_rp), Some(cred_id)) = (
+                s.passkey_rp_id.as_deref(),
+                s.passkey_credential_id_b64url.as_deref(),
+            ) else {
+                continue;
+            };
+            if cred_rp != effective_rp {
+                continue;
+            }
+            if !allow_credential_ids.is_empty()
+                && !allow_credential_ids
+                    .iter()
+                    .any(|allowed| allowed == cred_id)
+            {
+                continue;
+            }
+            out.push(crate::protocol::BrowserPasskeyCandidateView {
+                item_id: s.id,
+                title: s.title.clone(),
+                username: s.username.clone(),
+                rp_id: cred_rp.to_owned(),
+                credential_id_b64url: cred_id.to_owned(),
+                user_name: s.passkey_user_name.clone().unwrap_or_default(),
+                require_step_up: s.require_step_up,
+            });
+            if out.len() >= MAX_AUTOFILL_CANDIDATES {
+                break;
+            }
+        }
+        Ok((effective_rp, out))
+    }
+
+    /// Collects all non-trashed `Login` item UUIDs holding a passkey for `rp_id` without the
+    /// `MAX_AUTOFILL_CANDIDATES` picker cap, and reports whether any matches `exclude_credential_ids`.
+    ///
+    /// Runs in `0` SQLite decrypts so `create_passkey` checks `excludeCredentials` completeness and
+    /// locates candidate items for exact `user_handle_b64url` upsert matching even past 64 keys.
+    ///
+    /// # Arguments
+    /// * `&self` - Unlocked summary index.
+    /// * `rp_id` - Canonical Relying Party ID already validated against caller origin.
+    /// * `exclude_credential_ids` - Optional WebAuthn `excludeCredentials` Base64URL ID list.
+    ///
+    /// # Returns
+    /// `(excluded_hit, item_ids)` across the full index without picker truncation.
+    pub fn collect_passkey_item_ids_for_rp(
+        &self,
+        rp_id: &str,
+        exclude_credential_ids: &[String],
+    ) -> (bool, Vec<Uuid>) {
+        let mut excluded_hit = false;
+        let mut ids = Vec::new();
+        for entry in &self.entries {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_some()
+                || s.item_type != ItemType::Login
+                || !s.has_passkey
+                || s.passkey_rp_id.as_deref() != Some(rp_id)
+            {
+                continue;
+            }
+            if !exclude_credential_ids.is_empty()
+                && let Some(cid) = s.passkey_credential_id_b64url.as_deref()
+                && exclude_credential_ids.iter().any(|ex| ex == cid)
+            {
+                excluded_hit = true;
+            }
+            ids.push(s.id);
+        }
+        (excluded_hit, ids)
+    }
 }
 
 #[cfg(test)]
@@ -2585,6 +2758,7 @@ mod tests {
             item_type: ItemType::Login,
             subtitle: format!("user{id_num}@example.org"),
             has_totp: id_num.is_multiple_of(2),
+            require_step_up: false,
             has_password: true,
             favorite: fav,
             personal_folder_id: None,
@@ -2595,6 +2769,13 @@ mod tests {
             trashed_at_unix: None,
             linked_item_ids: Vec::new(),
             linked_item_labels: Vec::new(),
+            ssh_public_key_blob_base64: None,
+            ssh_fingerprint: None,
+            ssh_agent_enabled: false,
+            has_passkey: false,
+            passkey_rp_id: None,
+            passkey_credential_id_b64url: None,
+            passkey_user_name: None,
             folder_id: None,
             attachment_count: 0,
             attachment_bytes: 0,

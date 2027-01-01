@@ -165,6 +165,10 @@ pub struct FieldClocks {
     pub organization: HlcTimestamp,
     #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
     pub trash: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub step_up: HlcTimestamp,
+    #[serde(default, skip_serializing_if = "HlcTimestamp::is_zero")]
+    pub passkey: HlcTimestamp,
 }
 
 impl FieldClocks {
@@ -188,10 +192,12 @@ impl FieldClocks {
             custom_fields: ts,
             organization: ts,
             trash: ts,
+            step_up: ts,
+            passkey: ts,
         }
     }
 
-    /// Computes the maximum [`HlcTimestamp`] across all 11 tracked field clocks.
+    /// Computes the maximum [`HlcTimestamp`] across all 13 tracked field clocks.
     ///
     /// # Arguments
     /// * `self` - Field clock vector to inspect.
@@ -210,6 +216,8 @@ impl FieldClocks {
             .max(self.custom_fields)
             .max(self.organization)
             .max(self.trash)
+            .max(self.step_up)
+            .max(self.passkey)
     }
 
     /// Constructs the canonical baseline [`FieldClocks`] for `record` at timestamp `ts`, leaving
@@ -260,6 +268,16 @@ impl FieldClocks {
             } else {
                 HlcTimestamp::default()
             },
+            step_up: if record.kind == RecordKind::Real && record.require_step_up {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
+            passkey: if record.kind == RecordKind::Real && record.passkey.is_some() {
+                ts
+            } else {
+                HlcTimestamp::default()
+            },
         }
     }
 
@@ -298,6 +316,17 @@ impl FieldClocks {
                 && clocks.trash.is_zero()
             {
                 clocks.trash = record.hlc;
+            }
+            if record.kind != RecordKind::Real {
+                clocks.step_up = HlcTimestamp::default();
+                clocks.passkey = HlcTimestamp::default();
+            } else {
+                if record.require_step_up && clocks.step_up.is_zero() {
+                    clocks.step_up = record.hlc;
+                }
+                if record.passkey.is_some() && clocks.passkey.is_zero() {
+                    clocks.passkey = record.hlc;
+                }
             }
             clocks
         } else {
@@ -588,6 +617,8 @@ pub fn validate_and_observe_record_hlcs(
             &clocks.custom_fields,
             &clocks.organization,
             &clocks.trash,
+            &clocks.step_up,
+            &clocks.passkey,
         ] {
             clock.validate_and_observe_remote(ts, now_wall_ms)?;
         }
@@ -1215,6 +1246,18 @@ fn merge_real_records(
         local_clocks.trash,
         remote_clocks.trash,
     )?;
+    let (_, require_step_up, step_up_clock) = choose_field(
+        &local.require_step_up,
+        &remote.require_step_up,
+        local_clocks.step_up,
+        remote_clocks.step_up,
+    )?;
+    let (_, passkey, passkey_clock) = choose_field(
+        &local.passkey,
+        &remote.passkey,
+        local_clocks.passkey,
+        remote_clocks.passkey,
+    )?;
     let winning = FieldClocks {
         title: title_clock,
         username: username_clock,
@@ -1227,6 +1270,8 @@ fn merge_real_records(
         custom_fields: custom_fields_clock,
         organization: organization_clock,
         trash: trash_clock,
+        step_up: step_up_clock,
+        passkey: passkey_clock,
     };
     let cleared_floor = local.history_cleared_hlc.max(remote.history_cleared_hlc);
     let mut history = local.password_history.clone();
@@ -1270,6 +1315,12 @@ fn merge_real_records(
     merged.personal_folder_id = personal_folder_id;
     merged.tags = tags;
     merged.trashed_at_unix = trashed_at_unix;
+    merged.require_step_up = require_step_up;
+    merged.passkey = if merged.item_type == crate::envelope::ItemType::Login {
+        passkey
+    } else {
+        None
+    };
     merged.updated_at_unix = local.updated_at_unix.max(remote.updated_at_unix);
     merged.hlc = merged.max_hlc().max(hlc);
     merged.clocks = winning.into_normalized_option_for_record(&merged, merged.hlc);
@@ -1370,6 +1421,8 @@ fn merge_file_records(
         custom_fields: local_clocks.custom_fields.max(remote_clocks.custom_fields),
         organization: HlcTimestamp::default(),
         trash: trash_clock,
+        step_up: HlcTimestamp::default(),
+        passkey: HlcTimestamp::default(),
     };
     let (byte_len, sha384, content_hlc) = match local_file.content_hlc.cmp(&remote_file.content_hlc)
     {

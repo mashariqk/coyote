@@ -958,7 +958,10 @@ impl BrowserBridgeCoordinator {
             .max(auth.timestamp_ms.saturating_sub(MAX_BROWSER_AUTH_SKEW_MS));
         entry.last_used_at_unix = Some(now_unix_ms.div_euclid(1000));
         let view = entry.to_view();
-        let read_only_op = matches!(fields.operation, "status" | "list_candidates");
+        let read_only_op = matches!(
+            fields.operation,
+            "status" | "list_candidates" | "list_passkey_candidates"
+        );
         let should_flush =
             !read_only_op || entry.highest_seq.saturating_sub(entry.last_flushed_seq) >= 16;
 

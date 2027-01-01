@@ -17,6 +17,8 @@ public final class CoyoteMobileViewModel: ObservableObject {
     @Published public private(set) var biometryLabel: String = "Face ID"
     @Published public private(set) var biometrySymbol: String = "faceid"
 
+    @Published public private(set) var profiles: [MobileProfileSummary] = []
+    @Published public private(set) var activeProfile: MobileProfileSummary?
     @Published public private(set) var status = MobileVaultStatus(
         vaultExists: false,
         unlocked: false,
@@ -56,6 +58,9 @@ public final class CoyoteMobileViewModel: ObservableObject {
     @Published public private(set) var ceremonyChallenges: [MobileEmergencyChallenge] = []
     @Published public private(set) var guardianPasses: [MobileGuardianPassView] = []
     @Published public private(set) var issuedInvites: [MobileEmergencyInvite] = []
+    @Published public var inspectedRequest: MobileEmergencyRequestInspection?
+    @Published public var exportedReplyToken: String?
+    @Published public var exportedSharedInviteJson: String?
     @Published public private(set) var lastSyncReport: MobileSyncReport?
 
     @Published public var searchQuery: String = ""
@@ -102,6 +107,8 @@ public final class CoyoteMobileViewModel: ObservableObject {
             if let current = try? handle.status() {
                 self.status = current
             }
+            self.profiles = (try? handle.listProfiles()) ?? []
+            self.activeProfile = try? handle.activeProfile()
             self.ceremonyStatus = try? handle.emergencyRecoveryCeremonyStatus()
             if self.ceremonyStatus?.locatorApplied == true {
                 self.ceremonyChallenges = (try? handle.issueEmergencyShareChallenges()) ?? []
@@ -115,21 +122,43 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
     // MARK: - Lifecycle, Locking & Paginated Off-Main-Thread Queries
 
-    /// Locks the Rust vault immediately without wiping any unacknowledged `createdKit`.
-    public func lockImmediately() {
+    /// Clears all profile-scoped secrets, invites, cached item details, and search filters.
+    private func clearProfileSessionState() {
         searchDebounceTask?.cancel()
+        searchDebounceTask = nil
         totpTimerTask?.cancel()
+        totpTimerTask = nil
         querySequence &+= 1
-        vault?.lock()
+        items = []
+        hasMoreItems = false
         selectedDetail = nil
         itemAttachments = []
         liveTotp = nil
         viewedRecoveryKit = nil
         lookoutReport = nil
         harvestIncidents = []
+        personalFolders = []
+        sharedFolders = []
         sharedFolderMembers = [:]
-        items = []
-        hasMoreItems = false
+        issuedInvites = []
+        inspectedRequest = nil
+        exportedReplyToken = nil
+        exportedSharedInviteJson = nil
+        lastSyncReport = nil
+        emergencyStatus = nil
+        guardianPasses = []
+        searchQuery = ""
+        selectedCategory = nil
+        selectedPersonalFolderId = nil
+        selectedSharedFolderId = nil
+        favoritesOnly = false
+        showTrash = false
+    }
+
+    /// Locks the Rust vault immediately without wiping any unacknowledged `createdKit`.
+    public func lockImmediately() {
+        vault?.lock()
+        clearProfileSessionState()
         refreshStatusAndList()
     }
 
@@ -168,6 +197,8 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
         do {
             status = try handle.status()
+            profiles = (try? handle.listProfiles()) ?? []
+            activeProfile = try? handle.activeProfile()
             ceremonyStatus = try? handle.emergencyRecoveryCeremonyStatus()
             if ceremonyStatus?.locatorApplied == true {
                 ceremonyChallenges = (try? handle.issueEmergencyShareChallenges()) ?? []
@@ -259,7 +290,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
     // MARK: - Onboarding & Unlock
 
     public func clearSavedSyncFolder() {
-        folderStore.clearSavedFolder()
+        folderStore.clearSavedFolder(forProfileId: activeProfile?.profileId)
         objectWillChange.send()
     }
 
@@ -269,24 +300,38 @@ public final class CoyoteMobileViewModel: ObservableObject {
         enrollBiometric: Bool,
         initialFolderURL: URL?
     ) async {
-        if let folderURL = initialFolderURL {
-            do {
-                try folderStore.saveSecurityScopedFolder(folderURL)
-            } catch {
-                presentError(error)
-                return
-            }
-        }
         guard let handle = vault else { return }
+        let priorProfileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                return try folderStore.withScopedTransport { transport in
-                    try handle.createVault(
+            if let folderURL = initialFolderURL {
+                let isScoped = folderURL.startAccessingSecurityScopedResource()
+                defer {
+                    if isScoped { folderURL.stopAccessingSecurityScopedResource() }
+                }
+                let transport = ICloudBlindPoolTransport(rootURL: folderURL)
+                let created = try handle.createVault(
+                    masterPassword: masterPassword,
+                    deviceLabel: deviceLabel,
+                    enrollBiometric: enrollBiometric,
+                    initialTransport: transport
+                )
+                if let newPid = (try? handle.activeProfile())?.profileId {
+                    try? folderStore.saveSecurityScopedFolder(folderURL, forProfileId: newPid)
+                }
+                return created
+            }
+            if folderStore.hasSavedFolder(forProfileId: priorProfileId) {
+                return try folderStore.withScopedTransport(forProfileId: priorProfileId) { transport in
+                    let created = try handle.createVault(
                         masterPassword: masterPassword,
                         deviceLabel: deviceLabel,
                         enrollBiometric: enrollBiometric,
                         initialTransport: transport
                     )
+                    if let newPid = (try? handle.activeProfile())?.profileId {
+                        folderStore.migrateBookmarkIfNeeded(from: priorProfileId, to: newPid)
+                    }
+                    return created
                 }
             }
             return try handle.createVault(
@@ -307,25 +352,59 @@ public final class CoyoteMobileViewModel: ObservableObject {
         masterPassword: String,
         enrollBiometric: Bool
     ) async {
-        do {
-            try folderStore.saveSecurityScopedFolder(folderURL)
-        } catch {
-            presentError(error)
-            return
-        }
         guard let handle = vault else { return }
         await runAsync { [folderStore] in
-            try folderStore.withScopedTransport { transport in
-                try handle.connectVaultWithCyq1(
-                    transport: transport,
-                    recoveryQrCode: cyq1Code,
-                    masterPassword: masterPassword,
-                    enrollBiometric: enrollBiometric
-                )
+            let isScoped = folderURL.startAccessingSecurityScopedResource()
+            defer {
+                if isScoped { folderURL.stopAccessingSecurityScopedResource() }
             }
+            let transport = ICloudBlindPoolTransport(rootURL: folderURL)
+            let report = try handle.connectVaultWithCyq1(
+                transport: transport,
+                recoveryQrCode: cyq1Code,
+                masterPassword: masterPassword,
+                enrollBiometric: enrollBiometric
+            )
+            if let newPid = (try? handle.activeProfile())?.profileId {
+                try? folderStore.saveSecurityScopedFolder(folderURL, forProfileId: newPid)
+            }
+            return report
         } onSuccess: { report in
             self.lastSyncReport = report
             self.bannerMessage = "Synced \(report.appliedItems) items."
+            self.refreshStatusAndList()
+        }
+    }
+
+    public func connectVaultProfileWithCyq1(
+        displayName: String,
+        folderURL: URL,
+        cyq1Code: String,
+        masterPassword: String,
+        enrollBiometric: Bool
+    ) async {
+        guard let handle = vault else { return }
+        await runAsync { [folderStore] in
+            let isScoped = folderURL.startAccessingSecurityScopedResource()
+            defer {
+                if isScoped { folderURL.stopAccessingSecurityScopedResource() }
+            }
+            let transport = ICloudBlindPoolTransport(rootURL: folderURL)
+            let report = try handle.connectVaultProfileWithCyq1(
+                displayName: displayName,
+                transport: transport,
+                recoveryQrCode: cyq1Code,
+                masterPassword: masterPassword,
+                enrollBiometric: enrollBiometric
+            )
+            if let newPid = (try? handle.activeProfile())?.profileId {
+                try? folderStore.saveSecurityScopedFolder(folderURL, forProfileId: newPid)
+            }
+            return report
+        } onSuccess: { report in
+            self.clearProfileSessionState()
+            self.lastSyncReport = report
+            self.bannerMessage = "Paired profile \"\(displayName)\" (\(report.appliedItems) items)."
             self.refreshStatusAndList()
         }
     }
@@ -382,8 +461,9 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
     public func syncNow() async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            try folderStore.withScopedTransport { transport in
+            try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                 try handle.syncWithTransport(transport: transport)
             }
         } onSuccess: { report in
@@ -717,9 +797,10 @@ public final class CoyoteMobileViewModel: ObservableObject {
         fingerprint: String
     ) async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                try folderStore.withScopedTransport { transport in
+            if folderStore.hasSavedFolder(forProfileId: profileId) {
+                try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                     try handle.revokeSharedFolderMember(
                         currentMasterPassword: masterPassword,
                         folderId: folderId,
@@ -742,18 +823,175 @@ public final class CoyoteMobileViewModel: ObservableObject {
         }
     }
 
-    public func unshareItem(masterPassword: String, itemId: String) async {
+    public func unshareItem(itemId: String) async {
         guard let handle = vault else { return }
         await runAsync {
-            try handle.unshareItemToPersonal(
-                currentMasterPassword: masterPassword,
-                itemId: itemId
-            )
+            try handle.unshareItemToPersonal(itemId: itemId)
         } onSuccess: { newPersonalId in
             self.bannerMessage = "Cloned item to personal vault and tombstoned shared copy."
             self.refreshStatusAndList()
             self.loadItemDetail(itemId: newPersonalId)
         }
+    }
+
+    public func unshareFile(fileId: String) async {
+        guard let handle = vault else { return }
+        await runAsync {
+            try handle.unshareFileToPersonal(fileId: fileId)
+        } onSuccess: { _ in
+            self.bannerMessage = "Moved file to personal vault and tombstoned shared copy."
+            self.refreshStatusAndList()
+        }
+    }
+
+    public func authorizeItemStepUp(itemId: String, masterPassword: String) async -> Bool {
+        guard let handle = vault else { return false }
+        var ok = false
+        await runAsync {
+            try handle.authorizeItemStepUpWithPassword(itemId: itemId, masterPassword: masterPassword)
+        } onSuccess: { _ in
+            ok = true
+        }
+        return ok
+    }
+
+    public func authorizeItemStepUpWithBiometric(itemId: String) async -> Bool {
+        guard let handle = vault else { return false }
+        var ok = false
+        await runAsync {
+            try handle.authorizeItemStepUpWithBiometric(itemId: itemId)
+        } onSuccess: { _ in
+            ok = true
+        }
+        return ok
+    }
+
+    public func createCoyoteDropWithPassphrase(
+        itemId: String,
+        ttl: MobileCoyoteDropTtl = .twentyFourHours,
+        senderNote: String? = nil
+    ) async -> MobileCoyoteDropCreated? {
+        guard let handle = vault else { return nil }
+        var created: MobileCoyoteDropCreated?
+        await runAsync {
+            try handle.createCoyoteDropWithPassphrase(
+                itemId: itemId,
+                ttl: ttl,
+                senderNote: senderNote
+            )
+        } onSuccess: { result in
+            created = result
+        }
+        return created
+    }
+
+    public func openCoyoteDrop(token: String, passphrase: String? = nil) async -> MobileCoyoteDropOpened? {
+        guard let handle = vault else { return nil }
+        var opened: MobileCoyoteDropOpened?
+        await runAsync {
+            try handle.openCoyoteDrop(token: token, passphrase: passphrase)
+        } onSuccess: { result in
+            opened = result
+        }
+        return opened
+    }
+
+    // MARK: - Multi-Vault Profiles & AutoFill Quick-Sync
+
+    public func refreshProfiles() {
+        guard let handle = vault else { return }
+        profiles = (try? handle.listProfiles()) ?? []
+        activeProfile = try? handle.activeProfile()
+    }
+
+    public func switchProfile(profileId: String) async {
+        guard let handle = vault else { return }
+        clearProfileSessionState()
+        vault?.lock()
+        await runAsync {
+            try handle.switchProfile(profileId: profileId)
+        } onSuccess: { updated in
+            self.status = updated
+            self.refreshStatusAndList()
+            self.bannerMessage = "Switched vault profile."
+        }
+    }
+
+    public func renameProfile(profileId: String, displayName: String) async {
+        guard let handle = vault else { return }
+        await runAsync {
+            try handle.renameProfile(profileId: profileId, newDisplayName: displayName)
+        } onSuccess: { _ in
+            self.refreshProfiles()
+            self.bannerMessage = "Profile renamed."
+        }
+    }
+
+    public func createVaultProfile(
+        displayName: String,
+        masterPassword: String,
+        deviceLabel: String = "iPhone",
+        enrollBiometric: Bool = false
+    ) async {
+        guard let handle = vault else { return }
+        await runAsync {
+            try handle.createVaultProfile(
+                displayName: displayName,
+                masterPassword: masterPassword,
+                deviceLabel: deviceLabel,
+                enrollBiometric: enrollBiometric,
+                initialTransport: nil
+            )
+        } onSuccess: { created in
+            self.clearProfileSessionState()
+            self.createdKit = created
+            self.refreshStatusAndList()
+            self.bannerMessage = "Created vault profile \"\(displayName)\"."
+        }
+    }
+
+    public func deleteLocalProfile(
+        profileId: String,
+        masterPassword: String?,
+        confirmShreddedRemoval: Bool = false
+    ) async {
+        guard let handle = vault else { return }
+        let wasActive = activeProfile?.profileId == profileId
+        let wasUnlocked = status.unlocked
+        await runAsync(refreshOnFailure: wasUnlocked) {
+            try handle.deleteLocalProfile(
+                profileId: profileId,
+                masterPassword: masterPassword,
+                confirmShreddedRemoval: confirmShreddedRemoval
+            )
+        } onSuccess: { _ in
+            self.folderStore.clearSavedFolder(forProfileId: profileId)
+            let remaining = (try? handle.listProfiles()) ?? []
+            if remaining.isEmpty {
+                self.folderStore.clearSavedFolder(forProfileId: nil)
+            }
+            if wasActive || remaining.isEmpty {
+                self.clearProfileSessionState()
+            }
+            self.refreshStatusAndList()
+            self.bannerMessage = "Local profile removed. Cloud data folder was not touched."
+        }
+    }
+
+    public func autofillQuickSync(maxNewShards: UInt32 = 16) async -> MobileSyncReport? {
+        guard let handle = vault else { return nil }
+        let profileId = activeProfile?.profileId
+        var report: MobileSyncReport?
+        await runAsync {
+            try self.folderStore.withScopedTransport(forProfileId: profileId) { transport in
+                try handle.autofillQuickSync(transport: transport, maxNewShards: maxNewShards)
+            }
+        } onSuccess: { result in
+            report = result
+            self.lastSyncReport = result
+            self.bannerMessage = "Synced \(result.pulledObjects) update(s)."
+        }
+        return report
     }
 
     // MARK: - Generators, SimpleLogin Aliases & Lookout
@@ -902,9 +1140,10 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
     public func rotateMasterPassword(currentPassword: String, newPassword: String) async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                try folderStore.withScopedTransport { transport in
+            if folderStore.hasSavedFolder(forProfileId: profileId) {
+                try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                     try handle.rotateMasterPassword(
                         currentMasterPassword: currentPassword,
                         newMasterPassword: newPassword,
@@ -935,9 +1174,10 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
     public func rotateRecoveryKit(masterPassword: String) async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                return try folderStore.withScopedTransport { transport in
+            if folderStore.hasSavedFolder(forProfileId: profileId) {
+                return try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                     try handle.rotateRecoveryKit(
                         currentMasterPassword: masterPassword,
                         transport: transport
@@ -986,9 +1226,10 @@ public final class CoyoteMobileViewModel: ObservableObject {
         guardians: [MobileGuardianInput]
     ) async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                return try folderStore.withScopedTransport { transport in
+            if folderStore.hasSavedFolder(forProfileId: profileId) {
+                return try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                     try handle.configureEmergencyRecovery(
                         currentMasterPassword: masterPassword,
                         ownerDisplayName: ownerName,
@@ -1018,9 +1259,10 @@ public final class CoyoteMobileViewModel: ObservableObject {
 
     public func disableTrustedContacts(masterPassword: String) async {
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            if folderStore.hasSavedFolder {
-                try folderStore.withScopedTransport { transport in
+            if folderStore.hasSavedFolder(forProfileId: profileId) {
+                try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                     try handle.disableEmergencyRecovery(
                         currentMasterPassword: masterPassword,
                         transport: transport
@@ -1063,17 +1305,24 @@ public final class CoyoteMobileViewModel: ObservableObject {
     }
 
     public func applyTrustedContactLocator(folderURL: URL?, locatorToken: String) async {
-        if let folderURL {
-            do {
-                try folderStore.saveSecurityScopedFolder(folderURL)
-            } catch {
-                presentError(error)
-                return
-            }
-        }
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            try folderStore.withScopedTransport { transport in
+            if let folderURL {
+                let isScoped = folderURL.startAccessingSecurityScopedResource()
+                defer {
+                    if isScoped { folderURL.stopAccessingSecurityScopedResource() }
+                }
+                let transport = ICloudBlindPoolTransport(rootURL: folderURL)
+                let st = try handle.applyEmergencyLocator(
+                    transport: transport,
+                    locatorToken: locatorToken
+                )
+                try? folderStore.saveSecurityScopedFolder(folderURL, forProfileId: profileId)
+                let challenges = try handle.issueEmergencyShareChallenges()
+                return (st, challenges)
+            }
+            return try folderStore.withScopedTransport(forProfileId: profileId) { transport in
                 let st = try handle.applyEmergencyLocator(
                     transport: transport,
                     locatorToken: locatorToken
@@ -1109,23 +1358,37 @@ public final class CoyoteMobileViewModel: ObservableObject {
         deviceLabel: String,
         enrollBiometric: Bool
     ) async {
-        if let folderURL {
-            do {
-                try folderStore.saveSecurityScopedFolder(folderURL)
-            } catch {
-                presentError(error)
-                return
-            }
-        }
         guard let handle = vault else { return }
+        let profileId = activeProfile?.profileId
         await runAsync { [folderStore] in
-            try folderStore.withScopedTransport { transport in
-                try handle.completeEmergencyRecovery(
+            if let folderURL {
+                let isScoped = folderURL.startAccessingSecurityScopedResource()
+                defer {
+                    if isScoped { folderURL.stopAccessingSecurityScopedResource() }
+                }
+                let transport = ICloudBlindPoolTransport(rootURL: folderURL)
+                let recoveredKit = try handle.completeEmergencyRecovery(
                     transport: transport,
                     newMasterPassword: newMasterPassword,
                     deviceLabel: deviceLabel,
                     enrollBiometric: enrollBiometric
                 )
+                if let newPid = (try? handle.activeProfile())?.profileId {
+                    try? folderStore.saveSecurityScopedFolder(folderURL, forProfileId: newPid)
+                }
+                return recoveredKit
+            }
+            return try folderStore.withScopedTransport(forProfileId: profileId) { transport in
+                let recoveredKit = try handle.completeEmergencyRecovery(
+                    transport: transport,
+                    newMasterPassword: newMasterPassword,
+                    deviceLabel: deviceLabel,
+                    enrollBiometric: enrollBiometric
+                )
+                if let newPid = (try? handle.activeProfile())?.profileId {
+                    folderStore.migrateBookmarkIfNeeded(from: profileId, to: newPid)
+                }
+                return recoveredKit
             }
         } onSuccess: { recoveredKit in
             self.ceremonyChallenges = []
@@ -1264,6 +1527,8 @@ public final class CoyoteMobileViewModel: ObservableObject {
                 ExpiringPasteboard.clearNow()
                 dismissDetail()
                 errorMessage = "Rapid secret reads tripped Velocity Guard. Unlock with your Master Password."
+            case .StepUpRequired:
+                errorMessage = "Step-Up authentication is required before accessing or modifying this item."
             case .InvalidInput(let reason):
                 errorMessage = reason
             case .NotFound:

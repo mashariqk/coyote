@@ -318,7 +318,10 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
         (authority, None)
     };
 
-    let lower_host = host_only.trim_end_matches('.').to_ascii_lowercase();
+    let lower_host = host_only
+        .strip_suffix('.')
+        .unwrap_or(host_only)
+        .to_ascii_lowercase();
     if lower_host.is_empty()
         || lower_host == "localhost"
         || lower_host.ends_with(".localhost")
@@ -354,6 +357,7 @@ pub fn normalize_custom_https_base_url(raw: &str) -> Result<String, IntegrationE
         }
         let is_numeric_or_hex_label = |label: &str| {
             label.bytes().all(|byte| byte.is_ascii_digit())
+                || label == "0x"
                 || label.strip_prefix("0x").is_some_and(|hex| {
                     !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 })

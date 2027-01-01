@@ -970,6 +970,48 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -985,11 +1027,15 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
 // when the library is loaded.
 internal interface IntegrityCheckingUniffiLib : Library {
     // Integrity check functions only
-    fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_accept_guardian_invite(
+    fun uniffi_coyote_vault_uniffi_checksum_func_canonicalize_autofill_origin(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_accept_guardian_invite(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_accept_shared_folder_invite_json(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_acknowledge_harvest_incident(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_active_profile(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_add_file_bytes(
 ): Short
@@ -999,11 +1045,21 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_apply_emergency
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_approve_guardian_share(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assert_passkey_credential(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assert_passkey_with_client_data_hash(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assign_item_to_shared_folder(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_authorize_item_step_up_with_biometric(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_authorize_item_step_up_with_password(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_candidates_for_origin(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_fill_credential(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_quick_sync(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_begin_emergency_recovery(
 ): Short
@@ -1025,7 +1081,17 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_configure_simpl
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_directory_with_cyq1(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_profile_with_cyq1(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_with_cyq1(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_coyote_drop_for_contact(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_coyote_drop_with_passphrase(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_passkey_credential(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_passkey_with_client_data_hash(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_personal_folder(
 ): Short
@@ -1037,11 +1103,15 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_simplelo
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault_profile(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_file(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_guardian_pass(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_item(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_local_profile(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_personal_folder(
 ): Short
@@ -1058,6 +1128,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_enroll_biometri
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_contact_card_json(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_find_passkey_item_id_for_user_handle(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_passphrase(
 ): Short
@@ -1093,15 +1165,23 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_harvest_in
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_profiles(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folder_members(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folders(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_open_coyote_drop(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_passkey_candidates_for_rp(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_query_items(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rename_personal_folder(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rename_profile(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_local_vault(
 ): Short
@@ -1129,6 +1209,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_start_or_approv
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_status(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_switch_profile(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_directory(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_with_transport(
@@ -1136,6 +1218,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_with_trans
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_biometric_fast(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_password(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_file_to_personal(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_item_to_personal(
 ): Short
@@ -1226,6 +1310,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_accept_shared_folder_
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_acknowledge_harvest_incident(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_active_profile(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_add_file_bytes(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,`attachedToItemId`: RustBuffer.ByValue,`folderId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_apply_emergency_locator(`ptr`: Pointer,`transport`: Long,`locatorToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1234,11 +1320,21 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_apply_emergency_locat
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_approve_guardian_share(`ptr`: Pointer,`passId`: RustBuffer.ByValue,`challengeToken`: RustBuffer.ByValue,`currentMasterPassword`: RustBuffer.ByValue,`requestToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assert_passkey_credential(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`challengeB64url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assert_passkey_with_client_data_hash(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`clientDataHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assign_item_to_shared_folder(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,`itemId`: RustBuffer.ByValue,`folderId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_authorize_item_step_up_with_biometric(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_authorize_item_step_up_with_password(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_autofill_candidates_for_origin(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`searchQuery`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_autofill_fill_credential(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_autofill_quick_sync(`ptr`: Pointer,`transport`: Long,`maxNewShards`: Int,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_begin_emergency_recovery(`ptr`: Pointer,`requesterNote`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1260,7 +1356,17 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_configure_simplelogin
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_connect_vault_directory_with_cyq1(`ptr`: Pointer,`dataDirPath`: RustBuffer.ByValue,`recoveryQrCode`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,`enrollBiometric`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_connect_vault_profile_with_cyq1(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`transport`: Long,`recoveryQrCode`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,`enrollBiometric`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_connect_vault_with_cyq1(`ptr`: Pointer,`transport`: Long,`recoveryQrCode`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,`enrollBiometric`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_coyote_drop_for_contact(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`recipientContactJson`: RustBuffer.ByValue,`ttl`: RustBuffer.ByValue,`senderNote`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_coyote_drop_with_passphrase(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`ttl`: RustBuffer.ByValue,`senderNote`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_passkey_credential(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`rpName`: RustBuffer.ByValue,`userHandleB64url`: RustBuffer.ByValue,`userName`: RustBuffer.ByValue,`userDisplayName`: RustBuffer.ByValue,`challengeB64url`: RustBuffer.ByValue,`algorithm`: RustBuffer.ByValue,`excludeCredentialIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_passkey_with_client_data_hash(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`rpName`: RustBuffer.ByValue,`userHandleB64url`: RustBuffer.ByValue,`userName`: RustBuffer.ByValue,`userDisplayName`: RustBuffer.ByValue,`clientDataHash`: RustBuffer.ByValue,`algorithm`: RustBuffer.ByValue,`excludeCredentialIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_personal_folder(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1272,11 +1378,15 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_simplelogin_al
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_vault(`ptr`: Pointer,`masterPassword`: RustBuffer.ByValue,`deviceLabel`: RustBuffer.ByValue,`enrollBiometric`: Byte,`initialTransport`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_vault_profile(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,`deviceLabel`: RustBuffer.ByValue,`enrollBiometric`: Byte,`initialTransport`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_file(`ptr`: Pointer,`fileId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_guardian_pass(`ptr`: Pointer,`passId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_item(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_local_profile(`ptr`: Pointer,`profileId`: RustBuffer.ByValue,`masterPassword`: RustBuffer.ByValue,`confirmShreddedRemoval`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_personal_folder(`ptr`: Pointer,`folderId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1293,6 +1403,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_enroll_biometric_auto
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_contact_card_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_recovery_kit(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_find_passkey_item_id_for_user_handle(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`userHandleB64url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_generate_passphrase(`ptr`: Pointer,`words`: Byte,`capitalize`: Byte,`includeNumber`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1328,16 +1440,24 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_harvest_incident
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_personal_folders(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_profiles(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_shared_folder_members(`ptr`: Pointer,`folderId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_shared_folders(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_lock(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_open_coyote_drop(`ptr`: Pointer,`token`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_passkey_candidates_for_rp(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`allowCredentialIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_query_items(`ptr`: Pointer,`searchQuery`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`personalFolderId`: RustBuffer.ByValue,`folderId`: RustBuffer.ByValue,`favoritesOnly`: Byte,`includeTrashed`: Byte,`offset`: Int,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rename_personal_folder(`ptr`: Pointer,`folderId`: RustBuffer.ByValue,`newName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rename_profile(`ptr`: Pointer,`profileId`: RustBuffer.ByValue,`newDisplayName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_reset_local_vault(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_reset_shredded_local_vault(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1364,6 +1484,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_start_or_approve_guar
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_switch_profile(`ptr`: Pointer,`profileId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_sync_directory(`ptr`: Pointer,`dataDirPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_sync_with_transport(`ptr`: Pointer,`transport`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1372,7 +1494,9 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unlock_with_biometric
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unlock_with_password(`ptr`: Pointer,`masterPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_item_to_personal(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_file_to_personal(`ptr`: Pointer,`fileId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_item_to_personal(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_verify_distress_pin(`ptr`: Pointer,`candidatePin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
@@ -1380,6 +1504,8 @@ fun uniffi_coyote_vault_uniffi_fn_init_callback_vtable_mobileblindpooltransport(
 ): Unit
 fun uniffi_coyote_vault_uniffi_fn_init_callback_vtable_mobilesecurestore(`vtable`: UniffiVTableCallbackInterfaceMobileSecureStore,
 ): Unit
+fun uniffi_coyote_vault_uniffi_fn_func_canonicalize_autofill_origin(`rawOrigin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun ffi_coyote_vault_uniffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun ffi_coyote_vault_uniffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1506,6 +1632,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_func_canonicalize_autofill_origin() != 2383.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_accept_guardian_invite() != 38973.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1513,6 +1642,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_acknowledge_harvest_incident() != 54360.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_active_profile() != 43373.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_add_file_bytes() != 39894.toShort()) {
@@ -1527,13 +1659,28 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_approve_guardian_share() != 10124.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assert_passkey_credential() != 8653.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assert_passkey_with_client_data_hash() != 53413.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_assign_item_to_shared_folder() != 56316.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_authorize_item_step_up_with_biometric() != 58499.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_authorize_item_step_up_with_password() != 1940.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_candidates_for_origin() != 43937.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_fill_credential() != 49115.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_autofill_quick_sync() != 31785.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_begin_emergency_recovery() != 2446.toShort()) {
@@ -1566,7 +1713,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_directory_with_cyq1() != 63733.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_with_cyq1() != 19924.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_profile_with_cyq1() != 45443.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_connect_vault_with_cyq1() != 6147.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_coyote_drop_for_contact() != 37599.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_coyote_drop_with_passphrase() != 9031.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_passkey_credential() != 12108.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_passkey_with_client_data_hash() != 22790.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_personal_folder() != 2278.toShort()) {
@@ -1581,7 +1743,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_simplelogin_alias_with_kind() != 22745.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault() != 42794.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault() != 54177.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_create_vault_profile() != 39361.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_file() != 54206.toShort()) {
@@ -1591,6 +1756,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_item() != 34433.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_local_profile() != 5588.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_delete_personal_folder() != 45287.toShort()) {
@@ -1615,6 +1783,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_export_recovery_kit() != 44488.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_find_passkey_item_id_for_user_handle() != 53639.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_generate_passphrase() != 10017.toShort()) {
@@ -1668,6 +1839,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders() != 5693.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_profiles() != 45071.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folder_members() != 30960.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1677,16 +1851,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock() != 27325.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_open_coyote_drop() != 25803.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_passkey_candidates_for_rp() != 14418.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_query_items() != 29085.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rename_personal_folder() != 40941.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_local_vault() != 18773.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_rename_profile() != 14221.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_shredded_local_vault() != 21177.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_local_vault() != 49345.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_reset_shredded_local_vault() != 42476.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_revoke_biometric_autofill() != 36316.toShort()) {
@@ -1722,6 +1905,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_status() != 63806.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_switch_profile() != 62608.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_sync_directory() != 54088.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1734,13 +1920,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unlock_with_password() != 9720.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_item_to_personal() != 38625.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_file_to_personal() != 28667.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_unshare_item_to_personal() != 29006.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_verify_distress_pin() != 15670.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 15031.toShort()) {
+    if (lib.uniffi_coyote_vault_uniffi_checksum_constructor_coyotemobilevault_new() != 769.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_mobileblindpooltransport_list_channels() != 35348.toShort()) {
@@ -2303,6 +2492,17 @@ public interface CoyoteMobileVaultInterface {
     fun `acknowledgeHarvestIncident`(`currentMasterPassword`: kotlin.String)
     
     /**
+     * Returns the currently active mobile vault profile summary, if any profile is registered.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Option<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+     */
+    fun `activeProfile`(): MobileProfileSummary?
+    
+    /**
      * Encrypts and stores a file or item attachment (`<= 12 MiB`) into the quantized `64 KiB`
      * `vault_blocks` pool, inheriting any parent item's `folder_id` automatically.
      *
@@ -2368,6 +2568,37 @@ public interface CoyoteMobileVaultInterface {
     fun `approveGuardianShare`(`passId`: kotlin.String, `challengeToken`: kotlin.String, `currentMasterPassword`: kotlin.String, `requestToken`: kotlin.String?): kotlin.String
     
     /**
+     * Signs a WebAuthn assertion using the passkey stored on `item_id`, enforcing
+     * `verify_rp_id_for_origin`, `require_step_up` 60s lease, and the cross-process `10-in-10s`
+     * `PasskeySign` Velocity Guard (validated before charging the guard).
+     *
+     * # Arguments
+     * * `item_id` - Target login item UUID string.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `challenge_b64url` - Base64URL WebAuthn challenge.
+     *
+     * # Returns
+     * [`MobilePasskeyAssertion`] or `Err(MobileVaultError)`.
+     */
+    fun `assertPasskeyCredential`(`itemId`: kotlin.String, `requestOrigin`: kotlin.String, `rpId`: kotlin.String, `challengeB64url`: kotlin.String): MobilePasskeyAssertion
+    
+    /**
+     * Signs a WebAuthn assertion directly over `authenticatorData || client_data_hash` for OS
+     * APIs supplying a 32-byte `SHA-256(clientDataJSON)` (such as iOS 17+ `ASPasskeyCredentialRequest`).
+     *
+     * # Arguments
+     * * `item_id` - Target login item UUID string.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest.
+     *
+     * # Returns
+     * [`MobilePasskeyAssertion`] with `client_data_json_b64url` encoding `client_data_hash`.
+     */
+    fun `assertPasskeyWithClientDataHash`(`itemId`: kotlin.String, `requestOrigin`: kotlin.String, `rpId`: kotlin.String, `clientDataHash`: kotlin.ByteArray): MobilePasskeyAssertion
+    
+    /**
      * Assigns personal `item_id` into Shared Folder `folder_id` (or clones/tombstones back to
      * personal scope when `folder_id` is `None`) after verifying non-biometric human Step-Up
      * credentials (`Master Password + Device Key`).
@@ -2382,6 +2613,33 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(())` once updated, or `Err(MobileVaultError)`.
      */
     fun `assignItemToSharedFolder`(`currentMasterPassword`: kotlin.String, `itemId`: kotlin.String, `folderId`: kotlin.String?)
+    
+    /**
+     * Authorizes a `60s` monotonic Step-Up lease for `item_id` after verifying device biometric
+     * split-secret slot material cryptographically against the open vault's DEK.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Protected item UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+     */
+    fun `authorizeItemStepUpWithBiometric`(`itemId`: kotlin.String)
+    
+    /**
+     * Authorizes a `60s` monotonic Step-Up lease for `item_id` using the human Master Password,
+     * screening pre-slot Distress PIN candidates before verifying the slot.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Protected item UUID string.
+     * * `master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+     */
+    fun `authorizeItemStepUpWithPassword`(`itemId`: kotlin.String, `masterPassword`: kotlin.String)
     
     /**
      * Ranks non-secret login autofill candidates (evaluating BOTH primary `url` and
@@ -2417,6 +2675,21 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(MobileAutofillCredential)` or `Err(MobileVaultError)` (`HarvestLocked` on 10th burst target).
      */
     fun `autofillFillCredential`(`requestOrigin`: kotlin.String, `itemId`: kotlin.String): MobileAutofillCredential
+    
+    /**
+     * Jetsam-safe AutoFill Extension delta sync: reads strictly `64`-byte outer locator prefixes,
+     * pulls and merges at most `max_new_shards.clamp(1, 16)` unseen personal `0x02` shards, and
+     * skips `0x04` attachment blobs and outbound pushes so AutoFill stays `< 20 MB` RAM.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `transport` - Active [`MobileBlindPoolTransport`].
+     * * `max_new_shards` - Maximum personal delta shards to pull (`1..=16`).
+     *
+     * # Returns
+     * * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+     */
+    fun `autofillQuickSync`(`transport`: MobileBlindPoolTransport, `maxNewShards`: kotlin.UInt): MobileSyncReport
     
     /**
      * Starts a pre-auth Trusted Contact Emergency Recovery ceremony on a recovering mobile device,
@@ -2569,9 +2842,27 @@ public interface CoyoteMobileVaultInterface {
     fun `connectVaultDirectoryWithCyq1`(`dataDirPath`: kotlin.String, `recoveryQrCode`: kotlin.String, `masterPassword`: kotlin.String, `enrollBiometric`: kotlin.Boolean): MobileSyncReport
     
     /**
+     * Connects an existing Vault Data Folder using its immutable 37-byte `CYQ1` Recovery Kit +
+     * Master Password and registers it as a new named mobile profile in `<state_dir>/profiles.json`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `display_name` - Profile display label (`1..=64` printable chars).
+     * * `transport` - Platform [`MobileBlindPoolTransport`] pointing at the Vault Data Folder.
+     * * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+     * * `master_password` - Current Master Password.
+     * * `enroll_biometric` - Whether to enroll a biometric split-secret slot.
+     *
+     * # Returns
+     * * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+     */
+    fun `connectVaultProfileWithCyq1`(`displayName`: kotlin.String, `transport`: MobileBlindPoolTransport, `recoveryQrCode`: kotlin.String, `masterPassword`: kotlin.String, `enrollBiometric`: kotlin.Boolean): MobileSyncReport
+    
+    /**
      * Connects this mobile device to an existing synced Vault Data Folder using the user's
      * immutable 37-byte `CYQ1` Recovery Kit and current Master Password, staging into a temporary
-     * `.vault` cache first and refusing unauthenticated overwrite when `primary.vault` already exists.
+     * `.vault` cache first and refusing unauthenticated overwrite when an active local `.vault`
+     * already exists.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -2584,6 +2875,77 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(MobileSyncReport)` once bootstrapped and synchronized, or `Err(MobileVaultError)`.
      */
     fun `connectVaultWithCyq1`(`transport`: MobileBlindPoolTransport, `recoveryQrCode`: kotlin.String, `masterPassword`: kotlin.String, `enrollBiometric`: kotlin.Boolean): MobileSyncReport
+    
+    /**
+     * Seals a vault item into a hybrid `X25519 + ML-KEM-1024` `CYDP1-` Coyote Drop token for a
+     * recipient Contact Card, enforcing `require_step_up` and Velocity Guard accounting.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Source vault item UUID string.
+     * * `recipient_contact_json` - Recipient `.coyote-contact` JSON string.
+     * * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+     * * `sender_note` - Optional short sender note (`<= 512` chars).
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropCreated)` or `Err(MobileVaultError)`.
+     */
+    fun `createCoyoteDropForContact`(`itemId`: kotlin.String, `recipientContactJson`: kotlin.String, `ttl`: MobileCoyoteDropTtl, `senderNote`: kotlin.String?): MobileCoyoteDropCreated
+    
+    /**
+     * Seals a vault item into a passphrase-protected `CYDP1-` Coyote Drop token using a freshly
+     * generated 5-word EFF diceware passphrase, enforcing `require_step_up` and Velocity Guard.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Source vault item UUID string.
+     * * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+     * * `sender_note` - Optional short sender note (`<= 512` chars).
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropCreated)` with armored token + generated passphrase, or `Err(MobileVaultError)`.
+     */
+    fun `createCoyoteDropWithPassphrase`(`itemId`: kotlin.String, `ttl`: MobileCoyoteDropTtl, `senderNote`: kotlin.String?): MobileCoyoteDropCreated
+    
+    /**
+     * Creates and stores a synced WebAuthn passkey bound to `request_origin`, rejecting
+     * duplicate `exclude_credential_ids`, bare public suffixes, and IP literals.
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `rp_name` - Relying Party display name.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     * * `user_name` - Account username / email.
+     * * `user_display_name` - Friendly display name.
+     * * `challenge_b64url` - Base64URL WebAuthn ceremony challenge.
+     * * `algorithm` - `"es256"` or `"eddsa"`.
+     * * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+     *
+     * # Returns
+     * [`MobileCreatedPasskey`] containing controller-built `clientDataJSON` and attestation.
+     */
+    fun `createPasskeyCredential`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `rpName`: kotlin.String, `userHandleB64url`: kotlin.String, `userName`: kotlin.String, `userDisplayName`: kotlin.String, `challengeB64url`: kotlin.String, `algorithm`: kotlin.String, `excludeCredentialIds`: List<kotlin.String>): MobileCreatedPasskey
+    
+    /**
+     * Creates and stores a synced WebAuthn passkey bound directly to an OS-supplied 32-byte
+     * `client_data_hash` (for iOS 17+ `ASPasskeyCredentialRequest.clientDataHash`).
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `rp_name` - Relying Party display name.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     * * `user_name` - Account username / email.
+     * * `user_display_name` - Friendly display name.
+     * * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest from the OS.
+     * * `algorithm` - `"es256"` or `"eddsa"`.
+     * * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+     *
+     * # Returns
+     * [`MobileCreatedPasskey`] with `client_data_json_b64url` encoding `client_data_hash`.
+     */
+    fun `createPasskeyWithClientDataHash`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `rpName`: kotlin.String, `userHandleB64url`: kotlin.String, `userName`: kotlin.String, `userDisplayName`: kotlin.String, `clientDataHash`: kotlin.ByteArray, `algorithm`: kotlin.String, `excludeCredentialIds`: List<kotlin.String>): MobileCreatedPasskey
     
     /**
      * Creates a new encrypted Personal Folder (`RecordKind::PersonalFolder`).
@@ -2638,8 +3000,8 @@ public interface CoyoteMobileVaultInterface {
     
     /**
      * Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
-     * stamp inside [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the
-     * initial `512 KiB` blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is
+     * stamp inside [`MobileSecureStore`], registers it in `profiles.json`, optionally enrolls
+     * biometric AutoFill, publishes the initial `512 KiB` blind pool when `initial_transport` is
      * provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
      *
      * # Arguments
@@ -2653,6 +3015,24 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(MobileVaultCreated)` carrying the `CYQ1` QR matrix and grouped code, or `Err(MobileVaultError)`.
      */
     fun `createVault`(`masterPassword`: kotlin.String, `deviceLabel`: kotlin.String, `enrollBiometric`: kotlin.Boolean, `initialTransport`: MobileBlindPoolTransport?): MobileVaultCreated
+    
+    /**
+     * Creates a new named vault profile (up to `16` total profiles in `profiles.json`), seals a
+     * per-profile 512-bit Device Key in [`MobileSecureStore`], optionally enrolls biometrics and
+     * seeds `initial_transport` outside `self.inner`, and activates the new profile strictly after creation succeeds.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `display_name` - Profile display label (`1..=64` printable chars).
+     * * `master_password` - User's chosen Master Password.
+     * * `device_label` - Human-readable device label.
+     * * `enroll_biometric` - Whether to immediately enroll a biometric split-secret slot.
+     * * `initial_transport` - Optional [`MobileBlindPoolTransport`] to seed the Vault Data Folder.
+     *
+     * # Returns
+     * * `Ok(MobileVaultCreated)` or `Err(MobileVaultError)`.
+     */
+    fun `createVaultProfile`(`displayName`: kotlin.String, `masterPassword`: kotlin.String, `deviceLabel`: kotlin.String, `enrollBiometric`: kotlin.Boolean, `initialTransport`: MobileBlindPoolTransport?): MobileVaultCreated
     
     /**
      * Permanently deletes encrypted file `file_id` and flushes the SQLite WAL checkpoint.
@@ -2690,6 +3070,23 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(())` once scrubbed and deleted, or `Err(MobileVaultError)`.
      */
     fun `deleteItem`(`itemId`: kotlin.String)
+    
+    /**
+     * Removes local profile `profile_id` (and its local `.vault`, `.bio`, and OS keystore keys)
+     * without deleting any remote cloud `data_dir` files. Requires Master Password + Device Key
+     * authentication when the local `.vault` cache is intact, or `confirm_shredded_removal == true`
+     * strictly when the local cache is missing or proven shredded/unopenable.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string to delete locally.
+     * * `master_password` - Optional Master Password required for intact profiles.
+     * * `confirm_shredded_removal` - Required `true` when removing a shredded/missing profile.
+     *
+     * # Returns
+     * * `Ok(())` once local artifacts are wiped and removed from `profiles.json`.
+     */
+    fun `deleteLocalProfile`(`profileId`: kotlin.String, `masterPassword`: kotlin.String?, `confirmShreddedRemoval`: kotlin.Boolean)
     
     /**
      * Deletes Personal Folder `folder_id`, unfiling any member items back to unfiled personal
@@ -2791,6 +3188,22 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(MobileRecoveryKitView)` or `Err(MobileVaultError)`.
      */
     fun `exportRecoveryKit`(`currentMasterPassword`: kotlin.String): MobileRecoveryKitView
+    
+    /**
+     * Resolves the existing non-trashed `Login` item UUID matching `(rp_id, user_handle_b64url)`
+     * so mobile Step-Up prompts target the exact protected passkey account rather than guessing
+     * by username.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault controller.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Relying Party ID.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     *
+     * # Returns
+     * `Ok(Some(item_id))` when a matching passkey exists, `Ok(None)` otherwise, or `Err(...)`.
+     */
+    fun `findPasskeyItemIdForUserHandle`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `userHandleB64url`: kotlin.String): kotlin.String?
     
     /**
      * Generates an unbiased CSPRNG EFF Short Wordlist #2 passphrase (`separator = '-'`) in Rust.
@@ -3017,6 +3430,19 @@ public interface CoyoteMobileVaultInterface {
     fun `listPersonalFolders`(): List<MobilePersonalFolderView>
     
     /**
+     * Lists all locally registered mobile vault profiles from `<state_dir>/profiles.json` in
+     * `O(1)` (`0` SQLite decrypts), refreshing from disk when locked so Main App and AutoFill
+     * Extension stay synchronized.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+     */
+    fun `listProfiles`(): List<MobileProfileSummary>
+    
+    /**
      * Lists the owner and invited member roster for Shared Folder `folder_id`.
      *
      * # Arguments
@@ -3053,6 +3479,34 @@ public interface CoyoteMobileVaultInterface {
     fun `lock`()
     
     /**
+     * Decrypts a `CYDP1-` Coyote Drop token. Passphrase-mode drops decrypt even while locked;
+     * PQC Contact Card drops require an unlocked vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `token` - Armored `CYDP1-...` string.
+     * * `passphrase` - Optional passphrase required for `mode = 2` drops.
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropOpened)` or `Err(MobileVaultError)`.
+     */
+    fun `openCoyoteDrop`(`token`: kotlin.String, `passphrase`: kotlin.String?): MobileCoyoteDropOpened
+    
+    /**
+     * Lists non-secret WebAuthn passkey assertion candidates matching `request_origin` and
+     * `rp_id` in `0` SQLite decrypts.
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     * * `allow_credential_ids` - Optional WebAuthn `allowCredentials` filter list.
+     *
+     * # Returns
+     * Matching [`MobilePasskeyCandidate`] entries, or `Err(MobileVaultError)`.
+     */
+    fun `passkeyCandidatesForRp`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String?, `allowCredentialIds`: List<kotlin.String>): List<MobilePasskeyCandidate>
+    
+    /**
      * Queries paginated, non-secret item summaries from the lazy `100k`-scale `MobileSummaryIndex`
      * using conjunctive token matching and `select_nth_unstable_by` partial sorting (`< 5 ms`,
      * `0` heap allocations per comparison, `0` SQLite decrypts on warm hits).
@@ -3087,31 +3541,44 @@ public interface CoyoteMobileVaultInterface {
     fun `renamePersonalFolder`(`folderId`: kotlin.String, `newName`: kotlin.String)
     
     /**
+     * Renames a locally registered mobile profile in `<state_dir>/profiles.json`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string.
+     * * `new_display_name` - Validated replacement display name (`1..=64` printable chars).
+     *
+     * # Returns
+     * * `Ok(MobileProfileSummary)` updated entry, or `Err(MobileVaultError)`.
+     */
+    fun `renameProfile`(`profileId`: kotlin.String, `newDisplayName`: kotlin.String): MobileProfileSummary
+    
+    /**
      * Authenticates `current_master_password` + 512-bit Device Key (screening pre-slot for any
-     * enrolled Distress PIN first) and resets the local mobile vault cache without touching `data_dir`.
+     * enrolled Distress PIN first) and resets the active local mobile profile without touching `data_dir`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `current_master_password` - Active human Master Password.
      *
      * # Returns
-     * * `Ok(())` once local credentials and `primary.vault` are removed, or `Err(MobileVaultError)`.
+     * * `Ok(())` once local credentials and `.vault` are removed, or `Err(MobileVaultError)`.
      */
     fun `resetLocalVault`(`currentMasterPassword`: kotlin.String)
     
     /**
-     * Removes a post-Distress or provably unopenable `primary.vault` cache **strictly** when
-     * `primary.vault` exists on disk AND pre-authentication SQLite header/slot inspection +
+     * Removes a post-Distress or provably unopenable active `.vault` cache **strictly** when
+     * it exists on disk AND pre-authentication SQLite header/slot inspection +
      * [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
      * shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
-     * intact vault so [`Self::reset_local_vault`] is never weakened.
+     * intact vault.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      *
      * # Returns
-     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no `primary.vault` exists,
-     * or `Err(MobileVaultError::AuthenticationFailed)` if `primary.vault` is still intact.
+     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no active profile exists,
+     * or `Err(MobileVaultError::AuthenticationFailed)` if the vault is still intact.
      */
     fun `resetShreddedLocalVault`()
     
@@ -3286,6 +3753,20 @@ public interface CoyoteMobileVaultInterface {
     fun `status`(): MobileVaultStatus
     
     /**
+     * Switches the active mobile profile to `profile_id`, flushing deferred WAL commits on any
+     * previously unlocked vault, bumping `session_epoch`, dropping all cached keys and summaries,
+     * persisting `active_profile_id` to `profiles.json`, and returning the new locked status.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string to activate.
+     *
+     * # Returns
+     * * `Ok(MobileVaultStatus)` for the newly selected profile, or `Err(MobileVaultError)`.
+     */
+    fun `switchProfile`(`profileId`: kotlin.String): MobileVaultStatus
+    
+    /**
      * Synchronizes the unlocked mobile vault against a local POSIX directory.
      *
      * # Arguments
@@ -3340,19 +3821,36 @@ public interface CoyoteMobileVaultInterface {
     fun `unlockWithPassword`(`masterPassword`: kotlin.String): MobileVaultStatus
     
     /**
+     * Atomically moves a shared-folder file out to standalone personal scope (`folder_id = None`,
+     * `parent_id = None`) while tombstoning the original shared file UUID.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - Shared file UUID string to unshare.
+     *
+     * # Returns
+     * * `Ok(String)` newly minted standalone personal file UUID string, or `Err(MobileVaultError)`.
+     */
+    fun `unshareFileToPersonal`(`fileId`: kotlin.String): kotlin.String
+    
+    /**
      * Clones a shared-folder item (`item_id`) and any attached files into a fresh personal item
      * UUID (`folder_id = None`) and tombstones the original shared UUID (`delete_item`) so peers
      * converge cleanly over CRDT sync, gated behind human Step-Up authentication.
      *
+     * Atomically moves a shared-folder item and its active attachments out to personal scope
+     * (`folder_id = None`, preserving `require_step_up`), tombstoning the shared UUIDs. Per
+     * `ADR-006`, no password is required unless `existing.require_step_up == true` (in which case
+     * an active `60s` Step-Up lease is required).
+     *
      * # Arguments
      * * `&self` - Mobile vault handle.
-     * * `current_master_password` - Active human Master Password.
      * * `item_id` - Shared item UUID string to unshare.
      *
      * # Returns
      * * `Ok(String)` newly minted personal item UUID string, or `Err(MobileVaultError)`.
      */
-    fun `unshareItemToPersonal`(`currentMasterPassword`: kotlin.String, `itemId`: kotlin.String): kotlin.String
+    fun `unshareItemToPersonal`(`itemId`: kotlin.String): kotlin.String
     
     /**
      * Verifies a remembered Emergency Distress PIN on an active **unlocked** session in a
@@ -3398,7 +3896,7 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
      * `group.com.coyotevault.shared` container or Android `context.noBackupFilesDir`) backed by `store`.
      *
      * # Arguments
-     * * `state_dir` - Private app/group directory where `vaults/primary.vault` resides.
+     * * `state_dir` - Private app/group directory where per-profile `vaults/<profile_id>.vault` caches reside.
      * * `store` - Platform [`MobileSecureStore`] callback bridge.
      *
      * # Returns
@@ -3546,6 +4044,28 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Returns the currently active mobile vault profile summary, if any profile is registered.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Option<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `activeProfile`(): MobileProfileSummary? {
+            return FfiConverterOptionalTypeMobileProfileSummary.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_active_profile(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Encrypts and stores a file or item attachment (`<= 12 MiB`) into the quantized `64 KiB`
      * `vault_blocks` pool, inheriting any parent item's `folder_id` automatically.
      *
@@ -3655,6 +4175,59 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Signs a WebAuthn assertion using the passkey stored on `item_id`, enforcing
+     * `verify_rp_id_for_origin`, `require_step_up` 60s lease, and the cross-process `10-in-10s`
+     * `PasskeySign` Velocity Guard (validated before charging the guard).
+     *
+     * # Arguments
+     * * `item_id` - Target login item UUID string.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `challenge_b64url` - Base64URL WebAuthn challenge.
+     *
+     * # Returns
+     * [`MobilePasskeyAssertion`] or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `assertPasskeyCredential`(`itemId`: kotlin.String, `requestOrigin`: kotlin.String, `rpId`: kotlin.String, `challengeB64url`: kotlin.String): MobilePasskeyAssertion {
+            return FfiConverterTypeMobilePasskeyAssertion.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assert_passkey_credential(
+        it, FfiConverterString.lower(`itemId`),FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`rpId`),FfiConverterString.lower(`challengeB64url`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Signs a WebAuthn assertion directly over `authenticatorData || client_data_hash` for OS
+     * APIs supplying a 32-byte `SHA-256(clientDataJSON)` (such as iOS 17+ `ASPasskeyCredentialRequest`).
+     *
+     * # Arguments
+     * * `item_id` - Target login item UUID string.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest.
+     *
+     * # Returns
+     * [`MobilePasskeyAssertion`] with `client_data_json_b64url` encoding `client_data_hash`.
+     */
+    @Throws(MobileVaultException::class)override fun `assertPasskeyWithClientDataHash`(`itemId`: kotlin.String, `requestOrigin`: kotlin.String, `rpId`: kotlin.String, `clientDataHash`: kotlin.ByteArray): MobilePasskeyAssertion {
+            return FfiConverterTypeMobilePasskeyAssertion.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assert_passkey_with_client_data_hash(
+        it, FfiConverterString.lower(`itemId`),FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`rpId`),FfiConverterByteArray.lower(`clientDataHash`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Assigns personal `item_id` into Shared Folder `folder_id` (or clones/tombstones back to
      * personal scope when `folder_id` is `None`) after verifying non-biometric human Step-Up
      * credentials (`Master Password + Device Key`).
@@ -3674,6 +4247,53 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_assign_item_to_shared_folder(
         it, FfiConverterString.lower(`currentMasterPassword`),FfiConverterString.lower(`itemId`),FfiConverterOptionalString.lower(`folderId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Authorizes a `60s` monotonic Step-Up lease for `item_id` after verifying device biometric
+     * split-secret slot material cryptographically against the open vault's DEK.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Protected item UUID string.
+     *
+     * # Returns
+     * * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `authorizeItemStepUpWithBiometric`(`itemId`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_authorize_item_step_up_with_biometric(
+        it, FfiConverterString.lower(`itemId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Authorizes a `60s` monotonic Step-Up lease for `item_id` using the human Master Password,
+     * screening pre-slot Distress PIN candidates before verifying the slot.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Protected item UUID string.
+     * * `master_password` - Active human Master Password.
+     *
+     * # Returns
+     * * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `authorizeItemStepUpWithPassword`(`itemId`: kotlin.String, `masterPassword`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_authorize_item_step_up_with_password(
+        it, FfiConverterString.lower(`itemId`),FfiConverterString.lower(`masterPassword`),_status)
 }
     }
     
@@ -3730,6 +4350,32 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_autofill_fill_credential(
         it, FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`itemId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Jetsam-safe AutoFill Extension delta sync: reads strictly `64`-byte outer locator prefixes,
+     * pulls and merges at most `max_new_shards.clamp(1, 16)` unseen personal `0x02` shards, and
+     * skips `0x04` attachment blobs and outbound pushes so AutoFill stays `< 20 MB` RAM.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `transport` - Active [`MobileBlindPoolTransport`].
+     * * `max_new_shards` - Maximum personal delta shards to pull (`1..=16`).
+     *
+     * # Returns
+     * * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `autofillQuickSync`(`transport`: MobileBlindPoolTransport, `maxNewShards`: kotlin.UInt): MobileSyncReport {
+            return FfiConverterTypeMobileSyncReport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_autofill_quick_sync(
+        it, FfiConverterTypeMobileBlindPoolTransport.lower(`transport`),FfiConverterUInt.lower(`maxNewShards`),_status)
 }
     }
     )
@@ -3994,9 +4640,38 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Connects an existing Vault Data Folder using its immutable 37-byte `CYQ1` Recovery Kit +
+     * Master Password and registers it as a new named mobile profile in `<state_dir>/profiles.json`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `display_name` - Profile display label (`1..=64` printable chars).
+     * * `transport` - Platform [`MobileBlindPoolTransport`] pointing at the Vault Data Folder.
+     * * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+     * * `master_password` - Current Master Password.
+     * * `enroll_biometric` - Whether to enroll a biometric split-secret slot.
+     *
+     * # Returns
+     * * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `connectVaultProfileWithCyq1`(`displayName`: kotlin.String, `transport`: MobileBlindPoolTransport, `recoveryQrCode`: kotlin.String, `masterPassword`: kotlin.String, `enrollBiometric`: kotlin.Boolean): MobileSyncReport {
+            return FfiConverterTypeMobileSyncReport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_connect_vault_profile_with_cyq1(
+        it, FfiConverterString.lower(`displayName`),FfiConverterTypeMobileBlindPoolTransport.lower(`transport`),FfiConverterString.lower(`recoveryQrCode`),FfiConverterString.lower(`masterPassword`),FfiConverterBoolean.lower(`enrollBiometric`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Connects this mobile device to an existing synced Vault Data Folder using the user's
      * immutable 37-byte `CYQ1` Recovery Kit and current Master Password, staging into a temporary
-     * `.vault` cache first and refusing unauthenticated overwrite when `primary.vault` already exists.
+     * `.vault` cache first and refusing unauthenticated overwrite when an active local `.vault`
+     * already exists.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
@@ -4014,6 +4689,121 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_connect_vault_with_cyq1(
         it, FfiConverterTypeMobileBlindPoolTransport.lower(`transport`),FfiConverterString.lower(`recoveryQrCode`),FfiConverterString.lower(`masterPassword`),FfiConverterBoolean.lower(`enrollBiometric`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Seals a vault item into a hybrid `X25519 + ML-KEM-1024` `CYDP1-` Coyote Drop token for a
+     * recipient Contact Card, enforcing `require_step_up` and Velocity Guard accounting.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Source vault item UUID string.
+     * * `recipient_contact_json` - Recipient `.coyote-contact` JSON string.
+     * * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+     * * `sender_note` - Optional short sender note (`<= 512` chars).
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropCreated)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `createCoyoteDropForContact`(`itemId`: kotlin.String, `recipientContactJson`: kotlin.String, `ttl`: MobileCoyoteDropTtl, `senderNote`: kotlin.String?): MobileCoyoteDropCreated {
+            return FfiConverterTypeMobileCoyoteDropCreated.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_coyote_drop_for_contact(
+        it, FfiConverterString.lower(`itemId`),FfiConverterString.lower(`recipientContactJson`),FfiConverterTypeMobileCoyoteDropTtl.lower(`ttl`),FfiConverterOptionalString.lower(`senderNote`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Seals a vault item into a passphrase-protected `CYDP1-` Coyote Drop token using a freshly
+     * generated 5-word EFF diceware passphrase, enforcing `require_step_up` and Velocity Guard.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `item_id` - Source vault item UUID string.
+     * * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+     * * `sender_note` - Optional short sender note (`<= 512` chars).
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropCreated)` with armored token + generated passphrase, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `createCoyoteDropWithPassphrase`(`itemId`: kotlin.String, `ttl`: MobileCoyoteDropTtl, `senderNote`: kotlin.String?): MobileCoyoteDropCreated {
+            return FfiConverterTypeMobileCoyoteDropCreated.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_coyote_drop_with_passphrase(
+        it, FfiConverterString.lower(`itemId`),FfiConverterTypeMobileCoyoteDropTtl.lower(`ttl`),FfiConverterOptionalString.lower(`senderNote`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Creates and stores a synced WebAuthn passkey bound to `request_origin`, rejecting
+     * duplicate `exclude_credential_ids`, bare public suffixes, and IP literals.
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `rp_name` - Relying Party display name.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     * * `user_name` - Account username / email.
+     * * `user_display_name` - Friendly display name.
+     * * `challenge_b64url` - Base64URL WebAuthn ceremony challenge.
+     * * `algorithm` - `"es256"` or `"eddsa"`.
+     * * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+     *
+     * # Returns
+     * [`MobileCreatedPasskey`] containing controller-built `clientDataJSON` and attestation.
+     */
+    @Throws(MobileVaultException::class)override fun `createPasskeyCredential`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `rpName`: kotlin.String, `userHandleB64url`: kotlin.String, `userName`: kotlin.String, `userDisplayName`: kotlin.String, `challengeB64url`: kotlin.String, `algorithm`: kotlin.String, `excludeCredentialIds`: List<kotlin.String>): MobileCreatedPasskey {
+            return FfiConverterTypeMobileCreatedPasskey.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_passkey_credential(
+        it, FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`rpId`),FfiConverterString.lower(`rpName`),FfiConverterString.lower(`userHandleB64url`),FfiConverterString.lower(`userName`),FfiConverterString.lower(`userDisplayName`),FfiConverterString.lower(`challengeB64url`),FfiConverterString.lower(`algorithm`),FfiConverterSequenceString.lower(`excludeCredentialIds`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Creates and stores a synced WebAuthn passkey bound directly to an OS-supplied 32-byte
+     * `client_data_hash` (for iOS 17+ `ASPasskeyCredentialRequest.clientDataHash`).
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin.
+     * * `rp_id` - Requested Relying Party ID.
+     * * `rp_name` - Relying Party display name.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     * * `user_name` - Account username / email.
+     * * `user_display_name` - Friendly display name.
+     * * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest from the OS.
+     * * `algorithm` - `"es256"` or `"eddsa"`.
+     * * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+     *
+     * # Returns
+     * [`MobileCreatedPasskey`] with `client_data_json_b64url` encoding `client_data_hash`.
+     */
+    @Throws(MobileVaultException::class)override fun `createPasskeyWithClientDataHash`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `rpName`: kotlin.String, `userHandleB64url`: kotlin.String, `userName`: kotlin.String, `userDisplayName`: kotlin.String, `clientDataHash`: kotlin.ByteArray, `algorithm`: kotlin.String, `excludeCredentialIds`: List<kotlin.String>): MobileCreatedPasskey {
+            return FfiConverterTypeMobileCreatedPasskey.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_passkey_with_client_data_hash(
+        it, FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`rpId`),FfiConverterString.lower(`rpName`),FfiConverterString.lower(`userHandleB64url`),FfiConverterString.lower(`userName`),FfiConverterString.lower(`userDisplayName`),FfiConverterByteArray.lower(`clientDataHash`),FfiConverterString.lower(`algorithm`),FfiConverterSequenceString.lower(`excludeCredentialIds`),_status)
 }
     }
     )
@@ -4118,8 +4908,8 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     
     /**
      * Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
-     * stamp inside [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the
-     * initial `512 KiB` blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is
+     * stamp inside [`MobileSecureStore`], registers it in `profiles.json`, optionally enrolls
+     * biometric AutoFill, publishes the initial `512 KiB` blind pool when `initial_transport` is
      * provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
      *
      * # Arguments
@@ -4138,6 +4928,35 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_vault(
         it, FfiConverterString.lower(`masterPassword`),FfiConverterString.lower(`deviceLabel`),FfiConverterBoolean.lower(`enrollBiometric`),FfiConverterOptionalTypeMobileBlindPoolTransport.lower(`initialTransport`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Creates a new named vault profile (up to `16` total profiles in `profiles.json`), seals a
+     * per-profile 512-bit Device Key in [`MobileSecureStore`], optionally enrolls biometrics and
+     * seeds `initial_transport` outside `self.inner`, and activates the new profile strictly after creation succeeds.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `display_name` - Profile display label (`1..=64` printable chars).
+     * * `master_password` - User's chosen Master Password.
+     * * `device_label` - Human-readable device label.
+     * * `enroll_biometric` - Whether to immediately enroll a biometric split-secret slot.
+     * * `initial_transport` - Optional [`MobileBlindPoolTransport`] to seed the Vault Data Folder.
+     *
+     * # Returns
+     * * `Ok(MobileVaultCreated)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `createVaultProfile`(`displayName`: kotlin.String, `masterPassword`: kotlin.String, `deviceLabel`: kotlin.String, `enrollBiometric`: kotlin.Boolean, `initialTransport`: MobileBlindPoolTransport?): MobileVaultCreated {
+            return FfiConverterTypeMobileVaultCreated.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_create_vault_profile(
+        it, FfiConverterString.lower(`displayName`),FfiConverterString.lower(`masterPassword`),FfiConverterString.lower(`deviceLabel`),FfiConverterBoolean.lower(`enrollBiometric`),FfiConverterOptionalTypeMobileBlindPoolTransport.lower(`initialTransport`),_status)
 }
     }
     )
@@ -4206,6 +5025,33 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_item(
         it, FfiConverterString.lower(`itemId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Removes local profile `profile_id` (and its local `.vault`, `.bio`, and OS keystore keys)
+     * without deleting any remote cloud `data_dir` files. Requires Master Password + Device Key
+     * authentication when the local `.vault` cache is intact, or `confirm_shredded_removal == true`
+     * strictly when the local cache is missing or proven shredded/unopenable.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string to delete locally.
+     * * `master_password` - Optional Master Password required for intact profiles.
+     * * `confirm_shredded_removal` - Required `true` when removing a shredded/missing profile.
+     *
+     * # Returns
+     * * `Ok(())` once local artifacts are wiped and removed from `profiles.json`.
+     */
+    @Throws(MobileVaultException::class)override fun `deleteLocalProfile`(`profileId`: kotlin.String, `masterPassword`: kotlin.String?, `confirmShreddedRemoval`: kotlin.Boolean)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_delete_local_profile(
+        it, FfiConverterString.lower(`profileId`),FfiConverterOptionalString.lower(`masterPassword`),FfiConverterBoolean.lower(`confirmShreddedRemoval`),_status)
 }
     }
     
@@ -4391,6 +5237,33 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_export_recovery_kit(
         it, FfiConverterString.lower(`currentMasterPassword`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Resolves the existing non-trashed `Login` item UUID matching `(rp_id, user_handle_b64url)`
+     * so mobile Step-Up prompts target the exact protected passkey account rather than guessing
+     * by username.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault controller.
+     * * `request_origin` - Verified caller web origin.
+     * * `rp_id` - Relying Party ID.
+     * * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+     *
+     * # Returns
+     * `Ok(Some(item_id))` when a matching passkey exists, `Ok(None)` otherwise, or `Err(...)`.
+     */
+    @Throws(MobileVaultException::class)override fun `findPasskeyItemIdForUserHandle`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String, `userHandleB64url`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_find_passkey_item_id_for_user_handle(
+        it, FfiConverterString.lower(`requestOrigin`),FfiConverterString.lower(`rpId`),FfiConverterString.lower(`userHandleB64url`),_status)
 }
     }
     )
@@ -4810,6 +5683,30 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Lists all locally registered mobile vault profiles from `<state_dir>/profiles.json` in
+     * `O(1)` (`0` SQLite decrypts), refreshing from disk when locked so Main App and AutoFill
+     * Extension stay synchronized.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `listProfiles`(): List<MobileProfileSummary> {
+            return FfiConverterSequenceTypeMobileProfileSummary.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_profiles(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Lists the owner and invited member roster for Shared Folder `folder_id`.
      *
      * # Arguments
@@ -4877,6 +5774,56 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Decrypts a `CYDP1-` Coyote Drop token. Passphrase-mode drops decrypt even while locked;
+     * PQC Contact Card drops require an unlocked vault.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `token` - Armored `CYDP1-...` string.
+     * * `passphrase` - Optional passphrase required for `mode = 2` drops.
+     *
+     * # Returns
+     * * `Ok(MobileCoyoteDropOpened)` or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `openCoyoteDrop`(`token`: kotlin.String, `passphrase`: kotlin.String?): MobileCoyoteDropOpened {
+            return FfiConverterTypeMobileCoyoteDropOpened.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_open_coyote_drop(
+        it, FfiConverterString.lower(`token`),FfiConverterOptionalString.lower(`passphrase`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists non-secret WebAuthn passkey assertion candidates matching `request_origin` and
+     * `rp_id` in `0` SQLite decrypts.
+     *
+     * # Arguments
+     * * `request_origin` - Verified web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     * * `allow_credential_ids` - Optional WebAuthn `allowCredentials` filter list.
+     *
+     * # Returns
+     * Matching [`MobilePasskeyCandidate`] entries, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `passkeyCandidatesForRp`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String?, `allowCredentialIds`: List<kotlin.String>): List<MobilePasskeyCandidate> {
+            return FfiConverterSequenceTypeMobilePasskeyCandidate.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_passkey_candidates_for_rp(
+        it, FfiConverterString.lower(`requestOrigin`),FfiConverterOptionalString.lower(`rpId`),FfiConverterSequenceString.lower(`allowCredentialIds`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Queries paginated, non-secret item summaries from the lazy `100k`-scale `MobileSummaryIndex`
      * using conjunctive token matching and `select_nth_unstable_by` partial sorting (`< 5 ms`,
      * `0` heap allocations per comparison, `0` SQLite decrypts on warm hits).
@@ -4932,15 +5879,39 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Renames a locally registered mobile profile in `<state_dir>/profiles.json`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string.
+     * * `new_display_name` - Validated replacement display name (`1..=64` printable chars).
+     *
+     * # Returns
+     * * `Ok(MobileProfileSummary)` updated entry, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `renameProfile`(`profileId`: kotlin.String, `newDisplayName`: kotlin.String): MobileProfileSummary {
+            return FfiConverterTypeMobileProfileSummary.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_rename_profile(
+        it, FfiConverterString.lower(`profileId`),FfiConverterString.lower(`newDisplayName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Authenticates `current_master_password` + 512-bit Device Key (screening pre-slot for any
-     * enrolled Distress PIN first) and resets the local mobile vault cache without touching `data_dir`.
+     * enrolled Distress PIN first) and resets the active local mobile profile without touching `data_dir`.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      * * `current_master_password` - Active human Master Password.
      *
      * # Returns
-     * * `Ok(())` once local credentials and `primary.vault` are removed, or `Err(MobileVaultError)`.
+     * * `Ok(())` once local credentials and `.vault` are removed, or `Err(MobileVaultError)`.
      */
     @Throws(MobileVaultException::class)override fun `resetLocalVault`(`currentMasterPassword`: kotlin.String)
         = 
@@ -4955,18 +5926,18 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
-     * Removes a post-Distress or provably unopenable `primary.vault` cache **strictly** when
-     * `primary.vault` exists on disk AND pre-authentication SQLite header/slot inspection +
+     * Removes a post-Distress or provably unopenable active `.vault` cache **strictly** when
+     * it exists on disk AND pre-authentication SQLite header/slot inspection +
      * [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
      * shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
-     * intact vault so [`Self::reset_local_vault`] is never weakened.
+     * intact vault.
      *
      * # Arguments
      * * `&self` - Mobile vault handle.
      *
      * # Returns
-     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no `primary.vault` exists,
-     * or `Err(MobileVaultError::AuthenticationFailed)` if `primary.vault` is still intact.
+     * * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no active profile exists,
+     * or `Err(MobileVaultError::AuthenticationFailed)` if the vault is still intact.
      */
     @Throws(MobileVaultException::class)override fun `resetShreddedLocalVault`()
         = 
@@ -5267,6 +6238,31 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Switches the active mobile profile to `profile_id`, flushing deferred WAL commits on any
+     * previously unlocked vault, bumping `session_epoch`, dropping all cached keys and summaries,
+     * persisting `active_profile_id` to `profiles.json`, and returning the new locked status.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `profile_id` - Registered profile UUID string to activate.
+     *
+     * # Returns
+     * * `Ok(MobileVaultStatus)` for the newly selected profile, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `switchProfile`(`profileId`: kotlin.String): MobileVaultStatus {
+            return FfiConverterTypeMobileVaultStatus.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_switch_profile(
+        it, FfiConverterString.lower(`profileId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Synchronizes the unlocked mobile vault against a local POSIX directory.
      *
      * # Arguments
@@ -5365,24 +6361,52 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Atomically moves a shared-folder file out to standalone personal scope (`folder_id = None`,
+     * `parent_id = None`) while tombstoning the original shared file UUID.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `file_id` - Shared file UUID string to unshare.
+     *
+     * # Returns
+     * * `Ok(String)` newly minted standalone personal file UUID string, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `unshareFileToPersonal`(`fileId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_file_to_personal(
+        it, FfiConverterString.lower(`fileId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Clones a shared-folder item (`item_id`) and any attached files into a fresh personal item
      * UUID (`folder_id = None`) and tombstones the original shared UUID (`delete_item`) so peers
      * converge cleanly over CRDT sync, gated behind human Step-Up authentication.
      *
+     * Atomically moves a shared-folder item and its active attachments out to personal scope
+     * (`folder_id = None`, preserving `require_step_up`), tombstoning the shared UUIDs. Per
+     * `ADR-006`, no password is required unless `existing.require_step_up == true` (in which case
+     * an active `60s` Step-Up lease is required).
+     *
      * # Arguments
      * * `&self` - Mobile vault handle.
-     * * `current_master_password` - Active human Master Password.
      * * `item_id` - Shared item UUID string to unshare.
      *
      * # Returns
      * * `Ok(String)` newly minted personal item UUID string, or `Err(MobileVaultError)`.
      */
-    @Throws(MobileVaultException::class)override fun `unshareItemToPersonal`(`currentMasterPassword`: kotlin.String, `itemId`: kotlin.String): kotlin.String {
+    @Throws(MobileVaultException::class)override fun `unshareItemToPersonal`(`itemId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(MobileVaultException) { _status ->
     UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_unshare_item_to_personal(
-        it, FfiConverterString.lower(`currentMasterPassword`),FfiConverterString.lower(`itemId`),_status)
+        it, FfiConverterString.lower(`itemId`),_status)
 }
     }
     )
@@ -5502,6 +6526,7 @@ data class MobileAutofillCandidate (
     var `username`: kotlin.String, 
     var `url`: kotlin.String?, 
     var `hasTotp`: kotlin.Boolean, 
+    var `requireStepUp`: kotlin.Boolean, 
     var `favorite`: kotlin.Boolean, 
     var `matchRank`: kotlin.String
 ) {
@@ -5521,6 +6546,7 @@ public object FfiConverterTypeMobileAutofillCandidate: FfiConverterRustBuffer<Mo
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
         )
     }
@@ -5531,6 +6557,7 @@ public object FfiConverterTypeMobileAutofillCandidate: FfiConverterRustBuffer<Mo
             FfiConverterString.allocationSize(value.`username`) +
             FfiConverterOptionalString.allocationSize(value.`url`) +
             FfiConverterBoolean.allocationSize(value.`hasTotp`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`) +
             FfiConverterBoolean.allocationSize(value.`favorite`) +
             FfiConverterString.allocationSize(value.`matchRank`)
     )
@@ -5541,6 +6568,7 @@ public object FfiConverterTypeMobileAutofillCandidate: FfiConverterRustBuffer<Mo
             FfiConverterString.write(value.`username`, buf)
             FfiConverterOptionalString.write(value.`url`, buf)
             FfiConverterBoolean.write(value.`hasTotp`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
             FfiConverterBoolean.write(value.`favorite`, buf)
             FfiConverterString.write(value.`matchRank`, buf)
     }
@@ -5704,6 +6732,171 @@ public object FfiConverterTypeMobileCompromisedItemView: FfiConverterRustBuffer<
             FfiConverterLong.write(value.`accessedAtUnix`, buf)
             FfiConverterString.write(value.`accessKind`, buf)
             FfiConverterBoolean.write(value.`rotatedSinceIncident`, buf)
+    }
+}
+
+
+
+/**
+ * Sealed `CYDP1-` Coyote Drop output returned to iOS and Android callers.
+ */
+data class MobileCoyoteDropCreated (
+    var `token`: kotlin.String, 
+    var `passphrase`: kotlin.String?, 
+    var `expiresAtUnix`: kotlin.Long
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileCoyoteDropCreated: FfiConverterRustBuffer<MobileCoyoteDropCreated> {
+    override fun read(buf: ByteBuffer): MobileCoyoteDropCreated {
+        return MobileCoyoteDropCreated(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileCoyoteDropCreated) = (
+            FfiConverterString.allocationSize(value.`token`) +
+            FfiConverterOptionalString.allocationSize(value.`passphrase`) +
+            FfiConverterLong.allocationSize(value.`expiresAtUnix`)
+    )
+
+    override fun write(value: MobileCoyoteDropCreated, buf: ByteBuffer) {
+            FfiConverterString.write(value.`token`, buf)
+            FfiConverterOptionalString.write(value.`passphrase`, buf)
+            FfiConverterLong.write(value.`expiresAtUnix`, buf)
+    }
+}
+
+
+
+/**
+ * Decrypted `CYDP1-` Coyote Drop payload opened on iOS or Android.
+ */
+data class MobileCoyoteDropOpened (
+    var `itemType`: MobileItemType, 
+    var `title`: kotlin.String, 
+    var `username`: kotlin.String, 
+    var `password`: kotlin.String, 
+    var `totp`: kotlin.String?, 
+    var `url`: kotlin.String?, 
+    var `notes`: kotlin.String?, 
+    var `senderNote`: kotlin.String?, 
+    var `createdAtUnix`: kotlin.Long, 
+    var `expiresAtUnix`: kotlin.Long
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer<MobileCoyoteDropOpened> {
+    override fun read(buf: ByteBuffer): MobileCoyoteDropOpened {
+        return MobileCoyoteDropOpened(
+            FfiConverterTypeMobileItemType.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileCoyoteDropOpened) = (
+            FfiConverterTypeMobileItemType.allocationSize(value.`itemType`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`username`) +
+            FfiConverterString.allocationSize(value.`password`) +
+            FfiConverterOptionalString.allocationSize(value.`totp`) +
+            FfiConverterOptionalString.allocationSize(value.`url`) +
+            FfiConverterOptionalString.allocationSize(value.`notes`) +
+            FfiConverterOptionalString.allocationSize(value.`senderNote`) +
+            FfiConverterLong.allocationSize(value.`createdAtUnix`) +
+            FfiConverterLong.allocationSize(value.`expiresAtUnix`)
+    )
+
+    override fun write(value: MobileCoyoteDropOpened, buf: ByteBuffer) {
+            FfiConverterTypeMobileItemType.write(value.`itemType`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`username`, buf)
+            FfiConverterString.write(value.`password`, buf)
+            FfiConverterOptionalString.write(value.`totp`, buf)
+            FfiConverterOptionalString.write(value.`url`, buf)
+            FfiConverterOptionalString.write(value.`notes`, buf)
+            FfiConverterOptionalString.write(value.`senderNote`, buf)
+            FfiConverterLong.write(value.`createdAtUnix`, buf)
+            FfiConverterLong.write(value.`expiresAtUnix`, buf)
+    }
+}
+
+
+
+/**
+ * Output produced by [`CoyoteMobileVault::create_passkey_credential`].
+ */
+data class MobileCreatedPasskey (
+    var `itemId`: kotlin.String, 
+    var `credentialIdB64url`: kotlin.String, 
+    var `userHandleB64url`: kotlin.String, 
+    var `clientDataJsonB64url`: kotlin.String, 
+    var `attestationObjectB64url`: kotlin.String, 
+    var `authenticatorDataB64url`: kotlin.String, 
+    var `publicKeyCoseB64url`: kotlin.String, 
+    var `algorithm`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileCreatedPasskey: FfiConverterRustBuffer<MobileCreatedPasskey> {
+    override fun read(buf: ByteBuffer): MobileCreatedPasskey {
+        return MobileCreatedPasskey(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileCreatedPasskey) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterString.allocationSize(value.`credentialIdB64url`) +
+            FfiConverterString.allocationSize(value.`userHandleB64url`) +
+            FfiConverterString.allocationSize(value.`clientDataJsonB64url`) +
+            FfiConverterString.allocationSize(value.`attestationObjectB64url`) +
+            FfiConverterString.allocationSize(value.`authenticatorDataB64url`) +
+            FfiConverterString.allocationSize(value.`publicKeyCoseB64url`) +
+            FfiConverterString.allocationSize(value.`algorithm`)
+    )
+
+    override fun write(value: MobileCreatedPasskey, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterString.write(value.`credentialIdB64url`, buf)
+            FfiConverterString.write(value.`userHandleB64url`, buf)
+            FfiConverterString.write(value.`clientDataJsonB64url`, buf)
+            FfiConverterString.write(value.`attestationObjectB64url`, buf)
+            FfiConverterString.write(value.`authenticatorDataB64url`, buf)
+            FfiConverterString.write(value.`publicKeyCoseB64url`, buf)
+            FfiConverterString.write(value.`algorithm`, buf)
     }
 }
 
@@ -6310,6 +7503,10 @@ data class MobileItemDetail (
     var `url`: kotlin.String?, 
     var `notes`: kotlin.String?, 
     var `hasTotp`: kotlin.Boolean, 
+    var `hasPasskey`: kotlin.Boolean, 
+    var `passkeyRpId`: kotlin.String?, 
+    var `passkeyUserName`: kotlin.String?, 
+    var `requireStepUp`: kotlin.Boolean, 
     var `favorite`: kotlin.Boolean, 
     var `personalFolderId`: kotlin.String?, 
     var `folderId`: kotlin.String?, 
@@ -6345,6 +7542,10 @@ public object FfiConverterTypeMobileItemDetail: FfiConverterRustBuffer<MobileIte
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterSequenceTypeMobileCustomField.read(buf),
@@ -6367,6 +7568,10 @@ public object FfiConverterTypeMobileItemDetail: FfiConverterRustBuffer<MobileIte
             FfiConverterOptionalString.allocationSize(value.`url`) +
             FfiConverterOptionalString.allocationSize(value.`notes`) +
             FfiConverterBoolean.allocationSize(value.`hasTotp`) +
+            FfiConverterBoolean.allocationSize(value.`hasPasskey`) +
+            FfiConverterOptionalString.allocationSize(value.`passkeyRpId`) +
+            FfiConverterOptionalString.allocationSize(value.`passkeyUserName`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`) +
             FfiConverterBoolean.allocationSize(value.`favorite`) +
             FfiConverterOptionalString.allocationSize(value.`personalFolderId`) +
             FfiConverterOptionalString.allocationSize(value.`folderId`) +
@@ -6391,6 +7596,10 @@ public object FfiConverterTypeMobileItemDetail: FfiConverterRustBuffer<MobileIte
             FfiConverterOptionalString.write(value.`url`, buf)
             FfiConverterOptionalString.write(value.`notes`, buf)
             FfiConverterBoolean.write(value.`hasTotp`, buf)
+            FfiConverterBoolean.write(value.`hasPasskey`, buf)
+            FfiConverterOptionalString.write(value.`passkeyRpId`, buf)
+            FfiConverterOptionalString.write(value.`passkeyUserName`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
             FfiConverterBoolean.write(value.`favorite`, buf)
             FfiConverterOptionalString.write(value.`personalFolderId`, buf)
             FfiConverterOptionalString.write(value.`folderId`, buf)
@@ -6422,6 +7631,7 @@ data class MobileItemInput (
     var `totpUri`: kotlin.String?, 
     var `clearTotp`: kotlin.Boolean, 
     var `favorite`: kotlin.Boolean, 
+    var `requireStepUp`: kotlin.Boolean, 
     var `personalFolderId`: kotlin.String?, 
     var `folderId`: kotlin.String?, 
     var `stepUpMasterPassword`: kotlin.String?, 
@@ -6452,6 +7662,7 @@ public object FfiConverterTypeMobileItemInput: FfiConverterRustBuffer<MobileItem
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -6475,6 +7686,7 @@ public object FfiConverterTypeMobileItemInput: FfiConverterRustBuffer<MobileItem
             FfiConverterOptionalString.allocationSize(value.`totpUri`) +
             FfiConverterBoolean.allocationSize(value.`clearTotp`) +
             FfiConverterBoolean.allocationSize(value.`favorite`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`) +
             FfiConverterOptionalString.allocationSize(value.`personalFolderId`) +
             FfiConverterOptionalString.allocationSize(value.`folderId`) +
             FfiConverterOptionalString.allocationSize(value.`stepUpMasterPassword`) +
@@ -6497,6 +7709,7 @@ public object FfiConverterTypeMobileItemInput: FfiConverterRustBuffer<MobileItem
             FfiConverterOptionalString.write(value.`totpUri`, buf)
             FfiConverterBoolean.write(value.`clearTotp`, buf)
             FfiConverterBoolean.write(value.`favorite`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
             FfiConverterOptionalString.write(value.`personalFolderId`, buf)
             FfiConverterOptionalString.write(value.`folderId`, buf)
             FfiConverterOptionalString.write(value.`stepUpMasterPassword`, buf)
@@ -6526,6 +7739,10 @@ data class MobileItemSummary (
     var `favorite`: kotlin.Boolean, 
     var `hasPassword`: kotlin.Boolean, 
     var `hasTotp`: kotlin.Boolean, 
+    var `hasPasskey`: kotlin.Boolean, 
+    var `passkeyRpId`: kotlin.String?, 
+    var `passkeyUserName`: kotlin.String?, 
+    var `requireStepUp`: kotlin.Boolean, 
     var `personalFolderId`: kotlin.String?, 
     var `folderId`: kotlin.String?, 
     var `attachmentCount`: kotlin.UInt, 
@@ -6554,6 +7771,10 @@ public object FfiConverterTypeMobileItemSummary: FfiConverterRustBuffer<MobileIt
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
@@ -6575,6 +7796,10 @@ public object FfiConverterTypeMobileItemSummary: FfiConverterRustBuffer<MobileIt
             FfiConverterBoolean.allocationSize(value.`favorite`) +
             FfiConverterBoolean.allocationSize(value.`hasPassword`) +
             FfiConverterBoolean.allocationSize(value.`hasTotp`) +
+            FfiConverterBoolean.allocationSize(value.`hasPasskey`) +
+            FfiConverterOptionalString.allocationSize(value.`passkeyRpId`) +
+            FfiConverterOptionalString.allocationSize(value.`passkeyUserName`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`) +
             FfiConverterOptionalString.allocationSize(value.`personalFolderId`) +
             FfiConverterOptionalString.allocationSize(value.`folderId`) +
             FfiConverterUInt.allocationSize(value.`attachmentCount`) +
@@ -6595,6 +7820,10 @@ public object FfiConverterTypeMobileItemSummary: FfiConverterRustBuffer<MobileIt
             FfiConverterBoolean.write(value.`favorite`, buf)
             FfiConverterBoolean.write(value.`hasPassword`, buf)
             FfiConverterBoolean.write(value.`hasTotp`, buf)
+            FfiConverterBoolean.write(value.`hasPasskey`, buf)
+            FfiConverterOptionalString.write(value.`passkeyRpId`, buf)
+            FfiConverterOptionalString.write(value.`passkeyUserName`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
             FfiConverterOptionalString.write(value.`personalFolderId`, buf)
             FfiConverterOptionalString.write(value.`folderId`, buf)
             FfiConverterUInt.write(value.`attachmentCount`, buf)
@@ -6618,6 +7847,7 @@ data class MobileLoginDetail (
     var `url`: kotlin.String?, 
     var `notes`: kotlin.String?, 
     var `hasTotp`: kotlin.Boolean, 
+    var `requireStepUp`: kotlin.Boolean, 
     var `favorite`: kotlin.Boolean, 
     var `tags`: List<kotlin.String>, 
     var `customFields`: List<MobileCustomField>
@@ -6641,6 +7871,7 @@ public object FfiConverterTypeMobileLoginDetail: FfiConverterRustBuffer<MobileLo
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterSequenceTypeMobileCustomField.read(buf),
         )
@@ -6655,6 +7886,7 @@ public object FfiConverterTypeMobileLoginDetail: FfiConverterRustBuffer<MobileLo
             FfiConverterOptionalString.allocationSize(value.`url`) +
             FfiConverterOptionalString.allocationSize(value.`notes`) +
             FfiConverterBoolean.allocationSize(value.`hasTotp`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`) +
             FfiConverterBoolean.allocationSize(value.`favorite`) +
             FfiConverterSequenceString.allocationSize(value.`tags`) +
             FfiConverterSequenceTypeMobileCustomField.allocationSize(value.`customFields`)
@@ -6669,6 +7901,7 @@ public object FfiConverterTypeMobileLoginDetail: FfiConverterRustBuffer<MobileLo
             FfiConverterOptionalString.write(value.`url`, buf)
             FfiConverterOptionalString.write(value.`notes`, buf)
             FfiConverterBoolean.write(value.`hasTotp`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
             FfiConverterBoolean.write(value.`favorite`, buf)
             FfiConverterSequenceString.write(value.`tags`, buf)
             FfiConverterSequenceTypeMobileCustomField.write(value.`customFields`, buf)
@@ -6772,6 +8005,108 @@ public object FfiConverterTypeMobileLookoutReport: FfiConverterRustBuffer<Mobile
 
 
 /**
+ * Output produced by [`CoyoteMobileVault::assert_passkey_credential`].
+ */
+data class MobilePasskeyAssertion (
+    var `credentialIdB64url`: kotlin.String, 
+    var `userHandleB64url`: kotlin.String, 
+    var `authenticatorDataB64url`: kotlin.String, 
+    var `clientDataJsonB64url`: kotlin.String, 
+    var `signatureB64url`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobilePasskeyAssertion: FfiConverterRustBuffer<MobilePasskeyAssertion> {
+    override fun read(buf: ByteBuffer): MobilePasskeyAssertion {
+        return MobilePasskeyAssertion(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobilePasskeyAssertion) = (
+            FfiConverterString.allocationSize(value.`credentialIdB64url`) +
+            FfiConverterString.allocationSize(value.`userHandleB64url`) +
+            FfiConverterString.allocationSize(value.`authenticatorDataB64url`) +
+            FfiConverterString.allocationSize(value.`clientDataJsonB64url`) +
+            FfiConverterString.allocationSize(value.`signatureB64url`)
+    )
+
+    override fun write(value: MobilePasskeyAssertion, buf: ByteBuffer) {
+            FfiConverterString.write(value.`credentialIdB64url`, buf)
+            FfiConverterString.write(value.`userHandleB64url`, buf)
+            FfiConverterString.write(value.`authenticatorDataB64url`, buf)
+            FfiConverterString.write(value.`clientDataJsonB64url`, buf)
+            FfiConverterString.write(value.`signatureB64url`, buf)
+    }
+}
+
+
+
+/**
+ * Non-secret WebAuthn passkey candidate matched with `0` SQLite decrypts for mobile AutoFill.
+ */
+data class MobilePasskeyCandidate (
+    var `itemId`: kotlin.String, 
+    var `title`: kotlin.String, 
+    var `username`: kotlin.String, 
+    var `rpId`: kotlin.String, 
+    var `credentialIdB64url`: kotlin.String, 
+    var `userName`: kotlin.String, 
+    var `requireStepUp`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer<MobilePasskeyCandidate> {
+    override fun read(buf: ByteBuffer): MobilePasskeyCandidate {
+        return MobilePasskeyCandidate(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobilePasskeyCandidate) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`username`) +
+            FfiConverterString.allocationSize(value.`rpId`) +
+            FfiConverterString.allocationSize(value.`credentialIdB64url`) +
+            FfiConverterString.allocationSize(value.`userName`) +
+            FfiConverterBoolean.allocationSize(value.`requireStepUp`)
+    )
+
+    override fun write(value: MobilePasskeyCandidate, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`username`, buf)
+            FfiConverterString.write(value.`rpId`, buf)
+            FfiConverterString.write(value.`credentialIdB64url`, buf)
+            FfiConverterString.write(value.`userName`, buf)
+            FfiConverterBoolean.write(value.`requireStepUp`, buf)
+    }
+}
+
+
+
+/**
  * Personal organizational folder summary projected to mobile UIs.
  */
 data class MobilePersonalFolderView (
@@ -6809,6 +8144,82 @@ public object FfiConverterTypeMobilePersonalFolderView: FfiConverterRustBuffer<M
             FfiConverterString.write(value.`name`, buf)
             FfiConverterULong.write(value.`revision`, buf)
             FfiConverterLong.write(value.`updatedAtUnix`, buf)
+    }
+}
+
+
+
+/**
+ * FFI-safe summary of a locally registered mobile vault profile (`<state_dir>/profiles.json`).
+ */
+data class MobileProfileSummary (
+    /**
+     * Stable profile UUID identifying `<state_dir>/vaults/<profile_id>.vault` and keystore keys.
+     */
+    var `profileId`: kotlin.String, 
+    /**
+     * Human-readable profile label (`1..=64` characters).
+     */
+    var `displayName`: kotlin.String, 
+    /**
+     * Active 64-character lowercase hex blind sync channel ID, if known.
+     */
+    var `blindChannelId`: kotlin.String?, 
+    /**
+     * Unix timestamp (seconds) recording when this profile was last opened or unlocked.
+     */
+    var `lastOpenedUnix`: kotlin.Long, 
+    /**
+     * Whether the profile's local `.vault` cache file currently exists and is non-empty.
+     */
+    var `vaultExists`: kotlin.Boolean, 
+    /**
+     * Whether this profile is currently locked behind the Velocity Guard flag.
+     */
+    var `harvestLocked`: kotlin.Boolean, 
+    /**
+     * Whether this profile is the currently active profile in `profiles.json`.
+     */
+    var `isActive`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileProfileSummary: FfiConverterRustBuffer<MobileProfileSummary> {
+    override fun read(buf: ByteBuffer): MobileProfileSummary {
+        return MobileProfileSummary(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileProfileSummary) = (
+            FfiConverterString.allocationSize(value.`profileId`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterOptionalString.allocationSize(value.`blindChannelId`) +
+            FfiConverterLong.allocationSize(value.`lastOpenedUnix`) +
+            FfiConverterBoolean.allocationSize(value.`vaultExists`) +
+            FfiConverterBoolean.allocationSize(value.`harvestLocked`) +
+            FfiConverterBoolean.allocationSize(value.`isActive`)
+    )
+
+    override fun write(value: MobileProfileSummary, buf: ByteBuffer) {
+            FfiConverterString.write(value.`profileId`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterOptionalString.write(value.`blindChannelId`, buf)
+            FfiConverterLong.write(value.`lastOpenedUnix`, buf)
+            FfiConverterBoolean.write(value.`vaultExists`, buf)
+            FfiConverterBoolean.write(value.`harvestLocked`, buf)
+            FfiConverterBoolean.write(value.`isActive`, buf)
     }
 }
 
@@ -6958,7 +8369,8 @@ data class MobileSshKeyDetails (
     var `publicKey`: kotlin.String, 
     var `privateKey`: kotlin.String, 
     var `fingerprint`: kotlin.String?, 
-    var `keyType`: kotlin.String?
+    var `keyType`: kotlin.String?, 
+    var `sshAgentEnabled`: kotlin.Boolean
 ) {
     
     companion object
@@ -6974,6 +8386,7 @@ public object FfiConverterTypeMobileSshKeyDetails: FfiConverterRustBuffer<Mobile
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -6981,7 +8394,8 @@ public object FfiConverterTypeMobileSshKeyDetails: FfiConverterRustBuffer<Mobile
             FfiConverterString.allocationSize(value.`publicKey`) +
             FfiConverterString.allocationSize(value.`privateKey`) +
             FfiConverterOptionalString.allocationSize(value.`fingerprint`) +
-            FfiConverterOptionalString.allocationSize(value.`keyType`)
+            FfiConverterOptionalString.allocationSize(value.`keyType`) +
+            FfiConverterBoolean.allocationSize(value.`sshAgentEnabled`)
     )
 
     override fun write(value: MobileSshKeyDetails, buf: ByteBuffer) {
@@ -6989,6 +8403,7 @@ public object FfiConverterTypeMobileSshKeyDetails: FfiConverterRustBuffer<Mobile
             FfiConverterString.write(value.`privateKey`, buf)
             FfiConverterOptionalString.write(value.`fingerprint`, buf)
             FfiConverterOptionalString.write(value.`keyType`, buf)
+            FfiConverterBoolean.write(value.`sshAgentEnabled`, buf)
     }
 }
 
@@ -7291,6 +8706,41 @@ public object FfiConverterTypeMobileAliasKind: FfiConverterRustBuffer<MobileAlia
 
 
 /**
+ * Expiry lifetime options for serverless `CYDP1-` Coyote Drop shares.
+ */
+
+enum class MobileCoyoteDropTtl {
+    
+    ONE_HOUR,
+    TWENTY_FOUR_HOURS,
+    SEVEN_DAYS,
+    THIRTY_DAYS;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileCoyoteDropTtl: FfiConverterRustBuffer<MobileCoyoteDropTtl> {
+    override fun read(buf: ByteBuffer) = try {
+        MobileCoyoteDropTtl.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: MobileCoyoteDropTtl) = 4UL
+
+    override fun write(value: MobileCoyoteDropTtl, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
  * FFI-safe vault item category enum.
  */
 
@@ -7510,6 +8960,15 @@ sealed class MobileVaultException: kotlin.Exception() {
     }
     
     /**
+     * Item requires per-item Step-Up authentication before access, mutation, or sharing.
+     */
+    class StepUpRequired(
+        ) : MobileVaultException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
      * Caller supplied malformed parameters, paths, or origin strings.
      */
     class InvalidInput(
@@ -7580,17 +9039,18 @@ public object FfiConverterTypeMobileVaultError : FfiConverterRustBuffer<MobileVa
         return when(buf.getInt()) {
             1 -> MobileVaultException.AuthenticationFailed()
             2 -> MobileVaultException.HarvestLocked()
-            3 -> MobileVaultException.InvalidInput(
+            3 -> MobileVaultException.StepUpRequired()
+            4 -> MobileVaultException.InvalidInput(
                 FfiConverterString.read(buf),
                 )
-            4 -> MobileVaultException.NotFound()
-            5 -> MobileVaultException.UpdateRequired(
+            5 -> MobileVaultException.NotFound()
+            6 -> MobileVaultException.UpdateRequired(
                 FfiConverterUInt.read(buf),
                 )
-            6 -> MobileVaultException.Storage(
+            7 -> MobileVaultException.Storage(
                 FfiConverterString.read(buf),
                 )
-            7 -> MobileVaultException.Network(
+            8 -> MobileVaultException.Network(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -7604,6 +9064,10 @@ public object FfiConverterTypeMobileVaultError : FfiConverterRustBuffer<MobileVa
                 4UL
             )
             is MobileVaultException.HarvestLocked -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is MobileVaultException.StepUpRequired -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -7644,27 +9108,31 @@ public object FfiConverterTypeMobileVaultError : FfiConverterRustBuffer<MobileVa
                 buf.putInt(2)
                 Unit
             }
-            is MobileVaultException.InvalidInput -> {
+            is MobileVaultException.StepUpRequired -> {
                 buf.putInt(3)
+                Unit
+            }
+            is MobileVaultException.InvalidInput -> {
+                buf.putInt(4)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is MobileVaultException.NotFound -> {
-                buf.putInt(4)
+                buf.putInt(5)
                 Unit
             }
             is MobileVaultException.UpdateRequired -> {
-                buf.putInt(5)
+                buf.putInt(6)
                 FfiConverterUInt.write(value.`objectBytes`, buf)
                 Unit
             }
             is MobileVaultException.Storage -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is MobileVaultException.Network -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
@@ -8318,6 +9786,38 @@ public object FfiConverterOptionalTypeMobileIdentityDetails: FfiConverterRustBuf
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeMobileProfileSummary: FfiConverterRustBuffer<MobileProfileSummary?> {
+    override fun read(buf: ByteBuffer): MobileProfileSummary? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileProfileSummary.read(buf)
+    }
+
+    override fun allocationSize(value: MobileProfileSummary?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileProfileSummary.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileProfileSummary?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileProfileSummary.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeMobileSshKeyDetails: FfiConverterRustBuffer<MobileSshKeyDetails?> {
     override fun read(buf: ByteBuffer): MobileSshKeyDetails? {
         if (buf.get().toInt() == 0) {
@@ -8778,6 +10278,34 @@ public object FfiConverterSequenceTypeMobileLookoutFinding: FfiConverterRustBuff
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeMobilePasskeyCandidate: FfiConverterRustBuffer<List<MobilePasskeyCandidate>> {
+    override fun read(buf: ByteBuffer): List<MobilePasskeyCandidate> {
+        val len = buf.getInt()
+        return List<MobilePasskeyCandidate>(len) {
+            FfiConverterTypeMobilePasskeyCandidate.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MobilePasskeyCandidate>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMobilePasskeyCandidate.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MobilePasskeyCandidate>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMobilePasskeyCandidate.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeMobilePersonalFolderView: FfiConverterRustBuffer<List<MobilePersonalFolderView>> {
     override fun read(buf: ByteBuffer): List<MobilePersonalFolderView> {
         val len = buf.getInt()
@@ -8796,6 +10324,34 @@ public object FfiConverterSequenceTypeMobilePersonalFolderView: FfiConverterRust
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeMobilePersonalFolderView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMobileProfileSummary: FfiConverterRustBuffer<List<MobileProfileSummary>> {
+    override fun read(buf: ByteBuffer): List<MobileProfileSummary> {
+        val len = buf.getInt()
+        return List<MobileProfileSummary>(len) {
+            FfiConverterTypeMobileProfileSummary.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MobileProfileSummary>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMobileProfileSummary.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MobileProfileSummary>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMobileProfileSummary.write(it, buf)
         }
     }
 }
@@ -8855,4 +10411,24 @@ public object FfiConverterSequenceTypeMobileSharedFolderView: FfiConverterRustBu
         }
     }
 }
+        /**
+         * Canonicalizes a web autofill origin via `vault-core`'s UTS #46 IDNA2008 parser, strictly
+         * accepting `https://` and loopback `http://` web origins and rejecting `android://` package URIs
+         * so iOS and Android browser `webDomain` checks share one canonical implementation.
+         *
+         * # Arguments
+         * * `raw_origin` - Raw web URL or origin string (e.g. `https://münchen.de/login`).
+         *
+         * # Returns
+         * * `Some(canonical_origin)` (e.g. `https://xn--mnchen-3ya.de`) when valid, or `None`.
+         */ fun `canonicalizeAutofillOrigin`(`rawOrigin`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_func_canonicalize_autofill_origin(
+        FfiConverterString.lower(`rawOrigin`),_status)
+}
+    )
+    }
+    
+
 

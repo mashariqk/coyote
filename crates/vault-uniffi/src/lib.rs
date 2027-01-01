@@ -32,7 +32,7 @@ pub mod keystore;
 pub mod mobile_sync;
 pub mod models;
 
-pub use controller::CoyoteMobileVault;
+pub use controller::{CoyoteMobileVault, canonicalize_autofill_origin};
 pub use models::{
     MobileAliasKind, MobileApiCredentialDetails, MobileAutofillCandidate, MobileAutofillCredential,
     MobileBlindPoolTransport, MobileCardDetails, MobileCompromisedItemView, MobileCustomField,

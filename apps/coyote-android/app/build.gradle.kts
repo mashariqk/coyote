@@ -9,14 +9,14 @@ plugins {
 
 android {
     namespace = "com.coyotevault.android"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.coyotevault.android"
         minSdk = 28
-        targetSdk = 35
-        versionCode = 209
-        versionName = "0.2.9"
+        targetSdk = 36
+        versionCode = 210
+        versionName = "0.2.10"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -54,8 +54,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
-    implementation("androidx.documentfile:documentfile:1.0.1")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

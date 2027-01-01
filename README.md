@@ -23,7 +23,7 @@ Most password managers force a trade-off between **hosted SaaS convenience** (tr
 - **Built for the Infostealer & Rogue-Agent Era:** No full decrypted vault blob ever sits in RAM. `coyoted` pins keys in `mlock`/`VirtualLock` pages, decrypts a single record on demand, signals secret reads with a configurable `2s` amber menu-bar/tray ring and subtle OS system chime, and **cold-locks before secret #10 in 10 seconds**—saving encrypted forensics so you know which 9 items to rotate.
 - **Post-Quantum & Key-Committed Today:** `XChaCha20-Poly1305` per-row and per-chunk encryption with `BLAKE3` key commitments, `256 MiB` `Argon2id` paired with a mandatory 512-bit Device Key (`.key` sealed in macOS Keychain, Windows DPAPI, or Linux Secret Service), additive YubiKey/FIDO2 presence, and hybrid **`X25519` + `ML-KEM-1024` (FIPS 203)** shared folders.
 - **Physical Coercion Defense, Reprint-Free Paper Kit & Trusted Contacts:** An optional **Emergency Distress PIN** wipes local keychain secrets, biometric split-keys, and `.key` files and shreds SQLite cache headers—while leaving your synced Vault Data Folder untouched for clean-device recovery. Your printed 37-byte **`CYQ1` Recovery Kit** holds zero password oracle and remains valid across Master Password changes, and optional **`M-of-N` Trusted Contact Emergency Recovery** (`2-of-3` with a `48h` timer or `1-of-1` partner mode) recovers total credential + paper-kit loss without ever trusting contacts with vault data.
-- **Built-In Privacy & Developer Stack:** Native **SimpleLogin** email alias creation, **Have I Been Pwned (HIBP)** `k`-anonymity or 100% offline raw-dump breach audits, live RFC 6238 TOTP 2FA, SSH key generation/inspection, and encrypted attachments up to **12 MB**.
+- **Built-In Privacy & Developer Stack:** Native **SimpleLogin** email alias creation, **Have I Been Pwned (HIBP)** `k`-anonymity or 100% offline raw-dump breach audits, live RFC 6238 TOTP 2FA, **synced WebAuthn passkeys** (`ES256`/`EdDSA` across Chrome, Firefox, iOS, and Android), a built-in **zero-knowledge OpenSSH `ssh-agent`** (`Ed25519`, `P-256`, `P-384`), serverless **`CYDP1-` Coyote Drop** encrypted secret sharing, multi-vault mobile profiles, SSH key generation/inspection, and encrypted attachments up to **12 MB**.
 - **`O(1)` at 100,000+ Items & Zero Lock-In:** Primary-key delta sync and `O(1)` single-item mutations scale cleanly past 50k–131k items, with built-in KeePass (`.kdbx` v3/v4) and 1Password (`.1pux`) import and export.
 
 ---
@@ -71,10 +71,10 @@ Even if you lose every enrolled device, forget your Master Password, **and** los
 
 Download the installer for your platform from [GitHub Releases](https://github.com/mashariqk/coyote/releases). Each single-file package bundles **Coyote Vault**, the background daemon (`coyoted`), the Native Messaging browser bridge (`coyote-nm-host`), and the full-hardware `coyote` CLI together with zero binary juggling:
 
-- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.9-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **macOS (Intel):** `coyote-v0.2.9-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
-- **Windows (x86_64):** `coyote-v0.2.9-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
-- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.9-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.9-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
+- **macOS (Apple Silicon M1–M4+):** `coyote-v0.2.10-aarch64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **macOS (Intel):** `coyote-v0.2.10-x86_64-apple-darwin.dmg` (signed & Apple-notarized; drag **Coyote Vault** to `/Applications`)
+- **Windows (x86_64):** `coyote-v0.2.10-x86_64-pc-windows-msvc-setup.exe` (per-user installer into `%LOCALAPPDATA%\Programs\Coyote Vault` with Start Menu and Desktop shortcuts; no administrator prompt required)
+- **Linux (Debian / Ubuntu `.deb`):** `coyote-v0.2.10-x86_64-unknown-linux-gnu.deb` or `coyote-v0.2.10-aarch64-unknown-linux-gnu.deb` (`sudo apt install ./coyote-*.deb`, installing `/usr/bin/coyote-vault`, `/usr/bin/coyote`, `/usr/bin/coyote-nm-host`, bundled `coyoted`, and the desktop launcher)
 
 On macOS, to expose the bundled `coyote` CLI on your terminal `PATH`:
 
@@ -127,7 +127,7 @@ bash scripts/package-linux-deb.sh --build
 
 ### Browser Extensions (Chrome / Brave / Edge / Arc / Vivaldi & Firefox / LibreWolf)
 
-Pre-built extension archives (`coyote-v0.2.9-chrome-extension.zip` and `coyote-v0.2.9-firefox-extension.xpi`) are attached to every [GitHub Release](https://github.com/mashariqk/coyote/releases), or you can generate ready-to-load unpacked bundles and archives locally from source:
+Pre-built extension archives (`coyote-v0.2.10-chrome-extension.zip` and `coyote-v0.2.10-firefox-extension.xpi`) are attached to every [GitHub Release](https://github.com/mashariqk/coyote/releases), or you can generate ready-to-load unpacked bundles and archives locally from source:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -138,7 +138,7 @@ bash scripts/package-browser-extensions.sh
 ```
 
 1. **Load & Register in Chrome / Chromium / Brave / Edge / Arc / Vivaldi:**
-   - Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `target/extensions/coyote-chrome-extension` (or an extracted `coyote-v0.2.9-chrome-extension.zip` folder).
+   - Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `target/extensions/coyote-chrome-extension` (or an extracted `coyote-v0.2.10-chrome-extension.zip` folder).
    - Copy the 32-character **Extension ID** shown on the extension card (or click **Copy Extension ID** inside the Coyote toolbar popup).
    - Register the Native Messaging host either in **Coyote Desktop** (`⌘,` / `Ctrl+,` -> **Browser Extension** -> paste the Extension ID -> **Install Native Host**) or via CLI:
      ```bash
@@ -298,8 +298,8 @@ Verify downloaded release installers and archives before running:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify coyote-v0.2.9-aarch64-apple-darwin.dmg -R mashariqk/coyote
-gh attestation verify coyote-v0.2.9-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
+gh attestation verify coyote-v0.2.10-aarch64-apple-darwin.dmg -R mashariqk/coyote
+gh attestation verify coyote-v0.2.10-x86_64-unknown-linux-musl.tar.gz -R mashariqk/coyote
 ```
 
 <details>

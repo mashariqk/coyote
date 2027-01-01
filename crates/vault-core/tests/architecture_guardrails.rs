@@ -109,6 +109,39 @@ fn read_lf(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap().replace("\r\n", "\n")
 }
 
+fn read_module_tree_lf(root_file: PathBuf, subdir: PathBuf) -> String {
+    let mut parts = Vec::new();
+    if root_file.is_file() {
+        parts.push(read_lf(&root_file));
+    }
+    if subdir.is_dir() {
+        let mut sub_files = rust_files(&subdir);
+        sub_files.sort();
+        for p in sub_files {
+            parts.push(read_lf(&p));
+        }
+    }
+    parts.join("\n")
+}
+
+fn read_js_tree_lf(root_file: PathBuf, subdir: PathBuf) -> String {
+    let mut parts = Vec::new();
+    if root_file.is_file() {
+        parts.push(read_lf(&root_file));
+    }
+    if subdir.is_dir() {
+        let mut sub_files: Vec<PathBuf> = all_files(&subdir)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "js"))
+            .collect();
+        sub_files.sort();
+        for p in sub_files {
+            parts.push(read_lf(&p));
+        }
+    }
+    parts.join("\n")
+}
+
 fn assert_spdx(path: &Path) {
     let source = read_lf(path);
     assert!(source.starts_with(COPYRIGHT), "missing copyright: {path:?}");
@@ -547,7 +580,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         let source = read_lf(&path);
         assert_eq!(source.matches("unsafe {").count(), 0, "{path:?}");
     }
-    let desktop_lib = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
+    let desktop_lib = read_module_tree_lf(
+        root.join("apps/coyote-desktop/src-tauri/src/lib.rs"),
+        root.join("apps/coyote-desktop/src-tauri/src"),
+    );
     assert!(desktop_lib.contains("#![forbid(unsafe_code)]"));
     for path in rust_files(&root.join("apps/coyote-desktop/src-tauri/src")) {
         assert_spdx(&path);
@@ -638,7 +674,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             assert!(!source.contains(forbidden), "{forbidden} found in {path:?}");
         }
     }
-    let frontend = read_lf(root.join("apps/coyote-desktop/ui/app.js"));
+    let frontend = read_js_tree_lf(
+        root.join("apps/coyote-desktop/ui/app.js"),
+        root.join("apps/coyote-desktop/ui/modules"),
+    );
     assert!(!frontend.contains("status.status.state"));
     assert!(frontend.contains("return status.state;"));
     assert!(!frontend.contains("byId(\"current-keyfile-note\").textContent"));
@@ -697,7 +736,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     assert!(protocol_source.contains("RetrievePendingRecoveryKit"));
     assert!(protocol_source.contains("FinalizeRecoveryKitRotation"));
     assert!(protocol_source.contains("recent_secret_targets_in_window"));
-    let ipc_source = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
+    let ipc_source = read_module_tree_lf(
+        root.join("crates/vault-daemon/src/ipc.rs"),
+        root.join("crates/vault-daemon/src/ipc"),
+    );
     assert!(!ipc_source.contains("resolve_path_preserving_leaf"));
     assert!(ipc_source.contains("require_human_step_up_for_shared_boundary"));
     assert!(ipc_source.contains("status_posture("));
@@ -707,7 +749,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     let daemon_integrations = read_lf(root.join("crates/vault-daemon/src/integrations.rs"));
     assert!(!daemon_integrations.contains("BTreeSet<[u8; 20]>"));
     assert!(!daemon_integrations.contains("BTreeMap<String"));
-    let core_storage_source = read_lf(root.join("crates/vault-core/src/storage.rs"));
+    let core_storage_source = read_module_tree_lf(
+        root.join("crates/vault-core/src/storage.rs"),
+        root.join("crates/vault-core/src/storage"),
+    );
     assert!(core_storage_source.contains("PRAGMA fullfsync = ON;"));
     assert!(core_storage_source.contains("PRAGMA checkpoint_fullfsync = ON;"));
     assert!(core_storage_source.contains("pub fn prepare_recovery_kit_rotation("));
@@ -736,7 +781,10 @@ fn test_daemon_desktop_and_frontend_guardrails() {
     );
     let cli_source = read_lf(root.join("crates/vault-cli/src/main.rs"));
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
-    let bridge = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
+    let bridge = read_module_tree_lf(
+        root.join("apps/coyote-desktop/src-tauri/src/lib.rs"),
+        root.join("apps/coyote-desktop/src-tauri/src"),
+    );
     for (crate_label, strict_source) in [
         (
             "vault-daemon",
@@ -856,7 +904,7 @@ fn test_frontend_module_structure_and_consumer_features() {
     {
         assert!(ids.insert(id), "duplicate element id: {id}");
     }
-    let app = read_lf(ui.join("app.js"));
+    let app = read_js_tree_lf(ui.join("app.js"), ui.join("modules"));
     assert!(app.contains("function currentAuthArgs("));
     assert!(app.contains("document.querySelectorAll(\"[data-close-modal]\")"));
     for form in html.split("<form").skip(1) {
@@ -1077,7 +1125,7 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
                 .and_then(|line| line.strip_suffix('"'))
         })
         .unwrap();
-    assert_eq!(workspace_version, "0.2.9");
+    assert_eq!(workspace_version, "0.2.10");
     let ver_parts: Vec<u32> = workspace_version
         .split('.')
         .map(|part| part.parse::<u32>().unwrap())
@@ -1249,9 +1297,15 @@ fn test_ci_release_workflows_and_governance_files_stay_hardened() {
     assert!(ci.contains("android-app:"));
     assert!(ci.contains("*.pyc|*__pycache__*"));
     assert!(ci.contains("coyote-uniffi-bindgen"));
-    assert!(ci.contains("/usr/bin/swiftc -parse"));
+    assert!(ci.contains("ios-app:"));
+    assert!(ci.contains("/usr/bin/xcrun --sdk iphonesimulator swiftc -typecheck"));
+    assert!(ci.contains("platforms;android-36"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest]"));
-    assert!(!ci.contains("macos-latest"));
+    assert_eq!(
+        ci.matches("runs-on: macos-latest").count(),
+        1,
+        "only the dedicated ios-app typecheck job should run on macos-latest"
+    );
     assert!(
         ci.matches("--document-private-items").count() >= 3,
         "ci.yml must run cargo doc with --document-private-items across workspace, UniFFI, and desktop"
@@ -1493,7 +1547,10 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
     }
 
     // Enforce ADR-026 greenfield symmetry, epoch-bound background workers, Step-Up ordering, and UI epoch guards.
-    let core_storage = read_lf(root.join("crates/vault-core/src/storage.rs"));
+    let core_storage = read_module_tree_lf(
+        root.join("crates/vault-core/src/storage.rs"),
+        root.join("crates/vault-core/src/storage"),
+    );
     assert!(
         !core_storage.contains("unpopulated_legacy_trash")
             && !core_storage.contains("Unpopulated trash set"),
@@ -1520,7 +1577,10 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         "export_recovery_qr must verify current slot before unwrapping recovery_seed"
     );
 
-    let daemon_ipc = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
+    let daemon_ipc = read_module_tree_lf(
+        root.join("crates/vault-daemon/src/ipc.rs"),
+        root.join("crates/vault-daemon/src/ipc"),
+    );
     assert!(
         daemon_ipc.contains("struct SyncSessionBinding")
             && daemon_ipc.contains("ensure_sync_write_allowed")
@@ -1540,13 +1600,19 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && export_vault.contains("impl Drop for CollectedStructure"),
         "export_vault.rs must zero-wipe failed non-hardlink destinations and zeroize CollectedStructure on drop"
     );
-    let app_js = read_lf(root.join("apps/coyote-desktop/ui/app.js"));
+    let app_js = read_js_tree_lf(
+        root.join("apps/coyote-desktop/ui/app.js"),
+        root.join("apps/coyote-desktop/ui/modules"),
+    );
     assert!(
         app_js.contains("pending.epoch === workspaceEpoch")
             && app_js.contains("LINK_FILTER_DEBOUNCE_MS"),
         "ui/app.js must bind unsaved-draft continuations to workspaceEpoch and debounce link filter inputs"
     );
-    let tauri_lib = read_lf(root.join("apps/coyote-desktop/src-tauri/src/lib.rs"));
+    let tauri_lib = read_module_tree_lf(
+        root.join("apps/coyote-desktop/src-tauri/src/lib.rs"),
+        root.join("apps/coyote-desktop/src-tauri/src"),
+    );
     assert!(
         tauri_lib.contains("CHIME_PREVIEW_ACTIVE"),
         "src-tauri/src/lib.rs must coalesce overlapping preview_system_chime requests"
@@ -1640,7 +1706,10 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
             && core_storage.contains("fn read_header_manifest_stamps("),
         "vault-core must persist shared-folder dirty queues in CloudSyncState, expose O(|compromised|) breach candidate lookups, and probe inline vault_header stamps without reading overflow BLOBs"
     );
-    let daemon_ipc = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
+    let daemon_ipc = read_module_tree_lf(
+        root.join("crates/vault-daemon/src/ipc.rs"),
+        root.join("crates/vault-daemon/src/ipc"),
+    );
     let cli_main = read_lf(root.join("crates/vault-cli/src/main.rs"));
     assert!(
         daemon_biometrics.contains("pub fn create_new_external_user_file_sync(")
@@ -1947,63 +2016,97 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         }
     }
 
-    let app_js_path = root.join("apps/coyote-desktop/ui/app.js");
-    let app_js = read_lf(&app_js_path);
-    let app_lines: Vec<&str> = app_js.lines().collect();
-    assert!(
-        app_lines
-            .iter()
-            .take(40)
-            .any(|line| line.contains("Purpose:") || line.contains("File Purpose")),
-        "apps/coyote-desktop/ui/app.js must start with a descriptive file-level purpose header"
-    );
-    for (idx, line) in app_lines.iter().enumerate() {
-        let after_fn = line
-            .strip_prefix("function ")
-            .or_else(|| line.strip_prefix("async function "));
-        let Some(rest) = after_fn else {
-            continue;
-        };
-        let fn_name: String = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+    let mut js_targets = vec![root.join("apps/coyote-desktop/ui/app.js")];
+    let modules_dir = root.join("apps/coyote-desktop/ui/modules");
+    if modules_dir.is_dir() {
+        let mut module_files: Vec<PathBuf> = all_files(&modules_dir)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "js"))
             .collect();
-        if fn_name.is_empty() || !rest[fn_name.len()..].trim_start().starts_with('(') {
-            continue;
+        module_files.sort();
+        js_targets.extend(module_files);
+    }
+    let mut seen_js_fns: std::collections::HashMap<String, (String, usize)> =
+        std::collections::HashMap::new();
+    for js_path in js_targets {
+        let rel_js = js_path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let js_src = read_lf(&js_path);
+        let js_lines: Vec<&str> = js_src.lines().collect();
+        if js_path.parent() == Some(modules_dir.as_path()) {
+            assert!(
+                js_lines.len() <= 3_500,
+                "{rel_js} submodule length {} exceeds 3,500-line ceiling",
+                js_lines.len()
+            );
         }
         assert!(
-            idx > 0 && app_lines[idx - 1].trim().ends_with("*/"),
-            "apps/coyote-desktop/ui/app.js:{} top-level function `{fn_name}` is missing a `/** ... */` JSDoc block",
-            idx + 1
+            js_lines
+                .iter()
+                .take(40)
+                .any(|line| line.contains("Purpose:") || line.contains("File Purpose")),
+            "{rel_js} must start with a descriptive file-level purpose header"
         );
-        let mut cursor = idx - 1;
-        let mut block = Vec::new();
-        let mut found_open = false;
-        loop {
-            let trimmed = app_lines[cursor].trim();
-            block.push(trimmed);
-            if trimmed.starts_with("/**") {
-                found_open = true;
-                break;
+        for (idx, line) in js_lines.iter().enumerate() {
+            let trimmed_export = line.strip_prefix("export ").unwrap_or(line);
+            let after_fn = trimmed_export
+                .strip_prefix("function ")
+                .or_else(|| trimmed_export.strip_prefix("async function "));
+            let Some(rest) = after_fn else {
+                continue;
+            };
+            let fn_name: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if fn_name.is_empty() || !rest[fn_name.len()..].trim_start().starts_with('(') {
+                continue;
             }
-            if cursor == 0 {
-                break;
+            if let Some((prev_rel, prev_line)) =
+                seen_js_fns.insert(fn_name.clone(), (rel_js.clone(), idx + 1))
+            {
+                panic!(
+                    "{rel_js}:{} duplicate top-level JS function `{fn_name}` (first at {prev_rel}:{prev_line})",
+                    idx + 1
+                );
             }
-            cursor -= 1;
+            assert!(
+                idx > 0 && js_lines[idx - 1].trim().ends_with("*/"),
+                "{rel_js}:{} top-level function `{fn_name}` is missing a `/** ... */` JSDoc block",
+                idx + 1
+            );
+            let mut cursor = idx - 1;
+            let mut block = Vec::new();
+            let mut found_open = false;
+            loop {
+                let trimmed = js_lines[cursor].trim();
+                block.push(trimmed);
+                if trimmed.starts_with("/**") {
+                    found_open = true;
+                    break;
+                }
+                if cursor == 0 {
+                    break;
+                }
+                cursor -= 1;
+            }
+            assert!(
+                found_open,
+                "{rel_js}:{} malformed JSDoc block above `{fn_name}`",
+                idx + 1
+            );
+            block.reverse();
+            let blob = block.join("\n");
+            assert!(
+                (blob.contains("@param") || blob.contains("Inputs:"))
+                    && (blob.contains("@returns") || blob.contains("Outputs:")),
+                "{rel_js}:{} JSDoc for `{fn_name}` must document inputs (`@param` / `Inputs:`) and outputs (`@returns` / `Outputs:`)",
+                idx + 1
+            );
         }
-        assert!(
-            found_open,
-            "apps/coyote-desktop/ui/app.js:{} malformed JSDoc block above `{fn_name}`",
-            idx + 1
-        );
-        block.reverse();
-        let blob = block.join("\n");
-        assert!(
-            (blob.contains("@param") || blob.contains("Inputs:"))
-                && (blob.contains("@returns") || blob.contains("Outputs:")),
-            "apps/coyote-desktop/ui/app.js:{} JSDoc for `{fn_name}` must document inputs (`@param` / `Inputs:`) and outputs (`@returns` / `Outputs:`)",
-            idx + 1
-        );
     }
 
     for (rel_path, marker) in [
@@ -2078,7 +2181,10 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         crypto_src.contains("pub personal_folder_members_base64: String,"),
         "VaultRuntimeIndex.personal_folder_members_base64 must use a single packed binary-Base64 String"
     );
-    let ipc_src = read_lf(root.join("crates/vault-daemon/src/ipc.rs"));
+    let ipc_src = read_module_tree_lf(
+        root.join("crates/vault-daemon/src/ipc.rs"),
+        root.join("crates/vault-daemon/src/ipc"),
+    );
     assert!(
         ipc_src.contains("fn wait_for_inflight_sync_bounded(")
             && ipc_src.contains("struct SyncLockGuard<"),
@@ -2116,7 +2222,10 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             && !dmg_script.contains("/usr/bin/clang"),
         "package-macos-dmg.sh must stage the embedded build.rs Touch ID helper without invoking clang a second time"
     );
-    let storage_src = read_lf(root.join("crates/vault-core/src/storage.rs"));
+    let storage_src = read_module_tree_lf(
+        root.join("crates/vault-core/src/storage.rs"),
+        root.join("crates/vault-core/src/storage"),
+    );
     assert!(
         storage_src.contains("!self.personal_folder_ids.contains(folder_id)")
             && storage_src.contains("!self.shared_folder_ids.contains(folder_id)"),
@@ -2250,6 +2359,7 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
         "apps/coyote-extension/content.js",
         "apps/coyote-extension/popup.js",
         "apps/coyote-extension/wasm_loader.js",
+        "apps/coyote-extension/webauthn_page.js",
     ] {
         let js_src = read_lf(root.join(ext_js));
         for forbidden in [

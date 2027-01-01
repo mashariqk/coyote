@@ -393,7 +393,7 @@ test("real compiled Rust WASM binary classifies login/2FA, 2-field signup, 3-fie
     wasmExports
   );
   assert.equal(tlsIpv6.origin_eligible, true);
-  assert.equal(tlsIpv6.canonical_origin, "https://[2001:db8::1]:8443");
+  assert.equal(tlsIpv6.canonical_origin, "https://[2001:db8:0:0:0:0:0:1]:8443");
 
   // Malformed or IPv4-mapped IPv6 authorities are rejected (`origin_eligible: false`).
   for (const badIpv6Url of [
@@ -2858,4 +2858,158 @@ test("ADR-039 Slice 4: http://[::1]:8080/login on-demand scripting.executeScript
     undefined,
     "dismiss_pending_save_login after worker reload purges staged tab from storage.session"
   );
+});
+
+test("WASM classifier canonicalizes Unicode IDN hostnames via UTS #46 identically to vault-core", async () => {
+  const wasmPath =
+    process.env.COYOTE_TEST_WASM_PATH || path.join(EXT_DIR, "wasm/coyote_browser_wasm.wasm");
+  const wasmExports = await loadClassifierWasm(fs.readFileSync(wasmPath));
+  const idnResult = await classifyPageFieldsWithWasm(
+    {
+      tab_url: "https://münchen.de/login",
+      focused_index: 0,
+      inputs: [
+        {
+          index: 0,
+          form_key: "f0",
+          input_type: "password",
+          autocomplete: "current-password",
+          name: "pw",
+          id_attr: "pw",
+          placeholder: "",
+          aria_label: "",
+          label_text: "Password",
+          visible: true,
+          opacity_milli: 1000,
+          width_px: 200,
+          height_px: 36,
+          left_px: 10,
+          top_px: 10,
+          readonly_or_disabled: false,
+        },
+      ],
+    },
+    wasmExports
+  );
+  assert.equal(idnResult.origin_eligible, true);
+  assert.equal(idnResult.canonical_origin, "https://xn--mnchen-3ya.de");
+  assert.equal(idnResult.display_host, "xn--mnchen-3ya.de");
+
+  const insecureIdn = await classifyPageFieldsWithWasm(
+    {
+      tab_url: "http://münchen.de/login",
+      focused_index: null,
+      inputs: [],
+    },
+    wasmExports
+  );
+  assert.equal(insecureIdn.origin_eligible, false);
+});
+
+test("background worker reuses persistent runtime.connectNative port and recovers on disconnect", async () => {
+  let connectCount = 0;
+  let sendNativeFallbackCount = 0;
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const receivedOps = [];
+
+  const mockPort = {
+    postMessage(payload) {
+      receivedOps.push(payload.op);
+      queueMicrotask(() => {
+        for (const fn of messageListeners) {
+          fn({
+            status: "bridge_state",
+            daemon_running: true,
+            state: "cold_locked",
+            paired: false,
+            pairing_revoked: false,
+            biometric_unlock_available: false,
+            simplelogin_configured: false,
+          });
+        }
+      });
+    },
+    disconnect() {},
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn) => disconnectListeners.push(fn) },
+  };
+
+  const mockChrome = {
+    runtime: {
+      id: "abcdefghijklmnopabcdefghijklmnop",
+      getURL: (rel) => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${rel}`,
+      connectNative: (host) => {
+        assert.equal(host, "com.coyotevault.nm");
+        connectCount += 1;
+        return mockPort;
+      },
+      sendNativeMessage: () => {
+        sendNativeFallbackCount += 1;
+      },
+    },
+    storage: {
+      local: { get: (_k, cb) => cb({}), set: (_o, cb) => cb?.(), remove: (_k, cb) => cb?.() },
+      session: { get: (_k, cb) => cb({}), set: (_o, cb) => cb?.(), remove: (_k, cb) => cb?.() },
+    },
+  };
+
+  const worker = bootBackgroundWorkerInFreshVm({ chrome: mockChrome });
+  const r1 = await worker.handleExtensionMessage(
+    { type: "bridge_status" },
+    { id: "abcdefghijklmnopabcdefghijklmnop", url: mockChrome.runtime.getURL("popup.html") }
+  );
+  const r2 = await worker.handleExtensionMessage(
+    { type: "bridge_status" },
+    { id: "abcdefghijklmnopabcdefghijklmnop", url: mockChrome.runtime.getURL("popup.html") }
+  );
+  assert.equal(r1.daemon_running, true);
+  assert.equal(r2.daemon_running, true);
+  assert.equal(connectCount, 1, "sequential requests must reuse one connectNative port");
+  assert.equal(sendNativeFallbackCount, 0);
+  assert.deepEqual(receivedOps, ["status", "status"]);
+
+  // Simulate host exit via onDisconnect -> next call reconnects cleanly.
+  for (const fn of disconnectListeners) fn();
+  const r3 = await worker.handleExtensionMessage(
+    { type: "bridge_status" },
+    { id: "abcdefghijklmnopabcdefghijklmnop", url: mockChrome.runtime.getURL("popup.html") }
+  );
+  assert.equal(r3.daemon_running, true);
+  assert.equal(connectCount, 2, "disconnect must clear cached port so next call reconnects");
+});
+
+test("Chrome and Firefox manifests share byte-identical content_scripts including MAIN-world webauthn_page.js with conditional mediation passthrough", () => {
+  const chromeManifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  const firefoxManifest = JSON.parse(
+    fs.readFileSync(path.join(EXT_DIR, "manifest.firefox.json"), "utf8")
+  );
+  assert.deepEqual(
+    chromeManifest.content_scripts,
+    firefoxManifest.content_scripts,
+    "content_scripts must be identical across Chrome and Firefox MV3 manifests"
+  );
+  assert.equal(chromeManifest.content_scripts.length, 2);
+  const wa = chromeManifest.content_scripts[1];
+  assert.deepEqual(wa.js, ["webauthn_page.js"]);
+  assert.equal(wa.run_at, "document_start");
+  assert.equal(wa.all_frames, false);
+  assert.equal(wa.world, "MAIN");
+  assert.ok(!wa.matches.some((m) => m.includes("[::1]")));
+
+  const waSrc = fs.readFileSync(path.join(EXT_DIR, "webauthn_page.js"), "utf8");
+  assert.ok(waSrc.includes('options.mediation === "conditional"'));
+  assert.ok(waSrc.includes("reply?.passthrough"));
+  assert.ok(waSrc.includes("client_data_json_b64url"));
+  assert.ok(!waSrc.includes('postMessage(\n        {\n          source: PAGE_SOURCE,\n          requestId,\n          action,\n          payload,\n        },\n        "*"'));
+
+  const contentSrc = fs.readFileSync(path.join(EXT_DIR, "content.js"), "utf8");
+  assert.ok(contentSrc.includes('signRes?.status === "passkey_assertion"'));
+  assert.ok(contentSrc.includes('createRes?.status === "passkey_created"'));
+  assert.ok(!contentSrc.includes('?.op === "passkey_assertion"'));
+  assert.ok(!contentSrc.includes('?.op === "passkey_created"'));
+  assert.ok(contentSrc.includes('res.code === "not_paired"'));
+  assert.ok(contentSrc.includes("PASSKEY_CLICK_ACTIVATION_DELAY_MS"));
+  assert.ok(contentSrc.includes("event.origin !== expectedOrigin"));
+  assert.ok(contentSrc.includes("PASSKEY_REQUEST_ID_RE.test(requestId)"));
 });

@@ -25,8 +25,8 @@ name = "coyote-nm-host"
 path = "src/main.rs"
 
 [dependencies]
-coyote-vault-core = { path = "../vault-core", version = "0.2.9" }
-coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.9", default-features = false }
+coyote-vault-core = { path = "../vault-core", version = "0.2.10" }
+coyote-vault-daemon = { path = "../vault-daemon", version = "0.2.10", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -36,7 +36,7 @@ zeroize.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3.19"

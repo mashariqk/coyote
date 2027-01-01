@@ -81,8 +81,23 @@ class SafBlindPoolTransport(
         if (target.isDirectory || target.sizeBytes != SYNC_OBJECT_BYTES) {
             throw MobileVaultException.AuthenticationFailed()
         }
+        val expectedSize = SYNC_OBJECT_BYTES.toInt()
         val bytes = try {
-            context.contentResolver.openInputStream(target.uri)?.use { it.readBytes() }
+            context.contentResolver.openInputStream(target.uri)?.use { input ->
+                val out = ByteArray(expectedSize)
+                var offset = 0
+                while (offset < expectedSize) {
+                    val read = input.read(out, offset, expectedSize - offset)
+                    if (read <= 0) {
+                        throw MobileVaultException.AuthenticationFailed()
+                    }
+                    offset += read
+                }
+                if (input.read() != -1) {
+                    throw MobileVaultException.AuthenticationFailed()
+                }
+                out
+            }
         } catch (_: java.io.FileNotFoundException) {
             channelObjectsCache[channelHex]?.remove(fileName)
             throw MobileVaultException.AuthenticationFailed()
@@ -92,9 +107,6 @@ class SafBlindPoolTransport(
                 "Failed to read blind-pool object $objectIdHex: ${err.message}",
             )
         } ?: throw MobileVaultException.Storage("Failed to read blind-pool object $objectIdHex.")
-        if (bytes.size.toLong() != SYNC_OBJECT_BYTES) {
-            throw MobileVaultException.AuthenticationFailed()
-        }
         return bytes
     }
 
@@ -727,7 +739,10 @@ class SafBlindPoolTransport(
         @Volatile
         private var cachedTransport: SafBlindPoolTransport? = null
 
-        fun persistTreeUri(context: Context, treeUri: Uri) {
+        private fun treeUriKey(profileId: String?): String =
+            if (profileId.isNullOrBlank()) KEY_TREE_URI else "saf_uri:$profileId"
+
+        fun persistTreeUri(context: Context, treeUri: Uri, profileId: String? = null) {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             runCatching {
@@ -736,29 +751,59 @@ class SafBlindPoolTransport(
             val raw = treeUri.toString()
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putString(KEY_TREE_URI, raw)
+                .putString(treeUriKey(profileId), raw)
                 .apply()
-            synchronized(this) {
-                cachedUriString = raw
-                cachedTransport = SafBlindPoolTransport(context.applicationContext, treeUri)
+            if (profileId.isNullOrBlank()) {
+                synchronized(this) {
+                    cachedUriString = raw
+                    cachedTransport = SafBlindPoolTransport(context.applicationContext, treeUri)
+                }
             }
         }
 
-        fun clearSavedTransport(context: Context) {
+        fun clearSavedTransport(context: Context, profileId: String? = null) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .remove(KEY_TREE_URI)
+                .remove(treeUriKey(profileId))
                 .apply()
-            synchronized(this) {
-                cachedUriString = null
-                cachedTransport = null
+            if (profileId.isNullOrBlank()) {
+                synchronized(this) {
+                    cachedUriString = null
+                    cachedTransport = null
+                }
             }
         }
 
-        fun loadSavedTransport(context: Context): SafBlindPoolTransport? {
+        fun migrateSavedTransportIfNeeded(
+            context: Context,
+            fromProfileId: String?,
+            toProfileId: String,
+        ) {
+            val srcKey = treeUriKey(fromProfileId)
+            val dstKey = treeUriKey(toProfileId)
+            if (srcKey == dstKey) return
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val existing = prefs.getString(srcKey, null) ?: return
+            val editor = prefs.edit().putString(dstKey, existing).remove(srcKey)
+            if (fromProfileId.isNullOrBlank()) {
+                synchronized(this) {
+                    cachedUriString = null
+                    cachedTransport = null
+                }
+            }
+            editor.apply()
+        }
+
+        fun loadSavedTransport(
+            context: Context,
+            profileId: String? = null,
+        ): SafBlindPoolTransport? {
             val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_TREE_URI, null)
+                .getString(treeUriKey(profileId), null)
                 ?: return null
+            if (!profileId.isNullOrBlank()) {
+                return SafBlindPoolTransport(context.applicationContext, Uri.parse(raw))
+            }
             synchronized(this) {
                 if (cachedUriString == raw && cachedTransport != null) {
                     return cachedTransport
@@ -770,9 +815,9 @@ class SafBlindPoolTransport(
             }
         }
 
-        fun savedFolderDisplayName(context: Context): String? {
+        fun savedFolderDisplayName(context: Context, profileId: String? = null): String? {
             val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_TREE_URI, null)
+                .getString(treeUriKey(profileId), null)
                 ?: return null
             return formatTreeUriLabel(Uri.parse(raw))
         }

@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -122,6 +123,9 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         AndroidKeystoreStore.attachForegroundActivity(this)
+        if (!viewModel.isExternalDocumentPickerActive()) {
+            viewModel.refresh()
+        }
         window.decorView.post {
             viewModel.clearExternalDocumentPickerGuard()
         }
@@ -304,6 +308,27 @@ private fun OnboardingAndUnlockScreen(
         }
 
         if (uiState.status.vaultExists) {
+            if (uiState.profiles.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    uiState.profiles.forEach { entry ->
+                        FilterChip(
+                            selected = entry.isActive,
+                            onClick = {
+                                if (!entry.isActive) {
+                                    masterPassword = ""
+                                    viewModel.switchProfile(entry.profileId)
+                                }
+                            },
+                            label = { Text(entry.displayName) },
+                        )
+                    }
+                }
+            }
             CoyotePasswordField(
                 value = masterPassword,
                 onValueChange = { masterPassword = it },
@@ -572,7 +597,7 @@ private fun OnboardingAndUnlockScreen(
             title = { Text("Reset Shredded Local Cache?") },
             text = {
                 Text(
-                    "This removes primary.vault ONLY when pre-auth header inspection proves its unlock headers were Distress-shredded or its local device key was destroyed. Intact vaults refuse unauthenticated reset."
+                    "This removes the active local .vault cache ONLY when pre-auth header inspection proves its unlock headers were Distress-shredded or its local device key was destroyed. Intact vaults refuse unauthenticated reset."
                 )
             },
             confirmButton = {

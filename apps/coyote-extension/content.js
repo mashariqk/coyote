@@ -1598,6 +1598,363 @@
     return false;
   });
 
+  // Zero-trust WebAuthn passkey prompt bridge (`webauthn_page.js` -> closed Shadow Root -> `background.js`).
+  const PASSKEY_REQUEST_ID_RE = /^[0-9a-f]{32}$/;
+  const PASSKEY_CLICK_ACTIVATION_DELAY_MS = 350;
+  let activePasskeyModal = null;
+  let passkeyRequestInFlight = false;
+  let activePasskeyRequestId = null;
+
+  /**
+   * Resolves the current document origin when non-opaque for strict `postMessage` scoping.
+   * @returns {string | null} Exact `window.location.origin`, or `null` for opaque `"null"` origins.
+   */
+  function getPasskeyWindowOrigin() {
+    const origin = window.location?.origin;
+    return typeof origin === "string" && origin !== "null" && origin.length > 0
+      ? origin
+      : null;
+  }
+
+  /**
+   * Sends a correlation-ID passkey bridge response back to `webauthn_page.js`.
+   * @param {string} requestId - Correlation ID from the originating `coyote-webauthn-page` message.
+   * @param {object} reply - Structured reply payload (`passthrough`, `ok`, `data`, or `error`).
+   * @returns {void}
+   */
+  function postPasskeyReply(requestId, reply) {
+    const targetOrigin = getPasskeyWindowOrigin();
+    if (!targetOrigin) return;
+    window.postMessage(
+      {
+        source: "coyote-webauthn-content",
+        requestId,
+        ...reply,
+      },
+      targetOrigin
+    );
+  }
+
+  /**
+   * Completes an in-flight passkey ceremony, releasing the synchronous concurrency guard.
+   * @param {string} requestId - Correlation ID from the originating `coyote-webauthn-page` message.
+   * @param {object} reply - Terminal reply payload.
+   * @returns {void}
+   */
+  function finishPasskeyReply(requestId, reply) {
+    if (activePasskeyRequestId !== requestId) {
+      return;
+    }
+    passkeyRequestInFlight = false;
+    activePasskeyRequestId = null;
+    closePasskeyModal();
+    postPasskeyReply(requestId, reply);
+  }
+
+  /**
+   * Removes any currently displayed closed-Shadow-Root passkey modal.
+   * @returns {void}
+   */
+  function closePasskeyModal() {
+    if (activePasskeyModal) {
+      activePasskeyModal.remove();
+      activePasskeyModal = null;
+    }
+  }
+
+  /**
+   * Renders a closed-Shadow-Root passkey modal built strictly via `createElement` + `textContent`.
+   * Enforces a brief click-activation delay to defeat bait-and-switch clickjacking.
+   * @param {string} headingText - Modal title text.
+   * @param {string} bodyText - Supporting description (RP ID, account label, or error status).
+   * @param {Array<{ label: string, primary?: boolean, onTrustedClick: () => void }>} actions - Action buttons.
+   * @returns {void}
+   */
+  function renderPasskeyModal(headingText, bodyText, actions) {
+    closePasskeyModal();
+    if (!hostEl.isConnected) {
+      document.documentElement.appendChild(hostEl);
+    }
+    const openedAtMs = performance.now();
+    const card = document.createElement("div");
+    card.setAttribute("role", "dialog");
+    card.style.cssText =
+      "position:fixed;top:16px;right:16px;width:320px;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow-y:auto;" +
+      "background:#0d1321;color:#f3f4f6;border:1px solid rgba(212,175,55,0.45);" +
+      "border-radius:12px;padding:14px 16px;box-shadow:0 16px 40px rgba(0,0,0,0.55);" +
+      "font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;pointer-events:auto;";
+    const title = document.createElement("div");
+    title.textContent = headingText;
+    title.style.cssText = "font-weight:600;font-size:14px;color:#e6c15a;margin-bottom:6px;";
+    const body = document.createElement("div");
+    body.textContent = bodyText;
+    body.style.cssText = "color:#cbd5e1;font-size:12px;margin-bottom:12px;word-break:break-word;";
+    const btnRow = document.createElement("div");
+    btnRow.style.cssText = "display:flex;flex-direction:column;gap:6px;";
+    for (const action of actions) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = action.label;
+      btn.style.cssText = action.primary
+        ? "width:100%;padding:8px 10px;border-radius:8px;border:0;background:#e6c15a;color:#0d1321;font-weight:600;cursor:pointer;text-align:left;"
+        : "width:100%;padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.35);background:transparent;color:#e2e8f0;font-weight:500;cursor:pointer;text-align:left;";
+      btn.addEventListener("click", (ev) => {
+        if (!ev.isTrusted) return;
+        if (performance.now() - openedAtMs < PASSKEY_CLICK_ACTIVATION_DELAY_MS) return;
+        action.onTrustedClick();
+      });
+      btnRow.appendChild(btn);
+    }
+    card.appendChild(title);
+    card.appendChild(body);
+    card.appendChild(btnRow);
+    shadow.appendChild(card);
+    activePasskeyModal = card;
+  }
+
+  window.addEventListener("message", (event) => {
+    const expectedOrigin = getPasskeyWindowOrigin();
+    if (
+      !expectedOrigin ||
+      event.source !== window ||
+      event.origin !== expectedOrigin ||
+      !event.data ||
+      event.data.source !== "coyote-webauthn-page"
+    ) {
+      return;
+    }
+    const { requestId, action, payload } = event.data;
+    if (
+      typeof requestId !== "string" ||
+      !PASSKEY_REQUEST_ID_RE.test(requestId) ||
+      !payload ||
+      typeof payload !== "object"
+    ) {
+      return;
+    }
+    if (action === "cancel") {
+      if (activePasskeyRequestId === requestId) {
+        passkeyRequestInFlight = false;
+        activePasskeyRequestId = null;
+        closePasskeyModal();
+      }
+      return;
+    }
+    if (activePasskeyModal || passkeyRequestInFlight) {
+      postPasskeyReply(requestId, {
+        ok: false,
+        message: "Another passkey request is already active.",
+      });
+      return;
+    }
+    const isUnpairedOrMissing = (res) =>
+      res?.status === "error" &&
+      (res.code === "not_paired" ||
+        res.code === "unpaired" ||
+        res.code === "native_host_missing" ||
+        res.code === "native_messaging_unavailable" ||
+        res.code === "pairing_revoked");
+
+    const safeStr = (val, maxLen = 256) =>
+      typeof val === "string"
+        ? val.replace(/[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "").slice(0, maxLen)
+        : "";
+    const safeStrArray = (val) =>
+      Array.isArray(val) ? val.filter((x) => typeof x === "string") : [];
+
+    if (action === "get") {
+      const rpId = safeStr(payload.rpId, 253);
+      const allowCredentialIds = safeStrArray(payload.allowCredentialIds);
+      const challengeB64Url = safeStr(payload.challengeB64Url, 256);
+      passkeyRequestInFlight = true;
+      activePasskeyRequestId = requestId;
+      sendBackgroundMessage({
+        type: "passkey_list_candidates",
+        rpId,
+        allowCredentialIds,
+      }).then((res) => {
+        if (activePasskeyRequestId !== requestId) return;
+        if (!res || isUnpairedOrMissing(res)) {
+          finishPasskeyReply(requestId, { passthrough: true });
+          return;
+        }
+        if (res.status === "error") {
+          renderPasskeyModal(
+            "Coyote Vault Passkey",
+            res.message || "Unlock Coyote Vault to use saved passkeys.",
+            [
+              {
+                label: "Use Browser / Security Key",
+                onTrustedClick: () => finishPasskeyReply(requestId, { passthrough: true }),
+              },
+              {
+                label: "Cancel",
+                onTrustedClick: () =>
+                  finishPasskeyReply(requestId, {
+                    ok: false,
+                    message: "Passkey request cancelled.",
+                  }),
+              },
+            ]
+          );
+          return;
+        }
+        const candidates = Array.isArray(res.candidates) ? res.candidates : [];
+        if (candidates.length === 0) {
+          finishPasskeyReply(requestId, { passthrough: true });
+          return;
+        }
+        const actions = candidates.slice(0, 6).map((cand, idx) => ({
+          label: `${cand.title || cand.rp_id} — ${cand.user_name || cand.username || "Passkey"}`,
+          primary: idx === 0,
+          onTrustedClick: () => {
+            closePasskeyModal();
+            sendBackgroundMessage({
+              type: "passkey_get_assertion",
+              itemId: cand.item_id,
+              rpId: res.rp_id || rpId,
+              challengeB64Url,
+            }).then((signRes) => {
+              if (signRes?.status === "passkey_assertion") {
+                finishPasskeyReply(requestId, { ok: true, data: signRes });
+              } else {
+                finishPasskeyReply(requestId, {
+                  ok: false,
+                  message: signRes?.message || "Passkey assertion failed.",
+                });
+              }
+            }).catch(() => {
+              finishPasskeyReply(requestId, {
+                ok: false,
+                message: "Passkey assertion failed.",
+              });
+            });
+          },
+        }));
+        actions.push({
+          label: "Use Browser / Security Key",
+          onTrustedClick: () => finishPasskeyReply(requestId, { passthrough: true }),
+        });
+        actions.push({
+          label: "Cancel",
+          onTrustedClick: () =>
+            finishPasskeyReply(requestId, {
+              ok: false,
+              message: "Passkey sign-in cancelled.",
+            }),
+        });
+        renderPasskeyModal(
+          "Sign in with Coyote Passkey",
+          `Choose a passkey for ${res.rp_id || window.location.hostname} (${expectedOrigin}):`,
+          actions
+        );
+      }).catch(() => {
+        finishPasskeyReply(requestId, { passthrough: true });
+      });
+    } else if (action === "create") {
+      const rpId = safeStr(payload.rpId, 253);
+      const rpName = safeStr(payload.rpName, 256);
+      const userHandleB64Url = safeStr(payload.userHandleB64Url, 128);
+      const userName = safeStr(payload.userName, 256);
+      const userDisplayName = safeStr(payload.userDisplayName, 256);
+      const challengeB64Url = safeStr(payload.challengeB64Url, 256);
+      const algorithm = payload.algorithm === "eddsa" ? "eddsa" : "es256";
+      const excludeCredentialIds = safeStrArray(payload.excludeCredentialIds);
+      passkeyRequestInFlight = true;
+      activePasskeyRequestId = requestId;
+      sendBackgroundMessage({
+        type: "passkey_list_candidates",
+        rpId,
+        allowCredentialIds: [],
+      }).then((probe) => {
+        if (activePasskeyRequestId !== requestId) return;
+        if (!probe || isUnpairedOrMissing(probe)) {
+          finishPasskeyReply(requestId, { passthrough: true });
+          return;
+        }
+        if (probe.status === "error") {
+          renderPasskeyModal(
+            "Coyote Vault Passkey",
+            probe.message || "Unlock Coyote Vault to save this passkey.",
+            [
+              {
+                label: "Use Browser / Security Key",
+                onTrustedClick: () => finishPasskeyReply(requestId, { passthrough: true }),
+              },
+              {
+                label: "Cancel",
+                onTrustedClick: () =>
+                  finishPasskeyReply(requestId, {
+                    ok: false,
+                    message: "Passkey creation cancelled.",
+                  }),
+              },
+            ]
+          );
+          return;
+        }
+        const verifiedRp = probe.rp_id || window.location.hostname;
+        const account = userName.slice(0, 128) || "account";
+        renderPasskeyModal(
+          "Save Passkey in Coyote Vault?",
+          `Create a synced ${algorithm === "eddsa" ? "EdDSA" : "ES256"} passkey for ${verifiedRp} (${expectedOrigin}) — ${account}.`,
+          [
+            {
+              label: "Save Passkey",
+              primary: true,
+              onTrustedClick: () => {
+                closePasskeyModal();
+                sendBackgroundMessage({
+                  type: "passkey_create",
+                  rpId: verifiedRp,
+                  rpName,
+                  userHandleB64Url,
+                  userName,
+                  userDisplayName,
+                  challengeB64Url,
+                  algorithm,
+                  excludeCredentialIds,
+                }).then((createRes) => {
+                  if (createRes?.status === "passkey_created") {
+                    finishPasskeyReply(requestId, { ok: true, data: createRes });
+                  } else {
+                    const msg = String(createRes?.message || "Passkey creation failed.");
+                    finishPasskeyReply(requestId, {
+                      ok: false,
+                      message: msg,
+                      domErrorName: msg.toLowerCase().includes("already exists")
+                        ? "InvalidStateError"
+                        : "NotAllowedError",
+                    });
+                  }
+                }).catch(() => {
+                  finishPasskeyReply(requestId, {
+                    ok: false,
+                    message: "Passkey creation failed.",
+                  });
+                });
+              },
+            },
+            {
+              label: "Use Browser / Security Key",
+              onTrustedClick: () => finishPasskeyReply(requestId, { passthrough: true }),
+            },
+            {
+              label: "Cancel",
+              onTrustedClick: () =>
+                finishPasskeyReply(requestId, {
+                  ok: false,
+                  message: "Passkey creation cancelled.",
+                }),
+            },
+          ]
+        );
+      }).catch(() => {
+        finishPasskeyReply(requestId, { passthrough: true });
+      });
+    }
+  });
+
   // Check whether an HTTP POST form submission just landed on this page with a staged credential.
   checkAndRenderPendingSaveLogin();
 })();

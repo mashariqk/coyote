@@ -14,6 +14,13 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let lock = NSLock()
 
+    private static func bookmarkKey(forProfileId profileId: String?) -> String {
+        guard let pid = profileId, !pid.isEmpty else {
+            return bookmarkDefaultsKey
+        }
+        return "bookmark:\(pid)"
+    }
+
     public init() {
         self.defaults = UserDefaults(suiteName: KeychainSecureStore.sharedAppGroupId) ?? .standard
     }
@@ -24,11 +31,17 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
         return defaults.data(forKey: Self.bookmarkDefaultsKey) != nil
     }
 
-    public func savedFolderDisplayName() -> String? {
+    public func hasSavedFolder(forProfileId profileId: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return defaults.data(forKey: Self.bookmarkKey(forProfileId: profileId)) != nil
+    }
+
+    public func savedFolderDisplayName(forProfileId profileId: String? = nil) -> String? {
         guard let bookmark: Data = {
             lock.lock()
             defer { lock.unlock() }
-            return defaults.data(forKey: Self.bookmarkDefaultsKey)
+            return defaults.data(forKey: Self.bookmarkKey(forProfileId: profileId))
         }() else {
             return nil
         }
@@ -44,7 +57,7 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
         return url.lastPathComponent
     }
 
-    public func saveSecurityScopedFolder(_ url: URL) throws {
+    public func saveSecurityScopedFolder(_ url: URL, forProfileId profileId: String? = nil) throws {
         guard url.startAccessingSecurityScopedResource() else {
             throw MobileVaultError.Storage(
                 reason: "iOS denied security-scoped access to the selected folder."
@@ -59,34 +72,56 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
             relativeTo: nil
         )
         lock.lock()
-        defaults.set(bookmark, forKey: Self.bookmarkDefaultsKey)
+        defaults.set(bookmark, forKey: Self.bookmarkKey(forProfileId: profileId))
         lock.unlock()
     }
 
-    public func clearSavedFolder() {
+    public func clearSavedFolder(forProfileId profileId: String? = nil) {
         lock.lock()
-        defaults.removeObject(forKey: Self.bookmarkDefaultsKey)
+        defaults.removeObject(forKey: Self.bookmarkKey(forProfileId: profileId))
         lock.unlock()
     }
 
-    public func withScopedTransport<T>(_ body: (ICloudBlindPoolTransport) throws -> T) throws -> T {
-        try withScopedFolderURL { resolvedURL in
+    public func migrateBookmarkIfNeeded(from sourceProfileId: String?, to destProfileId: String) {
+        let srcKey = Self.bookmarkKey(forProfileId: sourceProfileId)
+        let dstKey = Self.bookmarkKey(forProfileId: destProfileId)
+        guard srcKey != dstKey else { return }
+        lock.lock()
+        if let existing = defaults.data(forKey: srcKey) {
+            defaults.set(existing, forKey: dstKey)
+            defaults.removeObject(forKey: srcKey)
+        }
+        lock.unlock()
+    }
+
+    public func withScopedTransport<T>(
+        forProfileId profileId: String? = nil,
+        _ body: (ICloudBlindPoolTransport) throws -> T
+    ) throws -> T {
+        try withScopedFolderURL(forProfileId: profileId) { resolvedURL in
             let transport = ICloudBlindPoolTransport(rootURL: resolvedURL)
             return try body(transport)
         }
     }
 
-    public func withScopedDirectoryPath<T>(_ body: (String) throws -> T) throws -> T {
-        try withScopedFolderURL { resolvedURL in
+    public func withScopedDirectoryPath<T>(
+        forProfileId profileId: String? = nil,
+        _ body: (String) throws -> T
+    ) throws -> T {
+        try withScopedFolderURL(forProfileId: profileId) { resolvedURL in
             try body(resolvedURL.path)
         }
     }
 
-    private func withScopedFolderURL<T>(_ body: (URL) throws -> T) throws -> T {
+    private func withScopedFolderURL<T>(
+        forProfileId profileId: String? = nil,
+        _ body: (URL) throws -> T
+    ) throws -> T {
+        let key = Self.bookmarkKey(forProfileId: profileId)
         let savedBookmark: Data? = {
             lock.lock()
             defer { lock.unlock() }
-            return defaults.data(forKey: Self.bookmarkDefaultsKey)
+            return defaults.data(forKey: key)
         }()
         guard let bookmark = savedBookmark else {
             throw MobileVaultError.InvalidInput(
@@ -115,7 +150,7 @@ public final class ICloudFolderBookmarkStore: @unchecked Sendable {
                 relativeTo: nil
             )
             lock.lock()
-            defaults.set(refreshed, forKey: Self.bookmarkDefaultsKey)
+            defaults.set(refreshed, forKey: key)
             lock.unlock()
         }
         return try body(resolvedURL)
@@ -525,13 +560,20 @@ public final class ICloudBlindPoolTransport: MobileBlindPoolTransport, @unchecke
                     .fileSizeKey,
                     .isUbiquitousItemKey,
                     .ubiquitousItemDownloadingStatusKey,
+                    .ubiquitousItemDownloadingErrorKey,
                 ])
+                if let dlError = values?.ubiquitousItemDownloadingError {
+                    throw MobileVaultError.Network(
+                        reason: "iCloud Drive failed to download \(targetURL.lastPathComponent): \(dlError.localizedDescription)"
+                    )
+                }
                 let downloaded = values?.isUbiquitousItem != true
                     || values?.ubiquitousItemDownloadingStatus == .current
-                if downloaded,
-                   values?.isRegularFile == true,
-                   (values?.fileSize == expectedBytes || values?.isUbiquitousItem == true) {
-                    return
+                if downloaded, values?.isRegularFile == true {
+                    if values?.fileSize == expectedBytes {
+                        return
+                    }
+                    throw MobileVaultError.AuthenticationFailed
                 }
             }
             Thread.sleep(forTimeInterval: Self.hydrationSleepSeconds)

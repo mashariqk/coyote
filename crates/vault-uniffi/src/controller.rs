@@ -80,20 +80,20 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     keystore::{
         MAX_MOBILE_PASSWORD_BYTES, MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE, MOBILE_SLOT_KEY_SERVICE,
-        PRIMARY_DEVICE_KEY_ACCOUNT, PRIMARY_EMERGENCY_CEREMONY_ACCOUNT, PersistedVelocityEntry,
-        clear_harvest_lock_flag, clear_mobile_distress_pin, create_and_seal_device_key,
-        create_private_dir, enroll_mobile_distress_pin, enrolled_biometric_slot_ids,
-        execute_verified_mobile_distress, has_enrolled_biometric_slot, has_enrolled_distress_pin,
-        has_harvest_lock_flag, is_local_vault_shredded_or_unopenable, load_biometric_split_halves,
-        load_device_key_factor, load_velocity_window, persist_biometric_split_halves,
-        persist_harvest_lock_flag, save_velocity_window, seal_authenticated_slot_stamp,
-        seal_device_key_material, verify_mobile_distress_candidate, wipe_authenticated_slot_stamp,
-        wipe_biometric_directory, wipe_biometric_directory_verified,
+        PRIMARY_EMERGENCY_CEREMONY_ACCOUNT, PersistedVelocityEntry, clear_harvest_lock_flag,
+        clear_mobile_distress_pin, create_and_seal_device_key, create_private_dir,
+        enroll_mobile_distress_pin, enrolled_biometric_slot_ids, execute_verified_mobile_distress,
+        has_enrolled_biometric_slot, has_enrolled_distress_pin, has_harvest_lock_flag,
+        is_local_vault_shredded_or_unopenable, load_biometric_split_halves, load_device_key_factor,
+        load_velocity_window, persist_biometric_split_halves, persist_harvest_lock_flag,
+        profile_device_key_account, profile_vault_path, save_velocity_window,
+        seal_authenticated_slot_stamp, seal_device_key_material, verify_mobile_distress_candidate,
+        wipe_authenticated_slot_stamp, wipe_biometric_directory, wipe_biometric_directory_verified,
         wipe_mobile_emergency_ceremony_artifacts, wipe_velocity_window, write_private_file_atomic,
         zero_wipe_and_unlink,
     },
     mobile_sync::{
-        DirectoryBlindPoolTransport, find_bootstrap_capsule_frame,
+        DirectoryBlindPoolTransport, autofill_quick_sync_preemptible, find_bootstrap_capsule_frame,
         find_latest_emergency_capsule_on_transport, flush_capsules_and_quantize_preemptible,
         ingest_old_channel_for_emergency_cutover, list_bounded_channel_ids,
         publish_emergency_cutover_channel, publish_shared_revocation_bundle_preemptible,
@@ -102,15 +102,18 @@ use crate::{
     models::{
         MobileAliasKind, MobileApiCredentialDetails, MobileAutofillCandidate,
         MobileAutofillCredential, MobileBlindPoolTransport, MobileCardDetails,
-        MobileCompromisedItemView, MobileCustomField, MobileEmergencyCeremonyStatus,
-        MobileEmergencyChallenge, MobileEmergencyInvite, MobileEmergencyRequestInspection,
-        MobileEmergencyStatus, MobileFileSummary, MobileGuardianInput, MobileGuardianPassView,
-        MobileHarvestIncidentView, MobileIdentityDetails, MobileItemDetail, MobileItemInput,
-        MobileItemSummary, MobileItemType, MobileLoginDetail, MobileLookoutFinding,
-        MobileLookoutReport, MobilePersonalFolderView, MobileRecoveryKitView, MobileSecretField,
-        MobileSecureStore, MobileSharedFolderMemberView, MobileSharedFolderView,
-        MobileSshKeyAlgorithm, MobileSshKeyDetails, MobileSshKeypair, MobileSyncReport,
-        MobileTotpCode, MobileVaultCreated, MobileVaultError, MobileVaultStatus,
+        MobileCompromisedItemView, MobileCoyoteDropCreated, MobileCoyoteDropOpened,
+        MobileCoyoteDropTtl, MobileCreatedPasskey, MobileCustomField,
+        MobileEmergencyCeremonyStatus, MobileEmergencyChallenge, MobileEmergencyInvite,
+        MobileEmergencyRequestInspection, MobileEmergencyStatus, MobileFileSummary,
+        MobileGuardianInput, MobileGuardianPassView, MobileHarvestIncidentView,
+        MobileIdentityDetails, MobileItemDetail, MobileItemInput, MobileItemSummary,
+        MobileItemType, MobileLoginDetail, MobileLookoutFinding, MobileLookoutReport,
+        MobilePasskeyAssertion, MobilePasskeyCandidate, MobilePersonalFolderView,
+        MobileProfileSummary, MobileRecoveryKitView, MobileSecretField, MobileSecureStore,
+        MobileSharedFolderMemberView, MobileSharedFolderView, MobileSshKeyAlgorithm,
+        MobileSshKeyDetails, MobileSshKeypair, MobileSyncReport, MobileTotpCode,
+        MobileVaultCreated, MobileVaultError, MobileVaultStatus,
     },
 };
 
@@ -140,313 +143,17 @@ const MOBILE_CEREMONY_STATE_SUBKEY: &[u8] = b"coyote:v1:cnsa2:mobile-emergency-c
 /// Associated Data authenticating `<state_dir>/emergency-recovery/active.bin`.
 const MOBILE_CEREMONY_STATE_AAD: &[u8] = b"coyote:v1:cnsa2:mobile-emergency-ceremony-aad:v1";
 
-/// Discovered `0x07` Emergency Capsule stored inside [`PersistedMobileEmergencyCeremony`].
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-struct DiscoveredMobileEmergencyCapsule {
-    channel_hex: String,
-    capsule_object_id: [u8; 16],
-    capsule_body: EmergencyCapsuleBody,
-}
+mod autofill;
+mod emergency;
+mod items;
+mod profiles;
+mod velocity;
 
-/// Sealed pre-auth Trusted Contact Emergency Recovery state persisted at
-/// `<state_dir>/emergency-recovery/active.bin`.
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-struct PersistedMobileEmergencyCeremony {
-    #[zeroize(skip)]
-    format_version: u8,
-    requester_note: Option<String>,
-    #[zeroize(skip)]
-    created_at_unix: i64,
-    #[zeroize(skip)]
-    expires_at_unix: i64,
-    recovery_seed_base64: Zeroizing<String>,
-    #[serde(default)]
-    recovery_public_key: Option<RecipientKeyBundle>,
-    discovered: Option<DiscoveredMobileEmergencyCapsule>,
-    collected_shares: Vec<(u8, [u8; 32])>,
-}
-
-/// Builds a single packed `\0`-delimited lowercase search buffer (`title\0username\0subtitle...`)
-/// and returns `(packed_lower, title_lower_end)` for allocation-free search and sort comparisons.
-///
-/// # Arguments
-/// * `summary` - Borrowed [`ItemSummary`] projection.
-///
-/// # Returns
-/// * `(String, usize)` containing the packed lowercase buffer and byte end of the lowercase title.
-fn build_packed_lower_buffer(summary: &ItemSummary) -> (String, usize) {
-    let title_lower = summary.title.to_lowercase();
-    let title_lower_end = title_lower.len();
-    let extra_cap = summary.username.len()
-        + summary.subtitle.len()
-        + summary.url.as_ref().map_or(0, String::len)
-        + summary
-            .additional_urls
-            .iter()
-            .map(|u| u.len().saturating_add(1))
-            .sum::<usize>()
-        + summary
-            .tags
-            .iter()
-            .map(|t| t.len().saturating_add(1))
-            .sum::<usize>()
-        + 8;
-    let mut packed_lower = String::with_capacity(title_lower_end.saturating_add(extra_cap));
-    packed_lower.push_str(&title_lower);
-    packed_lower.push('\0');
-    for ch in summary.username.chars().flat_map(char::to_lowercase) {
-        packed_lower.push(ch);
-    }
-    packed_lower.push('\0');
-    for ch in summary.subtitle.chars().flat_map(char::to_lowercase) {
-        packed_lower.push(ch);
-    }
-    if let Some(ref url) = summary.url {
-        packed_lower.push('\0');
-        for ch in url.chars().flat_map(char::to_lowercase) {
-            packed_lower.push(ch);
-        }
-    }
-    for extra_url in &summary.additional_urls {
-        packed_lower.push('\0');
-        for ch in extra_url.chars().flat_map(char::to_lowercase) {
-            packed_lower.push(ch);
-        }
-    }
-    for tag in &summary.tags {
-        packed_lower.push('\0');
-        for ch in tag.chars().flat_map(char::to_lowercase) {
-            packed_lower.push(ch);
-        }
-    }
-    (packed_lower, title_lower_end)
-}
-
-/// Single pre-lowercased item entry inside `MobileSummaryIndex`, avoiding all heap allocations
-/// during `100k`-item search token matching and partial-sort comparisons.
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct IndexedMobileEntry {
-    summary: ItemSummary,
-    packed_lower: String,
-    #[zeroize(skip)]
-    title_lower_end: usize,
-}
-
-impl IndexedMobileEntry {
-    /// Builds an [`IndexedMobileEntry`] with a single packed lowercase search/sort buffer.
-    ///
-    /// # Arguments
-    /// * `summary` - Non-secret [`ItemSummary`] projection.
-    ///
-    /// # Returns
-    /// * Pre-indexed [`IndexedMobileEntry`].
-    fn new(summary: ItemSummary) -> Self {
-        let (packed_lower, title_lower_end) = build_packed_lower_buffer(&summary);
-        Self {
-            summary,
-            packed_lower,
-            title_lower_end,
-        }
-    }
-
-    /// Returns the pre-computed lowercase title slice with zero heap allocations.
-    ///
-    /// # Arguments
-    /// * `&self` - Indexed entry.
-    ///
-    /// # Returns
-    /// * Borrowed lowercase title `&str`.
-    #[inline]
-    fn title_lower(&self) -> &str {
-        self.packed_lower.get(..self.title_lower_end).unwrap_or("")
-    }
-}
-
-/// Pre-ranked active [`ItemType::Login`] candidate cached for `< 20 MB` AutoFill origin search so
-/// live search keystrokes run with `0` SQLite decrypts.
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct CachedOriginLoginEntry {
-    #[zeroize(skip)]
-    id: Uuid,
-    #[zeroize(skip)]
-    base_rank: AutofillMatchRank,
-    title: String,
-    username: String,
-    url: Option<String>,
-    has_totp: bool,
-    favorite: bool,
-    updated_at_unix: i64,
-    #[zeroize(skip)]
-    expires_at_unix: Option<i64>,
-    packed_lower: String,
-    #[zeroize(skip)]
-    title_lower_end: usize,
-}
-
-impl CachedOriginLoginEntry {
-    /// Projects a verified active login [`ItemSummary`] into a zeroize-on-drop origin cache entry.
-    ///
-    /// # Arguments
-    /// * `summary` - Verified active login [`ItemSummary`].
-    /// * `base_rank` - Highest [`AutofillMatchRank`] matched against the active request origin.
-    ///
-    /// # Returns
-    /// * [`CachedOriginLoginEntry`].
-    fn from_summary(summary: &ItemSummary, base_rank: AutofillMatchRank) -> Self {
-        let (packed_lower, title_lower_end) = build_packed_lower_buffer(summary);
-        Self {
-            id: summary.id,
-            base_rank,
-            title: summary.title.clone(),
-            username: summary.username.clone(),
-            url: summary.url.clone(),
-            has_totp: summary.has_totp,
-            favorite: summary.favorite,
-            updated_at_unix: summary.updated_at_unix,
-            expires_at_unix: summary.expires_at_unix,
-            packed_lower,
-            title_lower_end,
-        }
-    }
-
-    /// Returns the pre-computed lowercase title slice with zero heap allocations.
-    ///
-    /// # Arguments
-    /// * `&self` - Cached origin login entry.
-    ///
-    /// # Returns
-    /// * Borrowed lowercase title `&str`.
-    #[inline]
-    fn title_lower(&self) -> &str {
-        self.packed_lower.get(..self.title_lower_end).unwrap_or("")
-    }
-}
-
-/// Bounded per-origin AutoFill candidate cache validated against
-/// `(canonical_origin_key, items_mutation_epoch, sqlite_data_version)` and zeroized on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct CachedAutofillOrigin {
-    canonical_origin_key: String,
-    mutation_epoch: u64,
-    sqlite_data_version: i64,
-    entries: Vec<CachedOriginLoginEntry>,
-}
-
-/// Lazy `100k`-scale in-memory summary index validated against `(items_mutation_epoch, sqlite_data_version)`
-/// with `O(1)` point upserts/removals and zeroize-on-drop semantics.
-struct MobileSummaryIndex {
-    mutation_epoch: u64,
-    sqlite_data_version: i64,
-    entries: Vec<IndexedMobileEntry>,
-    index_by_id: HashMap<Uuid, usize>,
-}
-
-impl Drop for MobileSummaryIndex {
-    /// Zeroizes all cached entries and clears the UUID lookup table on drop.
-    ///
-    /// # Arguments
-    /// * `&mut self` - Dropping summary index.
-    ///
-    /// # Returns
-    /// * `()`.
-    fn drop(&mut self) {
-        self.entries.clear();
-        self.index_by_id.clear();
-    }
-}
-
-impl MobileSummaryIndex {
-    /// Hydrates a fresh `MobileSummaryIndex` from `vault`.
-    ///
-    /// # Arguments
-    /// * `vault` - Unlocked [`Vault`].
-    ///
-    /// # Returns
-    /// * `Ok(MobileSummaryIndex)` or `Err(MobileVaultError)`.
-    fn hydrate(vault: &Vault) -> Result<Self, MobileVaultError> {
-        let mutation_epoch = vault.items_mutation_epoch();
-        let sqlite_data_version = vault.current_sqlite_data_version()?;
-        let est_cap = vault.item_count().unwrap_or(0);
-        let mut entries = Vec::with_capacity(est_cap);
-        let mut index_by_id = HashMap::with_capacity(est_cap);
-        vault.visit_summaries_streaming(|summary| {
-            let idx = entries.len();
-            index_by_id.insert(summary.id, idx);
-            entries.push(IndexedMobileEntry::new(summary));
-            Ok(())
-        })?;
-        Ok(Self {
-            mutation_epoch,
-            sqlite_data_version,
-            entries,
-            index_by_id,
-        })
-    }
-
-    /// Checks whether this index matches `vault`'s current `(items_mutation_epoch, sqlite_data_version)`.
-    ///
-    /// # Arguments
-    /// * `&self` - Summary index.
-    /// * `vault` - Unlocked [`Vault`].
-    ///
-    /// # Returns
-    /// * `Ok(bool)` indicating cache freshness, or `Err(MobileVaultError)`.
-    fn is_fresh(&self, vault: &Vault) -> Result<bool, MobileVaultError> {
-        let current_epoch = vault.items_mutation_epoch();
-        if self.mutation_epoch != current_epoch {
-            return Ok(false);
-        }
-        let current_dv = vault.current_sqlite_data_version()?;
-        Ok(self.sqlite_data_version == current_dv)
-    }
-
-    /// Updates or inserts a single [`ItemSummary`] in `O(1)` and refreshes dual-epoch stamps.
-    ///
-    /// # Arguments
-    /// * `&mut self` - Summary index.
-    /// * `summary` - Updated [`ItemSummary`].
-    /// * `mutation_epoch` - Latest `vault.items_mutation_epoch()`.
-    /// * `sqlite_data_version` - Latest `vault.current_sqlite_data_version()`.
-    ///
-    /// # Returns
-    /// * `()`.
-    fn upsert(&mut self, summary: ItemSummary, mutation_epoch: u64, sqlite_data_version: i64) {
-        let id = summary.id;
-        let indexed = IndexedMobileEntry::new(summary);
-        if let Some(&slot) = self.index_by_id.get(&id) {
-            if let Some(existing) = self.entries.get_mut(slot) {
-                *existing = indexed;
-            }
-        } else {
-            let slot = self.entries.len();
-            self.entries.push(indexed);
-            self.index_by_id.insert(id, slot);
-        }
-        self.mutation_epoch = mutation_epoch;
-        self.sqlite_data_version = sqlite_data_version;
-    }
-
-    /// Removes `item_id` in `O(1)` via `swap_remove` and refreshes dual-epoch stamps.
-    ///
-    /// # Arguments
-    /// * `&mut self` - Summary index.
-    /// * `item_id` - Removed [`Uuid`].
-    /// * `mutation_epoch` - Latest `vault.items_mutation_epoch()`.
-    /// * `sqlite_data_version` - Latest `vault.current_sqlite_data_version()`.
-    ///
-    /// # Returns
-    /// * `()`.
-    fn remove(&mut self, item_id: &Uuid, mutation_epoch: u64, sqlite_data_version: i64) {
-        if let Some(slot) = self.index_by_id.remove(item_id) {
-            let _ = self.entries.swap_remove(slot);
-            if let Some(moved) = self.entries.get(slot) {
-                self.index_by_id.insert(moved.summary.id, slot);
-            }
-        }
-        self.mutation_epoch = mutation_epoch;
-        self.sqlite_data_version = sqlite_data_version;
-    }
-}
+use self::autofill::*;
+use self::emergency::*;
+use self::items::*;
+use self::profiles::*;
+use self::velocity::*;
 
 /// Cached `O(1)` status flags bound to `(items_mutation_epoch, sqlite_data_version)`.
 struct CachedStatusFlags {
@@ -464,6 +171,7 @@ struct UnlockedMobileState {
     autofill_origin_cache: Option<CachedAutofillOrigin>,
     status_cache: Option<CachedStatusFlags>,
     distress_configured_cache: Option<bool>,
+    item_step_up_leases: std::collections::BTreeMap<Uuid, Instant>,
 }
 
 impl Drop for UnlockedMobileState {
@@ -480,6 +188,7 @@ impl Drop for UnlockedMobileState {
         self.summary_index = None;
         self.status_cache = None;
         self.distress_configured_cache = None;
+        self.item_step_up_leases.clear();
         self.vault.flush_deferred_wal_checkpoint();
     }
 }
@@ -487,12 +196,14 @@ impl Drop for UnlockedMobileState {
 /// Internal mutex-protected state of [`CoyoteMobileVault`].
 struct MobileControllerInner {
     state_dir: PathBuf,
+    registry: MobileProfileRegistry,
+    active_profile_id: Option<Uuid>,
     vault_path: PathBuf,
     store: Arc<dyn MobileSecureStore>,
     providers: ProviderRegistry,
     use_testing_kdf: bool,
     locked_by_harvest_guard: bool,
-    in_process_velocity_instants: VecDeque<(Instant, Uuid)>,
+    in_process_velocity_instants: HashMap<Uuid, VecDeque<(Instant, Uuid)>>,
     verify_distress_attempts: VecDeque<Instant>,
     guardian_claim_timers: HashMap<(Uuid, [u8; 32]), (i64, Instant)>,
     unlocked: Option<UnlockedMobileState>,
@@ -512,7 +223,7 @@ impl CoyoteMobileVault {
     /// `group.com.coyotevault.shared` container or Android `context.noBackupFilesDir`) backed by `store`.
     ///
     /// # Arguments
-    /// * `state_dir` - Private app/group directory where `vaults/primary.vault` resides.
+    /// * `state_dir` - Private app/group directory where per-profile `vaults/<profile_id>.vault` caches reside.
     /// * `store` - Platform [`MobileSecureStore`] callback bridge.
     ///
     /// # Returns
@@ -535,16 +246,24 @@ impl CoyoteMobileVault {
     /// * `Ok(MobileVaultStatus)` or `Err(MobileVaultError)`.
     pub fn status(&self) -> Result<MobileVaultStatus, MobileVaultError> {
         let mut guard = self.lock_inner()?;
-        if has_harvest_lock_flag(&guard.state_dir) {
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if let Some(pid) = guard.active_profile_id
+            && has_harvest_lock_flag(&guard.state_dir, pid)
+        {
             guard.unlocked = None;
             guard.locked_by_harvest_guard = true;
         }
-        let vault_exists = is_nonempty_regular_file(&guard.vault_path);
+        let vault_exists =
+            guard.active_profile_id.is_some() && is_nonempty_regular_file(&guard.vault_path);
         let locked_by_harvest = guard.locked_by_harvest_guard;
-        let bio_enrolled =
-            vault_exists && !locked_by_harvest && has_enrolled_biometric_slot(&guard.state_dir);
+        let bio_enrolled = vault_exists
+            && !locked_by_harvest
+            && guard
+                .active_profile_id
+                .is_some_and(|pid| has_enrolled_biometric_slot(&guard.state_dir, pid));
 
         let state_dir = guard.state_dir.clone();
+        let active_pid = guard.active_profile_id;
         let vault_path = guard.vault_path.clone();
         let store = Arc::clone(&guard.store);
 
@@ -596,7 +315,9 @@ impl CoyoteMobileVault {
             let distress_cfg = match active.distress_configured_cache {
                 Some(v) => v,
                 None => {
-                    let v = has_enrolled_distress_pin(&state_dir, store.as_ref(), &vault_path);
+                    let v = active_pid.is_some_and(|pid| {
+                        has_enrolled_distress_pin(&state_dir, pid, store.as_ref(), &vault_path)
+                    });
                     active.distress_configured_cache = Some(v);
                     v
                 }
@@ -640,9 +361,120 @@ impl CoyoteMobileVault {
         })
     }
 
+    /// Lists all locally registered mobile vault profiles from `<state_dir>/profiles.json` in
+    /// `O(1)` (`0` SQLite decrypts), refreshing from disk when locked so Main App and AutoFill
+    /// Extension stay synchronized.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    ///
+    /// # Returns
+    /// * `Ok(Vec<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+    pub fn list_profiles(&self) -> Result<Vec<MobileProfileSummary>, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let active_id = guard.active_profile_id;
+        Ok(guard
+            .registry
+            .profiles
+            .iter()
+            .map(|e| profile_entry_to_summary(&guard.state_dir, e, active_id))
+            .collect())
+    }
+
+    /// Returns the currently active mobile vault profile summary, if any profile is registered.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    ///
+    /// # Returns
+    /// * `Ok(Option<MobileProfileSummary>)` or `Err(MobileVaultError)`.
+    pub fn active_profile(&self) -> Result<Option<MobileProfileSummary>, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let active_id = guard.active_profile_id;
+        Ok(active_id.and_then(|pid| {
+            guard
+                .registry
+                .profiles
+                .iter()
+                .find(|e| e.profile_id == pid)
+                .map(|e| profile_entry_to_summary(&guard.state_dir, e, active_id))
+        }))
+    }
+
+    /// Switches the active mobile profile to `profile_id`, flushing deferred WAL commits on any
+    /// previously unlocked vault, bumping `session_epoch`, dropping all cached keys and summaries,
+    /// persisting `active_profile_id` to `profiles.json`, and returning the new locked status.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `profile_id` - Registered profile UUID string to activate.
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultStatus)` for the newly selected profile, or `Err(MobileVaultError)`.
+    pub fn switch_profile(
+        &self,
+        profile_id: String,
+    ) -> Result<MobileVaultStatus, MobileVaultError> {
+        let pid = parse_uuid(&profile_id)?;
+        let mut guard = self.lock_inner()?;
+        let mut disk_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        let Some(entry) = disk_reg.profiles.iter_mut().find(|e| e.profile_id == pid) else {
+            return Err(MobileVaultError::NotFound);
+        };
+        entry.last_opened_unix = current_unix_secs();
+        disk_reg.active_profile_id = Some(pid);
+        save_mobile_profile_registry(&guard.state_dir, &disk_reg)?;
+        self.bump_session_epoch();
+        if let Some(ref active) = guard.unlocked {
+            active.vault.flush_deferred_wal_checkpoint();
+        }
+        guard.unlocked = None;
+        guard.guardian_claim_timers.clear();
+        guard.registry = disk_reg;
+        guard.active_profile_id = Some(pid);
+        guard.vault_path = profile_vault_path(&guard.state_dir, pid);
+        guard.locked_by_harvest_guard = has_harvest_lock_flag(&guard.state_dir, pid);
+        drop(guard);
+        self.status()
+    }
+
+    /// Renames a locally registered mobile profile in `<state_dir>/profiles.json`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `profile_id` - Registered profile UUID string.
+    /// * `new_display_name` - Validated replacement display name (`1..=64` printable chars).
+    ///
+    /// # Returns
+    /// * `Ok(MobileProfileSummary)` updated entry, or `Err(MobileVaultError)`.
+    pub fn rename_profile(
+        &self,
+        profile_id: String,
+        new_display_name: String,
+    ) -> Result<MobileProfileSummary, MobileVaultError> {
+        let pid = parse_uuid(&profile_id)?;
+        let clean = validate_profile_display_name(&new_display_name)?;
+        let mut guard = self.lock_inner()?;
+        let mut reg = load_mobile_profile_registry(&guard.state_dir)?;
+        let Some(entry) = reg.profiles.iter_mut().find(|e| e.profile_id == pid) else {
+            return Err(MobileVaultError::NotFound);
+        };
+        entry.display_name = clean;
+        let updated = entry.clone();
+        save_mobile_profile_registry(&guard.state_dir, &reg)?;
+        guard.registry = reg;
+        Ok(profile_entry_to_summary(
+            &guard.state_dir,
+            &updated,
+            guard.active_profile_id,
+        ))
+    }
+
     /// Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
-    /// stamp inside [`MobileSecureStore`], optionally enrolls biometric AutoFill, publishes the
-    /// initial `512 KiB` blind pool (`Quantum: 8`, `>= 3` decoys) when `initial_transport` is
+    /// stamp inside [`MobileSecureStore`], registers it in `profiles.json`, optionally enrolls
+    /// biometric AutoFill, publishes the initial `512 KiB` blind pool when `initial_transport` is
     /// provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
     ///
     /// # Arguments
@@ -661,31 +493,85 @@ impl CoyoteMobileVault {
         enroll_biometric: bool,
         initial_transport: Option<Box<dyn MobileBlindPoolTransport>>,
     ) -> Result<MobileVaultCreated, MobileVaultError> {
-        let pw_zero = Zeroizing::new(master_password);
-        validate_password_input(&pw_zero)?;
-        let clean_label = sanitize_label(&device_label, "Mobile Device");
-
         let mut guard = self.lock_inner()?;
-        self.bump_session_epoch();
-        guard.unlocked = None;
-        if is_nonempty_regular_file(&guard.vault_path) {
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if let Some(dead_pid) = guard.active_profile_id
+            && !is_nonempty_regular_file(&guard.vault_path)
+        {
+            let _ = wipe_all_local_vault_artifacts(&mut guard, dead_pid);
+        }
+        let has_existing_active =
+            guard.active_profile_id.is_some() && is_nonempty_regular_file(&guard.vault_path);
+        drop(guard);
+        if has_existing_active {
             return Err(MobileVaultError::InvalidInput {
                 reason: "A local vault cache already exists in this container.".to_owned(),
             });
         }
-        let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-        remove_sqlite_and_sidecars(&guard.vault_path);
-        if let Some(parent) = guard.vault_path.parent() {
+        self.create_vault_profile(
+            DEFAULT_MOBILE_PROFILE_NAME.to_owned(),
+            master_password,
+            device_label,
+            enroll_biometric,
+            initial_transport,
+        )
+    }
+
+    /// Creates a new named vault profile (up to `16` total profiles in `profiles.json`), seals a
+    /// per-profile 512-bit Device Key in [`MobileSecureStore`], optionally enrolls biometrics and
+    /// seeds `initial_transport` outside `self.inner`, and activates the new profile strictly after creation succeeds.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `display_name` - Profile display label (`1..=64` printable chars).
+    /// * `master_password` - User's chosen Master Password.
+    /// * `device_label` - Human-readable device label.
+    /// * `enroll_biometric` - Whether to immediately enroll a biometric split-secret slot.
+    /// * `initial_transport` - Optional [`MobileBlindPoolTransport`] to seed the Vault Data Folder.
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultCreated)` or `Err(MobileVaultError)`.
+    pub fn create_vault_profile(
+        &self,
+        display_name: String,
+        master_password: String,
+        device_label: String,
+        enroll_biometric: bool,
+        initial_transport: Option<Box<dyn MobileBlindPoolTransport>>,
+    ) -> Result<MobileVaultCreated, MobileVaultError> {
+        let clean_name = validate_profile_display_name(&display_name)?;
+        let pw_zero = Zeroizing::new(master_password);
+        validate_password_input(&pw_zero)?;
+        let clean_label = sanitize_label(&device_label, "Mobile Device");
+
+        let (state_dir, use_testing_kdf, store) = {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            let disk_reg = load_mobile_profile_registry(&guard.state_dir)?;
+            if disk_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+                });
+            }
+            (
+                guard.state_dir.clone(),
+                guard.use_testing_kdf,
+                Arc::clone(&guard.store),
+            )
+        };
+        let profile_id = Uuid::new_v4();
+        let target_vault_path = profile_vault_path(&state_dir, profile_id);
+        let dk_account = profile_device_key_account(profile_id);
+        if let Some(parent) = target_vault_path.parent() {
             create_private_dir(parent)?;
         }
 
-        let keyfile_factor =
-            create_and_seal_device_key(guard.store.as_ref(), PRIMARY_DEVICE_KEY_ACCOUNT)?;
-        let kdf_params = make_human_kdf(guard.use_testing_kdf)?;
+        let keyfile_factor = create_and_seal_device_key(store.as_ref(), &dk_account)?;
+        let kdf_params = make_human_kdf(use_testing_kdf)?;
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
 
         let mut vault = match Vault::init_with_enrollment(
-            &guard.vault_path,
+            &target_vault_path,
             NewSlotEnrollment {
                 label: clean_label.clone(),
                 master_password: &secret_pw,
@@ -696,11 +582,8 @@ impl CoyoteMobileVault {
         ) {
             Ok(v) => v,
             Err(err) => {
-                let _ = guard.store.delete_secret(
-                    MOBILE_SLOT_KEY_SERVICE.to_owned(),
-                    PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-                );
-                remove_sqlite_and_sidecars(&guard.vault_path);
+                let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+                remove_sqlite_and_sidecars(&target_vault_path);
                 return Err(err.into());
             }
         };
@@ -709,8 +592,9 @@ impl CoyoteMobileVault {
         if enroll_biometric {
             bio_ok = enroll_biometric_internal(
                 &mut vault,
-                &guard.state_dir,
-                guard.store.as_ref(),
+                &state_dir,
+                profile_id,
+                store.as_ref(),
                 &secret_pw,
                 &keyfile_factor,
                 &clean_label,
@@ -722,7 +606,7 @@ impl CoyoteMobileVault {
             if let Some(ref transport) = initial_transport {
                 let _ = sync_vault_with_transport(&mut vault, transport.as_ref())?;
             }
-            sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), &vault);
+            sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &vault);
             let seed = vault.recovery_seed()?;
             let qr = seal_recovery_seed(&seed)?;
             let channel_id = vault.sync_channel_id_hex()?;
@@ -732,22 +616,55 @@ impl CoyoteMobileVault {
             Ok(tuple) => tuple,
             Err(err) => {
                 drop(vault);
-                wipe_biometric_directory(&guard.state_dir, guard.store.as_ref());
-                let _ = guard.store.delete_secret(
-                    MOBILE_SLOT_KEY_SERVICE.to_owned(),
-                    PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-                );
-                let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-                remove_sqlite_and_sidecars(&guard.vault_path);
+                wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+                let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+                let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+                remove_sqlite_and_sidecars(&target_vault_path);
                 return Err(err);
             }
         };
         let fp = vault.public_key().short_fingerprint();
         vault.set_defer_wal_checkpoint(true);
 
-        let _ = clear_harvest_lock_flag(&guard.state_dir);
-        wipe_velocity_window(&guard.state_dir, guard.store.as_ref(), false);
-        guard.in_process_velocity_instants.clear();
+        let mut guard = self.lock_inner()?;
+        let mut updated_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        if updated_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+            drop(vault);
+            wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+            let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+            });
+        }
+        updated_reg.profiles.push(MobileProfileEntry {
+            profile_id,
+            display_name: clean_name,
+            blind_channel_id: Some(channel_id.clone()),
+            last_opened_unix: current_unix_secs(),
+        });
+        updated_reg.active_profile_id = Some(profile_id);
+        if let Err(err) = save_mobile_profile_registry(&guard.state_dir, &updated_reg) {
+            drop(vault);
+            wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+            let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(err);
+        }
+
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        guard.registry = updated_reg;
+        guard.active_profile_id = Some(profile_id);
+        guard.vault_path = target_vault_path;
+        guard.in_process_velocity_instants.remove(&profile_id);
+        guard.guardian_claim_timers.clear();
         guard.locked_by_harvest_guard = false;
         guard.unlocked = Some(new_unlocked_state(vault, false));
 
@@ -764,7 +681,8 @@ impl CoyoteMobileVault {
 
     /// Connects this mobile device to an existing synced Vault Data Folder using the user's
     /// immutable 37-byte `CYQ1` Recovery Kit and current Master Password, staging into a temporary
-    /// `.vault` cache first and refusing unauthenticated overwrite when `primary.vault` already exists.
+    /// `.vault` cache first and refusing unauthenticated overwrite when an active local `.vault`
+    /// already exists.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
@@ -782,6 +700,80 @@ impl CoyoteMobileVault {
         master_password: String,
         enroll_biometric: bool,
     ) -> Result<MobileSyncReport, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if let Some(dead_pid) = guard.active_profile_id
+            && !is_nonempty_regular_file(&guard.vault_path)
+        {
+            let _ = wipe_all_local_vault_artifacts(&mut guard, dead_pid);
+        }
+        let has_existing_active =
+            guard.active_profile_id.is_some() && is_nonempty_regular_file(&guard.vault_path);
+        drop(guard);
+        if has_existing_active {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "A local vault already exists on this device. Reset the existing vault after authenticating before pairing another folder.".to_owned(),
+            });
+        }
+        self.connect_vault_profile_with_cyq1(
+            DEFAULT_MOBILE_PROFILE_NAME.to_owned(),
+            transport,
+            recovery_qr_code,
+            master_password,
+            enroll_biometric,
+        )
+    }
+
+    /// Convenience wrapper around [`Self::connect_vault_with_cyq1`] accepting a local POSIX
+    /// directory path (for security-scoped folder mounts and tests).
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `data_dir_path` - Local Vault Data Folder path.
+    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+    /// * `master_password` - Current Master Password.
+    /// * `enroll_biometric` - Whether to enroll biometric AutoFill.
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+    pub fn connect_vault_directory_with_cyq1(
+        &self,
+        data_dir_path: String,
+        recovery_qr_code: String,
+        master_password: String,
+        enroll_biometric: bool,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let transport = DirectoryBlindPoolTransport::new(PathBuf::from(data_dir_path))?;
+        self.connect_vault_with_cyq1(
+            Box::new(transport),
+            recovery_qr_code,
+            master_password,
+            enroll_biometric,
+        )
+    }
+
+    /// Connects an existing Vault Data Folder using its immutable 37-byte `CYQ1` Recovery Kit +
+    /// Master Password and registers it as a new named mobile profile in `<state_dir>/profiles.json`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `display_name` - Profile display label (`1..=64` printable chars).
+    /// * `transport` - Platform [`MobileBlindPoolTransport`] pointing at the Vault Data Folder.
+    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+    /// * `master_password` - Current Master Password.
+    /// * `enroll_biometric` - Whether to enroll a biometric split-secret slot.
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+    pub fn connect_vault_profile_with_cyq1(
+        &self,
+        display_name: String,
+        transport: Box<dyn MobileBlindPoolTransport>,
+        recovery_qr_code: String,
+        master_password: String,
+        enroll_biometric: bool,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let clean_name = validate_profile_display_name(&display_name)?;
         let qr_zero = Zeroizing::new(recovery_qr_code);
         let pw_zero = Zeroizing::new(master_password);
         if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
@@ -789,17 +781,14 @@ impl CoyoteMobileVault {
         }
 
         let (vaults_dir, use_testing_kdf) = {
-            let guard = self.lock_inner()?;
-            if is_nonempty_regular_file(&guard.vault_path) {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            if guard.registry.profiles.len() >= MAX_MOBILE_PROFILES {
                 return Err(MobileVaultError::InvalidInput {
-                    reason: "A local vault already exists on this device. Reset the existing vault after authenticating before pairing another folder.".to_owned(),
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
                 });
             }
-            let dir = guard
-                .vault_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| guard.state_dir.join("vaults"));
+            let dir = guard.state_dir.join("vaults");
             (dir, guard.use_testing_kdf)
         };
         create_private_dir(&vaults_dir)?;
@@ -850,21 +839,22 @@ impl CoyoteMobileVault {
         drop(staged_factor);
 
         let mut guard = self.lock_inner()?;
-        if is_nonempty_regular_file(&guard.vault_path) {
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let mut updated_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        if updated_reg.profiles.len() >= MAX_MOBILE_PROFILES {
             remove_sqlite_and_sidecars(&staging_path);
             return Err(MobileVaultError::InvalidInput {
-                reason: "A local vault already exists on this device. Reset the existing vault after authenticating before pairing another folder.".to_owned(),
+                reason: "Maximum of 16 local vault profiles reached.".to_owned(),
             });
         }
-        self.bump_session_epoch();
-        guard.unlocked = None;
-        let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-        remove_sqlite_and_sidecars(&guard.vault_path);
-        wipe_biometric_directory(&guard.state_dir, guard.store.as_ref());
-        let _ =
-            clear_mobile_distress_pin(&guard.state_dir, guard.store.as_ref(), &guard.vault_path);
+        let profile_id = Uuid::new_v4();
+        let target_vault_path = profile_vault_path(&guard.state_dir, profile_id);
+        let dk_account = profile_device_key_account(profile_id);
+        if let Some(parent) = target_vault_path.parent() {
+            create_private_dir(parent)?;
+        }
 
-        if let Err(err) = fs::rename(&staging_path, &guard.vault_path) {
+        if let Err(err) = fs::rename(&staging_path, &target_vault_path) {
             remove_sqlite_and_sidecars(&staging_path);
             return Err(MobileVaultError::Storage {
                 reason: err.to_string(),
@@ -873,19 +863,19 @@ impl CoyoteMobileVault {
 
         let keyfile_factor = match seal_device_key_material(
             guard.store.as_ref(),
-            PRIMARY_DEVICE_KEY_ACCOUNT,
+            &dk_account,
             device_key_material.as_str(),
         ) {
             Ok(f) => f,
             Err(err) => {
-                remove_sqlite_and_sidecars(&guard.vault_path);
+                remove_sqlite_and_sidecars(&target_vault_path);
                 return Err(err);
             }
         };
 
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
         let mut vault = Vault::open_with_factors(
-            &guard.vault_path,
+            &target_vault_path,
             UnlockFactors {
                 master_password: &secret_pw,
                 keyfile_factor: &keyfile_factor,
@@ -894,11 +884,10 @@ impl CoyoteMobileVault {
             },
         )
         .map_err(|err| {
-            remove_sqlite_and_sidecars(&guard.vault_path);
-            let _ = guard.store.delete_secret(
-                MOBILE_SLOT_KEY_SERVICE.to_owned(),
-                PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-            );
+            remove_sqlite_and_sidecars(&target_vault_path);
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account.clone());
             MobileVaultError::from(err)
         })?;
 
@@ -906,6 +895,7 @@ impl CoyoteMobileVault {
             let _ = enroll_biometric_internal(
                 &mut vault,
                 &guard.state_dir,
+                profile_id,
                 guard.store.as_ref(),
                 &secret_pw,
                 &keyfile_factor,
@@ -913,71 +903,202 @@ impl CoyoteMobileVault {
             );
         }
 
-        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), &vault);
+        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id, &vault);
+        let channel_id = vault.sync_channel_id_hex().ok();
         vault.set_defer_wal_checkpoint(true);
-        let _ = clear_harvest_lock_flag(&guard.state_dir);
-        wipe_velocity_window(&guard.state_dir, guard.store.as_ref(), false);
-        guard.in_process_velocity_instants.clear();
+
+        updated_reg.profiles.push(MobileProfileEntry {
+            profile_id,
+            display_name: clean_name,
+            blind_channel_id: channel_id,
+            last_opened_unix: current_unix_secs(),
+        });
+        updated_reg.active_profile_id = Some(profile_id);
+        if let Err(err) = save_mobile_profile_registry(&guard.state_dir, &updated_reg) {
+            drop(vault);
+            wipe_biometric_directory(&guard.state_dir, profile_id, guard.store.as_ref());
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(err);
+        }
+
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        guard.registry = updated_reg;
+        guard.active_profile_id = Some(profile_id);
+        guard.vault_path = target_vault_path;
+        guard.in_process_velocity_instants.remove(&profile_id);
+        guard.guardian_claim_timers.clear();
         guard.locked_by_harvest_guard = false;
         guard.unlocked = Some(new_unlocked_state(vault, false));
         Ok(report)
     }
 
-    /// Convenience wrapper around [`Self::connect_vault_with_cyq1`] accepting a local POSIX
-    /// directory path (for security-scoped folder mounts and tests).
+    /// Removes local profile `profile_id` (and its local `.vault`, `.bio`, and OS keystore keys)
+    /// without deleting any remote cloud `data_dir` files. Requires Master Password + Device Key
+    /// authentication when the local `.vault` cache is intact, or `confirm_shredded_removal == true`
+    /// strictly when the local cache is missing or proven shredded/unopenable.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
-    /// * `data_dir_path` - Local Vault Data Folder path.
-    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
-    /// * `master_password` - Current Master Password.
-    /// * `enroll_biometric` - Whether to enroll biometric AutoFill.
+    /// * `profile_id` - Registered profile UUID string to delete locally.
+    /// * `master_password` - Optional Master Password required for intact profiles.
+    /// * `confirm_shredded_removal` - Required `true` when removing a shredded/missing profile.
     ///
     /// # Returns
-    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
-    pub fn connect_vault_directory_with_cyq1(
+    /// * `Ok(())` once local artifacts are wiped and removed from `profiles.json`.
+    pub fn delete_local_profile(
         &self,
-        data_dir_path: String,
-        recovery_qr_code: String,
-        master_password: String,
-        enroll_biometric: bool,
-    ) -> Result<MobileSyncReport, MobileVaultError> {
-        let transport = DirectoryBlindPoolTransport::new(PathBuf::from(data_dir_path))?;
-        self.connect_vault_with_cyq1(
-            Box::new(transport),
-            recovery_qr_code,
-            master_password,
-            enroll_biometric,
-        )
+        profile_id: String,
+        master_password: Option<String>,
+        confirm_shredded_removal: bool,
+    ) -> Result<(), MobileVaultError> {
+        let pid = parse_uuid(&profile_id)?;
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if !guard.registry.profiles.iter().any(|e| e.profile_id == pid) {
+            return Err(MobileVaultError::NotFound);
+        }
+        let target_vault_path = profile_vault_path(&guard.state_dir, pid);
+        let exists = is_nonempty_regular_file(&target_vault_path);
+        if !exists {
+            if !confirm_shredded_removal {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Confirm removal to delete a missing local profile.".to_owned(),
+                });
+            }
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                if let Some(ref prev) = guard.unlocked {
+                    prev.vault.flush_deferred_wal_checkpoint();
+                }
+            }
+            wipe_all_local_vault_artifacts(&mut guard, pid)?;
+            return Ok(());
+        }
+        let shredded = is_local_vault_shredded_or_unopenable(
+            &guard.state_dir,
+            pid,
+            guard.store.as_ref(),
+            &target_vault_path,
+        )?;
+        if shredded {
+            if !confirm_shredded_removal {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Confirm removal to clear a shredded local profile.".to_owned(),
+                });
+            }
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                if let Some(ref prev) = guard.unlocked {
+                    prev.vault.flush_deferred_wal_checkpoint();
+                }
+            }
+            wipe_all_local_vault_artifacts(&mut guard, pid)?;
+            return Ok(());
+        }
+        let pw_zero =
+            Zeroizing::new(master_password.ok_or(MobileVaultError::AuthenticationFailed)?);
+        if let Some(locator) = verify_mobile_distress_candidate(
+            &guard.state_dir,
+            pid,
+            guard.store.as_ref(),
+            &target_vault_path,
+            &pw_zero,
+        )? {
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                guard.unlocked = None;
+                guard.locked_by_harvest_guard = false;
+                guard.guardian_claim_timers.clear();
+            }
+            guard.in_process_velocity_instants.remove(&pid);
+            let state_dir = guard.state_dir.clone();
+            let store = Arc::clone(&guard.store);
+            return Err(execute_verified_mobile_distress(
+                &state_dir,
+                pid,
+                store.as_ref(),
+                &target_vault_path,
+                &locator,
+            ));
+        }
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let keyfile_factor =
+            load_device_key_factor(guard.store.as_ref(), &profile_device_key_account(pid))?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        if guard.active_profile_id == Some(pid)
+            && let Some(ref active) = guard.unlocked
+        {
+            active
+                .vault
+                .verify_slot(UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                })
+                .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        } else {
+            let _ = Vault::open_with_factors(
+                &target_vault_path,
+                UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            )
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        }
+        if guard.active_profile_id == Some(pid) {
+            self.bump_session_epoch();
+            if let Some(ref prev) = guard.unlocked {
+                prev.vault.flush_deferred_wal_checkpoint();
+            }
+        }
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
+        Ok(())
     }
 
     /// Authenticates `current_master_password` + 512-bit Device Key (screening pre-slot for any
-    /// enrolled Distress PIN first) and resets the local mobile vault cache without touching `data_dir`.
+    /// enrolled Distress PIN first) and resets the active local mobile profile without touching `data_dir`.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
     /// * `current_master_password` - Active human Master Password.
     ///
     /// # Returns
-    /// * `Ok(())` once local credentials and `primary.vault` are removed, or `Err(MobileVaultError)`.
+    /// * `Ok(())` once local credentials and `.vault` are removed, or `Err(MobileVaultError)`.
     pub fn reset_local_vault(
         &self,
         current_master_password: String,
     ) -> Result<(), MobileVaultError> {
         let pw_zero = Zeroizing::new(current_master_password);
         let mut guard = self.lock_inner()?;
-        if !is_nonempty_regular_file(&guard.vault_path) {
-            self.bump_session_epoch();
-            guard.unlocked = None;
-            remove_sqlite_and_sidecars(&guard.vault_path);
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let Some(pid) = guard.active_profile_id else {
             return Ok(());
+        };
+        let target_vault_path = profile_vault_path(&guard.state_dir, pid);
+        if !is_nonempty_regular_file(&target_vault_path) {
+            return Err(MobileVaultError::NotFound);
         }
         screen_distress_quiescing_guard(&mut guard, &self.session_epoch, &pw_zero)?;
         if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
             return Err(MobileVaultError::AuthenticationFailed);
         }
         let keyfile_factor =
-            load_device_key_factor(guard.store.as_ref(), PRIMARY_DEVICE_KEY_ACCOUNT)?;
+            load_device_key_factor(guard.store.as_ref(), &profile_device_key_account(pid))?;
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
         if let Some(ref active) = guard.unlocked {
             active
@@ -991,7 +1112,7 @@ impl CoyoteMobileVault {
                 .map_err(|_| MobileVaultError::AuthenticationFailed)?;
         } else {
             let _ = Vault::open_with_factors(
-                &guard.vault_path,
+                &target_vault_path,
                 UnlockFactors {
                     master_password: &secret_pw,
                     keyfile_factor: &keyfile_factor,
@@ -1001,29 +1122,34 @@ impl CoyoteMobileVault {
             )
             .map_err(|_| MobileVaultError::AuthenticationFailed)?;
         }
-
         self.bump_session_epoch();
-        wipe_all_local_vault_artifacts(&mut guard);
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
         Ok(())
     }
 
-    /// Removes a post-Distress or provably unopenable `primary.vault` cache **strictly** when
-    /// `primary.vault` exists on disk AND pre-authentication SQLite header/slot inspection +
+    /// Removes a post-Distress or provably unopenable active `.vault` cache **strictly** when
+    /// it exists on disk AND pre-authentication SQLite header/slot inspection +
     /// [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
     /// shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
-    /// intact vault so [`Self::reset_local_vault`] is never weakened.
+    /// intact vault.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
     ///
     /// # Returns
-    /// * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no `primary.vault` exists,
-    ///   or `Err(MobileVaultError::AuthenticationFailed)` if `primary.vault` is still intact.
+    /// * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no active profile exists,
+    ///   or `Err(MobileVaultError::AuthenticationFailed)` if the vault is still intact.
     pub fn reset_shredded_local_vault(&self) -> Result<(), MobileVaultError> {
         let mut guard = self.lock_inner()?;
         if guard.unlocked.is_some() {
             return Err(MobileVaultError::AuthenticationFailed);
         }
+        let Some(pid) = guard.active_profile_id else {
+            return Err(MobileVaultError::NotFound);
+        };
         let exists = fs::symlink_metadata(&guard.vault_path)
             .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
         if !exists {
@@ -1031,6 +1157,7 @@ impl CoyoteMobileVault {
         }
         let shredded = is_local_vault_shredded_or_unopenable(
             &guard.state_dir,
+            pid,
             guard.store.as_ref(),
             &guard.vault_path,
         )?;
@@ -1038,7 +1165,7 @@ impl CoyoteMobileVault {
             return Err(MobileVaultError::AuthenticationFailed);
         }
         self.bump_session_epoch();
-        wipe_all_local_vault_artifacts(&mut guard);
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
         Ok(())
     }
 
@@ -1058,8 +1185,12 @@ impl CoyoteMobileVault {
     ) -> Result<MobileVaultStatus, MobileVaultError> {
         let pw_zero = Zeroizing::new(master_password);
         let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
         self.bump_session_epoch();
         guard.unlocked = None;
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
         if !is_nonempty_regular_file(&guard.vault_path) {
             return Err(MobileVaultError::AuthenticationFailed);
         }
@@ -1069,8 +1200,10 @@ impl CoyoteMobileVault {
             return Err(MobileVaultError::AuthenticationFailed);
         }
 
-        let keyfile_factor =
-            load_device_key_factor(guard.store.as_ref(), PRIMARY_DEVICE_KEY_ACCOUNT)?;
+        let keyfile_factor = load_device_key_factor(
+            guard.store.as_ref(),
+            &profile_device_key_account(profile_id),
+        )?;
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
         let vault = Vault::open_with_factors(
             &guard.vault_path,
@@ -1083,11 +1216,11 @@ impl CoyoteMobileVault {
         )
         .map_err(|_| MobileVaultError::AuthenticationFailed)?;
 
-        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), &vault);
+        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id, &vault);
         vault.set_defer_wal_checkpoint(true);
-        let _ = clear_harvest_lock_flag(&guard.state_dir);
-        wipe_velocity_window(&guard.state_dir, guard.store.as_ref(), false);
-        guard.in_process_velocity_instants.clear();
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        guard.in_process_velocity_instants.remove(&profile_id);
         guard.locked_by_harvest_guard = false;
         guard.unlocked = Some(new_unlocked_state(vault, false));
         drop(guard);
@@ -1119,9 +1252,13 @@ impl CoyoteMobileVault {
             return Err(MobileVaultError::AuthenticationFailed);
         }
 
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
         let state_dir = guard.state_dir.clone();
         let store = Arc::clone(&guard.store);
-        let keyfile_factor = load_device_key_factor(store.as_ref(), PRIMARY_DEVICE_KEY_ACCOUNT)?;
+        let keyfile_factor =
+            load_device_key_factor(store.as_ref(), &profile_device_key_account(profile_id))?;
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
         let label = sanitize_label(&device_label, "Mobile Biometrics");
         let Some(ref mut active) = guard.unlocked else {
@@ -1131,13 +1268,14 @@ impl CoyoteMobileVault {
         enroll_biometric_internal(
             &mut active.vault,
             &state_dir,
+            profile_id,
             store.as_ref(),
             &secret_pw,
             &keyfile_factor,
             &label,
         )?;
         active.vault.flush_deferred_wal_checkpoint();
-        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
         Ok(())
     }
 
@@ -1160,6 +1298,9 @@ impl CoyoteMobileVault {
         let (_secret_pw, keyfile_factor) =
             verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
         let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
         let state_dir = guard.state_dir.clone();
         let store = Arc::clone(&guard.store);
         let Some(ref mut active) = guard.unlocked else {
@@ -1167,7 +1308,7 @@ impl CoyoteMobileVault {
         };
         invalidate_stale_caches_pre_mutation(active);
 
-        let mut slot_ids = enrolled_biometric_slot_ids(&state_dir);
+        let mut slot_ids = enrolled_biometric_slot_ids(&state_dir, profile_id);
         for summary in active.vault.list_slots()? {
             if summary.label.starts_with("biometric:") && !slot_ids.contains(&summary.slot_id) {
                 slot_ids.push(summary.slot_id);
@@ -1185,8 +1326,8 @@ impl CoyoteMobileVault {
             );
         }
         active.vault.flush_deferred_wal_checkpoint();
-        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
-        if !wipe_biometric_directory_verified(&state_dir, store.as_ref()) {
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
+        if !wipe_biometric_directory_verified(&state_dir, profile_id, store.as_ref()) {
             return Err(MobileVaultError::Storage {
                 reason: "Failed to verify removal of local biometric split-secret artifacts."
                     .to_owned(),
@@ -1210,22 +1351,39 @@ impl CoyoteMobileVault {
         &self,
         prompt: String,
     ) -> Result<MobileVaultStatus, MobileVaultError> {
-        let mut guard = self.lock_inner()?;
-        if guard.locked_by_harvest_guard || has_harvest_lock_flag(&guard.state_dir) {
+        // Release `self.inner` before invoking the blocking OS biometric prompt so lifecycle
+        // lock calls (e.g., Android `onStop` -> `vault.lock()`) never deadlock with `BiometricPrompt`.
+        let (start_epoch, profile_id, state_dir, vault_path, store) = {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            let Some(profile_id) = guard.active_profile_id else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            if guard.locked_by_harvest_guard || has_harvest_lock_flag(&guard.state_dir, profile_id)
+            {
+                self.bump_session_epoch();
+                guard.unlocked = None;
+                guard.locked_by_harvest_guard = true;
+                return Err(MobileVaultError::HarvestLocked);
+            }
             self.bump_session_epoch();
+            let start_epoch = self.session_epoch.load(AtomicOrdering::SeqCst);
             guard.unlocked = None;
-            guard.locked_by_harvest_guard = true;
-            return Err(MobileVaultError::HarvestLocked);
-        }
-        self.bump_session_epoch();
-        guard.unlocked = None;
-        if !is_nonempty_regular_file(&guard.vault_path) {
-            return Err(MobileVaultError::AuthenticationFailed);
-        }
+            if !is_nonempty_regular_file(&guard.vault_path) {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            (
+                start_epoch,
+                profile_id,
+                guard.state_dir.clone(),
+                guard.vault_path.clone(),
+                Arc::clone(&guard.store),
+            )
+        };
         let (slot_id, os_half, file_factor) =
-            load_biometric_split_halves(&guard.state_dir, guard.store.as_ref(), &prompt)?;
+            load_biometric_split_halves(&state_dir, profile_id, store.as_ref(), &prompt)?;
         let vault = Vault::open_with_factors(
-            &guard.vault_path,
+            &vault_path,
             UnlockFactors {
                 master_password: &os_half,
                 keyfile_factor: &file_factor,
@@ -1235,6 +1393,14 @@ impl CoyoteMobileVault {
         )
         .map_err(|_| MobileVaultError::AuthenticationFailed)?;
 
+        let mut guard = self.lock_inner()?;
+        if self.session_epoch.load(AtomicOrdering::SeqCst) != start_epoch
+            || guard.active_profile_id != Some(profile_id)
+            || guard.locked_by_harvest_guard
+            || has_harvest_lock_flag(&guard.state_dir, profile_id)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
         vault.set_defer_wal_checkpoint(true);
         guard.unlocked = Some(new_unlocked_state(vault, true));
         drop(guard);
@@ -1279,24 +1445,31 @@ impl CoyoteMobileVault {
         let mut guard = self.lock_inner()?;
         let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
 
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
         let state_dir = guard.state_dir.clone();
         let vault_path = guard.vault_path.clone();
         let store = Arc::clone(&guard.store);
         let use_test_kdf = guard.use_testing_kdf;
 
         let kdf = make_human_kdf(use_test_kdf)?;
-        enroll_mobile_distress_pin(
+        let enroll_res = enroll_mobile_distress_pin(
             &state_dir,
+            profile_id,
             store.as_ref(),
             &vault_path,
             cur_zero.as_str(),
             pin_zero.as_str(),
             kdf,
-        )?;
+        );
         if let Some(ref mut active) = guard.unlocked {
-            active.distress_configured_cache = Some(true);
+            active.distress_configured_cache = match enroll_res {
+                Ok(()) => Some(true),
+                Err(_) => None,
+            };
         }
-        Ok(())
+        enroll_res
     }
 
     /// Verifies a remembered Emergency Distress PIN on an active **unlocked** session in a
@@ -1332,11 +1505,19 @@ impl CoyoteMobileVault {
         }
         guard.verify_distress_attempts.push_back(now);
 
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
         let state_dir = guard.state_dir.clone();
         let vault_path = guard.vault_path.clone();
         let store = Arc::clone(&guard.store);
-        let matched =
-            verify_mobile_distress_candidate(&state_dir, store.as_ref(), &vault_path, &pin_zero)?;
+        let matched = verify_mobile_distress_candidate(
+            &state_dir,
+            profile_id,
+            store.as_ref(),
+            &vault_path,
+            &pin_zero,
+        )?;
         Ok(matched.is_some())
     }
 
@@ -1356,10 +1537,13 @@ impl CoyoteMobileVault {
         let mut guard = self.lock_inner()?;
         let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
 
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
         let state_dir = guard.state_dir.clone();
         let vault_path = guard.vault_path.clone();
         let store = Arc::clone(&guard.store);
-        clear_mobile_distress_pin(&state_dir, store.as_ref(), &vault_path)?;
+        clear_mobile_distress_pin(&state_dir, profile_id, store.as_ref(), &vault_path)?;
         if let Some(ref mut active) = guard.unlocked {
             active.distress_configured_cache = Some(false);
         }
@@ -1388,12 +1572,16 @@ impl CoyoteMobileVault {
         let new_zero = Zeroizing::new(new_master_password);
         validate_password_input(&new_zero)?;
 
-        let start_epoch = {
+        let (rotate_pw_profile_id, start_epoch) = {
             let mut guard = self.lock_inner()?;
             let (cur_secret, keyfile_factor) =
                 verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
+            let profile_id = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
             if verify_mobile_distress_candidate(
                 &guard.state_dir,
+                profile_id,
                 guard.store.as_ref(),
                 &guard.vault_path,
                 &new_zero,
@@ -1434,13 +1622,17 @@ impl CoyoteMobileVault {
                 },
             )?;
             active.vault.flush_deferred_wal_checkpoint();
-            sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
+            sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
             active.status_cache = None;
-            self.session_epoch.load(AtomicOrdering::SeqCst)
+            (profile_id, self.session_epoch.load(AtomicOrdering::SeqCst))
         };
 
         if let Some(ref pool_transport) = transport {
-            let _ = self.flush_capsules_preemptibly(start_epoch, pool_transport.as_ref())?;
+            let _ = self.flush_capsules_preemptibly(
+                rotate_pw_profile_id,
+                start_epoch,
+                pool_transport.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -1552,6 +1744,9 @@ impl CoyoteMobileVault {
             }
             return Err(MobileVaultError::AuthenticationFailed);
         }
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
         let store = Arc::clone(&guard.store);
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
@@ -1562,9 +1757,19 @@ impl CoyoteMobileVault {
             .vault
             .commit_recovery_kit_rotation(prepared, &minted_chaff)?;
         active.vault.flush_deferred_wal_checkpoint();
-        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), &active.vault);
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
         active.status_cache = None;
         let fp = active.vault.public_key().short_fingerprint();
+        if let Ok(mut disk_reg) = load_mobile_profile_registry(&guard.state_dir)
+            && let Some(entry) = disk_reg
+                .profiles
+                .iter_mut()
+                .find(|e| e.profile_id == profile_id)
+        {
+            entry.blind_channel_id = Some(new_channel.clone());
+            let _ = save_mobile_profile_registry(&guard.state_dir, &disk_reg);
+            guard.registry = disk_reg;
+        }
 
         Ok(MobileRecoveryKitView {
             blind_channel_id: new_channel,
@@ -1936,6 +2141,27 @@ impl CoyoteMobileVault {
         let now_unix = current_unix_secs();
 
         let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            let idx = ensure_summary_index(active)?;
+            let Some(entry) = idx
+                .index_by_id
+                .get(&uuid)
+                .and_then(|&pos| idx.entries.get(pos))
+            else {
+                return Err(MobileVaultError::NotFound);
+            };
+            let s = &entry.summary;
+            if s.item_type != ItemType::Login
+                || s.trashed_at_unix.is_some()
+                || best_origin_match_rank(s.url.as_deref(), &s.additional_urls, &parsed_origin)
+                    .is_none()
+            {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            ensure_mobile_item_step_up_lease(active, &uuid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
         check_and_record_velocity_guard(
             &mut guard,
             &self.session_epoch,
@@ -1982,6 +2208,11 @@ impl CoyoteMobileVault {
     pub fn get_item_detail(&self, item_id: String) -> Result<MobileItemDetail, MobileVaultError> {
         let uuid = parse_uuid(&item_id)?;
         let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            ensure_mobile_item_step_up_lease(active, &uuid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
         check_and_record_velocity_guard(
             &mut guard,
             &self.session_epoch,
@@ -2026,6 +2257,7 @@ impl CoyoteMobileVault {
             url: detail.url.clone(),
             notes: detail.notes.clone(),
             has_totp: detail.has_totp,
+            require_step_up: detail.require_step_up,
             favorite: detail.favorite,
             tags: detail.tags.clone(),
             custom_fields: detail.custom_fields.clone(),
@@ -2049,6 +2281,11 @@ impl CoyoteMobileVault {
     ) -> Result<String, MobileVaultError> {
         let uuid = parse_uuid(&item_id)?;
         let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            ensure_mobile_item_step_up_lease(active, &uuid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
         check_and_record_velocity_guard(
             &mut guard,
             &self.session_epoch,
@@ -2116,6 +2353,11 @@ impl CoyoteMobileVault {
     pub fn generate_totp(&self, item_id: String) -> Result<MobileTotpCode, MobileVaultError> {
         let uuid = parse_uuid(&item_id)?;
         let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            ensure_mobile_item_step_up_lease(active, &uuid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
         check_and_record_velocity_guard(
             &mut guard,
             &self.session_epoch,
@@ -2199,6 +2441,25 @@ impl CoyoteMobileVault {
         if target_shared.is_some() && existing_folder != target_shared {
             let step_pw = Zeroizing::new(input.step_up_master_password.take().unwrap_or_default());
             let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &step_pw)?;
+        } else if let Some(ref existing) = existing_record
+            && existing.require_step_up
+            && let Some(ref mut active) = guard.unlocked
+            && ensure_mobile_item_step_up_lease(active, &target_id.unwrap_or(Uuid::nil())).is_err()
+        {
+            if let Some(raw_pw) = input.step_up_master_password.take() {
+                let step_pw = Zeroizing::new(raw_pw);
+                let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &step_pw)?;
+                if let Some(ref mut active2) = guard.unlocked
+                    && let Some(uid) = target_id
+                {
+                    active2
+                        .item_step_up_leases
+                        .insert(uid, Instant::now() + Duration::from_secs(60));
+                }
+            } else {
+                input.zeroize();
+                return Err(MobileVaultError::StepUpRequired);
+            }
         }
 
         let Some(ref mut active) = guard.unlocked else {
@@ -2245,6 +2506,7 @@ impl CoyoteMobileVault {
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: HlcTimestamp::default(),
                 clocks: None,
                 shared_folder: None,
@@ -2252,12 +2514,17 @@ impl CoyoteMobileVault {
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             },
         };
 
         record.title = clean_title;
         record.username = canonical_username;
         record.password = canonical_password.as_str().to_owned();
+        if record.item_type != ItemType::Login {
+            record.passkey = None;
+        }
+        record.require_step_up = input.require_step_up;
         record.url = normalize_optional_url(input.url.as_deref());
         record.notes = normalize_optional_multiline(input.notes.as_deref());
         record.favorite = input.favorite;
@@ -2364,14 +2631,16 @@ impl CoyoteMobileVault {
         let mut existing_pfid = None;
         let mut existing_sfid = None;
         let mut existing_cfs = Vec::new();
+        let mut existing_step_up = false;
         if let Some(ref raw_id) = item_id
             && !raw_id.trim().is_empty()
         {
             let uid = parse_uuid(raw_id)?;
-            let guard = self.lock_inner()?;
-            let Some(ref active) = guard.unlocked else {
+            let mut guard = self.lock_inner()?;
+            let Some(ref mut active) = guard.unlocked else {
                 return Err(MobileVaultError::AuthenticationFailed);
             };
+            ensure_mobile_item_step_up_lease(active, &uid)?;
             let loaded = active.vault.get_item(&uid)?;
             if loaded.kind != RecordKind::Real || loaded.item_type != ItemType::Login {
                 return Err(MobileVaultError::InvalidInput {
@@ -2381,6 +2650,7 @@ impl CoyoteMobileVault {
             existing_pfid = loaded.personal_folder_id.map(|u| u.to_string());
             existing_sfid = loaded.folder_id.map(|u| u.to_string());
             existing_cfs = custom_fields_to_mobile(&loaded.custom_fields);
+            existing_step_up = loaded.require_step_up;
         }
         let clear_totp = match totp_uri.as_deref() {
             Some(s) if s.trim().is_empty() => true,
@@ -2398,6 +2668,7 @@ impl CoyoteMobileVault {
             totp_uri,
             clear_totp,
             favorite,
+            require_step_up: existing_step_up,
             personal_folder_id: existing_pfid,
             folder_id: existing_sfid,
             step_up_master_password: None,
@@ -2425,6 +2696,9 @@ impl CoyoteMobileVault {
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
+        if trashed {
+            ensure_mobile_item_step_up_lease(active, &uuid)?;
+        }
         invalidate_stale_caches_pre_mutation(active);
         let (_, summary) = if trashed {
             active.vault.trash_item_with_summary(&uuid)?
@@ -2454,6 +2728,7 @@ impl CoyoteMobileVault {
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
+        ensure_mobile_item_step_up_lease(active, &uuid)?;
         invalidate_stale_caches_pre_mutation(active);
         active.vault.delete_item(&uuid)?;
         active.vault.flush_deferred_wal_checkpoint();
@@ -2772,9 +3047,12 @@ impl CoyoteMobileVault {
         let cur_zero = Zeroizing::new(current_master_password);
         let fid = parse_uuid(&folder_id)?;
 
-        let (start_epoch, bundle) = {
+        let (revoke_profile_id, start_epoch, bundle) = {
             let mut guard = self.lock_inner()?;
             let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
+            let profile_id = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
             let Some(ref mut active) = guard.unlocked else {
                 return Err(MobileVaultError::AuthenticationFailed);
             };
@@ -2784,14 +3062,18 @@ impl CoyoteMobileVault {
                 .revoke_folder_member(&fid, &member_fingerprint)?;
             active.vault.flush_deferred_wal_checkpoint();
             refresh_summary_stamps_only(active)?;
-            (self.session_epoch.load(AtomicOrdering::SeqCst), b)
+            (
+                profile_id,
+                self.session_epoch.load(AtomicOrdering::SeqCst),
+                b,
+            )
         };
 
         if let Some(ref pool_transport) = transport {
             let check_preempted = || self.ensure_session_epoch(start_epoch);
             let mut with_vault =
                 |step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>| {
-                    self.with_epoch_bound_vault(start_epoch, step)
+                    self.with_epoch_bound_vault(revoke_profile_id, start_epoch, step)
                 };
             publish_shared_revocation_bundle_preemptible(
                 &mut with_vault,
@@ -2824,7 +3106,21 @@ impl CoyoteMobileVault {
     ) -> Result<(), MobileVaultError> {
         let target_fid = parse_optional_uuid(folder_id.as_deref())?;
         let Some(fid) = target_fid else {
-            let _ = self.unshare_item_to_personal(current_master_password, item_id)?;
+            let iid = parse_uuid(&item_id)?;
+            let needs_step_up = {
+                let mut guard = self.lock_inner()?;
+                let Some(ref mut active) = guard.unlocked else {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                };
+                ensure_mobile_item_step_up_lease(active, &iid).is_err()
+            };
+            if needs_step_up {
+                self.authorize_item_step_up_with_password(
+                    item_id.clone(),
+                    current_master_password,
+                )?;
+            }
+            let _ = self.unshare_item_to_personal(item_id)?;
             return Ok(());
         };
         let pw_zero = Zeroizing::new(current_master_password);
@@ -2857,87 +3153,352 @@ impl CoyoteMobileVault {
     /// UUID (`folder_id = None`) and tombstones the original shared UUID (`delete_item`) so peers
     /// converge cleanly over CRDT sync, gated behind human Step-Up authentication.
     ///
+    /// Atomically moves a shared-folder item and its active attachments out to personal scope
+    /// (`folder_id = None`, preserving `require_step_up`), tombstoning the shared UUIDs. Per
+    /// `ADR-006`, no password is required unless `existing.require_step_up == true` (in which case
+    /// an active `60s` Step-Up lease is required).
+    ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
-    /// * `current_master_password` - Active human Master Password.
     /// * `item_id` - Shared item UUID string to unshare.
     ///
     /// # Returns
     /// * `Ok(String)` newly minted personal item UUID string, or `Err(MobileVaultError)`.
-    pub fn unshare_item_to_personal(
-        &self,
-        current_master_password: String,
-        item_id: String,
-    ) -> Result<String, MobileVaultError> {
-        let pw_zero = Zeroizing::new(current_master_password);
+    pub fn unshare_item_to_personal(&self, item_id: String) -> Result<String, MobileVaultError> {
         let iid = parse_uuid(&item_id)?;
+        let mut guard = self.lock_inner()?;
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        ensure_mobile_item_step_up_lease(active, &iid)?;
+        invalidate_stale_caches_pre_mutation(active);
+        let now_unix = current_unix_secs();
+        let new_id = active.vault.unshare_item(&iid, now_unix)?;
+        active.vault.flush_deferred_wal_checkpoint();
+        remove_cached_summary(active, &iid)?;
+        upsert_cached_summary(active, &new_id)?;
+        Ok(new_id.to_string())
+    }
 
+    /// Atomically moves a shared-folder file out to standalone personal scope (`folder_id = None`,
+    /// `parent_id = None`) while tombstoning the original shared file UUID.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `file_id` - Shared file UUID string to unshare.
+    ///
+    /// # Returns
+    /// * `Ok(String)` newly minted standalone personal file UUID string, or `Err(MobileVaultError)`.
+    pub fn unshare_file_to_personal(&self, file_id: String) -> Result<String, MobileVaultError> {
+        let fid = parse_uuid(&file_id)?;
+        let mut guard = self.lock_inner()?;
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let old_parent_id = active.vault.get_file_summary(&fid)?.parent_id;
+        if let Some(pid) = old_parent_id {
+            ensure_mobile_item_step_up_lease(active, &pid)?;
+        }
+        invalidate_stale_caches_pre_mutation(active);
+        let now_unix = current_unix_secs();
+        let new_id = active.vault.unshare_file(&fid, now_unix)?;
+        active.vault.flush_deferred_wal_checkpoint();
+        if let Some(pid) = old_parent_id {
+            upsert_cached_summary(active, &pid)?;
+        } else {
+            refresh_summary_stamps_only(active)?;
+        }
+        Ok(new_id.to_string())
+    }
+
+    /// Authorizes a `60s` monotonic Step-Up lease for `item_id` using the human Master Password,
+    /// screening pre-slot Distress PIN candidates before verifying the slot.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `item_id` - Protected item UUID string.
+    /// * `master_password` - Active human Master Password.
+    ///
+    /// # Returns
+    /// * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+    pub fn authorize_item_step_up_with_password(
+        &self,
+        item_id: String,
+        master_password: String,
+    ) -> Result<(), MobileVaultError> {
+        let iid = parse_uuid(&item_id)?;
+        let pw_zero = Zeroizing::new(master_password);
         let mut guard = self.lock_inner()?;
         let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
-        invalidate_stale_caches_pre_mutation(active);
-        let existing = active.vault.get_item(&iid)?;
-        if existing.kind != RecordKind::Real {
-            return Err(MobileVaultError::NotFound);
-        }
-        if existing.folder_id.is_none() {
-            return Err(MobileVaultError::InvalidInput {
-                reason: "Item is already in your personal vault.".to_owned(),
-            });
-        }
-        if existing.trashed_at_unix.is_some() {
-            return Err(MobileVaultError::InvalidInput {
-                reason: "Restore item from Trash before unsharing.".to_owned(),
-            });
-        }
+        let now = Instant::now();
+        active.item_step_up_leases.retain(|_, expiry| now < *expiry);
+        active
+            .item_step_up_leases
+            .insert(iid, now + Duration::from_secs(60));
+        Ok(())
+    }
 
-        let attached_summaries: Vec<FileSummary> = active
-            .vault
-            .list_files_filtered(None, Some(iid))?
-            .into_iter()
-            .filter(|f| f.trashed_at_unix.is_none())
-            .collect();
-        let mut attached_payloads = Vec::with_capacity(attached_summaries.len());
-        for fs_meta in attached_summaries {
-            attached_payloads.push(active.vault.get_file(&fs_meta.id)?);
-        }
-
-        let now_unix = current_unix_secs();
-        let mut cloned = existing;
-        cloned.revision = 1;
-        cloned.folder_id = None;
-        cloned.personal_folder_id = None;
-        cloned.updated_at_unix = now_unix;
-        cloned.hlc = HlcTimestamp::default();
-        cloned.clocks = None;
-
-        let new_id = active.vault.add_item(&cloned)?;
-        cloned.zeroize();
-
-        for dec_file in &attached_payloads {
-            let add_res = active.vault.add_file(NewFileInput {
-                filename: dec_file.summary.filename.clone(),
-                mime_type: dec_file.summary.mime_type.clone(),
-                notes: dec_file.summary.notes.clone(),
-                updated_at_unix: now_unix,
-                folder_id: None,
-                parent_id: Some(new_id),
-                bytes: dec_file.bytes.as_slice(),
-            });
-            if let Err(err) = add_res {
-                let _ = active.vault.delete_item(&new_id);
-                active.summary_index = None;
-                return Err(err.into());
+    /// Authorizes a `60s` monotonic Step-Up lease for `item_id` after verifying device biometric
+    /// split-secret slot material cryptographically against the open vault's DEK.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `item_id` - Protected item UUID string.
+    ///
+    /// # Returns
+    /// * `Ok(())` once the `60s` lease is installed, or `Err(MobileVaultError)`.
+    pub fn authorize_item_step_up_with_biometric(
+        &self,
+        item_id: String,
+    ) -> Result<(), MobileVaultError> {
+        let iid = parse_uuid(&item_id)?;
+        let (start_epoch, profile_id, state_dir, store, enrolled_ids) = {
+            let guard = self.lock_inner()?;
+            let Some(pid) = guard.active_profile_id else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            if guard.locked_by_harvest_guard
+                || has_harvest_lock_flag(&guard.state_dir, pid)
+                || guard.unlocked.is_none()
+            {
+                return Err(MobileVaultError::AuthenticationFailed);
             }
+            let enrolled_ids = enrolled_biometric_slot_ids(&guard.state_dir, pid);
+            if enrolled_ids.is_empty() {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            (
+                self.session_epoch.load(AtomicOrdering::SeqCst),
+                pid,
+                guard.state_dir.clone(),
+                Arc::clone(&guard.store),
+                enrolled_ids,
+            )
+        };
+        let (loaded_slot_id, pw, keyfile_factor) = load_biometric_split_halves(
+            &state_dir,
+            profile_id,
+            store.as_ref(),
+            "Authorize Step-Up access for a protected Coyote Vault item",
+        )?;
+        if !enrolled_ids.contains(&loaded_slot_id) {
+            return Err(MobileVaultError::AuthenticationFailed);
         }
+        let mut guard = self.lock_inner()?;
+        self.ensure_session_epoch(start_epoch)?;
+        if guard.active_profile_id != Some(profile_id)
+            || guard.locked_by_harvest_guard
+            || has_harvest_lock_flag(&guard.state_dir, profile_id)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        active
+            .vault
+            .verify_slot(UnlockFactors {
+                master_password: &pw,
+                keyfile_factor: &keyfile_factor,
+                hardware_provider: None,
+                target_slot_id: Some(loaded_slot_id),
+            })
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        let now = Instant::now();
+        active.item_step_up_leases.retain(|_, expiry| now < *expiry);
+        active
+            .item_step_up_leases
+            .insert(iid, now + Duration::from_secs(60));
+        Ok(())
+    }
 
-        active.vault.delete_item(&iid)?;
-        active.vault.flush_deferred_wal_checkpoint();
-        remove_cached_summary(active, &iid)?;
-        upsert_cached_summary(active, &new_id)?;
-        Ok(new_id.to_string())
+    /// Seals a vault item into a hybrid `X25519 + ML-KEM-1024` `CYDP1-` Coyote Drop token for a
+    /// recipient Contact Card, enforcing `require_step_up` and Velocity Guard accounting.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `item_id` - Source vault item UUID string.
+    /// * `recipient_contact_json` - Recipient `.coyote-contact` JSON string.
+    /// * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+    /// * `sender_note` - Optional short sender note (`<= 512` chars).
+    ///
+    /// # Returns
+    /// * `Ok(MobileCoyoteDropCreated)` or `Err(MobileVaultError)`.
+    pub fn create_coyote_drop_for_contact(
+        &self,
+        item_id: String,
+        recipient_contact_json: String,
+        ttl: MobileCoyoteDropTtl,
+        sender_note: Option<String>,
+    ) -> Result<MobileCoyoteDropCreated, MobileVaultError> {
+        let iid = parse_uuid(&item_id)?;
+        let bundle = parse_canonical_contact_card(&recipient_contact_json)?;
+        let core_ttl = match ttl {
+            MobileCoyoteDropTtl::OneHour => coyote_vault_core::drop_share::CoyoteDropTtl::OneHour,
+            MobileCoyoteDropTtl::TwentyFourHours => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::TwentyFourHours
+            }
+            MobileCoyoteDropTtl::SevenDays => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::SevenDays
+            }
+            MobileCoyoteDropTtl::ThirtyDays => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::ThirtyDays
+            }
+        };
+        let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            ensure_mobile_item_step_up_lease(active, &iid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        check_and_record_velocity_guard(
+            &mut guard,
+            &self.session_epoch,
+            iid,
+            false,
+            SecretAccessKind::DropShare,
+        )?;
+        let Some(ref active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let record = active.vault.get_item(&iid)?;
+        let now_unix = current_unix_secs();
+        let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
+            &record,
+            sender_note,
+            now_unix,
+            core_ttl,
+        )?;
+        let token = coyote_vault_core::drop_share::seal_coyote_drop_pqc(&payload, &bundle)?;
+        Ok(MobileCoyoteDropCreated {
+            token,
+            passphrase: None,
+            expires_at_unix: payload.expires_at_unix,
+        })
+    }
+
+    /// Seals a vault item into a passphrase-protected `CYDP1-` Coyote Drop token using a freshly
+    /// generated 5-word EFF diceware passphrase, enforcing `require_step_up` and Velocity Guard.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `item_id` - Source vault item UUID string.
+    /// * `ttl` - Chosen [`MobileCoyoteDropTtl`].
+    /// * `sender_note` - Optional short sender note (`<= 512` chars).
+    ///
+    /// # Returns
+    /// * `Ok(MobileCoyoteDropCreated)` with armored token + generated passphrase, or `Err(MobileVaultError)`.
+    pub fn create_coyote_drop_with_passphrase(
+        &self,
+        item_id: String,
+        ttl: MobileCoyoteDropTtl,
+        sender_note: Option<String>,
+    ) -> Result<MobileCoyoteDropCreated, MobileVaultError> {
+        let iid = parse_uuid(&item_id)?;
+        let core_ttl = match ttl {
+            MobileCoyoteDropTtl::OneHour => coyote_vault_core::drop_share::CoyoteDropTtl::OneHour,
+            MobileCoyoteDropTtl::TwentyFourHours => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::TwentyFourHours
+            }
+            MobileCoyoteDropTtl::SevenDays => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::SevenDays
+            }
+            MobileCoyoteDropTtl::ThirtyDays => {
+                coyote_vault_core::drop_share::CoyoteDropTtl::ThirtyDays
+            }
+        };
+        let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            ensure_mobile_item_step_up_lease(active, &iid)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        check_and_record_velocity_guard(
+            &mut guard,
+            &self.session_epoch,
+            iid,
+            false,
+            SecretAccessKind::DropShare,
+        )?;
+        let Some(ref active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let record = active.vault.get_item(&iid)?;
+        let now_unix = current_unix_secs();
+        let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
+            &record,
+            sender_note,
+            now_unix,
+            core_ttl,
+        )?;
+        let phrase = coyote_vault_core::drop_share::generate_coyote_drop_passphrase()?;
+        let kdf = coyote_vault_core::drop_share::default_drop_kdf_params()?;
+        let token =
+            coyote_vault_core::drop_share::seal_coyote_drop_passphrase(&payload, &phrase, &kdf)?;
+        Ok(MobileCoyoteDropCreated {
+            token,
+            passphrase: Some(phrase.as_str().to_owned()),
+            expires_at_unix: payload.expires_at_unix,
+        })
+    }
+
+    /// Decrypts a `CYDP1-` Coyote Drop token. Passphrase-mode drops decrypt even while locked;
+    /// PQC Contact Card drops require an unlocked vault.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `token` - Armored `CYDP1-...` string.
+    /// * `passphrase` - Optional passphrase required for `mode = 2` drops.
+    ///
+    /// # Returns
+    /// * `Ok(MobileCoyoteDropOpened)` or `Err(MobileVaultError)`.
+    pub fn open_coyote_drop(
+        &self,
+        token: String,
+        passphrase: Option<String>,
+    ) -> Result<MobileCoyoteDropOpened, MobileVaultError> {
+        let token_zero = Zeroizing::new(token);
+        let phrase_zero = passphrase.map(Zeroizing::new);
+        let env = coyote_vault_core::drop_share::decode_coyote_drop_armor(&token_zero)?;
+        let now_unix = current_unix_secs();
+        let payload = match env.mode {
+            coyote_vault_core::drop_share::COYOTE_DROP_MODE_PASSPHRASE => {
+                let phrase = phrase_zero
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MobileVaultError::InvalidInput {
+                        reason: "Passphrase is required to open this Coyote Drop.".to_owned(),
+                    })?;
+                coyote_vault_core::drop_share::open_coyote_drop_passphrase(
+                    &token_zero,
+                    phrase,
+                    now_unix,
+                )?
+            }
+            coyote_vault_core::drop_share::COYOTE_DROP_MODE_PQC => {
+                let guard = self.lock_inner()?;
+                let Some(ref active) = guard.unlocked else {
+                    return Err(MobileVaultError::AuthenticationFailed);
+                };
+                active.vault.open_coyote_drop_pqc(&token_zero, now_unix)?
+            }
+            _ => return Err(MobileVaultError::AuthenticationFailed),
+        };
+        Ok(MobileCoyoteDropOpened {
+            item_type: MobileItemType::from(payload.item_type),
+            title: payload.title.clone(),
+            username: payload.username.clone(),
+            password: payload.password.clone(),
+            totp: payload.totp.clone(),
+            url: payload.url.clone(),
+            notes: payload.notes.clone(),
+            sender_note: payload.sender_note.clone(),
+            created_at_unix: payload.created_at_unix,
+            expires_at_unix: payload.expires_at_unix,
+        })
     }
 
     /// Lists non-secret encrypted file metadata (`<= 12 MiB` files) without decrypting `64 KiB`
@@ -3010,6 +3571,9 @@ impl CoyoteMobileVault {
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
+        if let Some(pid) = parent_uuid {
+            ensure_mobile_item_step_up_lease(active, &pid)?;
+        }
         invalidate_stale_caches_pre_mutation(active);
         let resolved_folder = if let Some(pid) = parent_uuid {
             let parent = active.vault.get_item(&pid)?;
@@ -3048,12 +3612,15 @@ impl CoyoteMobileVault {
         let fid = parse_uuid(&file_id)?;
         let mut guard = self.lock_inner()?;
         let (target_id, is_standalone_file) = {
-            let Some(ref active) = guard.unlocked else {
+            let Some(ref mut active) = guard.unlocked else {
                 return Err(MobileVaultError::AuthenticationFailed);
             };
             let meta = active.vault.get_file_summary(&fid)?;
             match meta.parent_id {
-                Some(pid) => (pid, false),
+                Some(pid) => {
+                    ensure_mobile_item_step_up_lease(active, &pid)?;
+                    (pid, false)
+                }
                 None => (fid, true),
             }
         };
@@ -3085,12 +3652,11 @@ impl CoyoteMobileVault {
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
+        let parent_id = active.vault.get_file_summary(&fid)?.parent_id;
+        if let Some(pid) = parent_id {
+            ensure_mobile_item_step_up_lease(active, &pid)?;
+        }
         invalidate_stale_caches_pre_mutation(active);
-        let parent_id = active
-            .vault
-            .get_file_summary(&fid)
-            .ok()
-            .and_then(|s| s.parent_id);
         active.vault.delete_file(&fid)?;
         active.vault.flush_deferred_wal_checkpoint();
         if let Some(pid) = parent_id {
@@ -3395,17 +3961,20 @@ impl CoyoteMobileVault {
             .sync_mutex
             .lock()
             .map_err(|_| MobileVaultError::AuthenticationFailed)?;
-        let start_epoch = {
+        let (profile_id, start_epoch) = {
             let guard = self.lock_inner()?;
+            let pid = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
             if guard.unlocked.is_none() {
                 return Err(MobileVaultError::AuthenticationFailed);
             }
-            self.session_epoch.load(AtomicOrdering::SeqCst)
+            (pid, self.session_epoch.load(AtomicOrdering::SeqCst))
         };
 
         let check_preempted = || self.ensure_session_epoch(start_epoch);
         let mut with_vault = |step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>| {
-            self.with_epoch_bound_vault(start_epoch, step)
+            self.with_epoch_bound_vault(profile_id, start_epoch, step)
         };
         let report = sync_vault_with_transport_preemptible(
             &mut with_vault,
@@ -3414,7 +3983,61 @@ impl CoyoteMobileVault {
         )?;
 
         let mut guard = self.lock_inner()?;
-        if self.session_epoch.load(AtomicOrdering::SeqCst) != start_epoch {
+        if self.session_epoch.load(AtomicOrdering::SeqCst) != start_epoch
+            || guard.active_profile_id != Some(profile_id)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        if let Some(ref mut active) = guard.unlocked {
+            invalidate_stale_caches_pre_mutation(active);
+        }
+        Ok(report)
+    }
+
+    /// Jetsam-safe AutoFill Extension delta sync: reads strictly `64`-byte outer locator prefixes,
+    /// pulls and merges at most `max_new_shards.clamp(1, 16)` unseen personal `0x02` shards, and
+    /// skips `0x04` attachment blobs and outbound pushes so AutoFill stays `< 20 MB` RAM.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `transport` - Active [`MobileBlindPoolTransport`].
+    /// * `max_new_shards` - Maximum personal delta shards to pull (`1..=16`).
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+    pub fn autofill_quick_sync(
+        &self,
+        transport: Box<dyn MobileBlindPoolTransport>,
+        max_new_shards: u32,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let _sync_guard = self
+            .sync_mutex
+            .lock()
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        let (profile_id, start_epoch) = {
+            let guard = self.lock_inner()?;
+            let pid = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
+            if guard.unlocked.is_none() {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            (pid, self.session_epoch.load(AtomicOrdering::SeqCst))
+        };
+        let check_preempted = || self.ensure_session_epoch(start_epoch);
+        let mut with_vault = |step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>| {
+            self.with_epoch_bound_vault(profile_id, start_epoch, step)
+        };
+        let report = autofill_quick_sync_preemptible(
+            &mut with_vault,
+            &check_preempted,
+            transport.as_ref(),
+            usize::try_from(max_new_shards).unwrap_or(16).clamp(1, 16),
+        )?;
+        let mut guard = self.lock_inner()?;
+        if self.session_epoch.load(AtomicOrdering::SeqCst) != start_epoch
+            || guard.active_profile_id != Some(profile_id)
+        {
             return Err(MobileVaultError::AuthenticationFailed);
         }
         if let Some(ref mut active) = guard.unlocked {
@@ -3500,10 +4123,13 @@ impl CoyoteMobileVault {
             });
         }
 
-        let (start_epoch, configured) = {
+        let (emg_profile_id, start_epoch, configured) = {
             let mut guard = self.lock_inner()?;
             let (secret_pw, keyfile_factor) =
                 verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+            let profile_id = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
             let Some(ref mut active) = guard.unlocked else {
                 return Err(MobileVaultError::AuthenticationFailed);
             };
@@ -3526,11 +4152,19 @@ impl CoyoteMobileVault {
             )?;
             active.status_cache = None;
             refresh_summary_stamps_only(active)?;
-            (self.session_epoch.load(AtomicOrdering::SeqCst), cfg)
+            (
+                profile_id,
+                self.session_epoch.load(AtomicOrdering::SeqCst),
+                cfg,
+            )
         };
 
         if let Some(ref pool_transport) = transport {
-            let _ = self.flush_capsules_preemptibly(start_epoch, pool_transport.as_ref())?;
+            let _ = self.flush_capsules_preemptibly(
+                emg_profile_id,
+                start_epoch,
+                pool_transport.as_ref(),
+            )?;
         }
 
         Ok(configured
@@ -3562,10 +4196,13 @@ impl CoyoteMobileVault {
         transport: Option<Box<dyn MobileBlindPoolTransport>>,
     ) -> Result<(), MobileVaultError> {
         let pw_zero = Zeroizing::new(current_master_password);
-        let start_epoch = {
+        let (disable_profile_id, start_epoch) = {
             let mut guard = self.lock_inner()?;
             let (secret_pw, keyfile_factor) =
                 verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+            let profile_id = guard
+                .active_profile_id
+                .ok_or(MobileVaultError::AuthenticationFailed)?;
             let Some(ref mut active) = guard.unlocked else {
                 return Err(MobileVaultError::AuthenticationFailed);
             };
@@ -3581,11 +4218,15 @@ impl CoyoteMobileVault {
             )?;
             active.status_cache = None;
             refresh_summary_stamps_only(active)?;
-            self.session_epoch.load(AtomicOrdering::SeqCst)
+            (profile_id, self.session_epoch.load(AtomicOrdering::SeqCst))
         };
 
         if let Some(ref pool_transport) = transport {
-            let _ = self.flush_capsules_preemptibly(start_epoch, pool_transport.as_ref())?;
+            let _ = self.flush_capsules_preemptibly(
+                disable_profile_id,
+                start_epoch,
+                pool_transport.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -3930,7 +4571,25 @@ impl CoyoteMobileVault {
         let clean_label = sanitize_label(&device_label, "Recovered Mobile Device");
 
         let (vaults_dir, use_testing_kdf, old_channel_hex, capsule_object_id, capsule_body, shares) = {
-            let guard = self.lock_inner()?;
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            let disk_reg = load_mobile_profile_registry(&guard.state_dir)?;
+            let replacing_is_shredded_or_missing = guard.active_profile_id.is_some_and(|old_pid| {
+                let old_path = profile_vault_path(&guard.state_dir, old_pid);
+                !is_nonempty_regular_file(&old_path)
+                    || is_local_vault_shredded_or_unopenable(
+                        &guard.state_dir,
+                        old_pid,
+                        guard.store.as_ref(),
+                        &old_path,
+                    )
+                    .unwrap_or(false)
+            });
+            if !replacing_is_shredded_or_missing && disk_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+                });
+            }
             let Some(ceremony) =
                 load_mobile_emergency_ceremony(&guard.state_dir, guard.store.as_ref())?
             else {
@@ -3949,11 +4608,7 @@ impl CoyoteMobileVault {
                         .to_owned(),
                 });
             }
-            let dir = guard
-                .vault_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| guard.state_dir.join("vaults"));
+            let dir = guard.state_dir.join("vaults");
             (
                 dir,
                 guard.use_testing_kdf,
@@ -3987,7 +4642,7 @@ impl CoyoteMobileVault {
         let secret_new_pw = SecretString::from(pw_zero.as_str().to_owned());
         let staging_path = vaults_dir.join(format!(".recovery-{}.vault", Uuid::new_v4()));
 
-        let qr_bundle = {
+        let (qr_bundle, rollback_channel, rollback_ids) = {
             let mut staged_vault = Vault::create_from_emergency_bootstrap(
                 &staging_path,
                 pw_zero.as_bytes(),
@@ -4000,7 +4655,11 @@ impl CoyoteMobileVault {
             )?;
 
             let cutover_step = (|| -> Result<
-                coyote_vault_core::recovery_qr::RecoveryQrBundle,
+                (
+                    coyote_vault_core::recovery_qr::RecoveryQrBundle,
+                    String,
+                    Vec<[u8; 16]>,
+                ),
                 MobileVaultError,
             > {
                 ingest_old_channel_for_emergency_cutover(&mut staged_vault, transport.as_ref())?;
@@ -4023,11 +4682,30 @@ impl CoyoteMobileVault {
                 )?;
                 let minted_chaff =
                     publish_emergency_cutover_channel(transport.as_ref(), &prepared)?;
-                Ok(staged_vault.commit_recovery_kit_rotation(prepared, &minted_chaff)?)
+                let rollback_channel = prepared.new_channel_id_hex.clone();
+                let mut rollback_ids = Vec::with_capacity(
+                    1 + prepared.checkpoint.blobs.len()
+                        + prepared.checkpoint.frames.len()
+                        + usize::from(prepared.emergency_capsule.is_some())
+                        + minted_chaff.len(),
+                );
+                rollback_ids.push(prepared.capsule.id);
+                for blob in &prepared.checkpoint.blobs {
+                    rollback_ids.push(blob.frame.id);
+                }
+                for frame in &prepared.checkpoint.frames {
+                    rollback_ids.push(frame.id);
+                }
+                if let Some(ref emg) = prepared.emergency_capsule {
+                    rollback_ids.push(emg.id);
+                }
+                rollback_ids.extend_from_slice(&minted_chaff);
+                let qr = staged_vault.commit_recovery_kit_rotation(prepared, &minted_chaff)?;
+                Ok((qr, rollback_channel, rollback_ids))
             })();
 
             match cutover_step {
-                Ok(qr) => qr,
+                Ok(tuple) => tuple,
                 Err(err) => {
                     drop(staged_vault);
                     remove_sqlite_and_sidecars(&staging_path);
@@ -4039,41 +4717,91 @@ impl CoyoteMobileVault {
         drop(staged_factor);
 
         let mut guard = self.lock_inner()?;
-        self.bump_session_epoch();
-        guard.unlocked = None;
-        guard.guardian_claim_timers.clear();
-        let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-        let _ =
-            clear_mobile_distress_pin(&guard.state_dir, guard.store.as_ref(), &guard.vault_path);
-        wipe_biometric_directory(&guard.state_dir, guard.store.as_ref());
-        remove_sqlite_and_sidecars(&guard.vault_path);
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let mut updated_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        let replacing_id = guard.active_profile_id;
+        let replacing_is_shredded_or_missing = replacing_id.is_some_and(|old_pid| {
+            let old_path = profile_vault_path(&guard.state_dir, old_pid);
+            !is_nonempty_regular_file(&old_path)
+                || is_local_vault_shredded_or_unopenable(
+                    &guard.state_dir,
+                    old_pid,
+                    guard.store.as_ref(),
+                    &old_path,
+                )
+                .unwrap_or(false)
+        });
+        let profile_id = if let Some(old_pid) = replacing_id
+            && replacing_is_shredded_or_missing
+        {
+            old_pid
+        } else {
+            if updated_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+                for obj_id in &rollback_ids {
+                    let _ = transport
+                        .delete_channel_object(rollback_channel.clone(), hex_lower(obj_id));
+                }
+                remove_sqlite_and_sidecars(&staging_path);
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+                });
+            }
+            Uuid::new_v4()
+        };
+        let target_vault_path = profile_vault_path(&guard.state_dir, profile_id);
+        let dk_account = profile_device_key_account(profile_id);
+        if let Some(parent) = target_vault_path.parent() {
+            create_private_dir(parent)?;
+        }
 
-        if let Err(err) = fs::rename(&staging_path, &guard.vault_path) {
+        if let Err(err) = fs::rename(&staging_path, &target_vault_path) {
+            for obj_id in &rollback_ids {
+                let _ =
+                    transport.delete_channel_object(rollback_channel.clone(), hex_lower(obj_id));
+            }
             remove_sqlite_and_sidecars(&staging_path);
             return Err(MobileVaultError::Storage {
                 reason: err.to_string(),
             });
         }
 
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        guard.unlocked = None;
+        guard.guardian_claim_timers.clear();
+        let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+        let _ = clear_mobile_distress_pin(
+            &guard.state_dir,
+            profile_id,
+            guard.store.as_ref(),
+            &target_vault_path,
+        );
+        wipe_biometric_directory(&guard.state_dir, profile_id, guard.store.as_ref());
+
         let keyfile_factor = match seal_device_key_material(
             guard.store.as_ref(),
-            PRIMARY_DEVICE_KEY_ACCOUNT,
+            &dk_account,
             device_key_material.as_str(),
         ) {
             Ok(f) => f,
             Err(err) => {
-                let _ = guard.store.delete_secret(
-                    MOBILE_SLOT_KEY_SERVICE.to_owned(),
-                    PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-                );
-                let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-                remove_sqlite_and_sidecars(&guard.vault_path);
+                for obj_id in &rollback_ids {
+                    let _ = transport
+                        .delete_channel_object(rollback_channel.clone(), hex_lower(obj_id));
+                }
+                let _ = guard
+                    .store
+                    .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+                let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+                remove_sqlite_and_sidecars(&target_vault_path);
                 return Err(err);
             }
         };
 
         let mut vault = Vault::open_with_factors(
-            &guard.vault_path,
+            &target_vault_path,
             UnlockFactors {
                 master_password: &secret_new_pw,
                 keyfile_factor: &keyfile_factor,
@@ -4082,12 +4810,15 @@ impl CoyoteMobileVault {
             },
         )
         .map_err(|err| {
-            let _ = guard.store.delete_secret(
-                MOBILE_SLOT_KEY_SERVICE.to_owned(),
-                PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-            );
-            let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-            remove_sqlite_and_sidecars(&guard.vault_path);
+            for obj_id in &rollback_ids {
+                let _ =
+                    transport.delete_channel_object(rollback_channel.clone(), hex_lower(obj_id));
+            }
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account.clone());
+            let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
             MobileVaultError::from(err)
         })?;
 
@@ -4096,6 +4827,7 @@ impl CoyoteMobileVault {
             bio_ok = enroll_biometric_internal(
                 &mut vault,
                 &guard.state_dir,
+                profile_id,
                 guard.store.as_ref(),
                 &secret_new_pw,
                 &keyfile_factor,
@@ -4104,15 +4836,49 @@ impl CoyoteMobileVault {
             .is_ok();
         }
 
-        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), &vault);
+        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id, &vault);
         let channel_id = vault.sync_channel_id_hex()?;
         let fp = vault.public_key().short_fingerprint();
         vault.set_defer_wal_checkpoint(true);
 
+        if let Some(entry) = updated_reg
+            .profiles
+            .iter_mut()
+            .find(|e| e.profile_id == profile_id)
+        {
+            entry.blind_channel_id = Some(channel_id.clone());
+            entry.last_opened_unix = current_unix_secs();
+        } else {
+            updated_reg.profiles.push(MobileProfileEntry {
+                profile_id,
+                display_name: DEFAULT_MOBILE_PROFILE_NAME.to_owned(),
+                blind_channel_id: Some(channel_id.clone()),
+                last_opened_unix: current_unix_secs(),
+            });
+        }
+        updated_reg.active_profile_id = Some(profile_id);
+        if let Err(err) = save_mobile_profile_registry(&guard.state_dir, &updated_reg) {
+            for obj_id in &rollback_ids {
+                let _ =
+                    transport.delete_channel_object(rollback_channel.clone(), hex_lower(obj_id));
+            }
+            drop(vault);
+            wipe_biometric_directory(&guard.state_dir, profile_id, guard.store.as_ref());
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(err);
+        }
+
         let _ = wipe_mobile_emergency_ceremony_artifacts(&guard.state_dir, guard.store.as_ref());
-        let _ = clear_harvest_lock_flag(&guard.state_dir);
-        wipe_velocity_window(&guard.state_dir, guard.store.as_ref(), false);
-        guard.in_process_velocity_instants.clear();
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        guard.registry = updated_reg;
+        guard.active_profile_id = Some(profile_id);
+        guard.vault_path = target_vault_path;
+        guard.in_process_velocity_instants.remove(&profile_id);
         guard.locked_by_harvest_guard = false;
         guard.unlocked = Some(new_unlocked_state(vault, false));
 
@@ -4589,1735 +5355,589 @@ impl CoyoteMobileVault {
             .insert((pid, req_key), next_anchor);
         Ok(reply_token)
     }
-}
 
-impl CoyoteMobileVault {
-    /// Rust-only test constructor enabling OWASP-floor `19 MiB` Argon2id parameters on human slots
-    /// so integration tests run deterministically without exposing weakened KDF costs over `UniFFI`.
+    /// Lists non-secret WebAuthn passkey assertion candidates matching `request_origin` and
+    /// `rp_id` in `0` SQLite decrypts.
     ///
     /// # Arguments
-    /// * `state_dir` - Private app/group directory.
-    /// * `store` - Platform [`MobileSecureStore`] callback bridge.
+    /// * `request_origin` - Verified web origin (e.g. `https://app.example.com`).
+    /// * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+    /// * `allow_credential_ids` - Optional WebAuthn `allowCredentials` filter list.
     ///
     /// # Returns
-    /// * `Ok(Arc<CoyoteMobileVault>)` or `Err(MobileVaultError)`.
-    pub fn new_for_testing(
-        state_dir: String,
-        store: Box<dyn MobileSecureStore>,
-    ) -> Result<Arc<Self>, MobileVaultError> {
-        Self::build_internal(PathBuf::from(state_dir), Arc::from(store), true)
-    }
-
-    /// Internal builder shared by [`Self::new`] and [`Self::new_for_testing`].
-    ///
-    /// # Arguments
-    /// * `state_dir` - Root private directory.
-    /// * `store` - Platform [`MobileSecureStore`].
-    /// * `use_testing_kdf` - Whether to use `19 MiB` test Argon2id parameters on human slots.
-    ///
-    /// # Returns
-    /// * `Ok(Arc<Self>)` or `Err(MobileVaultError)`.
-    fn build_internal(
-        state_dir: PathBuf,
-        store: Arc<dyn MobileSecureStore>,
-        use_testing_kdf: bool,
-    ) -> Result<Arc<Self>, MobileVaultError> {
-        create_private_dir(&state_dir)?;
-        let vaults_dir = state_dir.join("vaults");
-        create_private_dir(&vaults_dir)?;
-        let vault_path = vaults_dir.join("primary.vault");
-        let harvest_locked = has_harvest_lock_flag(&state_dir);
-        Ok(Arc::new(Self {
-            session_epoch: AtomicU64::new(1),
-            sync_mutex: Mutex::new(()),
-            inner: Mutex::new(MobileControllerInner {
-                state_dir,
-                vault_path,
-                store,
-                providers: ProviderRegistry::open_source_defaults(),
-                use_testing_kdf,
-                locked_by_harvest_guard: harvest_locked,
-                in_process_velocity_instants: VecDeque::new(),
-                verify_distress_attempts: VecDeque::new(),
-                guardian_claim_timers: HashMap::new(),
-                unlocked: None,
-            }),
-        }))
-    }
-
-    /// Atomically increments `session_epoch` to preempt any concurrent cloud/SAF operation.
-    ///
-    /// # Arguments
-    /// * `&self` - Mobile vault handle.
-    ///
-    /// # Returns
-    /// * `()`.
-    fn bump_session_epoch(&self) {
-        let _ = self.session_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-    }
-
-    /// Verifies that `self.session_epoch` still equals `expected_epoch`.
-    ///
-    /// # Arguments
-    /// * `&self` - Mobile vault handle.
-    /// * `expected_epoch` - Snapshot epoch captured at the start of an operation.
-    ///
-    /// # Returns
-    /// * `Ok(())` when unchanged, or `Err(MobileVaultError::AuthenticationFailed)` if locked/rotated.
-    fn ensure_session_epoch(&self, expected_epoch: u64) -> Result<(), MobileVaultError> {
-        if self.session_epoch.load(AtomicOrdering::SeqCst) == expected_epoch {
-            Ok(())
-        } else {
-            Err(MobileVaultError::AuthenticationFailed)
-        }
-    }
-
-    /// Executes a short local [`Vault`] step while holding `self.inner` strictly for that step and
-    /// verifying `self.session_epoch == expected_epoch`.
-    ///
-    /// # Arguments
-    /// * `&self` - Mobile vault handle.
-    /// * `expected_epoch` - Expected `session_epoch`.
-    /// * `step` - Mutable [`Vault`] closure.
-    ///
-    /// # Returns
-    /// * `Ok(())` or `Err(MobileVaultError)`.
-    fn with_epoch_bound_vault(
+    /// Matching [`MobilePasskeyCandidate`] entries, or `Err(MobileVaultError)`.
+    pub fn passkey_candidates_for_rp(
         &self,
-        expected_epoch: u64,
-        step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>,
-    ) -> Result<(), MobileVaultError> {
-        self.ensure_session_epoch(expected_epoch)?;
+        request_origin: String,
+        rp_id: Option<String>,
+        allow_credential_ids: Vec<String>,
+    ) -> Result<Vec<MobilePasskeyCandidate>, MobileVaultError> {
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let raw_rp = match rp_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => v,
+            None => parsed_origin
+                .web_host()
+                .ok_or(MobileVaultError::InvalidInput {
+                    reason: "Passkeys require a verified HTTPS or localhost web origin.".to_owned(),
+                })?,
+        };
+        let effective_rp =
+            coyote_vault_core::passkey::verify_rp_id_for_origin(raw_rp, &parsed_origin)?;
+
         let mut guard = self.lock_inner()?;
-        self.ensure_session_epoch(expected_epoch)?;
         let Some(ref mut active) = guard.unlocked else {
             return Err(MobileVaultError::AuthenticationFailed);
         };
-        let res = step(&mut active.vault);
-        invalidate_stale_caches_pre_mutation(active);
-        res
-    }
-
-    /// Flushes pending `0x01`/`0x07` capsules, unlinks retired `0x07` capsules, and quantizes
-    /// `<channel_hex>` outside `self.inner` while bound to `start_epoch`.
-    ///
-    /// # Arguments
-    /// * `&self` - Mobile vault handle.
-    /// * `start_epoch` - Expected `session_epoch`.
-    /// * `transport` - Active [`MobileBlindPoolTransport`].
-    ///
-    /// # Returns
-    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
-    fn flush_capsules_preemptibly(
-        &self,
-        start_epoch: u64,
-        transport: &dyn MobileBlindPoolTransport,
-    ) -> Result<MobileSyncReport, MobileVaultError> {
-        let _sync_guard = self
-            .sync_mutex
-            .lock()
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
-        let check_preempted = || self.ensure_session_epoch(start_epoch);
-        let mut with_vault = |step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>| {
-            self.with_epoch_bound_vault(start_epoch, step)
-        };
-        flush_capsules_and_quantize_preemptible(&mut with_vault, &check_preempted, transport)
-    }
-
-    /// Locks the internal controller mutex without panicking.
-    ///
-    /// # Arguments
-    /// * `&self` - Mobile vault handle.
-    ///
-    /// # Returns
-    /// * `Ok(MutexGuard<'_, MobileControllerInner>)` or `Err(MobileVaultError::AuthenticationFailed)`.
-    fn lock_inner(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, MobileControllerInner>, MobileVaultError> {
-        self.inner
-            .lock()
-            .map_err(|_| MobileVaultError::AuthenticationFailed)
-    }
-}
-
-/// Constructs a clean [`UnlockedMobileState`] with lazy `summary_index: None`.
-///
-/// # Arguments
-/// * `vault` - Authenticated unlocked [`Vault`].
-/// * `_unlocked_via_biometric_fast` - Whether unlocked via `< 20 MB` biometric AutoFill mode.
-///
-/// # Returns
-/// * Fresh [`UnlockedMobileState`].
-fn new_unlocked_state(vault: Vault, _unlocked_via_biometric_fast: bool) -> UnlockedMobileState {
-    UnlockedMobileState {
-        vault,
-        summary_index: None,
-        autofill_origin_cache: None,
-        status_cache: None,
-        distress_configured_cache: None,
-    }
-}
-
-/// Seals `vault`'s primary human slot integrity stamp into `store`, immediately wiping any stale
-/// `PRIMARY_SLOT_STAMP_ACCOUNT` entry if `store_secret` fails so pre-rotation stamps never
-/// misclassify an intact vault as shredded.
-///
-/// # Arguments
-/// * `store` - Platform [`MobileSecureStore`].
-/// * `vault` - Authenticated unlocked [`Vault`].
-///
-/// # Returns
-/// * `()`.
-fn sync_or_wipe_authenticated_slot_stamp(store: &dyn MobileSecureStore, vault: &Vault) {
-    if seal_authenticated_slot_stamp(store, vault).is_err() {
-        let _ = wipe_authenticated_slot_stamp(store);
-    }
-}
-
-/// Clears `status_cache` and `autofill_origin_cache` and evicts `summary_index` whenever its
-/// `(items_mutation_epoch, sqlite_data_version)` stamp no longer matches `active.vault` so local
-/// mutations or preemptible sync steps never re-stamp a stale summary index as fresh.
-///
-/// # Arguments
-/// * `active` - Mutable [`UnlockedMobileState`].
-///
-/// # Returns
-/// * `()`.
-fn invalidate_stale_caches_pre_mutation(active: &mut UnlockedMobileState) {
-    active.status_cache = None;
-    active.autofill_origin_cache = None;
-    if let Some(ref idx) = active.summary_index
-        && !idx.is_fresh(&active.vault).unwrap_or(false)
-    {
-        active.summary_index = None;
-    }
-}
-
-/// Wipes all local `primary.vault`, Keychain/Keystore, biometric, Distress, Velocity Guard, and
-/// recovery ceremony artifacts after the caller has verified authentication or Distress shredding.
-///
-/// # Arguments
-/// * `guard` - Mutable guard over [`MobileControllerInner`].
-///
-/// # Returns
-/// * `()`.
-fn wipe_all_local_vault_artifacts(guard: &mut MobileControllerInner) {
-    guard.unlocked = None;
-    guard.locked_by_harvest_guard = false;
-    guard.in_process_velocity_instants.clear();
-    guard.verify_distress_attempts.clear();
-    guard.guardian_claim_timers.clear();
-    let _ = clear_mobile_distress_pin(&guard.state_dir, guard.store.as_ref(), &guard.vault_path);
-    wipe_biometric_directory(&guard.state_dir, guard.store.as_ref());
-    let _ = wipe_mobile_emergency_ceremony_artifacts(&guard.state_dir, guard.store.as_ref());
-    wipe_velocity_window(&guard.state_dir, guard.store.as_ref(), true);
-    let _ = clear_harvest_lock_flag(&guard.state_dir);
-    let _ = wipe_authenticated_slot_stamp(guard.store.as_ref());
-    let _ = guard.store.delete_secret(
-        MOBILE_SLOT_KEY_SERVICE.to_owned(),
-        PRIMARY_DEVICE_KEY_ACCOUNT.to_owned(),
-    );
-    remove_sqlite_and_sidecars(&guard.vault_path);
-}
-
-/// Rolls back objects written into `<prepared.new_channel_id_hex>` if `lock()` preempted `rotate_recovery_kit`.
-///
-/// # Arguments
-/// * `transport` - Active [`MobileBlindPoolTransport`].
-/// * `prepared` - Staged [`coyote_vault_core::storage::PreparedRecoveryKitRotation`].
-/// * `minted_chaff` - Decoy chaff IDs minted during `publish_emergency_cutover_channel`.
-///
-/// # Returns
-/// * `()`.
-fn rollback_published_rotation_channel(
-    transport: &dyn MobileBlindPoolTransport,
-    prepared: &coyote_vault_core::storage::PreparedRecoveryKitRotation,
-    minted_chaff: &[[u8; 16]],
-) {
-    let ch = &prepared.new_channel_id_hex;
-    let _ = transport.delete_channel_object(ch.clone(), hex_lower(&prepared.capsule.id));
-    for blob in &prepared.checkpoint.blobs {
-        let _ = transport.delete_channel_object(ch.clone(), hex_lower(&blob.frame.id));
-    }
-    for frame in &prepared.checkpoint.frames {
-        let _ = transport.delete_channel_object(ch.clone(), hex_lower(&frame.id));
-    }
-    if let Some(ref emg) = prepared.emergency_capsule {
-        let _ = transport.delete_channel_object(ch.clone(), hex_lower(&emg.id));
-    }
-    for chaff_id in minted_chaff {
-        let _ = transport.delete_channel_object(ch.clone(), hex_lower(chaff_id));
-    }
-}
-
-/// Screens `candidate_pw` against any enrolled Emergency Distress PIN. On match, bumps
-/// `session_epoch`, drops `guard.unlocked = None`, clears `guard.locked_by_harvest_guard = false`,
-/// and clears `guard.guardian_claim_timers` **before** invoking [`execute_verified_mobile_distress`]
-/// so zero open SQLite WAL connections block two-stage header shredding.
-///
-/// # Arguments
-/// * `guard` - Mutable mutex guard over [`MobileControllerInner`].
-/// * `session_epoch` - Atomic session epoch bumped on Distress execution.
-/// * `candidate_pw` - Candidate password or PIN string.
-///
-/// # Returns
-/// * `Ok(())` if `candidate_pw` did not match an enrolled Distress PIN, or
-///   `Err(MobileVaultError::AuthenticationFailed)` after executing verified Distress destruction.
-fn screen_distress_quiescing_guard(
-    guard: &mut MobileControllerInner,
-    session_epoch: &AtomicU64,
-    candidate_pw: &str,
-) -> Result<(), MobileVaultError> {
-    if let Some(locator) = verify_mobile_distress_candidate(
-        &guard.state_dir,
-        guard.store.as_ref(),
-        &guard.vault_path,
-        candidate_pw,
-    )? {
-        let _ = session_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-        guard.unlocked = None;
-        guard.locked_by_harvest_guard = false;
-        guard.in_process_velocity_instants.clear();
-        guard.guardian_claim_timers.clear();
-        let state_dir = guard.state_dir.clone();
-        let vault_path = guard.vault_path.clone();
-        let store = Arc::clone(&guard.store);
-        return Err(execute_verified_mobile_distress(
-            &state_dir,
-            store.as_ref(),
-            &vault_path,
-            &locator,
-        ));
-    }
-    Ok(())
-}
-
-/// Re-verifies non-biometric human Step-Up credentials (`Master Password + 512-bit Device Key`)
-/// on an active unlocked session after pre-screening `candidate_pw` for an enrolled Distress PIN.
-///
-/// # Arguments
-/// * `guard` - Mutable mutex guard over [`MobileControllerInner`].
-/// * `session_epoch` - Atomic session epoch bumped if Distress executes.
-/// * `candidate_pw` - Submitted human Master Password.
-///
-/// # Returns
-/// * `Ok((SecretString, LockedKey))` verified human unlock credentials, or `Err(MobileVaultError)`.
-fn verify_human_step_up_on_guard(
-    guard: &mut MobileControllerInner,
-    session_epoch: &AtomicU64,
-    candidate_pw: &str,
-) -> Result<(SecretString, LockedKey), MobileVaultError> {
-    if guard.unlocked.is_none() {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
-    screen_distress_quiescing_guard(guard, session_epoch, candidate_pw)?;
-    if candidate_pw.is_empty() || candidate_pw.len() > MAX_MOBILE_PASSWORD_BYTES {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
-    let store = Arc::clone(&guard.store);
-    let keyfile_factor = load_device_key_factor(store.as_ref(), PRIMARY_DEVICE_KEY_ACCOUNT)?;
-    let secret_pw = SecretString::from(candidate_pw.to_owned());
-    let Some(ref active) = guard.unlocked else {
-        return Err(MobileVaultError::AuthenticationFailed);
-    };
-    active
-        .vault
-        .verify_slot(UnlockFactors {
-            master_password: &secret_pw,
-            keyfile_factor: &keyfile_factor,
-            hardware_provider: None,
-            target_slot_id: None,
-        })
-        .map_err(|_| MobileVaultError::AuthenticationFailed)?;
-    Ok((secret_pw, keyfile_factor))
-}
-
-/// Parses and validates a canonical `.coyote-contact` [`RecipientKeyBundle`] JSON string.
-///
-/// # Arguments
-/// * `contact_card_json` - Serialized `.coyote-contact` JSON string.
-///
-/// # Returns
-/// * `Ok(RecipientKeyBundle)` after validating its hybrid `X25519 + ML-KEM-1024` public key, or
-///   `Err(MobileVaultError::InvalidInput)`.
-fn parse_canonical_contact_card(
-    contact_card_json: &str,
-) -> Result<RecipientKeyBundle, MobileVaultError> {
-    let bundle: RecipientKeyBundle =
-        serde_json::from_str(contact_card_json.trim()).map_err(|_| {
-            MobileVaultError::InvalidInput {
-                reason: "Invalid .coyote-contact RecipientKeyBundle JSON.".to_owned(),
+        let idx = ensure_summary_index(active)?;
+        let mut out = Vec::new();
+        for entry in &idx.entries {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_some() || s.item_type != ItemType::Login || !s.has_passkey {
+                continue;
             }
-        })?;
-    let _ = bundle.to_public_key()?;
-    Ok(bundle)
-}
-
-/// Enrolls a `19 MiB` RFC 9106 Argon2id split-secret biometric slot on `vault`, revoking any prior
-/// biometric `vault_key_slots` entries before wiping `<state_dir>/biometrics/`.
-///
-/// # Arguments
-/// * `vault` - Mutable unlocked [`Vault`].
-/// * `state_dir` - Private mobile container directory.
-/// * `store` - Platform [`MobileSecureStore`].
-/// * `current_pw` - Verified human Master Password.
-/// * `current_keyfile` - Verified human 512-bit Device Key factor.
-/// * `label` - Device label for the biometric slot.
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError)`.
-fn enroll_biometric_internal(
-    vault: &mut Vault,
-    state_dir: &Path,
-    store: &dyn MobileSecureStore,
-    current_pw: &SecretString,
-    current_keyfile: &LockedKey,
-    label: &str,
-) -> Result<(), MobileVaultError> {
-    let mut os_secret_bytes = Zeroizing::new([0u8; 32]);
-    getrandom::fill(os_secret_bytes.as_mut_slice()).map_err(|_| VaultError::Rng)?;
-    let os_half_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(os_secret_bytes.as_slice()));
-    let os_secret_str = SecretString::from(os_half_b64.as_str().to_owned());
-
-    let file_half_material = generate_keyfile_bytes()?;
-    let file_factor = derive_keyfile_slices_factor(&[file_half_material.as_bytes()])?;
-    let bio_kdf = KdfParams::with_costs(BIOMETRIC_AUTOFILL_M_COST_KIB, 1, 1)?;
-
-    for prior_slot_id in enrolled_biometric_slot_ids(state_dir) {
-        let _ = vault.revoke_slot(
-            UnlockFactors {
-                master_password: current_pw,
-                keyfile_factor: current_keyfile,
-                hardware_provider: None,
-                target_slot_id: None,
-            },
-            &prior_slot_id,
-        );
-    }
-    wipe_biometric_directory(state_dir, store);
-
-    let slot_id = vault.add_slot(
-        UnlockFactors {
-            master_password: current_pw,
-            keyfile_factor: current_keyfile,
-            hardware_provider: None,
-            target_slot_id: None,
-        },
-        NewSlotEnrollment {
-            label: format!("biometric:{label}"),
-            master_password: &os_secret_str,
-            keyfile_factor: &file_factor,
-            yubikey: None,
-            kdf_params: bio_kdf,
-        },
-    )?;
-
-    if let Err(err) = persist_biometric_split_halves(
-        state_dir,
-        store,
-        slot_id,
-        os_half_b64.as_str(),
-        file_half_material.as_str(),
-    ) {
-        let _ = vault.revoke_slot(
-            UnlockFactors {
-                master_password: current_pw,
-                keyfile_factor: current_keyfile,
-                hardware_provider: None,
-                target_slot_id: None,
-            },
-            &slot_id,
-        );
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Enforces the cross-process `10` distinct secret-bearing targets in `10s` Anti-Harvesting
-/// Velocity Guard **before** decrypting target `#10`, persisting `<state_dir>/velocity-window.bin`
-/// across AutoFill `lock()` boundaries and recording encrypted [`HarvestIncident`] forensics in
-/// `SlotsManifest` immediately prior to cold-lock.
-///
-/// # Arguments
-/// * `inner` - Mutable [`MobileControllerInner`].
-/// * `session_epoch` - Atomic session epoch bumped on cold-lock.
-/// * `target_id` - Item or standalone file UUID about to have its secret decrypted.
-/// * `is_file` - `true` for standalone encrypted files; `false` for items (or item-attached files).
-/// * `access_kind` - [`SecretAccessKind`] classification for forensic reporting.
-///
-/// # Returns
-/// * `Ok(())` when within velocity limits, or `Err(MobileVaultError::HarvestLocked)` after cold-lock.
-fn check_and_record_velocity_guard(
-    inner: &mut MobileControllerInner,
-    session_epoch: &AtomicU64,
-    target_id: Uuid,
-    is_file: bool,
-    access_kind: SecretAccessKind,
-) -> Result<(), MobileVaultError> {
-    if has_harvest_lock_flag(&inner.state_dir) {
-        let _ = session_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-        inner.unlocked = None;
-        inner.locked_by_harvest_guard = true;
-        return Err(MobileVaultError::HarvestLocked);
-    }
-    if inner.unlocked.is_none() {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
-
-    let now_inst = Instant::now();
-    while let Some(&(ts, _)) = inner.in_process_velocity_instants.front() {
-        if now_inst.saturating_duration_since(ts) > MOBILE_HARVEST_WINDOW {
-            inner.in_process_velocity_instants.pop_front();
-        } else {
-            break;
-        }
-    }
-
-    let now_ms = current_unix_millis();
-    let loaded = match load_velocity_window(&inner.state_dir, inner.store.as_ref()) {
-        Ok(entries) => entries,
-        Err(MobileVaultError::HarvestLocked) => {
-            let _ = session_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-            inner.unlocked = None;
-            inner.locked_by_harvest_guard = true;
-            let _ = persist_harvest_lock_flag(&inner.state_dir);
-            return Err(MobileVaultError::HarvestLocked);
-        }
-        Err(other) => return Err(other),
-    };
-
-    let mut active_window: Vec<PersistedVelocityEntry> = Vec::with_capacity(12);
-    for entry in loaded {
-        let in_process_live = inner
-            .in_process_velocity_instants
-            .iter()
-            .any(|(_, id)| *id == entry.target_id);
-        let age_ms = now_ms.saturating_sub(entry.accessed_at_unix_ms);
-        let clock_rolled_back = entry.accessed_at_unix_ms > now_ms
-            && entry.accessed_at_unix_ms.saturating_sub(now_ms)
-                <= MOBILE_VELOCITY_ROLLBACK_CLAMP_MS;
-        let wall_live = age_ms <= MOBILE_HARVEST_WINDOW_MS || clock_rolled_back;
-        if (in_process_live || wall_live)
-            && !active_window
-                .iter()
-                .any(|existing| existing.target_id == entry.target_id)
-        {
-            active_window.push(entry);
-        }
-    }
-    for &(_, mono_id) in &inner.in_process_velocity_instants {
-        if !active_window.iter().any(|e| e.target_id == mono_id) {
-            active_window.push(PersistedVelocityEntry {
-                target_id: mono_id,
-                is_file: false,
-                title: "Item".to_owned(),
-                item_type: None,
-                access_kind,
-                accessed_at_unix_ms: now_ms,
-            });
-        }
-    }
-
-    if active_window.iter().any(|e| e.target_id == target_id) {
-        return Ok(());
-    }
-
-    let (target_title, target_item_type) = match inner.unlocked {
-        Some(ref active) => resolve_non_secret_target_meta(active, target_id, is_file),
-        None => (None, None),
-    };
-
-    if active_window.len().saturating_add(1) >= MOBILE_HARVEST_MAX_TARGETS {
-        let now_unix = current_unix_secs();
-        if let Some(ref mut active) = inner.unlocked {
-            let exposed_items: Vec<CompromisedItemRef> = active_window
-                .iter()
-                .map(|e| CompromisedItemRef {
-                    id: e.target_id,
-                    is_file: e.is_file,
-                    title: e.title.clone(),
-                    item_type: e.item_type,
-                    accessed_at_unix: (e.accessed_at_unix_ms / 1000).max(0),
-                    access_kind: e.access_kind,
-                    rotated_since_incident: false,
-                })
-                .collect();
-            let incident = HarvestIncident {
-                incident_id: Uuid::new_v4(),
-                detected_at_unix: now_unix,
-                reason: HarvestTriggerReason::SecretBurst,
-                window_seconds: 10,
-                blocked_target_id: target_id,
-                blocked_target_title: target_title,
-                exposed_items,
-                acknowledged_at_unix: None,
+            let (Some(cred_rp), Some(cred_id)) = (
+                s.passkey_rp_id.as_deref(),
+                s.passkey_credential_id_b64url.as_deref(),
+            ) else {
+                continue;
             };
-            let _ = active.vault.record_harvest_incident(incident);
-            active.vault.flush_deferred_wal_checkpoint();
-        }
-        let _ = session_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-        inner.unlocked = None;
-        inner.locked_by_harvest_guard = true;
-        inner.in_process_velocity_instants.clear();
-        let _ = persist_harvest_lock_flag(&inner.state_dir);
-        wipe_velocity_window(&inner.state_dir, inner.store.as_ref(), false);
-        return Err(MobileVaultError::HarvestLocked);
-    }
-
-    active_window.push(PersistedVelocityEntry {
-        target_id,
-        is_file,
-        title: target_title.unwrap_or_else(|| "Item".to_owned()),
-        item_type: target_item_type,
-        access_kind,
-        accessed_at_unix_ms: now_ms,
-    });
-    inner
-        .in_process_velocity_instants
-        .push_back((now_inst, target_id));
-    save_velocity_window(&inner.state_dir, inner.store.as_ref(), &active_window)?;
-    Ok(())
-}
-
-/// Resolves non-secret `(title, item_type)` metadata for Velocity Guard forensic logging without
-/// exposing any secret fields.
-///
-/// # Arguments
-/// * `active` - Active [`UnlockedMobileState`].
-/// * `target_id` - Target item or standalone file [`Uuid`].
-/// * `is_file` - Whether `target_id` is a standalone file.
-///
-/// # Returns
-/// * `(Option<String>, Option<ItemType>)`.
-fn resolve_non_secret_target_meta(
-    active: &UnlockedMobileState,
-    target_id: Uuid,
-    is_file: bool,
-) -> (Option<String>, Option<ItemType>) {
-    if is_file {
-        if let Ok(fs_meta) = active.vault.get_file_summary(&target_id) {
-            return (Some(fs_meta.filename.clone()), None);
-        }
-        return (None, None);
-    }
-    if let Some(ref idx) = active.summary_index
-        && let Some(&slot) = idx.index_by_id.get(&target_id)
-        && let Some(entry) = idx.entries.get(slot)
-    {
-        return (
-            Some(entry.summary.title.clone()),
-            Some(entry.summary.item_type),
-        );
-    }
-    if let Ok(summary) = active.vault.get_item_summary(&target_id) {
-        return (Some(summary.title.clone()), Some(summary.item_type));
-    }
-    (None, None)
-}
-
-/// Converts a core [`HarvestIncident`] into [`MobileHarvestIncidentView`].
-///
-/// # Arguments
-/// * `inc` - Borrowed [`HarvestIncident`].
-///
-/// # Returns
-/// * [`MobileHarvestIncidentView`].
-fn harvest_incident_to_mobile(inc: &HarvestIncident) -> MobileHarvestIncidentView {
-    let exposed_items = inc
-        .exposed_items
-        .iter()
-        .map(|item| MobileCompromisedItemView {
-            id: item.id.to_string(),
-            is_file: item.is_file,
-            title: item.title.clone(),
-            item_type: item.item_type.map(MobileItemType::from),
-            accessed_at_unix: item.accessed_at_unix,
-            access_kind: match item.access_kind {
-                SecretAccessKind::ItemReveal => "item_reveal".to_owned(),
-                SecretAccessKind::SecretCopy => "secret_copy".to_owned(),
-                SecretAccessKind::SecretFieldReveal => "secret_field_reveal".to_owned(),
-                SecretAccessKind::TotpCode => "totp_code".to_owned(),
-                SecretAccessKind::PasswordHistory => "password_history".to_owned(),
-                SecretAccessKind::FileRead => "file_read".to_owned(),
-                SecretAccessKind::AutofillFill => "autofill_fill".to_owned(),
-            },
-            rotated_since_incident: item.rotated_since_incident,
-        })
-        .collect();
-    MobileHarvestIncidentView {
-        incident_id: inc.incident_id.to_string(),
-        detected_at_unix: inc.detected_at_unix,
-        window_seconds: inc.window_seconds,
-        blocked_target_id: inc.blocked_target_id.to_string(),
-        blocked_target_title: inc.blocked_target_title.clone(),
-        exposed_items,
-        acknowledged_at_unix: inc.acknowledged_at_unix,
-    }
-}
-
-/// Evaluates the highest [`AutofillMatchRank`] across `primary_url` and `additional_urls`.
-///
-/// # Arguments
-/// * `primary_url` - Optional primary item URL.
-/// * `additional_urls` - Slice of secondary `CustomFieldKind::Url` URLs.
-/// * `origin` - Validated [`ParsedAutofillOrigin`].
-///
-/// # Returns
-/// * `Option<AutofillMatchRank>` highest match rank, or `None` if no URL matches `origin`.
-fn best_origin_match_rank(
-    primary_url: Option<&str>,
-    additional_urls: &[String],
-    origin: &ParsedAutofillOrigin,
-) -> Option<AutofillMatchRank> {
-    let mut best: Option<AutofillMatchRank> = None;
-    if let Some(url) = primary_url
-        && let Some(rank) = match_stored_url_against_origin(url, origin)
-    {
-        best = Some(rank);
-    }
-    for extra in additional_urls {
-        if let Some(rank) = match_stored_url_against_origin(extra, origin) {
-            best = Some(match best {
-                Some(prev) => prev.max(rank),
-                None => rank,
+            if cred_rp != effective_rp {
+                continue;
+            }
+            if !allow_credential_ids.is_empty()
+                && !allow_credential_ids
+                    .iter()
+                    .any(|allowed| allowed == cred_id)
+            {
+                continue;
+            }
+            out.push(MobilePasskeyCandidate {
+                item_id: s.id.to_string(),
+                title: s.title.clone(),
+                username: s.username.clone(),
+                rp_id: cred_rp.to_owned(),
+                credential_id_b64url: cred_id.to_owned(),
+                user_name: s.passkey_user_name.clone().unwrap_or_default(),
+                require_step_up: s.require_step_up,
             });
+            if out.len() >= MAX_AUTOFILL_CANDIDATES {
+                break;
+            }
         }
+        Ok(out)
     }
-    best
-}
 
-/// Compares two pre-indexed AutoFill candidates with zero heap allocations.
-///
-/// # Arguments
-/// * `ra` - Match rank of `a`.
-/// * `a` - First [`IndexedMobileEntry`].
-/// * `rb` - Match rank of `b`.
-/// * `b` - Second [`IndexedMobileEntry`].
-///
-/// # Returns
-/// * [`Ordering`] placing better-ranked / favorited / newer items first.
-fn compare_autofill_indexed(
-    ra: AutofillMatchRank,
-    a: &IndexedMobileEntry,
-    rb: AutofillMatchRank,
-    b: &IndexedMobileEntry,
-) -> Ordering {
-    rb.cmp(&ra)
-        .then_with(|| b.summary.favorite.cmp(&a.summary.favorite))
-        .then_with(|| b.summary.updated_at_unix.cmp(&a.summary.updated_at_unix))
-        .then_with(|| a.title_lower().cmp(b.title_lower()))
-        .then_with(|| a.summary.id.cmp(&b.summary.id))
-}
-
-/// Compares two cached per-origin AutoFill candidates with zero heap allocations.
-///
-/// # Arguments
-/// * `a` - First [`CachedOriginLoginEntry`].
-/// * `b` - Second [`CachedOriginLoginEntry`].
-///
-/// # Returns
-/// * [`Ordering`] placing better-ranked / favorited / newer items first.
-fn compare_cached_origin_entries(
-    a: &CachedOriginLoginEntry,
-    b: &CachedOriginLoginEntry,
-) -> Ordering {
-    b.base_rank
-        .cmp(&a.base_rank)
-        .then_with(|| b.favorite.cmp(&a.favorite))
-        .then_with(|| b.updated_at_unix.cmp(&a.updated_at_unix))
-        .then_with(|| a.title_lower().cmp(b.title_lower()))
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-/// Converts a [`CachedOriginLoginEntry`] into an FFI [`MobileAutofillCandidate`].
-///
-/// # Arguments
-/// * `entry` - Borrowed [`CachedOriginLoginEntry`].
-///
-/// # Returns
-/// * [`MobileAutofillCandidate`].
-fn autofill_candidate_from_cached_entry(entry: &CachedOriginLoginEntry) -> MobileAutofillCandidate {
-    MobileAutofillCandidate {
-        item_id: entry.id.to_string(),
-        title: entry.title.clone(),
-        username: entry.username.clone(),
-        url: entry.url.clone(),
-        has_totp: entry.has_totp,
-        favorite: entry.favorite,
-        match_rank: match entry.base_rank {
-            AutofillMatchRank::ExactOrigin => "exact_origin".to_owned(),
-            AutofillMatchRank::Subdomain => "subdomain".to_owned(),
-            AutofillMatchRank::RegistrableDomain => "registrable_domain".to_owned(),
-        },
-    }
-}
-
-/// Converts a ranked [`ItemSummary`] into an FFI [`MobileAutofillCandidate`].
-///
-/// # Arguments
-/// * `rank` - [`AutofillMatchRank`].
-/// * `s` - Borrowed [`ItemSummary`].
-///
-/// # Returns
-/// * [`MobileAutofillCandidate`].
-fn autofill_candidate_from_summary(
-    rank: AutofillMatchRank,
-    s: &ItemSummary,
-) -> MobileAutofillCandidate {
-    MobileAutofillCandidate {
-        item_id: s.id.to_string(),
-        title: s.title.clone(),
-        username: s.username.clone(),
-        url: s.url.clone(),
-        has_totp: s.has_totp,
-        favorite: s.favorite,
-        match_rank: match rank {
-            AutofillMatchRank::ExactOrigin => "exact_origin".to_owned(),
-            AutofillMatchRank::Subdomain => "subdomain".to_owned(),
-            AutofillMatchRank::RegistrableDomain => "registrable_domain".to_owned(),
-        },
-    }
-}
-
-/// Extracts the 32-byte `SHA-384/256` prefix from a 48-byte emergency request identifier for
-/// indexing in `guardian_claim_timers`.
-///
-/// # Arguments
-/// * `request_id` - 48-byte `SHA-384` request ID from [`compute_emergency_request_id`].
-///
-/// # Returns
-/// * 32-byte prefix array (`[u8; 32]`).
-fn request_anchor_key(request_id: &[u8; 48]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    if let Some(prefix) = request_id.get(..32) {
-        key.copy_from_slice(prefix);
-    }
-    key
-}
-
-/// Evaluates an active guardian recovery claim against both the wall-clock `required_unlock_unix`
-/// and the in-session monotonic `(anchor_unix, anchor_instant)` tuple so forward wall-clock jumps
-/// cannot fast-forward the waiting timer or poison `last_observed_unix`.
-///
-/// # Arguments
-/// * `now_unix` - Current wall-clock UTC Unix seconds.
-/// * `started_at_unix` - Claim start Unix timestamp.
-/// * `last_observed_unix` - Ratcheted last-observed Unix timestamp.
-/// * `causal_floor` - Persisted guardian-pass causal floor.
-/// * `required_unlock_unix` - Required wall-clock unlock timestamp (`started_at + effective_cooldown`).
-/// * `existing_anchor` - Optional existing in-session `(anchor_unix, Instant)` tuple.
-///
-/// # Returns
-/// * `(bounded_now_unix, updated_anchor, monotonic_ready)`.
-fn evaluate_monotonic_claim_window(
-    now_unix: i64,
-    started_at_unix: i64,
-    last_observed_unix: i64,
-    causal_floor: i64,
-    required_unlock_unix: i64,
-    existing_anchor: Option<(i64, Instant)>,
-) -> (i64, (i64, Instant), bool) {
-    let min_valid_anchor = started_at_unix.max(causal_floor);
-    if let Some((anchor_unix, anchor_inst)) = existing_anchor
-        && anchor_unix >= min_valid_anchor
-    {
-        let mono_elapsed = i64::try_from(anchor_inst.elapsed().as_secs()).unwrap_or(0);
-        let mono_now = anchor_unix.saturating_add(mono_elapsed);
-        let bounded_now = now_unix
-            .min(mono_now.saturating_add(GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS))
-            .max(last_observed_unix)
-            .max(causal_floor);
-        let mono_ready = mono_now >= required_unlock_unix && now_unix >= required_unlock_unix;
-        (bounded_now, (anchor_unix, anchor_inst), mono_ready)
-    } else {
-        let fresh_anchor_unix = now_unix.max(last_observed_unix).max(min_valid_anchor);
-        let mono_ready =
-            fresh_anchor_unix >= required_unlock_unix && now_unix >= required_unlock_unix;
-        (
-            fresh_anchor_unix,
-            (fresh_anchor_unix, Instant::now()),
-            mono_ready,
+    /// Creates and stores a synced WebAuthn passkey bound to `request_origin`, rejecting
+    /// duplicate `exclude_credential_ids`, bare public suffixes, and IP literals.
+    ///
+    /// # Arguments
+    /// * `request_origin` - Verified web origin.
+    /// * `rp_id` - Requested Relying Party ID.
+    /// * `rp_name` - Relying Party display name.
+    /// * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+    /// * `user_name` - Account username / email.
+    /// * `user_display_name` - Friendly display name.
+    /// * `challenge_b64url` - Base64URL WebAuthn ceremony challenge.
+    /// * `algorithm` - `"es256"` or `"eddsa"`.
+    /// * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+    ///
+    /// # Returns
+    /// [`MobileCreatedPasskey`] containing controller-built `clientDataJSON` and attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_passkey_credential(
+        &self,
+        request_origin: String,
+        rp_id: String,
+        rp_name: String,
+        user_handle_b64url: String,
+        user_name: String,
+        user_display_name: String,
+        challenge_b64url: String,
+        algorithm: String,
+        exclude_credential_ids: Vec<String>,
+    ) -> Result<MobileCreatedPasskey, MobileVaultError> {
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let alg = match algorithm.trim().to_ascii_lowercase().as_str() {
+            "es256" => coyote_vault_core::passkey::PasskeyAlgorithm::Es256,
+            "eddsa" => coyote_vault_core::passkey::PasskeyAlgorithm::EdDsa,
+            _ => {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Unsupported passkey algorithm (expected es256 or eddsa).".to_owned(),
+                });
+            }
+        };
+        let now_unix = current_unix_secs();
+        let created = coyote_vault_core::passkey::create_passkey_credential(
+            &rp_id,
+            &rp_name,
+            &user_handle_b64url,
+            &user_name,
+            &user_display_name,
+            &challenge_b64url,
+            &parsed_origin,
+            alg,
+            now_unix,
+        )?;
+        self.persist_created_passkey(
+            created,
+            &parsed_origin.canonical_origin(),
+            &rp_name,
+            &user_name,
+            &exclude_credential_ids,
+            now_unix,
+            None,
         )
     }
-}
 
-/// Seals and persists [`PersistedMobileEmergencyCeremony`] into `<state_dir>/emergency-recovery/active.bin`
-/// under a 256-bit key stored in [`MobileSecureStore`].
-///
-/// # Arguments
-/// * `state_dir` - Private mobile container directory.
-/// * `store` - Platform [`MobileSecureStore`].
-/// * `ceremony` - Ceremony state to encrypt and persist.
-/// * `rotate_key` - When `true`, generates and seals a fresh 256-bit ceremony key.
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError)`.
-fn save_mobile_emergency_ceremony(
-    state_dir: &Path,
-    store: &dyn MobileSecureStore,
-    ceremony: &PersistedMobileEmergencyCeremony,
-    rotate_key: bool,
-) -> Result<(), MobileVaultError> {
-    let sealing_key = if rotate_key {
-        let fresh = LockedKey::generate()?;
-        let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(fresh.expose()));
-        store.store_secret(
-            MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE.to_owned(),
-            PRIMARY_EMERGENCY_CEREMONY_ACCOUNT.to_owned(),
-            encoded.as_str().to_owned(),
-            false,
+    /// Creates and stores a synced WebAuthn passkey bound directly to an OS-supplied 32-byte
+    /// `client_data_hash` (for iOS 17+ `ASPasskeyCredentialRequest.clientDataHash`).
+    ///
+    /// # Arguments
+    /// * `request_origin` - Verified web origin.
+    /// * `rp_id` - Requested Relying Party ID.
+    /// * `rp_name` - Relying Party display name.
+    /// * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+    /// * `user_name` - Account username / email.
+    /// * `user_display_name` - Friendly display name.
+    /// * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest from the OS.
+    /// * `algorithm` - `"es256"` or `"eddsa"`.
+    /// * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+    ///
+    /// # Returns
+    /// [`MobileCreatedPasskey`] with `client_data_json_b64url` encoding `client_data_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_passkey_with_client_data_hash(
+        &self,
+        request_origin: String,
+        rp_id: String,
+        rp_name: String,
+        user_handle_b64url: String,
+        user_name: String,
+        user_display_name: String,
+        client_data_hash: Vec<u8>,
+        algorithm: String,
+        exclude_credential_ids: Vec<String>,
+    ) -> Result<MobileCreatedPasskey, MobileVaultError> {
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let alg = match algorithm.trim().to_ascii_lowercase().as_str() {
+            "es256" => coyote_vault_core::passkey::PasskeyAlgorithm::Es256,
+            "eddsa" => coyote_vault_core::passkey::PasskeyAlgorithm::EdDsa,
+            _ => {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Unsupported passkey algorithm (expected es256 or eddsa).".to_owned(),
+                });
+            }
+        };
+        let now_unix = current_unix_secs();
+        let created = coyote_vault_core::passkey::create_passkey_with_client_data_hash(
+            &rp_id,
+            &rp_name,
+            &user_handle_b64url,
+            &user_name,
+            &user_display_name,
+            &client_data_hash,
+            &parsed_origin,
+            alg,
+            now_unix,
         )?;
-        fresh
-    } else {
-        load_mobile_ceremony_sealing_key(store)?
-    };
-    let dir = state_dir.join("emergency-recovery");
-    create_private_dir(&dir)?;
-    let dest = dir.join("active.bin");
-    let plaintext =
-        Zeroizing::new(serde_json::to_vec(ceremony).map_err(|_| VaultError::Serialization)?);
-    let envelope = aead_seal_with_subkey(
-        sealing_key.expose(),
-        MOBILE_CEREMONY_STATE_SUBKEY,
-        plaintext.as_slice(),
-        MOBILE_CEREMONY_STATE_AAD,
-    )?;
-    let wire_bytes =
-        Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| VaultError::Serialization)?);
-    write_private_file_atomic(&dest, wire_bytes.as_slice())
-}
+        self.persist_created_passkey(
+            created,
+            &parsed_origin.canonical_origin(),
+            &rp_name,
+            &user_name,
+            &exclude_credential_ids,
+            now_unix,
+            Some(&client_data_hash),
+        )
+    }
 
-/// Loads and authenticates any unexpired [`PersistedMobileEmergencyCeremony`] from
-/// `<state_dir>/emergency-recovery/active.bin`.
-///
-/// # Arguments
-/// * `state_dir` - Private mobile container directory.
-/// * `store` - Platform [`MobileSecureStore`].
-///
-/// # Returns
-/// * `Ok(Some(PersistedMobileEmergencyCeremony))` if active, `Ok(None)` if absent or expired, or
-///   `Err(MobileVaultError)`.
-fn load_mobile_emergency_ceremony(
-    state_dir: &Path,
-    store: &dyn MobileSecureStore,
-) -> Result<Option<PersistedMobileEmergencyCeremony>, MobileVaultError> {
-    let dest = state_dir.join("emergency-recovery").join("active.bin");
-    let meta = match fs::symlink_metadata(&dest) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(MobileVaultError::Storage {
-                reason: err.to_string(),
+    /// Resolves the existing non-trashed `Login` item UUID matching `(rp_id, user_handle_b64url)`
+    /// so mobile Step-Up prompts target the exact protected passkey account rather than guessing
+    /// by username.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault controller.
+    /// * `request_origin` - Verified caller web origin.
+    /// * `rp_id` - Relying Party ID.
+    /// * `user_handle_b64url` - Base64URL WebAuthn `user.id` handle.
+    ///
+    /// # Returns
+    /// `Ok(Some(item_id))` when a matching passkey exists, `Ok(None)` otherwise, or `Err(...)`.
+    pub fn find_passkey_item_id_for_user_handle(
+        &self,
+        request_origin: String,
+        rp_id: String,
+        user_handle_b64url: String,
+    ) -> Result<Option<String>, MobileVaultError> {
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let effective_rp =
+            coyote_vault_core::passkey::verify_rp_id_for_origin(&rp_id, &parsed_origin)?;
+        let mut guard = self.lock_inner()?;
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let idx = ensure_summary_index(active)?;
+        let rp_item_ids: Vec<Uuid> = idx
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let s = &entry.summary;
+                (s.trashed_at_unix.is_none()
+                    && s.item_type == ItemType::Login
+                    && s.has_passkey
+                    && s.passkey_rp_id.as_deref() == Some(effective_rp.as_str()))
+                .then_some(s.id)
+            })
+            .collect();
+        for id in rp_item_ids {
+            let rec = match active.vault.get_item(&id) {
+                Ok(rec) => rec,
+                Err(VaultError::ItemNotFound(_)) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if rec.item_type == ItemType::Login
+                && rec.trashed_at_unix.is_none()
+                && let Some(ref pk) = rec.passkey
+                && pk.rp_id == effective_rp
+                && pk.user_handle_b64url == user_handle_b64url
+            {
+                return Ok(Some(id.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Signs a WebAuthn assertion using the passkey stored on `item_id`, enforcing
+    /// `verify_rp_id_for_origin`, `require_step_up` 60s lease, and the cross-process `10-in-10s`
+    /// `PasskeySign` Velocity Guard (validated before charging the guard).
+    ///
+    /// # Arguments
+    /// * `item_id` - Target login item UUID string.
+    /// * `request_origin` - Verified caller web origin.
+    /// * `rp_id` - Requested Relying Party ID.
+    /// * `challenge_b64url` - Base64URL WebAuthn challenge.
+    ///
+    /// # Returns
+    /// [`MobilePasskeyAssertion`] or `Err(MobileVaultError)`.
+    pub fn assert_passkey_credential(
+        &self,
+        item_id: String,
+        request_origin: String,
+        rp_id: String,
+        challenge_b64url: String,
+    ) -> Result<MobilePasskeyAssertion, MobileVaultError> {
+        let parsed_id = Uuid::parse_str(item_id.trim()).map_err(|_| MobileVaultError::NotFound)?;
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let effective_rp =
+            coyote_vault_core::passkey::verify_rp_id_for_origin(&rp_id, &parsed_origin)?;
+        let _ = coyote_vault_core::passkey::decode_b64url_bounded(
+            &challenge_b64url,
+            coyote_vault_core::passkey::MIN_PASSKEY_CHALLENGE_BYTES,
+            coyote_vault_core::passkey::MAX_PASSKEY_CHALLENGE_BYTES,
+        )?;
+
+        let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            let idx = ensure_summary_index(active)?;
+            let Some(entry) = idx
+                .index_by_id
+                .get(&parsed_id)
+                .and_then(|&pos| idx.entries.get(pos))
+            else {
+                return Err(MobileVaultError::NotFound);
+            };
+            let s = &entry.summary;
+            if s.item_type != ItemType::Login || s.trashed_at_unix.is_some() {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            if !s.has_passkey {
+                return Err(MobileVaultError::NotFound);
+            }
+            if s.passkey_rp_id.as_deref() != Some(effective_rp.as_str()) {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            ensure_mobile_item_step_up_lease(active, &parsed_id)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        check_and_record_velocity_guard(
+            &mut guard,
+            &self.session_epoch,
+            parsed_id,
+            false,
+            SecretAccessKind::PasskeySign,
+        )?;
+        let Some(ref active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let record = active.vault.get_item(&parsed_id)?;
+        if record.item_type != ItemType::Login || record.trashed_at_unix.is_some() {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let Some(ref pk) = record.passkey else {
+            return Err(MobileVaultError::NotFound);
+        };
+        let assertion = coyote_vault_core::passkey::sign_passkey_assertion(
+            pk,
+            &effective_rp,
+            &challenge_b64url,
+            &parsed_origin,
+        )?;
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+        };
+        Ok(MobilePasskeyAssertion {
+            credential_id_b64url: assertion.credential_id_b64url,
+            user_handle_b64url: assertion.user_handle_b64url,
+            authenticator_data_b64url: b64(&assertion.authenticator_data),
+            client_data_json_b64url: b64(&assertion.client_data_json),
+            signature_b64url: b64(&assertion.signature),
+        })
+    }
+
+    /// Signs a WebAuthn assertion directly over `authenticatorData || client_data_hash` for OS
+    /// APIs supplying a 32-byte `SHA-256(clientDataJSON)` (such as iOS 17+ `ASPasskeyCredentialRequest`).
+    ///
+    /// # Arguments
+    /// * `item_id` - Target login item UUID string.
+    /// * `request_origin` - Verified caller web origin.
+    /// * `rp_id` - Requested Relying Party ID.
+    /// * `client_data_hash` - Exact 32-byte `SHA-256(clientDataJSON)` digest.
+    ///
+    /// # Returns
+    /// [`MobilePasskeyAssertion`] with `client_data_json_b64url` encoding `client_data_hash`.
+    pub fn assert_passkey_with_client_data_hash(
+        &self,
+        item_id: String,
+        request_origin: String,
+        rp_id: String,
+        client_data_hash: Vec<u8>,
+    ) -> Result<MobilePasskeyAssertion, MobileVaultError> {
+        if client_data_hash.len() != 32 {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "client_data_hash must be exactly 32 bytes.".to_owned(),
             });
         }
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_MOBILE_CEREMONY_FILE_BYTES
-    {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
-    let raw = Zeroizing::new(fs::read(&dest).map_err(|err| MobileVaultError::Storage {
-        reason: err.to_string(),
-    })?);
-    let envelope: DerivedAeadEnvelope =
-        serde_json::from_slice(&raw).map_err(|_| MobileVaultError::AuthenticationFailed)?;
-    let sealing_key = load_mobile_ceremony_sealing_key(store)?;
-    let plaintext = aead_open_with_subkey(
-        sealing_key.expose(),
-        MOBILE_CEREMONY_STATE_SUBKEY,
-        &envelope,
-        MOBILE_CEREMONY_STATE_AAD,
-    )?;
-    let mut ceremony: PersistedMobileEmergencyCeremony =
-        serde_json::from_slice(&plaintext).map_err(|_| MobileVaultError::AuthenticationFailed)?;
-    if ceremony.format_version != 1 {
-        return Err(MobileVaultError::AuthenticationFailed);
-    }
-    let now_unix = current_unix_secs();
-    if now_unix > ceremony.expires_at_unix
-        || now_unix.saturating_add(GUARDIAN_CLOCK_ROLLBACK_TOLERANCE_SECS)
-            < ceremony.created_at_unix
-    {
-        let _ = wipe_mobile_emergency_ceremony_artifacts(state_dir, store);
-        return Ok(None);
-    }
-    if ceremony.recovery_public_key.is_none() {
-        let sk = mobile_ceremony_seed(&ceremony)?;
-        let pk = derive_public_key_from_seed(&sk);
-        ceremony.recovery_public_key = Some(RecipientKeyBundle::from_public_key(&pk));
-        let _ = save_mobile_emergency_ceremony(state_dir, store, &ceremony, false);
-    }
-    Ok(Some(ceremony))
-}
+        let parsed_id = Uuid::parse_str(item_id.trim()).map_err(|_| MobileVaultError::NotFound)?;
+        let parsed_origin = ParsedAutofillOrigin::parse(&request_origin)?;
+        let effective_rp =
+            coyote_vault_core::passkey::verify_rp_id_for_origin(&rp_id, &parsed_origin)?;
 
-/// Loads the 256-bit ceremony sealing key from [`MobileSecureStore`].
-///
-/// # Arguments
-/// * `store` - Platform [`MobileSecureStore`].
-///
-/// # Returns
-/// * `Ok(LockedKey)` or `Err(MobileVaultError::AuthenticationFailed)`.
-fn load_mobile_ceremony_sealing_key(
-    store: &dyn MobileSecureStore,
-) -> Result<LockedKey, MobileVaultError> {
-    let raw_b64 = store
-        .load_secret(
-            MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE.to_owned(),
-            PRIMARY_EMERGENCY_CEREMONY_ACCOUNT.to_owned(),
-            String::new(),
-        )?
-        .map(Zeroizing::new)
-        .ok_or(MobileVaultError::AuthenticationFailed)?;
-    let decoded = Zeroizing::new(
-        STANDARD_NO_PAD
-            .decode(raw_b64.trim_ascii().as_bytes())
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
-    );
-    let mut key_arr = Zeroizing::new(
-        <[u8; 32]>::try_from(decoded.as_slice())
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
-    );
-    Ok(LockedKey::from_mut_array(&mut key_arr)?)
-}
-
-/// Decodes the 96-byte page-locked [`LockedHybridSeed`] from [`PersistedMobileEmergencyCeremony`].
-///
-/// # Arguments
-/// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
-///
-/// # Returns
-/// * `Ok(LockedHybridSeed)` or `Err(MobileVaultError::AuthenticationFailed)`.
-fn mobile_ceremony_seed(
-    ceremony: &PersistedMobileEmergencyCeremony,
-) -> Result<LockedHybridSeed, MobileVaultError> {
-    let decoded = Zeroizing::new(
-        STANDARD_NO_PAD
-            .decode(ceremony.recovery_seed_base64.as_bytes())
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
-    );
-    let mut seed_arr = Zeroizing::new(
-        <[u8; 96]>::try_from(decoded.as_slice())
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
-    );
-    Ok(LockedHybridSeed::from_mut_array(&mut seed_arr)?)
-}
-
-/// Resolves the [`HybridPublicKey`] for [`PersistedMobileEmergencyCeremony`], reusing the cached
-/// [`RecipientKeyBundle`] when present to avoid repeated `ML-KEM-1024` keypair expansion.
-///
-/// # Arguments
-/// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
-///
-/// # Returns
-/// * `Ok(HybridPublicKey)` or `Err(MobileVaultError::AuthenticationFailed)`.
-fn mobile_ceremony_public_key(
-    ceremony: &PersistedMobileEmergencyCeremony,
-) -> Result<HybridPublicKey, MobileVaultError> {
-    if let Some(ref cached) = ceremony.recovery_public_key {
-        return cached
-            .to_public_key()
-            .map_err(|_| MobileVaultError::AuthenticationFailed);
-    }
-    let sk = mobile_ceremony_seed(ceremony)?;
-    Ok(derive_public_key_from_seed(&sk))
-}
-
-/// Resolves `(LockedHybridSeed, HybridPublicKey)` from [`PersistedMobileEmergencyCeremony`],
-/// reusing any cached `recovery_public_key` bundle instead of re-expanding `ML-KEM-1024`.
-///
-/// # Arguments
-/// * `ceremony` - Active [`PersistedMobileEmergencyCeremony`].
-///
-/// # Returns
-/// * `Ok((LockedHybridSeed, HybridPublicKey))` or `Err(MobileVaultError::AuthenticationFailed)`.
-fn mobile_ceremony_keypair(
-    ceremony: &PersistedMobileEmergencyCeremony,
-) -> Result<(LockedHybridSeed, HybridPublicKey), MobileVaultError> {
-    let sk = mobile_ceremony_seed(ceremony)?;
-    let pk = match ceremony.recovery_public_key {
-        Some(ref cached) => cached
-            .to_public_key()
-            .map_err(|_| MobileVaultError::AuthenticationFailed)?,
-        None => derive_public_key_from_seed(&sk),
-    };
-    Ok((sk, pk))
-}
-
-/// Projects an optional [`PersistedMobileEmergencyCeremony`] into [`MobileEmergencyCeremonyStatus`].
-///
-/// # Arguments
-/// * `ceremony` - Optional active [`PersistedMobileEmergencyCeremony`].
-///
-/// # Returns
-/// * `Ok(MobileEmergencyCeremonyStatus)` or `Err(MobileVaultError)`.
-fn project_mobile_ceremony_status(
-    ceremony: Option<&PersistedMobileEmergencyCeremony>,
-) -> Result<MobileEmergencyCeremonyStatus, MobileVaultError> {
-    let Some(ceremony) = ceremony else {
-        return Ok(MobileEmergencyCeremonyStatus {
-            active: false,
-            requester_note: None,
-            request_token: None,
-            sas_phrase: None,
-            recovery_fingerprint: None,
-            locator_applied: false,
-            policy_epoch: 0,
-            threshold: 0,
-            total_guardians: 0,
-            cooldown_hours: 0,
-            collected_guardian_indices: Vec::new(),
-            ready_to_complete: false,
-        });
-    };
-    let pk = mobile_ceremony_public_key(ceremony)?;
-    let req = EmergencyRecoveryRequest::new(&pk, None, ceremony.requester_note.clone())?;
-    let req_token = req.encode_token()?;
-    let sas_phrase = req.sas_words(&pk).join(" - ");
-    let collected_indices: Vec<u8> = ceremony
-        .collected_shares
-        .iter()
-        .map(|(idx, _)| *idx)
-        .collect();
-
-    if let Some(ref disc) = ceremony.discovered {
-        let body = &disc.capsule_body;
-        let ready = collected_indices.len() >= usize::from(body.threshold);
-        Ok(MobileEmergencyCeremonyStatus {
-            active: true,
-            requester_note: ceremony.requester_note.clone(),
-            request_token: Some(req_token),
-            sas_phrase: Some(sas_phrase),
-            recovery_fingerprint: Some(pk.short_fingerprint()),
-            locator_applied: true,
-            policy_epoch: body.policy_epoch,
-            threshold: body.threshold,
-            total_guardians: body.total_guardians,
-            cooldown_hours: body.cooldown_hours,
-            collected_guardian_indices: collected_indices,
-            ready_to_complete: ready,
-        })
-    } else {
-        Ok(MobileEmergencyCeremonyStatus {
-            active: true,
-            requester_note: ceremony.requester_note.clone(),
-            request_token: Some(req_token),
-            sas_phrase: Some(sas_phrase),
-            recovery_fingerprint: Some(pk.short_fingerprint()),
-            locator_applied: false,
-            policy_epoch: 0,
-            threshold: 0,
-            total_guardians: 0,
-            cooldown_hours: 0,
-            collected_guardian_indices: collected_indices,
-            ready_to_complete: false,
-        })
-    }
-}
-
-/// Validates a newly chosen Master Password (`1..=1024` UTF-8 bytes, non-whitespace).
-///
-/// # Arguments
-/// * `password` - Candidate Master Password string.
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError::InvalidInput)`.
-fn validate_password_input(password: &str) -> Result<(), MobileVaultError> {
-    if password.trim().is_empty() {
-        return Err(MobileVaultError::InvalidInput {
-            reason: "Master Password cannot be empty.".to_owned(),
-        });
-    }
-    if password.len() > MAX_MOBILE_PASSWORD_BYTES {
-        return Err(MobileVaultError::InvalidInput {
-            reason: "Master Password must not exceed 1,024 bytes.".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Returns `true` when `path` exists as a non-symlink regular file with `len() > 0`.
-///
-/// # Arguments
-/// * `path` - Candidate `.vault` path.
-///
-/// # Returns
-/// * `true` if `path` is a non-empty regular file; `false` otherwise.
-fn is_nonempty_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0)
-}
-
-/// Hydrates or refreshes `active.summary_index` lazily against `(items_mutation_epoch, sqlite_data_version)`.
-///
-/// # Arguments
-/// * `active` - Mutable [`UnlockedMobileState`].
-///
-/// # Returns
-/// * `Ok(&mut MobileSummaryIndex)` or `Err(MobileVaultError)`.
-fn ensure_summary_index(
-    active: &mut UnlockedMobileState,
-) -> Result<&mut MobileSummaryIndex, MobileVaultError> {
-    let needs_hydrate = match active.summary_index {
-        Some(ref idx) => !idx.is_fresh(&active.vault)?,
-        None => true,
-    };
-    if needs_hydrate {
-        active.summary_index = Some(MobileSummaryIndex::hydrate(&active.vault)?);
-    }
-    active
-        .summary_index
-        .as_mut()
-        .ok_or(MobileVaultError::AuthenticationFailed)
-}
-
-/// Updates or inserts a single [`ItemSummary`] inside `active.summary_index` (when already hydrated)
-/// in `O(1)` SQLite point read without scanning `100k` items.
-///
-/// # Arguments
-/// * `active` - Mutable [`UnlockedMobileState`].
-/// * `item_id` - Updated or newly inserted item UUID.
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError)`.
-fn upsert_cached_summary(
-    active: &mut UnlockedMobileState,
-    item_id: &Uuid,
-) -> Result<(), MobileVaultError> {
-    if active.summary_index.is_some() {
-        let fresh = active.vault.get_item_summary(item_id)?;
-        let epoch = active.vault.items_mutation_epoch();
-        let dv = active.vault.current_sqlite_data_version()?;
-        if let Some(ref mut idx) = active.summary_index {
-            idx.upsert(fresh, epoch, dv);
-        }
-    }
-    Ok(())
-}
-
-/// Removes a deleted item UUID from `active.summary_index` (when already hydrated) in `O(1)`.
-///
-/// # Arguments
-/// * `active` - Mutable [`UnlockedMobileState`].
-/// * `item_id` - Deleted item UUID.
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError)`.
-fn remove_cached_summary(
-    active: &mut UnlockedMobileState,
-    item_id: &Uuid,
-) -> Result<(), MobileVaultError> {
-    if active.summary_index.is_some() {
-        let epoch = active.vault.items_mutation_epoch();
-        let dv = active.vault.current_sqlite_data_version()?;
-        if let Some(ref mut idx) = active.summary_index {
-            idx.remove(item_id, epoch, dv);
-        }
-    }
-    Ok(())
-}
-
-/// Advances `(mutation_epoch, sqlite_data_version)` on an already-hydrated `summary_index` after
-/// a non-item mutation (such as creating/renaming a folder or standalone file) so warm `100k`
-/// item lists are never unnecessarily invalidated.
-///
-/// # Arguments
-/// * `active` - Mutable [`UnlockedMobileState`].
-///
-/// # Returns
-/// * `Ok(())` or `Err(MobileVaultError)`.
-fn refresh_summary_stamps_only(active: &mut UnlockedMobileState) -> Result<(), MobileVaultError> {
-    if active.summary_index.is_some() {
-        let epoch = active.vault.items_mutation_epoch();
-        let dv = active.vault.current_sqlite_data_version()?;
-        if let Some(ref mut idx) = active.summary_index {
-            idx.mutation_epoch = epoch;
-            idx.sqlite_data_version = dv;
-        }
-    }
-    Ok(())
-}
-
-/// Strips bare `"https://"` and `"http://"` placeholder strings and surrounding whitespace to `None`.
-///
-/// # Arguments
-/// * `raw` - Optional raw URL string.
-///
-/// # Returns
-/// * Normalized `Option<String>`.
-fn normalize_optional_url(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("https://")
-        || trimmed.eq_ignore_ascii_case("http://")
-    {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-/// Trims an optional single-line text field, mapping empty strings to `None`.
-///
-/// # Arguments
-/// * `raw` - Optional raw single-line string.
-///
-/// # Returns
-/// * Normalized `Option<String>`.
-fn normalize_optional_single_line(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-/// Normalizes an optional multiline notes/scope field, mapping whitespace-only strings to `None`.
-///
-/// # Arguments
-/// * `raw` - Optional raw multiline string.
-///
-/// # Returns
-/// * Normalized `Option<String>`.
-fn normalize_optional_multiline(raw: Option<&str>) -> Option<String> {
-    let s = raw?;
-    (!s.trim().is_empty()).then(|| s.to_owned())
-}
-
-/// Converts core [`CustomField`] records into FFI [`MobileCustomField`] rows.
-///
-/// # Arguments
-/// * `fields` - Slice of core [`CustomField`] records.
-///
-/// # Returns
-/// * `Vec<MobileCustomField>`.
-fn custom_fields_to_mobile(fields: &[CustomField]) -> Vec<MobileCustomField> {
-    fields
-        .iter()
-        .map(|cf| MobileCustomField {
-            label: cf.label.clone(),
-            kind: match cf.kind {
-                CustomFieldKind::Text => "text".to_owned(),
-                CustomFieldKind::Hidden => "hidden".to_owned(),
-                CustomFieldKind::Url => "url".to_owned(),
-                CustomFieldKind::ItemLink => "item_link".to_owned(),
-            },
-            value: cf.value.clone(),
-        })
-        .collect()
-}
-
-/// Parses and sanitizes FFI [`MobileCustomField`] rows into core [`CustomField`] records,
-/// stripping bare `"https://"` / `"http://"` placeholder URLs on `CustomFieldKind::Url` entries.
-///
-/// # Arguments
-/// * `fields` - Submitted [`MobileCustomField`] slice.
-///
-/// # Returns
-/// * `Ok(Vec<CustomField>)` or `Err(MobileVaultError::InvalidInput)`.
-fn parse_mobile_custom_fields(
-    fields: &[MobileCustomField],
-) -> Result<Vec<CustomField>, MobileVaultError> {
-    let mut out = Vec::with_capacity(fields.len());
-    for cf in fields {
-        let label = cf.label.trim();
-        if label.is_empty() {
-            continue;
-        }
-        let kind = match cf.kind.trim().to_ascii_lowercase().as_str() {
-            "" | "text" => CustomFieldKind::Text,
-            "hidden" | "secret" | "password" => CustomFieldKind::Hidden,
-            "url" => CustomFieldKind::Url,
-            "item_link" => CustomFieldKind::ItemLink,
-            other => {
-                return Err(MobileVaultError::InvalidInput {
-                    reason: format!("Unsupported custom field kind '{other}'."),
-                });
+        let mut guard = self.lock_inner()?;
+        if let Some(ref mut active) = guard.unlocked {
+            let idx = ensure_summary_index(active)?;
+            let Some(entry) = idx
+                .index_by_id
+                .get(&parsed_id)
+                .and_then(|&pos| idx.entries.get(pos))
+            else {
+                return Err(MobileVaultError::NotFound);
+            };
+            let s = &entry.summary;
+            if s.item_type != ItemType::Login || s.trashed_at_unix.is_some() {
+                return Err(MobileVaultError::AuthenticationFailed);
             }
-        };
-        let value = match kind {
-            CustomFieldKind::Url => {
-                let Some(clean_url) = normalize_optional_url(Some(&cf.value)) else {
-                    continue;
-                };
-                clean_url
+            if !s.has_passkey {
+                return Err(MobileVaultError::NotFound);
             }
-            CustomFieldKind::ItemLink => parse_uuid(&cf.value)?.to_string(),
-            CustomFieldKind::Text | CustomFieldKind::Hidden => cf.value.trim().to_owned(),
+            if s.passkey_rp_id.as_deref() != Some(effective_rp.as_str()) {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            ensure_mobile_item_step_up_lease(active, &parsed_id)?;
+        } else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        check_and_record_velocity_guard(
+            &mut guard,
+            &self.session_epoch,
+            parsed_id,
+            false,
+            SecretAccessKind::PasskeySign,
+        )?;
+        let Some(ref active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
         };
-        out.push(CustomField {
-            label: label.to_owned(),
-            kind,
-            value,
-        });
+        let record = active.vault.get_item(&parsed_id)?;
+        if record.item_type != ItemType::Login || record.trashed_at_unix.is_some() {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let Some(ref pk) = record.passkey else {
+            return Err(MobileVaultError::NotFound);
+        };
+        let assertion = coyote_vault_core::passkey::sign_passkey_assertion_with_client_data_hash(
+            pk,
+            &effective_rp,
+            &client_data_hash,
+        )?;
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+        };
+        Ok(MobilePasskeyAssertion {
+            credential_id_b64url: assertion.credential_id_b64url,
+            user_handle_b64url: assertion.user_handle_b64url,
+            authenticator_data_b64url: b64(&assertion.authenticator_data),
+            client_data_json_b64url: b64(&client_data_hash),
+            signature_b64url: b64(&assertion.signature),
+        })
     }
-    Ok(out)
 }
 
-/// Builds category-appropriate [`ItemDetails`] from a [`MobileItemInput`].
-///
-/// # Arguments
-/// * `input` - Borrowed [`MobileItemInput`].
-///
-/// # Returns
-/// * `Ok(Option<ItemDetails>)` or `Err(MobileVaultError::InvalidInput)`.
-fn build_item_details_from_input(
-    input: &MobileItemInput,
-) -> Result<Option<ItemDetails>, MobileVaultError> {
-    match input.item_type {
-        MobileItemType::Login | MobileItemType::SecureNote => Ok(None),
-        MobileItemType::PaymentCard => {
-            let c = input.card.clone().unwrap_or_default();
-            if let Some(m) = c.expiry_month
-                && !(1..=12).contains(&m)
+impl CoyoteMobileVault {
+    /// Persists a freshly generated passkey on an existing `Login` matching strictly on
+    /// `user_handle_b64url` or creates a new `Login` record, rejecting `exclude_credential_ids`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault controller.
+    /// * `created` - Validated [`coyote_vault_core::passkey::CreatedPasskeyResult`].
+    /// * `canonical_url` - Verified canonical origin URL for new `Login` entries.
+    /// * `rp_name` - Relying Party display name.
+    /// * `user_name` - Account username / email.
+    /// * `exclude_credential_ids` - Existing credential IDs to reject if already enrolled.
+    /// * `now_unix` - Current wall-clock Unix timestamp in seconds.
+    /// * `override_client_data_hash` - Optional raw 32-byte OS `clientDataHash` to encode in output.
+    ///
+    /// # Returns
+    /// [`MobileCreatedPasskey`] on success, or `Err(MobileVaultError)`.
+    #[allow(clippy::too_many_arguments)]
+    fn persist_created_passkey(
+        &self,
+        created: coyote_vault_core::passkey::CreatedPasskeyResult,
+        canonical_url: &str,
+        rp_name: &str,
+        user_name: &str,
+        exclude_credential_ids: &[String],
+        now_unix: i64,
+        override_client_data_hash: Option<&[u8]>,
+    ) -> Result<MobileCreatedPasskey, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let idx = ensure_summary_index(active)?;
+        let mut rp_item_ids: Vec<Uuid> = Vec::new();
+        for entry in &idx.entries {
+            let s = &entry.summary;
+            if s.trashed_at_unix.is_some()
+                || s.item_type != ItemType::Login
+                || !s.has_passkey
+                || s.passkey_rp_id.as_deref() != Some(created.credential.rp_id.as_str())
+            {
+                continue;
+            }
+            if let Some(cid) = s.passkey_credential_id_b64url.as_deref()
+                && exclude_credential_ids.iter().any(|ex| ex == cid)
             {
                 return Err(MobileVaultError::InvalidInput {
-                    reason: "Card expiry month must be between 1 and 12.".to_owned(),
+                    reason: "A matching passkey already exists in Coyote Vault.".to_owned(),
                 });
             }
-            if let Some(y) = c.expiry_year
-                && !(2000..=2200).contains(&y)
+            rp_item_ids.push(s.id);
+        }
+        // Match existing passkeys strictly on WebAuthn `user.id` (`user_handle_b64url`).
+        let mut matched_existing: Option<(Uuid, bool)> = None;
+        for id in rp_item_ids {
+            let rec = match active.vault.get_item(&id) {
+                Ok(rec) => rec,
+                Err(VaultError::ItemNotFound(_)) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if rec.item_type == ItemType::Login
+                && rec.trashed_at_unix.is_none()
+                && let Some(ref pk) = rec.passkey
+                && pk.rp_id == created.credential.rp_id
+                && pk.user_handle_b64url == created.credential.user_handle_b64url
             {
-                return Err(MobileVaultError::InvalidInput {
-                    reason: "Card expiry year must be a 4-digit year between 2000 and 2200."
-                        .to_owned(),
-                });
+                matched_existing = Some((id, rec.require_step_up));
+                break;
             }
-            Ok(Some(ItemDetails::PaymentCard(CardDetails {
-                cardholder_name: c.cardholder_name.trim().to_owned(),
-                brand: normalize_optional_single_line(c.brand.as_deref()),
-                card_number: c.card_number.trim().to_owned(),
-                expiry_month: c.expiry_month,
-                expiry_year: c.expiry_year,
-                cvv: normalize_optional_single_line(c.cvv.as_deref()),
-                pin: normalize_optional_single_line(c.pin.as_deref()),
-                billing_zip: normalize_optional_single_line(c.billing_zip.as_deref()),
-            })))
         }
-        MobileItemType::Identity => {
-            let id = input.identity.clone().unwrap_or_default();
-            Ok(Some(ItemDetails::Identity(IdentityDetails {
-                full_name: id.full_name.trim().to_owned(),
-                email: normalize_optional_single_line(id.email.as_deref()),
-                phone: normalize_optional_single_line(id.phone.as_deref()),
-                company: normalize_optional_single_line(id.company.as_deref()),
-                address_line1: normalize_optional_single_line(id.address_line1.as_deref()),
-                address_line2: normalize_optional_single_line(id.address_line2.as_deref()),
-                city: normalize_optional_single_line(id.city.as_deref()),
-                state_or_region: normalize_optional_single_line(id.state_or_region.as_deref()),
-                postal_code: normalize_optional_single_line(id.postal_code.as_deref()),
-                country: normalize_optional_single_line(id.country.as_deref()),
-                id_number: normalize_optional_single_line(id.id_number.as_deref()),
-            })))
-        }
-        MobileItemType::SshKey => {
-            let ssh = input.ssh_key.clone().unwrap_or_default();
-            Ok(Some(ItemDetails::SshKey(SshKeyDetails {
-                public_key: ssh.public_key.trim().to_owned(),
-                private_key: ssh.private_key.clone(),
-                fingerprint: normalize_optional_single_line(ssh.fingerprint.as_deref()),
-                key_type: normalize_optional_single_line(ssh.key_type.as_deref()),
-            })))
-        }
-        MobileItemType::ApiCredential => {
-            let api = input.api_credential.clone().unwrap_or_default();
-            Ok(Some(ItemDetails::ApiCredential(ApiCredentialDetails {
-                access_key_id: api.access_key_id.trim().to_owned(),
-                scope: normalize_optional_multiline(api.scope.as_deref()),
-                expires_at_unix: api.expires_at_unix,
-            })))
-        }
+
+        let item_id = if let Some((existing_id, req_step_up)) = matched_existing {
+            if req_step_up {
+                ensure_mobile_item_step_up_lease(active, &existing_id)?;
+            }
+            invalidate_stale_caches_pre_mutation(active);
+            let mut rec = active.vault.get_item(&existing_id)?;
+            if rec.require_step_up {
+                ensure_mobile_item_step_up_lease(active, &existing_id)?;
+            }
+            rec.passkey = Some(created.credential.clone());
+            rec.updated_at_unix = now_unix.max(rec.updated_at_unix);
+            let _ = active.vault.update_item(&existing_id, &rec)?;
+            upsert_cached_summary(active, &existing_id)?;
+            existing_id
+        } else {
+            invalidate_stale_caches_pre_mutation(active);
+            let display_title = if !rp_name.trim().is_empty() {
+                rp_name.trim().to_owned()
+            } else {
+                created.credential.rp_id.clone()
+            };
+            let record = VaultRecord {
+                kind: RecordKind::Real,
+                revision: 1,
+                title: display_title,
+                username: user_name.trim().to_owned(),
+                password: String::new(),
+                item_type: ItemType::Login,
+                totp: None,
+                details: None,
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: Some(canonical_url.to_owned()),
+                notes: None,
+                updated_at_unix: now_unix,
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                require_step_up: false,
+                hlc: HlcTimestamp::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
+                passkey: Some(created.credential.clone()),
+            };
+            let new_id = active.vault.add_item(&record)?;
+            upsert_cached_summary(active, &new_id)?;
+            new_id
+        };
+
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
+        };
+        let client_data_bytes = override_client_data_hash.unwrap_or(&created.client_data_json);
+        Ok(MobileCreatedPasskey {
+            item_id: item_id.to_string(),
+            credential_id_b64url: created.credential.credential_id_b64url.clone(),
+            user_handle_b64url: created.credential.user_handle_b64url.clone(),
+            client_data_json_b64url: b64(client_data_bytes),
+            attestation_object_b64url: b64(&created.attestation_object),
+            authenticator_data_b64url: b64(&created.authenticator_data),
+            public_key_cose_b64url: b64(&created.public_key_cose),
+            algorithm: created.credential.algorithm.as_str().to_owned(),
+        })
     }
 }
 
-/// Converts a decrypted [`VaultRecord`] into [`MobileItemDetail`].
+/// Canonicalizes a web autofill origin via `vault-core`'s UTS #46 IDNA2008 parser, strictly
+/// accepting `https://` and loopback `http://` web origins and rejecting `android://` package URIs
+/// so iOS and Android browser `webDomain` checks share one canonical implementation.
 ///
 /// # Arguments
-/// * `item_id` - Item [`Uuid`].
-/// * `record` - Decrypted [`VaultRecord`].
-/// * `attachment_count` - Active file attachment count.
+/// * `raw_origin` - Raw web URL or origin string (e.g. `https://münchen.de/login`).
 ///
 /// # Returns
-/// * [`MobileItemDetail`].
-fn record_to_mobile_detail(
-    item_id: Uuid,
-    record: &VaultRecord,
-    attachment_count: u32,
-) -> MobileItemDetail {
-    let (card, identity, ssh_key, api_credential) = match &record.details {
-        Some(ItemDetails::PaymentCard(c)) => (
-            Some(MobileCardDetails {
-                cardholder_name: c.cardholder_name.clone(),
-                brand: c.brand.clone(),
-                card_number: c.card_number.clone(),
-                expiry_month: c.expiry_month,
-                expiry_year: c.expiry_year,
-                cvv: c.cvv.clone(),
-                pin: c.pin.clone(),
-                billing_zip: c.billing_zip.clone(),
-            }),
-            None,
-            None,
-            None,
-        ),
-        Some(ItemDetails::Identity(id)) => (
-            None,
-            Some(MobileIdentityDetails {
-                full_name: id.full_name.clone(),
-                email: id.email.clone(),
-                phone: id.phone.clone(),
-                company: id.company.clone(),
-                address_line1: id.address_line1.clone(),
-                address_line2: id.address_line2.clone(),
-                city: id.city.clone(),
-                state_or_region: id.state_or_region.clone(),
-                postal_code: id.postal_code.clone(),
-                country: id.country.clone(),
-                id_number: id.id_number.clone(),
-            }),
-            None,
-            None,
-        ),
-        Some(ItemDetails::SshKey(s)) => (
-            None,
-            None,
-            Some(MobileSshKeyDetails {
-                public_key: s.public_key.clone(),
-                private_key: s.private_key.clone(),
-                fingerprint: s.fingerprint.clone(),
-                key_type: s.key_type.clone(),
-            }),
-            None,
-        ),
-        Some(ItemDetails::ApiCredential(a)) => (
-            None,
-            None,
-            None,
-            Some(MobileApiCredentialDetails {
-                access_key_id: a.access_key_id.clone(),
-                scope: a.scope.clone(),
-                expires_at_unix: a.expires_at_unix,
-            }),
-        ),
-        None => (None, None, None, None),
-    };
-
-    MobileItemDetail {
-        item_id: item_id.to_string(),
-        revision: record.revision,
-        item_type: MobileItemType::from(record.item_type),
-        title: record.title.clone(),
-        username: record.username.clone(),
-        password: record.password.clone(),
-        url: record.url.clone(),
-        notes: record.notes.clone(),
-        has_totp: record.totp.is_some(),
-        favorite: record.favorite,
-        personal_folder_id: record.personal_folder_id.map(|u| u.to_string()),
-        folder_id: record.folder_id.map(|u| u.to_string()),
-        attachment_count,
-        tags: record.tags.clone(),
-        custom_fields: custom_fields_to_mobile(&record.custom_fields),
-        card,
-        identity,
-        ssh_key,
-        api_credential,
-        updated_at_unix: record.updated_at_unix,
-        trashed_at_unix: record.trashed_at_unix,
+/// * `Some(canonical_origin)` (e.g. `https://xn--mnchen-3ya.de`) when valid, or `None`.
+#[uniffi::export]
+pub fn canonicalize_autofill_origin(raw_origin: String) -> Option<String> {
+    match ParsedAutofillOrigin::parse(&raw_origin) {
+        Ok(origin @ ParsedAutofillOrigin::Web { .. }) => Some(origin.canonical_origin()),
+        _ => None,
     }
-}
-
-/// Converts a core [`FileSummary`] into [`MobileFileSummary`].
-///
-/// # Arguments
-/// * `f` - Core [`FileSummary`].
-///
-/// # Returns
-/// * [`MobileFileSummary`].
-fn file_summary_to_mobile(f: FileSummary) -> MobileFileSummary {
-    MobileFileSummary {
-        file_id: f.id.to_string(),
-        filename: f.filename.clone(),
-        mime_type: f.mime_type.clone(),
-        byte_len: f.byte_len,
-        attached_to_item_id: f.parent_id.map(|u| u.to_string()),
-        folder_id: f.folder_id.map(|u| u.to_string()),
-        updated_at_unix: f.updated_at_unix,
-        trashed_at_unix: f.trashed_at_unix,
-    }
-}
-
-/// Converts a core [`ItemSummary`] into an FFI [`MobileItemSummary`].
-///
-/// # Arguments
-/// * `s` - Borrowed [`ItemSummary`].
-///
-/// # Returns
-/// * [`MobileItemSummary`].
-fn summary_to_mobile(s: &ItemSummary) -> MobileItemSummary {
-    MobileItemSummary {
-        item_id: s.id.to_string(),
-        revision: s.revision,
-        title: s.title.clone(),
-        username: s.username.clone(),
-        subtitle: s.subtitle.clone(),
-        url: s.url.clone(),
-        additional_urls: s.additional_urls.clone(),
-        item_type: MobileItemType::from(s.item_type),
-        favorite: s.favorite,
-        has_password: s.has_password,
-        has_totp: s.has_totp,
-        personal_folder_id: s.personal_folder_id.map(|u| u.to_string()),
-        folder_id: s.folder_id.map(|u| u.to_string()),
-        attachment_count: u32::try_from(s.attachment_count).unwrap_or(u32::MAX),
-        tags: s.tags.clone(),
-        updated_at_unix: s.updated_at_unix,
-        trashed_at_unix: s.trashed_at_unix,
-    }
-}
-
-/// Projects a [`coyote_vault_core::emergency::GuardianPassMeta`] into [`MobileGuardianPassView`].
-///
-/// # Arguments
-/// * `pass_id` - Guardian Pass UUID.
-/// * `meta` - Core [`coyote_vault_core::emergency::GuardianPassMeta`].
-///
-/// # Returns
-/// * [`MobileGuardianPassView`].
-fn guardian_pass_to_mobile(
-    pass_id: Uuid,
-    meta: &coyote_vault_core::emergency::GuardianPassMeta,
-) -> MobileGuardianPassView {
-    MobileGuardianPassView {
-        pass_id: pass_id.to_string(),
-        owner_display_name: meta.owner_display_name.clone(),
-        guardian_index: meta.guardian_index,
-        threshold: meta.threshold,
-        total_guardians: meta.total_guardians,
-        cooldown_hours: meta.cooldown_hours,
-        verification_question: meta.verification_question.clone(),
-        active_claim_unlock_at_unix: meta.active_claim.as_ref().map(|c| c.unlocks_at_unix),
-        active_claim_sas_phrase: meta.active_claim.as_ref().map(|c| c.sas_words.join(" - ")),
-        active_claim_requester_note: meta
-            .active_claim
-            .as_ref()
-            .and_then(|c| c.requester_note.clone()),
-    }
-}
-
-/// Selects production (`256 MiB`) or test-floor (`19 MiB`) Argon2id parameters for human slots.
-///
-/// # Arguments
-/// * `testing` - Whether test-floor costs were requested.
-///
-/// # Returns
-/// * `Ok(KdfParams)` or `Err(MobileVaultError)`.
-fn make_human_kdf(testing: bool) -> Result<KdfParams, MobileVaultError> {
-    if testing {
-        Ok(KdfParams::new_for_testing()?)
-    } else {
-        Ok(KdfParams::new_default()?)
-    }
-}
-
-/// Sanitizes a human-readable slot/device label (`1..=64` printable chars).
-///
-/// # Arguments
-/// * `raw` - Raw label string.
-/// * `fallback` - Default label if `raw` trims to empty.
-///
-/// # Returns
-/// * Sanitized `String`.
-fn sanitize_label(raw: &str, fallback: &str) -> String {
-    let filtered: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    if filtered.is_empty() {
-        fallback.to_owned()
-    } else {
-        filtered
-    }
-}
-
-/// Parses a hyphenated UUID string into [`Uuid`].
-///
-/// # Arguments
-/// * `raw` - Candidate UUID string.
-///
-/// # Returns
-/// * `Ok(Uuid)` or `Err(MobileVaultError::InvalidInput)`.
-fn parse_uuid(raw: &str) -> Result<Uuid, MobileVaultError> {
-    Uuid::try_parse(raw.trim()).map_err(|_| MobileVaultError::InvalidInput {
-        reason: "Invalid UUID identifier.".to_owned(),
-    })
-}
-
-/// Parses an optional non-empty UUID string into `Option<Uuid>`.
-///
-/// # Arguments
-/// * `raw` - Optional candidate UUID string.
-///
-/// # Returns
-/// * `Ok(Option<Uuid>)` or `Err(MobileVaultError::InvalidInput)`.
-fn parse_optional_uuid(raw: Option<&str>) -> Result<Option<Uuid>, MobileVaultError> {
-    match raw {
-        Some(s) if !s.trim().is_empty() => Ok(Some(parse_uuid(s)?)),
-        _ => Ok(None),
-    }
-}
-
-/// Removes `.vault-wal` and `.vault-shm` sidecars after a SQLite handle has closed.
-///
-/// # Arguments
-/// * `vault_path` - Primary `.vault` file path.
-///
-/// # Returns
-/// * `()`.
-fn remove_sidecars_only(vault_path: &Path) {
-    let mut wal = vault_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = fs::remove_file(PathBuf::from(wal));
-    let mut shm = vault_path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = fs::remove_file(PathBuf::from(shm));
-}
-
-/// Removes `.vault`, `.vault-wal`, and `.vault-shm` files when re-initializing a quiescent path.
-///
-/// # Arguments
-/// * `vault_path` - Primary `.vault` file path.
-///
-/// # Returns
-/// * `()`.
-fn remove_sqlite_and_sidecars(vault_path: &Path) {
-    let _ = zero_wipe_and_unlink(vault_path);
-    remove_sidecars_only(vault_path);
-}
-
-/// Returns current UTC Unix timestamp in seconds.
-///
-/// # Arguments
-/// * None.
-///
-/// # Returns
-/// * Current Unix timestamp (`i64`).
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
-}
-
-/// Returns current UTC Unix timestamp in milliseconds.
-///
-/// # Arguments
-/// * None.
-///
-/// # Returns
-/// * Current Unix timestamp in milliseconds (`i64`).
-fn current_unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0)
 }

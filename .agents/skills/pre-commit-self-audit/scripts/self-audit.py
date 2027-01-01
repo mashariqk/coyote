@@ -24,6 +24,7 @@ SPDX_LINE = "// SPDX-License-Identifier: Apache-2.0"
 
 SANCTIONED_CREATE_NEW_FILES = {
     "crates/vault-core/src/storage.rs",
+    "crates/vault-core/src/storage/slots.rs",
     "crates/vault-daemon/src/biometrics.rs",
     "crates/vault-daemon/src/export_vault.rs",
     "crates/vault-daemon/src/sync_transport.rs",
@@ -70,6 +71,8 @@ HOT_STORAGE_O1_FNS = {
     "restore_file",
     "delete_file",
     "delete_personal_folder",
+    "unshare_item",
+    "unshare_file",
     "merge_records_atomic",
     "merge_shared_folder_bundle",
     "commit_shared_folder_push",
@@ -627,6 +630,24 @@ def gate_2_and_3_rust_headers_safety_and_docs(
     return checked_fns
 
 
+def rust_module_tree_files(root: pathlib.Path, root_rel: str, sub_rel: str) -> list[pathlib.Path]:
+    files: list[pathlib.Path] = []
+    root_path = root / root_rel
+    if root_path.is_file():
+        files.append(root_path)
+    sub_dir = root / sub_rel
+    if sub_dir.is_dir():
+        files.extend(rust_files_under(sub_dir))
+    return files
+
+
+def read_rust_module_tree_text(root: pathlib.Path, root_rel: str, sub_rel: str) -> str:
+    return "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in rust_module_tree_files(root, root_rel, sub_rel)
+    )
+
+
 def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
     ui_dir = root / "apps/coyote-desktop/ui"
     for p in sorted(ui_dir.rglob("*")):
@@ -640,43 +661,52 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
         if "watchtower" in txt.lower():
             errors.append(f"{rel}: contains forbidden legacy token `watchtower`")
 
-    app_js = ui_dir / "app.js"
-    rel_js = app_js.relative_to(root).as_posix()
-    lines = app_js.read_text(encoding="utf-8").splitlines()
-    seen_fns: dict[str, int] = {}
-    for idx, line in enumerate(lines):
-        m = re.match(r"^(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", line)
-        if not m:
-            continue
-        fn_name = m.group(1)
-        if fn_name in seen_fns:
+    js_targets: list[pathlib.Path] = [ui_dir / "app.js"]
+    modules_dir = ui_dir / "modules"
+    if modules_dir.is_dir():
+        js_targets.extend(sorted(modules_dir.rglob("*.js")))
+    seen_fns: dict[str, tuple[str, int]] = {}
+    for js_file in js_targets:
+        rel_js = js_file.relative_to(root).as_posix()
+        lines = js_file.read_text(encoding="utf-8").splitlines()
+        if js_file.parent == modules_dir and len(lines) > 3500:
             errors.append(
-                f"{rel_js}:{idx + 1}: duplicate top-level function `{fn_name}` (first at {seen_fns[fn_name]})"
+                f"{rel_js}: JS submodule length {len(lines)} exceeds 3,500-line ceiling"
             )
-        seen_fns[fn_name] = idx + 1
-        if idx == 0 or not lines[idx - 1].strip().endswith("*/"):
-            errors.append(
-                f"{rel_js}:{idx + 1}: top-level function `{fn_name}` missing `/** ... */` JSDoc"
-            )
-            continue
-        c = idx - 1
-        block: list[str] = []
-        found_open = False
-        while c >= 0:
-            t = lines[c].strip()
-            block.append(t)
-            if t.startswith("/**"):
-                found_open = True
-                break
-            c -= 1
-        blob = "\n".join(reversed(block))
-        if not found_open or not (
-            ("@param" in blob or "Inputs:" in blob)
-            and ("@returns" in blob or "Outputs:" in blob)
-        ):
-            errors.append(
-                f"{rel_js}:{idx + 1}: JSDoc on `{fn_name}` must include `@param`/`Inputs:` and `@returns`/`Outputs:`"
-            )
+        for idx, line in enumerate(lines):
+            m = re.match(r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", line)
+            if not m:
+                continue
+            fn_name = m.group(1)
+            if fn_name in seen_fns:
+                prev_rel, prev_line = seen_fns[fn_name]
+                errors.append(
+                    f"{rel_js}:{idx + 1}: duplicate top-level function `{fn_name}` (first at {prev_rel}:{prev_line})"
+                )
+            seen_fns[fn_name] = (rel_js, idx + 1)
+            if idx == 0 or not lines[idx - 1].strip().endswith("*/"):
+                errors.append(
+                    f"{rel_js}:{idx + 1}: top-level function `{fn_name}` missing `/** ... */` JSDoc"
+                )
+                continue
+            c = idx - 1
+            block: list[str] = []
+            found_open = False
+            while c >= 0:
+                t = lines[c].strip()
+                block.append(t)
+                if t.startswith("/**"):
+                    found_open = True
+                    break
+                c -= 1
+            blob = "\n".join(reversed(block))
+            if not found_open or not (
+                ("@param" in blob or "Inputs:" in blob)
+                and ("@returns" in blob or "Outputs:" in blob)
+            ):
+                errors.append(
+                    f"{rel_js}:{idx + 1}: JSDoc on `{fn_name}` must include `@param`/`Inputs:` and `@returns`/`Outputs:`"
+                )
 
     ext_dir = root / "apps/coyote-extension"
     for ext_file in sorted(ext_dir.glob("*.js")):
@@ -784,7 +814,30 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-core/src/crypto.rs: SlotsManifest must keep packed resolved/unresolved personal_folder_members_base64 and in-place AES-256-GCM helpers"
         )
 
-    storage_txt = (root / "crates/vault-core/src/storage.rs").read_text(encoding="utf-8")
+    storage_files = rust_module_tree_files(
+        root, "crates/vault-core/src/storage.rs", "crates/vault-core/src/storage"
+    )
+    ipc_files = rust_module_tree_files(
+        root, "crates/vault-daemon/src/ipc.rs", "crates/vault-daemon/src/ipc"
+    )
+    ctrl_files = rust_module_tree_files(
+        root, "crates/vault-uniffi/src/controller.rs", "crates/vault-uniffi/src/controller"
+    )
+    for sub_dir_rel in (
+        "crates/vault-core/src/storage",
+        "crates/vault-daemon/src/ipc",
+        "crates/vault-uniffi/src/controller",
+    ):
+        sub_dir = root / sub_dir_rel
+        if sub_dir.is_dir():
+            for sub_rs in rust_files_under(sub_dir):
+                sub_lines = len(sub_rs.read_text(encoding="utf-8").splitlines())
+                if sub_lines > 3500:
+                    errors.append(
+                        f"{sub_rs.relative_to(root).as_posix()}: Rust submodule length {sub_lines} exceeds 3,500-line ceiling"
+                    )
+
+    storage_txt = "\n".join(p.read_text(encoding="utf-8") for p in storage_files)
     if (
         "!self.shared_folder_ids.contains(folder_id)" not in storage_txt
         or "!self.personal_folder_ids.contains(folder_id)" not in storage_txt
@@ -792,23 +845,18 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         or "LockedBuffer<160>" not in storage_txt
     ):
         errors.append(
-            "crates/vault-core/src/storage.rs: validate_structural_invariants must enforce folder-key subset checks, Stage-1/2 shredders must size wrapped_slots_manifest up to MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, and CachedManifestState must pin locator_key in LockedBuffer<160>"
+            "crates/vault-core/src/storage(.rs|/*.rs): validate_structural_invariants must enforce folder-key subset checks, Stage-1/2 shredders must size wrapped_slots_manifest up to MAX_SLOTS_MANIFEST_CIPHERTEXT_BYTES, and CachedManifestState must pin locator_key in LockedBuffer<160>"
         )
 
-    for hot_rels, hot_fn_set in (
-        (
-            (
-                "crates/vault-core/src/storage.rs",
-                "crates/vault-core/src/storage/sync_engine.rs",
-            ),
-            HOT_STORAGE_O1_FNS,
-        ),
-        (("crates/vault-daemon/src/session.rs",), HOT_SESSION_O1_FNS),
-        (("crates/vault-daemon/src/ipc.rs",), HOT_IPC_O1_FNS),
+    for hot_paths, hot_fn_set in (
+        (storage_files, HOT_STORAGE_O1_FNS),
+        ([root / "crates/vault-daemon/src/session.rs"], HOT_SESSION_O1_FNS),
+        (ipc_files, HOT_IPC_O1_FNS),
     ):
         seen_hot_fns: set[str] = set()
-        for hot_rel in hot_rels:
-            hot_text = (root / hot_rel).read_text(encoding="utf-8")
+        for hot_path in hot_paths:
+            hot_rel = hot_path.relative_to(root).as_posix()
+            hot_text = hot_path.read_text(encoding="utf-8")
             hot_lines = hot_text.splitlines()
             hot_code_lines = strip_rust_non_code_lines(hot_text)
             hot_cfg_test = find_cfg_test_lines(hot_lines, hot_code_lines)
@@ -827,7 +875,7 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 cbody = "\n".join(hot_code_lines[cstart : cend + 1])
                 if (
                     "{" in cbody
-                    and hot_rel == "crates/vault-core/src/storage.rs"
+                    and hot_rel.startswith("crates/vault-core/src/storage")
                     and cfn
                     in {
                         "inspect_preauth_slots",
@@ -856,8 +904,9 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
                 ci += 1
         missing_hot = sorted(hot_fn_set - seen_hot_fns)
         if missing_hot:
+            label = ", ".join(p.relative_to(root).as_posix() for p in hot_paths[:3])
             errors.append(
-                f"{', '.join(hot_rels)}: HOT_*_O1_FNS symbol(s) not found during scan gate: {', '.join(missing_hot)}"
+                f"{label}: HOT_*_O1_FNS symbol(s) not found during scan gate: {', '.join(missing_hot)}"
             )
 
     worker_txt = (root / "crates/vault-daemon/src/archive_worker.rs").read_text(encoding="utf-8")
@@ -908,20 +957,20 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
             "crates/vault-daemon/src/session.rs: all non-test `self.state` transitions must funnel through `Session::replace_state` so displaced keyfile paths/profiles are stashed during active Distress"
         )
 
-    ipc_full = (root / "crates/vault-daemon/src/ipc.rs").read_text(encoding="utf-8")
+    ipc_full = "\n".join(p.read_text(encoding="utf-8") for p in ipc_files)
     if (
         re.search(r"if\s+did_lock\s*\{\s*inner\.distress_epoch\.fetch_add", ipc_full)
         or ipc_full.count("distress_epoch.fetch_add(") != 4
     ):
         errors.append(
-            "crates/vault-daemon/src/ipc.rs: shredded-manifest `if did_lock` cold-locks must call `inner.bump_distress_wipe_epoch()` (leaving `distress_epoch.fetch_add` strictly to `bump_distress_wipe_epoch`, `if unlocks`, `set_distress_pin`, and `clear_distress_pin`)"
+            "crates/vault-daemon/src/ipc(.rs|/*.rs): shredded-manifest `if did_lock` cold-locks must call `inner.bump_distress_wipe_epoch()` (leaving `distress_epoch.fetch_add` strictly to `bump_distress_wipe_epoch`, `if unlocks`, `set_distress_pin`, and `clear_distress_pin`)"
         )
     if (
         "let displaced_inner = Arc::downgrade(&inner);" not in ipc_full
         or "let lock_inner = Arc::downgrade(&inner);" not in ipc_full
     ):
         errors.append(
-            "crates/vault-daemon/src/ipc.rs: `displaced_resident_hook` and `on_lock_hook` must capture `Weak<ServerInner>` via `Arc::downgrade(&inner)` so `ServerInner` drops and zeroizes cleanly"
+            "crates/vault-daemon/src/ipc(.rs|/*.rs): `displaced_resident_hook` and `on_lock_hook` must capture `Weak<ServerInner>` via `Arc::downgrade(&inner)` so `ServerInner` drops and zeroizes cleanly"
         )
     if (
         "profile_sync_locks:" not in ipc_full
@@ -932,190 +981,276 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         or ".retry_pending_files(" in ipc_full
     ):
         errors.append(
-            "crates/vault-daemon/src/ipc.rs: ServerInner must isolate sync locks per profile_id, serialize Distress artifact mutations via distress_artifact_lock, bound auto_sync_thread join, and use isolated sync merge/retry"
+            "crates/vault-daemon/src/ipc(.rs|/*.rs): ServerInner must isolate sync locks per profile_id, serialize Distress artifact mutations via distress_artifact_lock, bound auto_sync_thread join, and use isolated sync merge/retry"
         )
-    ipc_lines = ipc_full.splitlines()
-    ipc_code_lines = strip_rust_non_code_lines(ipc_full)
-    cfg_test = find_cfg_test_lines(ipc_lines, ipc_code_lines)
-    i = 0
-    n = len(ipc_code_lines)
-    while i < n:
-        if i in cfg_test:
-            i += 1
-            continue
-        fn_name = extract_rust_fn_name(ipc_code_lines[i])
-        if not fn_name:
-            i += 1
-            continue
-        start = i
-        j = scan_rust_item_end(ipc_code_lines, i)
-        body = "\n".join(ipc_code_lines[start : j + 1])
-        if "{" not in body:
-            i += 1
-            continue
-        if (
-            "lock_sync" in body
-            and "verify_human_credentials_for_security_op(" in body
-            and body.find("lock_sync")
-            < body.find("verify_human_credentials_for_security_op(")
-        ):
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` acquires `lock_sync*` before `verify_human_credentials_for_security_op` (re-entrant Distress deadlock)"
-            )
-        if fn_name == "flush_profile_before_switch":
-            u_pos = body.find("unlocked_profile_with_epoch_background(")
-            l_pos = body.find("lock_sync_for_profile")
-            if u_pos == -1 or l_pos == -1 or l_pos < u_pos:
-                errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `flush_profile_before_switch` must inspect `unlocked_profile_with_epoch_background` before acquiring any per-profile sync lock"
-                )
-        if fn_name in {"connect_vault_data_folder", "complete_emergency_recovery"}:
-            lock_pos = body.find("session.lock(true")
-            drain_pos = body.find("wait_for_inflight_sync_bounded(")
-            forced_pos = body.find("take_pending_forced_password_profiles(")
-            unlink_pos = body.find(
-                "cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)"
-            )
+    for ipc_path in ipc_files:
+        ipc_rel = ipc_path.relative_to(root).as_posix()
+        ipc_text = ipc_path.read_text(encoding="utf-8")
+        ipc_lines = ipc_text.splitlines()
+        ipc_code_lines = strip_rust_non_code_lines(ipc_text)
+        cfg_test = find_cfg_test_lines(ipc_lines, ipc_code_lines)
+        i = 0
+        n = len(ipc_code_lines)
+        while i < n:
+            if i in cfg_test:
+                i += 1
+                continue
+            fn_name = extract_rust_fn_name(ipc_code_lines[i])
+            if not fn_name:
+                i += 1
+                continue
+            start = i
+            j = scan_rust_item_end(ipc_code_lines, i)
+            body = "\n".join(ipc_code_lines[start : j + 1])
+            if "{" not in body:
+                i += 1
+                continue
             if (
-                lock_pos == -1
-                or drain_pos == -1
-                or forced_pos == -1
-                or unlink_pos == -1
-                or not (lock_pos < drain_pos < unlink_pos and forced_pos < unlink_pos)
+                "lock_sync" in body
+                and "verify_human_credentials_for_security_op(" in body
+                and body.find("lock_sync")
+                < body.find("verify_human_credentials_for_security_op(")
             ):
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must cold-lock `Session`, persist pending forced-password flags, and call `wait_for_inflight_sync_bounded` before `cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)`"
+                    f"{ipc_rel}:{start + 1}: `{fn_name}` acquires `lock_sync*` before `verify_human_credentials_for_security_op` (re-entrant Distress deadlock)"
                 )
-        if fn_name == "create_vault":
-            err_idx = body.find("if outcome.is_err()")
-            if err_idx != -1:
-                err_tail = body[err_idx:]
-                c_lock = err_tail.find("session.lock(true")
-                c_drain = err_tail.find("wait_for_inflight_sync_bounded(")
-                c_unlink = err_tail.find("cleanup_vault_cache_and_sidecars(&vault_path)")
+            if fn_name == "flush_profile_before_switch":
+                u_pos = body.find("unlocked_profile_with_epoch_background(")
+                l_pos = body.find("lock_sync_for_profile")
+                if u_pos == -1 or l_pos == -1 or l_pos < u_pos:
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `flush_profile_before_switch` must inspect `unlocked_profile_with_epoch_background` before acquiring any per-profile sync lock"
+                    )
+            if fn_name in {"connect_vault_data_folder", "complete_emergency_recovery"}:
+                lock_pos = body.find("session.lock(true")
+                drain_pos = body.find("wait_for_inflight_sync_bounded(")
+                forced_pos = body.find("take_pending_forced_password_profiles(")
+                unlink_pos = body.find(
+                    "cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)"
+                )
                 if (
-                    c_lock == -1
-                    or c_drain == -1
-                    or c_unlink == -1
-                    or not (c_lock < c_drain < c_unlink)
+                    lock_pos == -1
+                    or drain_pos == -1
+                    or forced_pos == -1
+                    or unlink_pos == -1
+                    or not (lock_pos < drain_pos < unlink_pos and forced_pos < unlink_pos)
                 ):
                     errors.append(
-                        f"crates/vault-daemon/src/ipc.rs:{start + 1}: `create_vault` error rollback must cold-lock `Session` and drain in-flight sync before `cleanup_vault_cache_and_sidecars(&vault_path)`"
+                        f"{ipc_rel}:{start + 1}: `{fn_name}` must cold-lock `Session`, persist pending forced-password flags, and call `wait_for_inflight_sync_bounded` before `cleanup_vault_cache_and_sidecars(&previous.cache_vault_path)`"
                     )
-        lock_count = len(re.findall(r"\block_session\s*\(", body))
-        if lock_count >= 2 and fn_name not in SESSION_CREATION_IPC_FNS:
-            if not any(tok in body for tok in EPOCH_GUARD_TOKENS):
+            if fn_name == "create_vault":
+                err_idx = body.find("if outcome.is_err()")
+                if err_idx != -1:
+                    err_tail = body[err_idx:]
+                    c_lock = err_tail.find("session.lock(true")
+                    c_drain = err_tail.find("wait_for_inflight_sync_bounded(")
+                    c_unlink = err_tail.find("cleanup_vault_cache_and_sidecars(&vault_path)")
+                    if (
+                        c_lock == -1
+                        or c_drain == -1
+                        or c_unlink == -1
+                        or not (c_lock < c_drain < c_unlink)
+                    ):
+                        errors.append(
+                            f"{ipc_rel}:{start + 1}: `create_vault` error rollback must cold-lock `Session` and drain in-flight sync before `cleanup_vault_cache_and_sidecars(&vault_path)`"
+                        )
+            lock_count = len(re.findall(r"\block_session\s*\(", body))
+            if lock_count >= 2 and fn_name not in SESSION_CREATION_IPC_FNS:
+                if not any(tok in body for tok in EPOCH_GUARD_TOKENS):
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `{fn_name}` acquires `lock_session` {lock_count}x without `(profile_id, unlock_epoch)` binding"
+                    )
+            if fn_name == "get_breach_audit_status" and "collect_breach_audit_candidates(" in body:
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` acquires `lock_session` {lock_count}x without `(profile_id, unlock_epoch)` binding"
+                    f"{ipc_rel}:{start + 1}: `get_breach_audit_status` must not run O(N) `collect_breach_audit_candidates`"
                 )
-        if fn_name == "get_breach_audit_status" and "collect_breach_audit_candidates(" in body:
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `get_breach_audit_status` must not run O(N) `collect_breach_audit_candidates`"
-            )
-        if fn_name in {"execute_matched_distress", "neutralize_external_distress"} and (
-            "lock_sync" in body
-            or ".sync_lock" in body
-            or ".profile_sync_locks" in body
-            or "ActiveDistressGuard(inner)" not in body
-        ):
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must bind `ActiveDistressGuard(inner)` and use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
-            )
-        if fn_name == "revoke_slot":
-            v_pos = body.find("verify_human_credentials_for_security_op(")
-            l_pos = body.find("lock_session(")
-            s_pos = body.find("list_slots(")
-            if (
-                v_pos == -1
-                or l_pos == -1
-                or s_pos == -1
-                or not (v_pos < l_pos < s_pos)
-                or "revoke_biometric_slot(" in body
+            if fn_name in {"execute_matched_distress", "neutralize_external_distress"} and (
+                "lock_sync" in body
+                or ".sync_lock" in body
+                or ".profile_sync_locks" in body
+                or "ActiveDistressGuard(inner)" not in body
             ):
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `revoke_slot` must run `verify_human_credentials_for_security_op` before `lock_session` / `list_slots` and delete OS biometric/keychain secrets after `drop(session)`"
+                    f"{ipc_rel}:{start + 1}: `{fn_name}` must bind `ActiveDistressGuard(inner)` and use bounded `wait_for_inflight_sync_bounded`, never blocking sync locks"
                 )
-        if fn_name in {"set_distress_pin", "clear_distress_pin"} and (
-            "ensure_bound_manifest_intact_for_distress_mutation(" not in body
-        ):
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must verify on-disk `SlotsManifest` integrity under `distress_artifact_lock` via `ensure_bound_manifest_intact_for_distress_mutation`"
-            )
-        if fn_name == "verify_distress_pin" and (
-            body.count("list_slots(") < 2
-            or "cold_lock_if_cache_manifest_shredded(" not in body
-        ):
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `verify_distress_pin` must verify `SlotsManifest` integrity pre- and post-KDF and cold-lock if Stage-1 shredded"
-            )
-        if fn_name in {
-            "create_vault",
-            "connect_vault_data_folder",
-            "complete_emergency_recovery",
-        }:
-            d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
-            d_prep = body.find("prepare_bootstrap_distress_guard(")
-            d_guard = body.find("ensure_bootstrap_distress_intact(")
-            d_post = body.find("bootstrap_interrupted_by_distress(")
-            k_pos = body.find(".store_slot_key(")
-            s_pos = body.find(".save(&inner.state_dir)")
-            a_pos = body.find("session.adopt_vault(")
-            if (
-                d_snap == -1
-                or d_prep == -1
-                or d_guard == -1
-                or d_post == -1
-                or k_pos == -1
-                or s_pos == -1
-                or a_pos == -1
-                or not (d_snap < d_prep < d_guard < k_pos < s_pos < a_pos < body.rfind("bootstrap_interrupted_by_distress("))
-                or "detect_external_cache_slot_shred(" not in body
+            if fn_name == "revoke_slot":
+                v_pos = body.find("verify_human_credentials_for_security_op(")
+                l_pos = body.find("lock_session(")
+                s_pos = body.find("list_slots(")
+                if (
+                    v_pos == -1
+                    or l_pos == -1
+                    or s_pos == -1
+                    or not (v_pos < l_pos < s_pos)
+                    or "revoke_biometric_slot(" in body
+                ):
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `revoke_slot` must run `verify_human_credentials_for_security_op` before `lock_session` / `list_slots` and delete OS biometric/keychain secrets after `drop(session)`"
+                    )
+            if fn_name in {"set_distress_pin", "clear_distress_pin"} and (
+                "ensure_bound_manifest_intact_for_distress_mutation(" not in body
             ):
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at entry and verify both in-process and external CLI Distress intactness (`detect_external_cache_slot_shred`) before persisting keychain/disk keys, `profiles.json`, `session.adopt_vault`, and final return"
+                    f"{ipc_rel}:{start + 1}: `{fn_name}` must verify on-disk `SlotsManifest` integrity under `distress_artifact_lock` via `ensure_bound_manifest_intact_for_distress_mutation`"
                 )
-        if fn_name in {"unlock_with_factors", "unlock_with_biometric"}:
-            d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
-            d_prep = body.find("prepare_bootstrap_distress_guard(")
-            d_guard = body.find("ensure_bootstrap_distress_intact(")
-            d_post = body.find("bootstrap_interrupted_by_distress(")
-            ok_ordering = (
-                d_snap != -1
-                and d_prep != -1
-                and d_guard != -1
-                and d_post != -1
-                and d_snap < d_prep < d_guard
-                and "detect_external_cache_slot_shred(" in body
-            )
-            if fn_name == "unlock_with_factors":
-                v_cand = body.find("verify_distress_candidate(")
-                ok_ordering = ok_ordering and v_cand != -1 and d_snap < v_cand < d_prep
-            if not ok_ordering:
-                errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at handler entry (before `verify_distress_candidate`) and bind session adoption against `bootstrap_interrupted_by_distress`"
-                )
-        if fn_name in {"validate_export_output", "validate_new_output"}:
-            if (
-                "resolved_state" not in body
-                or "resolved_runtime" not in body
-                or "VaultProfileRegistry::load(&inner.state_dir)" not in body
+            if fn_name == "verify_distress_pin" and (
+                body.count("list_slots(") < 2
+                or "cold_lock_if_cache_manifest_shredded(" not in body
             ):
                 errors.append(
-                    f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` must reject ancestor-resolved overlap with `resolved_state`, `resolved_runtime`, and every registered `profile.data_dir`"
+                    f"{ipc_rel}:{start + 1}: `verify_distress_pin` must verify `SlotsManifest` integrity pre- and post-KDF and cold-lock if Stage-1 shredded"
                 )
-        if ".save(&inner.state_dir)" in body and "profile_registry_lock" not in body:
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` writes `VaultProfileRegistry::save(&inner.state_dir)` without acquiring `profile_registry_lock`"
-            )
-        if (
-            "VaultProfileRegistry::load(" in body
-            and ".unwrap_or_default()" in body
-            and ".save(" in body
-        ):
-            errors.append(
-                f"crates/vault-daemon/src/ipc.rs:{start + 1}: `{fn_name}` pairs `VaultProfileRegistry::load(...).unwrap_or_default()` with `.save(...)`, risking wiping `profiles.json` on transient load error"
-            )
-        i += 1
+            if fn_name in {
+                "create_vault",
+                "connect_vault_data_folder",
+                "complete_emergency_recovery",
+            }:
+                d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
+                d_prep = body.find("prepare_bootstrap_distress_guard(")
+                d_guard = body.find("ensure_bootstrap_distress_intact(")
+                d_post = body.find("bootstrap_interrupted_by_distress(")
+                k_pos = body.find(".store_slot_key(")
+                s_pos = body.find(".save(&inner.state_dir)")
+                a_pos = body.find("session.adopt_vault(")
+                if (
+                    d_snap == -1
+                    or d_prep == -1
+                    or d_guard == -1
+                    or d_post == -1
+                    or k_pos == -1
+                    or s_pos == -1
+                    or a_pos == -1
+                    or not (d_snap < d_prep < d_guard < k_pos < s_pos < a_pos < body.rfind("bootstrap_interrupted_by_distress("))
+                    or "detect_external_cache_slot_shred(" not in body
+                ):
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at entry and verify both in-process and external CLI Distress intactness (`detect_external_cache_slot_shred`) before persisting keychain/disk keys, `profiles.json`, `session.adopt_vault`, and final return"
+                    )
+            if fn_name in {"unlock_with_factors", "unlock_with_biometric"}:
+                d_snap = body.find("let start_distress_epoch = inner.distress_wipe_epoch.load(")
+                d_prep = body.find("prepare_bootstrap_distress_guard(")
+                d_guard = body.find("ensure_bootstrap_distress_intact(")
+                d_post = body.find("bootstrap_interrupted_by_distress(")
+                ok_ordering = (
+                    d_snap != -1
+                    and d_prep != -1
+                    and d_guard != -1
+                    and d_post != -1
+                    and d_snap < d_prep < d_guard
+                    and "detect_external_cache_slot_shred(" in body
+                )
+                if fn_name == "unlock_with_factors":
+                    v_cand = body.find("verify_distress_candidate(")
+                    ok_ordering = ok_ordering and v_cand != -1 and d_snap < v_cand < d_prep
+                if not ok_ordering:
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `{fn_name}` must snapshot `distress_wipe_epoch` at handler entry (before `verify_distress_candidate`) and bind session adoption against `bootstrap_interrupted_by_distress`"
+                    )
+            if fn_name in {"validate_export_output", "validate_new_output"}:
+                if (
+                    "resolved_state" not in body
+                    or "resolved_runtime" not in body
+                    or "VaultProfileRegistry::load(&inner.state_dir)" not in body
+                ):
+                    errors.append(
+                        f"{ipc_rel}:{start + 1}: `{fn_name}` must reject ancestor-resolved overlap with `resolved_state`, `resolved_runtime`, and every registered `profile.data_dir`"
+                    )
+            if ".save(&inner.state_dir)" in body and "profile_registry_lock" not in body:
+                errors.append(
+                    f"{ipc_rel}:{start + 1}: `{fn_name}` writes `VaultProfileRegistry::save(&inner.state_dir)` without acquiring `profile_registry_lock`"
+                )
+            if (
+                "VaultProfileRegistry::load(" in body
+                and ".unwrap_or_default()" in body
+                and ".save(" in body
+            ):
+                errors.append(
+                    f"{ipc_rel}:{start + 1}: `{fn_name}` pairs `VaultProfileRegistry::load(...).unwrap_or_default()` with `.save(...)`, risking wiping `profiles.json` on transient load error"
+                )
+            i += 1
+
+
+def _runner_token_to_os(token: str) -> str | None:
+    t = token.strip().strip("'\"").lower()
+    if t.startswith("ubuntu") or "linux" in t:
+        return "Linux"
+    if t.startswith("macos"):
+        return "macOS"
+    if t.startswith("windows"):
+        return "Windows"
+    return None
+
+
+def check_workflow_reachable_runner_os(rel: str, txt: str, errors: list[str]) -> None:
+    lines = txt.splitlines()
+    in_jobs = False
+    job_starts: list[tuple[str, int]] = []
+    for idx, ln in enumerate(lines):
+        if re.match(r"^jobs:\s*$", ln):
+            in_jobs = True
+            continue
+        if in_jobs and re.match(r"^\S", ln):
+            in_jobs = False
+        if in_jobs:
+            m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", ln)
+            if m:
+                job_starts.append((m.group(1), idx))
+    for j_idx, (job_name, start) in enumerate(job_starts):
+        end = job_starts[j_idx + 1][1] if j_idx + 1 < len(job_starts) else len(lines)
+        job_lines = lines[start:end]
+        job_block = "\n".join(job_lines)
+        m_runs = re.search(r"(?m)^    runs-on:\s*(.+?)\s*$", job_block)
+        if not m_runs:
+            continue
+        runs_raw = m_runs.group(1).split("#", 1)[0].strip()
+        allowed_oses: set[str] = set()
+        m_var = re.match(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$", runs_raw)
+        if m_var:
+            var_name = m_var.group(1)
+            for m_inline in re.finditer(
+                rf"(?m)^\s+{re.escape(var_name)}:\s*\[([^\]]+)\]", job_block
+            ):
+                for item in m_inline.group(1).split(","):
+                    mapped = _runner_token_to_os(item)
+                    if mapped:
+                        allowed_oses.add(mapped)
+            for m_inc in re.finditer(
+                rf"(?m)^\s+(?:-\s+)?{re.escape(var_name)}:\s*([^\s#\[\]]+)", job_block
+            ):
+                mapped = _runner_token_to_os(m_inc.group(1))
+                if mapped:
+                    allowed_oses.add(mapped)
+        else:
+            mapped = _runner_token_to_os(runs_raw)
+            if mapped:
+                allowed_oses.add(mapped)
+        if not allowed_oses:
+            continue
+        for offset, jln in enumerate(job_lines):
+            stripped = jln.split("#", 1)[0]
+            for m_eq in re.finditer(
+                r"runner\.os\s*==\s*['\"](Linux|Windows|macOS)['\"]", stripped
+            ):
+                target_os = m_eq.group(1)
+                if target_os not in allowed_oses:
+                    errors.append(
+                        f"{rel}:{start + offset + 1}: job `{job_name}` checks unreachable `runner.os == '{target_os}'` (reachable: {sorted(allowed_oses)})"
+                    )
+            for m_ne in re.finditer(
+                r"runner\.os\s*!=\s*['\"](Linux|Windows|macOS)['\"]", stripped
+            ):
+                target_os = m_ne.group(1)
+                if allowed_oses == {target_os}:
+                    errors.append(
+                        f"{rel}:{start + offset + 1}: job `{job_name}` checks always-false `runner.os != '{target_os}'` on `{target_os}`-only job"
+                    )
+
+
+def _snake_to_camel(name: str) -> str:
+    parts = name.split("_")
+    if len(parts) <= 1:
+        return name
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:] if p)
 
 
 def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> None:
@@ -1131,6 +1266,7 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             errors.append(
                 f"{rel}: SHA-256 checkout hardening mismatch (inits={inits}, cred_helper={creds}, file_allow_never={no_file})"
             )
+        check_workflow_reachable_runner_os(rel, txt, errors)
         runs_windows = "windows-latest" in txt
         for step_match in re.finditer(
             r"(?m)^(?P<indent>[ ]*)- (?:name|run|uses):[^\n]*(?:\n(?P=indent)  (?!- ).*)*",
@@ -1268,15 +1404,19 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         errors.append(
             "apps/coyote-extension/{popup.css,content.js}: must declare `[hidden] { display: none !important; }` and clamp DOM coordinates via `clampI32(...)`"
         )
-    ipc_src = (root / "crates/vault-daemon/src/ipc.rs").read_text(encoding="utf-8")
+    ipc_src = read_rust_module_tree_text(
+        root, "crates/vault-daemon/src/ipc.rs", "crates/vault-daemon/src/ipc"
+    )
     if (
         "live_inner.clipboard.scrub_active()" in ipc_src
         or "run_command_stdin_null_io_with_timeout" not in ipc_src
     ):
         errors.append(
-            "crates/vault-daemon/src/ipc.rs: `on_lock_hook` must use `request_scrub_nonblocking()` (never blocking `scrub_active()` under `Session` lock) and clipboard helpers must use `run_command_stdin_null_io_with_timeout`"
+            "crates/vault-daemon/src/ipc(.rs|/*.rs): `on_lock_hook` must use `request_scrub_nonblocking()` (never blocking `scrub_active()` under `Session` lock) and clipboard helpers must use `run_command_stdin_null_io_with_timeout`"
         )
-    uniffi_ctrl = (root / "crates/vault-uniffi/src/controller.rs").read_text(encoding="utf-8")
+    uniffi_ctrl = read_rust_module_tree_text(
+        root, "crates/vault-uniffi/src/controller.rs", "crates/vault-uniffi/src/controller"
+    )
     if (
         "struct PortableContactCard" in uniffi_ctrl
         or ".list_summaries(" in uniffi_ctrl
@@ -1361,8 +1501,55 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
     ci_yml = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     if "android-actions/setup-android" in ci_yml or "sdkmanager tools" in ci_yml:
         errors.append(
-            ".github/workflows/ci.yml: android-app must provision API 35 packages directly via preinstalled sdkmanager (never android-actions/setup-android requesting removed `tools`)"
+            ".github/workflows/ci.yml: android-app must provision Android SDK packages directly via preinstalled sdkmanager (never android-actions/setup-android requesting removed `tools`)"
         )
+    icloud_swift = (
+        root / "apps/coyote-ios/CoyoteVault/Sync/ICloudFolderTransport.swift"
+    ).read_text(encoding="utf-8")
+    if "|| values?.isUbiquitousItem == true" in icloud_swift:
+        errors.append(
+            "apps/coyote-ios/CoyoteVault/Sync/ICloudFolderTransport.swift: `hydrateUbiquitousFile` must verify exact `values?.fileSize == expectedBytes` without `|| values?.isUbiquitousItem == true` short-circuit"
+        )
+    ios_autofill_swift = (
+        root / "apps/coyote-ios/AutoFillExtension/CredentialProviderViewController.swift"
+    ).read_text(encoding="utf-8")
+    if "func sanitizeBareDomain(" in ios_autofill_swift:
+        errors.append(
+            "apps/coyote-ios/AutoFillExtension/CredentialProviderViewController.swift: pre-FFI ASCII-only `sanitizeBareDomain` is forbidden; delegate IDNA/origin canonicalization to Rust `canonicalizeAutofillOrigin`"
+        )
+    if "fun isSanitizedWebDomain(" in autofill_kt:
+        errors.append(
+            "apps/coyote-android/.../CoyoteAutofillService.kt: pre-FFI ASCII-only `isSanitizedWebDomain` is forbidden; delegate IDNA/origin canonicalization to Rust `canonicalizeAutofillOrigin`"
+        )
+    app_gradle_txt = (root / "apps/coyote-android/app/build.gradle.kts").read_text(
+        encoding="utf-8"
+    )
+    m_compile_sdk = re.search(r"\bcompileSdk\s*=\s*(\d+)", app_gradle_txt)
+    m_target_sdk = re.search(r"\btargetSdk\s*=\s*(\d+)", app_gradle_txt)
+    if (
+        not m_compile_sdk
+        or int(m_compile_sdk.group(1)) < 36
+        or not m_target_sdk
+        or int(m_target_sdk.group(1)) < 36
+        or "androidx.documentfile:documentfile" in app_gradle_txt
+    ):
+        errors.append(
+            "apps/coyote-android/app/build.gradle.kts: must target Google Play Android 16+ (`compileSdk >= 36`, `targetSdk >= 36`) and omit unused `androidx.documentfile:documentfile`"
+        )
+    for snap_rel in (
+        "crates/vault-daemon/src/main.rs",
+        "crates/vault-cli/src/main.rs",
+        "crates/vault-nm-host/src/main.rs",
+    ):
+        snap_txt = (root / snap_rel).read_text(encoding="utf-8")
+        if "fn is_confined_linux_snap(" in snap_txt and "/proc/self/cgroup" not in snap_txt:
+            errors.append(
+                f"{snap_rel}: `is_confined_linux_snap()` must verify both `/proc/self/exe` and `/proc/self/cgroup`"
+            )
+        if "WinBuiltinAdministratorsSid" in snap_txt:
+            errors.append(
+                f"{snap_rel}: Windows process DACL must not grant `PROCESS_ALL_ACCESS` to `WinBuiltinAdministratorsSid`"
+            )
 
 
 def emit_delta_brief(root: pathlib.Path) -> None:
@@ -1393,7 +1580,7 @@ def emit_delta_brief(root: pathlib.Path) -> None:
                 if count > 0:
                     changed_files[current_file].update(range(start, start + count))
 
-    print("\n=== DELTA AUDIT BRIEF (Changed Functions & Direct Callers) ===")
+    print("\n=== 6-DOMAIN DELTA AUDIT BRIEF (Changed Symbols & Cross-FFI Callers) ===")
     changed_symbols: list[tuple[str, str, int]] = []
     for rel, touched_lines in sorted(changed_files.items()):
         full = root / rel
@@ -1415,32 +1602,77 @@ def emit_delta_brief(root: pathlib.Path) -> None:
                 if any((k + 1) in touched_lines for k in range(idx, end)):
                     fns_in_file.append(f"{fn} (L{idx + 1})")
                     changed_symbols.append((fn, rel, idx + 1))
-        elif rel.endswith(".js"):
+        elif rel.endswith((".js", ".mjs")):
             for idx, ln in enumerate(lines):
-                m = re.match(r"^(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", ln)
+                m = re.match(
+                    r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(", ln
+                )
                 if m:
                     fn = m.group(1)
-                    if ln.rstrip().endswith("}"):
-                        end = idx + 1
-                    else:
-                        end = idx + 1
+                    end = idx + 1
+                    if not ln.rstrip().endswith("}"):
                         while end < len(lines) and lines[end].rstrip() != "}":
                             end += 1
                         end = min(len(lines), end + 1)
                     if any((k + 1) in touched_lines for k in range(idx, end)):
                         fns_in_file.append(f"{fn} (L{idx + 1})")
                         changed_symbols.append((fn, rel, idx + 1))
+        elif rel.endswith((".swift", ".kt")):
+            kw_pat = (
+                r"^\s*(?:@[A-Za-z0-9_]+\s+)*(?:public|internal|private|fileprivate|open|static|override|final|suspend|inline|\s)*func\s+([A-Za-z0-9_]+)\s*[<(]"
+                if rel.endswith(".swift")
+                else r"^\s*(?:@[A-Za-z0-9_]+\s+)*(?:public|internal|private|protected|override|suspend|inline|operator|\s)*fun\s+([A-Za-z0-9_]+)\s*[<(]"
+            )
+            decl_indices = [
+                (idx, m.group(1))
+                for idx, ln in enumerate(lines)
+                if (m := re.match(kw_pat, ln))
+            ]
+            for d_pos, (idx, fn) in enumerate(decl_indices):
+                end = (
+                    decl_indices[d_pos + 1][0]
+                    if d_pos + 1 < len(decl_indices)
+                    else len(lines)
+                )
+                if any((k + 1) in touched_lines for k in range(idx, end)):
+                    fns_in_file.append(f"{fn} (L{idx + 1})")
+                    changed_symbols.append((fn, rel, idx + 1))
+        elif rel.startswith(".github/workflows/") and rel.endswith(".yml"):
+            job_decls = [
+                (idx, m.group(1))
+                for idx, ln in enumerate(lines)
+                if (m := re.match(r"^  ([A-Za-z0-9_-]+):\s*$", ln))
+            ]
+            for j_pos, (idx, jname) in enumerate(job_decls):
+                end = (
+                    job_decls[j_pos + 1][0]
+                    if j_pos + 1 < len(job_decls)
+                    else len(lines)
+                )
+                if any((k + 1) in touched_lines for k in range(idx, end)):
+                    fns_in_file.append(f"job:{jname} (L{idx + 1})")
         summary = ", ".join(fns_in_file[:14]) + (
             f" (+{len(fns_in_file) - 14} more)" if len(fns_in_file) > 14 else ""
         )
         print(f"- {rel}: {summary or 'constants/types/tests'}")
 
     if changed_symbols:
-        print("\nDirect Call-Site Sample (top 20 modified symbols):")
+        print("\nDirect Call-Site Sample Across All 6 Surfaces (top 24 modified symbols):")
         all_code_files = (
             rust_files_under(root / "crates")
             + rust_files_under(root / "apps/coyote-desktop/src-tauri")
-            + [root / "apps/coyote-desktop/ui/app.js"]
+            + sorted((root / "apps/coyote-desktop/ui").rglob("*.js"))
+            + sorted((root / "apps/coyote-extension").rglob("*.js"))
+            + [
+                p
+                for p in sorted((root / "apps/coyote-ios").rglob("*.swift"))
+                if "Generated" not in p.parts
+            ]
+            + [
+                p
+                for p in sorted((root / "apps/coyote-android/app/src").rglob("*.kt"))
+                if "uniffi" not in p.parts
+            ]
         )
         cached_texts = {
             p.relative_to(root).as_posix(): p.read_text(encoding="utf-8").splitlines()
@@ -1452,9 +1684,11 @@ def emit_delta_brief(root: pathlib.Path) -> None:
             if sym in seen_names or sym in ("new", "default", "drop", "from", "fmt"):
                 continue
             seen_names.add(sym)
-            if len(seen_names) > 20:
+            if len(seen_names) > 24:
                 break
-            pat = re.compile(rf"\b{re.escape(sym)}\s*\(")
+            camel = _snake_to_camel(sym)
+            names_to_match = {re.escape(sym), re.escape(camel)}
+            pat = re.compile(rf"\b(?:{'|'.join(sorted(names_to_match))})\s*\(")
             hits: list[str] = []
             for c_rel, c_lines in cached_texts.items():
                 for lno, cln in enumerate(c_lines, 1):
@@ -1462,11 +1696,13 @@ def emit_delta_brief(root: pathlib.Path) -> None:
                         continue
                     if pat.search(cln) and not cln.lstrip().startswith("//"):
                         hits.append(f"{c_rel}:{lno}")
-                        if len(hits) >= 5:
+                        if len(hits) >= 6:
                             break
-                if len(hits) >= 5:
+                if len(hits) >= 6:
                     break
-            print(f"  * {sym} ({origin_rel}:{origin_line}) <- {', '.join(hits) or 'entry/test-only'}")
+            print(
+                f"  * {sym} ({origin_rel}:{origin_line}) <- {', '.join(hits) or 'entry/test-only'}"
+            )
 
 
 def main() -> int:

@@ -131,6 +131,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: coyote_vault_core::sync::HlcTimestamp::default(),
         clocks: None,
         shared_folder: None,
@@ -138,6 +139,7 @@ fn record(title: &str, username: &str, password: &str) -> VaultRecord {
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     }
 }
 
@@ -2396,6 +2398,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: HlcTimestamp {
             wall_ms: 1_700_000_000_000,
             logical: 0,
@@ -2418,6 +2421,7 @@ fn test_same_epoch_concurrent_folder_invites_converge_and_export_all_pqc_grants(
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     };
     let a_record = folder_record(&bob_grant, 1);
     let b_record = folder_record(&carol_grant, 2);
@@ -2686,6 +2690,7 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         personal_folder_id: None,
         tags: Vec::new(),
         trashed_at_unix: None,
+        require_step_up: false,
         hlc: attack_hlc,
         clocks: None,
         shared_folder: None,
@@ -2700,6 +2705,7 @@ fn test_shared_folder_peer_cannot_overwrite_or_tombstone_personal_or_other_folde
         integration_settings: None,
         emergency_policy: None,
         guardian_pass: None,
+        passkey: None,
     };
     let forged = forge_shared_bundle(
         folder_id,
@@ -4321,6 +4327,7 @@ fn test_rich_item_types_custom_fields_crdt_merge_and_zero_disk_leakage() {
         private_key: "SSH-PRIVATE-KEY-SECRET\nwith-newline".into(),
         fingerprint: Some("SHA256:test".into()),
         key_type: Some("ed25519".into()),
+        ssh_agent_enabled: false,
     }));
     let mut api = record("API", "", "api-token");
     api.item_type = ItemType::ApiCredential;
@@ -4908,6 +4915,8 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             folder: folder_clock,
             organization: HlcTimestamp::default(),
             trash: HlcTimestamp::default(),
+            step_up: HlcTimestamp::default(),
+            passkey: HlcTimestamp::default(),
         };
         let _ = &mut clocks;
         VaultRecord {
@@ -4930,6 +4939,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc,
             clocks: Some(clocks),
             shared_folder: None,
@@ -4944,6 +4954,7 @@ fn test_file_crdt_merge_couples_folder_and_parent_preventing_cross_scope_split_b
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         }
     };
 
@@ -7896,6 +7907,7 @@ fn vault_record_drop_zeroizes_plaintext_on_filter_and_error_unwind() -> Result<(
         private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nSENTINEL-PRIVKEY-112233\n".into(),
         fingerprint: Some("SHA256:sentinel".into()),
         key_type: Some("ed25519".into()),
+        ssh_agent_enabled: false,
     }));
     ssh_rec.custom_fields = vec![CustomField {
         label: "Recovery Token".into(),
@@ -8377,6 +8389,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: HlcTimestamp {
                     wall_ms: 1_700_000_000_000,
                     logical: u32::try_from(idx + 1).unwrap_or(1),
@@ -8388,6 +8401,7 @@ fn runtime_index_enforces_symmetric_greenfield_write_bounds_and_strict_trash_par
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             };
             let env = encrypt_record(&record_key, &folder_id, &pf_rec)?;
             stmt.execute(params![
@@ -11585,4 +11599,237 @@ fn emergency_policy_and_guardian_pass_preserve_cached_manifest_secrets_and_crdt_
     assert_eq!(merged_g2.policy_epoch, 2);
     assert_eq!(merged_g2.owner_display_name, "Owner Primary v2");
     assert_eq!(merged_g2.cooldown_hours, 48);
+}
+
+#[test]
+fn phase_3a_unshare_promotion_and_step_up_crdt_invariants() {
+    use coyote_vault_core::lookout::PersistedBreachEntry;
+    use rusqlite::Connection;
+
+    let directory = TempDir::new().unwrap();
+    let vault_path = directory.path().join("phase3a.vault");
+    let (mut vault, _key) = init_vault(&vault_path, OLD_PASSWORD);
+
+    // 1. Add a personal item (`require_step_up = true`) with two attachments (active + trashed).
+    let mut item_rec = record("Root prod", "admin", "s3cr3t-pass");
+    item_rec.require_step_up = true;
+    let item_id = vault.add_item(&item_rec).unwrap();
+    let active_bytes = b"active attachment payload".to_vec();
+    let trashed_bytes = b"trashed attachment payload".to_vec();
+    let active_file_id = vault
+        .add_file(NewFileInput {
+            filename: "active.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            updated_at_unix: 1_700_000_001,
+            folder_id: None,
+            parent_id: Some(item_id),
+            bytes: &active_bytes,
+        })
+        .unwrap();
+    let trashed_file_id = vault
+        .add_file(NewFileInput {
+            filename: "trashed.txt".into(),
+            mime_type: "text/plain".into(),
+            notes: None,
+            updated_at_unix: 1_700_000_002,
+            folder_id: None,
+            parent_id: Some(item_id),
+            bytes: &trashed_bytes,
+        })
+        .unwrap();
+    vault.trash_file(&trashed_file_id).unwrap();
+
+    let blocks_before = {
+        let conn = Connection::open(&vault_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT block_id, nonce, ciphertext FROM vault_blocks ORDER BY block_id")
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let cas_before_active = vault
+        .sync_state()
+        .unwrap()
+        .file_cas_blobs
+        .get(&active_file_id)
+        .cloned()
+        .expect("active file must have personal CAS blobs");
+
+    // 2. Promote personal item + its attachments into a shared folder:
+    //    MUST perform 0 `vault_blocks` writes and RETAIN `file_cas_blobs` on personal channel.
+    let shared_fid = vault.create_shared_folder("Ops").unwrap();
+    let mut promoted = vault.get_item(&item_id).unwrap();
+    promoted.folder_id = Some(shared_fid);
+    promoted.updated_at_unix = 1_700_000_010;
+    vault.update_item(&item_id, &promoted).unwrap();
+
+    let blocks_after = {
+        let conn = Connection::open(&vault_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT block_id, nonce, ciphertext FROM vault_blocks ORDER BY block_id")
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert_eq!(
+        blocks_before, blocks_after,
+        "None -> Some(shared_id) promotion must perform 0 vault_blocks writes"
+    );
+    let sync_after_promote = vault.sync_state().unwrap();
+    assert_eq!(
+        sync_after_promote.file_cas_blobs.get(&active_file_id),
+        Some(&cas_before_active),
+        "promotion must retain file_cas_blobs on the personal channel"
+    );
+    assert!(
+        sync_after_promote
+            .dirty_shared_records
+            .get(&shared_fid)
+            .is_some_and(|set| set.contains(&item_id) && set.contains(&active_file_id)),
+        "promoted item and attachments must be queued on shared channel"
+    );
+
+    // 3. Seed a breach_cache entry for `item_id`, then `unshare_item`:
+    //    MUST clone active file only, tombstone both shared files, preserve `require_step_up`,
+    //    and evict `item_id` from `breach_cache` while bumping `breach_cache_mutation_epoch`.
+    vault
+        .persist_breach_audit_cache(
+            1_700_000_020,
+            vec![PersistedBreachEntry {
+                item_id,
+                password_hmac_tag: Some([0x11u8; 32]),
+                email_hmac_tag: None,
+                checked_at_unix: 1_700_000_020,
+                pwned_count: 42,
+                site_breach_names: Vec::new(),
+                account_breach_names: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let epoch_before_unshare = vault.breach_cache_mutation_epoch();
+    let unshared_item_id = vault.unshare_item(&item_id, 1_700_000_030).unwrap();
+    assert_ne!(unshared_item_id, item_id);
+    let unshared_item = vault.get_item(&unshared_item_id).unwrap();
+    assert_eq!(unshared_item.folder_id, None);
+    assert!(
+        unshared_item.require_step_up,
+        "unshare_item must preserve require_step_up"
+    );
+    assert!(vault.get_item(&item_id).is_err());
+    assert!(vault.get_file_summary(&active_file_id).is_err());
+    assert!(vault.get_file_summary(&trashed_file_id).is_err());
+    let (cache_empty, _, epoch_after_unshare) = vault.breach_cache_meta().unwrap();
+    assert!(
+        cache_empty,
+        "unshare_item must evict shared item UUID from breach_cache"
+    );
+    assert!(
+        epoch_after_unshare > epoch_before_unshare,
+        "unshare_item must bump breach_cache_mutation_epoch"
+    );
+    let sync_after_unshare = vault.sync_state().unwrap();
+    assert!(
+        !sync_after_unshare
+            .file_cas_blobs
+            .contains_key(&active_file_id)
+    );
+    assert!(
+        !sync_after_unshare
+            .file_cas_blobs
+            .contains_key(&trashed_file_id)
+    );
+    let personal_files = vault.list_files().unwrap();
+    assert_eq!(
+        personal_files.len(),
+        1,
+        "only active attachment may be cloned on unshare"
+    );
+    assert_eq!(personal_files[0].folder_id, None);
+    assert_eq!(personal_files[0].parent_id, Some(unshared_item_id));
+    assert_eq!(
+        vault
+            .get_file(&personal_files[0].id)
+            .unwrap()
+            .bytes
+            .as_slice(),
+        active_bytes.as_slice()
+    );
+
+    // 4. Micro-invariant #1: `unshare_file` on an attached shared file must detach `parent_id = None`.
+    let mut shared_item = record("Shared parent", "bob", "pw-bob");
+    shared_item.folder_id = Some(shared_fid);
+    let shared_parent_id = vault.add_item(&shared_item).unwrap();
+    let attached_shared_file = vault
+        .add_file(NewFileInput {
+            filename: "secret.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            notes: None,
+            updated_at_unix: 1_700_000_041,
+            folder_id: Some(shared_fid),
+            parent_id: Some(shared_parent_id),
+            bytes: b"detach-me",
+        })
+        .unwrap();
+    let detached_file_id = vault
+        .unshare_file(&attached_shared_file, 1_700_000_050)
+        .unwrap();
+    assert_ne!(detached_file_id, attached_shared_file);
+    assert!(vault.get_file_summary(&attached_shared_file).is_err());
+    let detached_summary = vault.get_file_summary(&detached_file_id).unwrap();
+    assert_eq!(detached_summary.folder_id, None);
+    assert_eq!(
+        detached_summary.parent_id, None,
+        "unshare_file must detach parent_id on the personal clone"
+    );
+    assert_eq!(
+        vault.get_file(&detached_file_id).unwrap().bytes.as_slice(),
+        b"detach-me"
+    );
+
+    // 5. `FieldClocks.step_up` & `max_clock()` CRDT merge check.
+    let ts_low = HlcTimestamp {
+        wall_ms: 100,
+        logical: 0,
+        node_id: 1,
+    };
+    let ts_high = HlcTimestamp {
+        wall_ms: 200,
+        logical: 0,
+        node_id: 2,
+    };
+    let mut local_step = record("StepUp", "u", "p");
+    local_step.require_step_up = false;
+    local_step.hlc = ts_low;
+    local_step.clocks = Some(FieldClocks::baseline_for_record(&local_step, ts_low));
+    let mut remote_step = local_step.clone();
+    remote_step.title = "Old Title".into();
+    remote_step.require_step_up = true;
+    let mut r_clocks = FieldClocks::baseline_for_record(&remote_step, ts_low);
+    r_clocks.step_up = ts_high;
+    assert_eq!(r_clocks.max_clock(), ts_high);
+    remote_step.hlc = ts_high;
+    remote_step.clocks = Some(r_clocks);
+    let merged = coyote_vault_core::sync::merge_crdt_records(&local_step, &remote_step).unwrap();
+    assert!(
+        merged.require_step_up,
+        "higher FieldClocks.step_up must win CRDT merge"
+    );
+    assert_eq!(merged.title, local_step.title);
 }

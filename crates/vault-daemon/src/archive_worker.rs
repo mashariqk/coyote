@@ -244,6 +244,7 @@ fn split_entries_for_binary_wire(
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: Default::default(),
                 clocks: None,
                 shared_folder: None,
@@ -251,6 +252,7 @@ fn split_entries_for_binary_wire(
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             },
         );
         let attachments = std::mem::take(&mut slot.2);
@@ -521,6 +523,7 @@ fn decode_entries_from_reader_into(
                 personal_folder_id: None,
                 tags: Vec::new(),
                 trashed_at_unix: None,
+                require_step_up: false,
                 hlc: Default::default(),
                 clocks: None,
                 shared_folder: None,
@@ -528,6 +531,7 @@ fn decode_entries_from_reader_into(
                 integration_settings: None,
                 emergency_policy: None,
                 guardian_pass: None,
+                passkey: None,
             },
         );
         if coyote_vault_core::envelope::is_reserved_system_record_id(&entry.id)
@@ -833,7 +837,22 @@ fn map_worker_error(error: VaultError) -> ArchiveWorkerResponse {
 /// `VaultError::Io` when `is_io` is `true`, or the matching static `VaultError::Crypto` variant.
 fn restore_vault_error(is_io: bool, message: &str) -> VaultError {
     if is_io {
-        return VaultError::Io(io::Error::other(message.to_owned()));
+        let mut sanitized = String::with_capacity(message.len().min(256));
+        for ch in message.chars() {
+            if sanitized.len() + ch.len_utf8() > 256 {
+                break;
+            }
+            let is_bidi = matches!(
+                ch,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            );
+            if ch.is_control() || is_bidi {
+                sanitized.push('\u{FFFD}');
+            } else {
+                sanitized.push(ch);
+            }
+        }
+        return VaultError::Io(io::Error::other(sanitized));
     }
     match message {
         "invalid or unsupported 1Password archive" => {
@@ -1885,6 +1904,7 @@ mod tests {
             personal_folder_id: None,
             tags: Vec::new(),
             trashed_at_unix: None,
+            require_step_up: false,
             hlc: HlcTimestamp::default(),
             clocks: Some(FieldClocks::default()),
             shared_folder: None,
@@ -1892,6 +1912,7 @@ mod tests {
             integration_settings: None,
             emergency_policy: None,
             guardian_pass: None,
+            passkey: None,
         }
     }
 

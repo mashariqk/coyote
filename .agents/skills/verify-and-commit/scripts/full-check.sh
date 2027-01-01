@@ -102,8 +102,15 @@ if ! printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "wasm32-unknown-unknown"; t
   exit 1
 fi
 echo "    -> Checking & building pure-Rust browser WASM target wasm32-unknown-unknown"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+REMAP_SEP=$'\x1f'
+ENCODED_REMAP="--remap-path-prefix=${ROOT_DIR}=/coyote${REMAP_SEP}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+  ENCODED_REMAP="${CARGO_ENCODED_RUSTFLAGS}${REMAP_SEP}${ENCODED_REMAP}"
+fi
 cargo clippy -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --release --locked
+CARGO_ENCODED_RUSTFLAGS="${ENCODED_REMAP}" \
+  cargo build -p coyote-vault-browser-wasm --target wasm32-unknown-unknown --release --locked
 BUILT_WASM_PATH="${TARGET_ROOT}/wasm32-unknown-unknown/release/coyote_vault_browser_wasm.wasm"
 if [ ! -s "${BUILT_WASM_PATH}" ]; then
   echo "Error: expected compiled browser WASM binary missing or empty at ${BUILT_WASM_PATH}" >&2
@@ -177,16 +184,44 @@ if [ "$(uname -s)" = "Darwin" ]; then
   /usr/bin/plutil -lint \
     apps/coyote-ios/CoyoteVault/CoyoteVault.entitlements \
     apps/coyote-ios/AutoFillExtension/CoyoteAutoFill.entitlements
-  /usr/bin/swiftc -parse \
-    apps/coyote-ios/Generated/coyote_mobile.swift \
-    apps/coyote-ios/CoyoteVault/Security/*.swift \
-    apps/coyote-ios/CoyoteVault/Sync/*.swift \
-    apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
-    apps/coyote-ios/CoyoteVault/Views/*.swift
-  /usr/bin/swiftc -parse \
-    apps/coyote-ios/Generated/coyote_mobile.swift \
-    apps/coyote-ios/CoyoteVault/Security/*.swift \
-    apps/coyote-ios/AutoFillExtension/*.swift
+  IOS_SIM_SDK="$(/usr/bin/xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)"
+  if [ -n "${IOS_SIM_SDK}" ]; then
+    echo "    -> Typechecking iOS Swift targets against iphonesimulator SDK"
+    (
+      TMP_IOS_HDR="$(mktemp -d)"
+      TMP_IOS_CACHE="$(mktemp -d)"
+      trap 'rm -rf "${TMP_IOS_HDR}" "${TMP_IOS_CACHE}"' EXIT
+      cp apps/coyote-ios/Generated/coyote_mobileFFI.h "${TMP_IOS_HDR}/coyote_mobileFFI.h"
+      cp apps/coyote-ios/Generated/coyote_mobileFFI.modulemap "${TMP_IOS_HDR}/module.modulemap"
+      /usr/bin/xcrun --sdk iphonesimulator swiftc -typecheck \
+        -sdk "${IOS_SIM_SDK}" -target arm64-apple-ios17.0-simulator \
+        -I "${TMP_IOS_HDR}" -module-cache-path "${TMP_IOS_CACHE}" \
+        apps/coyote-ios/Generated/coyote_mobile.swift \
+        apps/coyote-ios/CoyoteVault/Security/*.swift \
+        apps/coyote-ios/CoyoteVault/Sync/*.swift \
+        apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
+        apps/coyote-ios/CoyoteVault/Views/*.swift
+      /usr/bin/xcrun --sdk iphonesimulator swiftc -typecheck \
+        -sdk "${IOS_SIM_SDK}" -target arm64-apple-ios17.0-simulator \
+        -I "${TMP_IOS_HDR}" -module-cache-path "${TMP_IOS_CACHE}" \
+        apps/coyote-ios/Generated/coyote_mobile.swift \
+        apps/coyote-ios/CoyoteVault/Security/*.swift \
+        apps/coyote-ios/CoyoteVault/Sync/*.swift \
+        apps/coyote-ios/AutoFillExtension/*.swift
+    )
+  else
+    /usr/bin/swiftc -parse \
+      apps/coyote-ios/Generated/coyote_mobile.swift \
+      apps/coyote-ios/CoyoteVault/Security/*.swift \
+      apps/coyote-ios/CoyoteVault/Sync/*.swift \
+      apps/coyote-ios/CoyoteVault/ViewModel/*.swift \
+      apps/coyote-ios/CoyoteVault/Views/*.swift
+    /usr/bin/swiftc -parse \
+      apps/coyote-ios/Generated/coyote_mobile.swift \
+      apps/coyote-ios/CoyoteVault/Security/*.swift \
+      apps/coyote-ios/CoyoteVault/Sync/*.swift \
+      apps/coyote-ios/AutoFillExtension/*.swift
+  fi
 fi
 
 echo "==> [7/10] Rustdoc zero-warning gates (host + cross-target Windows/Linux/x86_64 macOS public + private items + doctests)"
@@ -244,9 +279,17 @@ echo "==> [10/10] Frontend & browser extension syntax, curated wordlist, and UI 
       node --check "${js_file}"
     fi
   done
+  if [ -d modules ]; then
+    for mod_js in modules/*.js; do
+      if [ -f "${mod_js}" ]; then
+        node --check "${mod_js}"
+      fi
+    done
+  fi
   for ext_js in \
     ../../coyote-extension/background.js \
     ../../coyote-extension/content.js \
+    ../../coyote-extension/webauthn_page.js \
     ../../coyote-extension/popup.js \
     ../../coyote-extension/wasm_loader.js; do
     node --check "${ext_js}"
@@ -258,6 +301,10 @@ echo "==> [10/10] Frontend & browser extension syntax, curated wordlist, and UI 
   fi
   if [ ! -s "${PACKAGED_WASM_PATH}" ]; then
     echo "Error: expected packaged browser WASM binary missing at ${PACKAGED_WASM_PATH}" >&2
+    exit 1
+  fi
+  if ! cmp -s "${BUILT_WASM_PATH}" "${PACKAGED_WASM_PATH}"; then
+    echo "Error: packaged browser WASM differs from release build; run bash scripts/build-browser-wasm.sh" >&2
     exit 1
   fi
   node --input-type=module --eval '

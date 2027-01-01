@@ -820,6 +820,7 @@ private fun SecurityAndSyncTabContent(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         SecurityVelocityGuardCard(uiState = uiState, draft = draft, viewModel = viewModel)
+        SecurityVaultProfilesCard(uiState = uiState, viewModel = viewModel)
         SecurityBlindPoolSyncCard(
             uiState = uiState,
             viewModel = viewModel,
@@ -841,6 +842,283 @@ private fun SecurityAndSyncTabContent(
     }
 
     SecurityTabDialogs(draft = draft, viewModel = viewModel)
+}
+
+@Composable
+private fun SecurityVaultProfilesCard(
+    uiState: CoyoteUiState,
+    viewModel: CoyoteMobileViewModel,
+) {
+    var newProfileName by remember { mutableStateOf("") }
+    var newProfilePassword by remember { mutableStateOf("") }
+    var newProfileEnrollBio by remember { mutableStateOf(false) }
+    var pairProfileName by remember { mutableStateOf("") }
+    var pairProfileCyq1 by remember { mutableStateOf("") }
+    var pairProfilePassword by remember { mutableStateOf("") }
+    var pairProfileEnrollBio by remember { mutableStateOf(false) }
+    var pairProfileFolderUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val launchPairProfilePicker = rememberVaultSafeLauncher(
+        viewModel = viewModel,
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            pairProfileFolderUri = uri
+        }
+    }
+    var renameTargetId by remember { mutableStateOf<String?>(null) }
+    var renameName by remember { mutableStateOf("") }
+    var deleteTargetId by remember { mutableStateOf<String?>(null) }
+    var deletePassword by remember { mutableStateOf("") }
+    var confirmShredded by remember { mutableStateOf(false) }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Vault Profiles (${uiState.profiles.size}/16)",
+                fontWeight = FontWeight.Bold,
+            )
+            uiState.profiles.forEach { entry ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (entry.isActive) "${entry.displayName} (Active)" else entry.displayName,
+                                fontWeight = if (entry.isActive) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                            if (entry.harvestLocked) {
+                                Text(
+                                    text = "Cold-locked by Velocity Guard",
+                                    color = Color(0xFFFFB74D),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                        if (!entry.isActive) {
+                            TextButton(onClick = { viewModel.switchProfile(entry.profileId) }) {
+                                Text("Switch")
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                renameTargetId = entry.profileId
+                                renameName = entry.displayName
+                            },
+                        ) {
+                            Text("Rename")
+                        }
+                        TextButton(
+                            onClick = {
+                                deleteTargetId = entry.profileId
+                                deletePassword = ""
+                                confirmShredded = !entry.vaultExists
+                            },
+                        ) {
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    if (renameTargetId == entry.profileId) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = renameName,
+                                onValueChange = { renameName = it },
+                                label = { Text("Profile name") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                onClick = {
+                                    val n = renameName.trim()
+                                    renameTargetId = null
+                                    renameName = ""
+                                    viewModel.renameProfile(entry.profileId, n)
+                                },
+                                enabled = renameName.isNotBlank(),
+                            ) {
+                                Text("Save")
+                            }
+                            TextButton(onClick = { renameTargetId = null }) {
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                    if (deleteTargetId == entry.profileId) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (entry.vaultExists && !confirmShredded) {
+                                CoyotePasswordField(
+                                    value = deletePassword,
+                                    onValueChange = { deletePassword = it },
+                                    label = "Master Password for ${entry.displayName}",
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Switch(
+                                    checked = confirmShredded,
+                                    onCheckedChange = { confirmShredded = it },
+                                )
+                                Text(
+                                    text = "Confirm shredded/missing cache removal",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        val pw = deletePassword
+                                        val confirm = confirmShredded
+                                        deleteTargetId = null
+                                        deletePassword = ""
+                                        viewModel.deleteLocalProfile(
+                                            profileId = entry.profileId,
+                                            masterPassword = if (confirm) null else pw,
+                                            confirmShreddedRemoval = confirm,
+                                        )
+                                    },
+                                    enabled = confirmShredded || deletePassword.isNotEmpty(),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                ) {
+                                    Text("Delete Local Profile")
+                                }
+                                TextButton(onClick = { deleteTargetId = null }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (uiState.profiles.size < 16) {
+                HorizontalDivider()
+                OutlinedTextField(
+                    value = newProfileName,
+                    onValueChange = { newProfileName = it },
+                    label = { Text("New profile name (e.g. Work)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                CoyotePasswordField(
+                    value = newProfilePassword,
+                    onValueChange = { newProfilePassword = it },
+                    label = "New profile Master Password",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Switch(
+                        checked = newProfileEnrollBio,
+                        onCheckedChange = { newProfileEnrollBio = it },
+                    )
+                    Text("Enable Biometrics", style = MaterialTheme.typography.labelSmall)
+                }
+                Button(
+                    onClick = {
+                        val n = newProfileName.trim()
+                        val pw = newProfilePassword
+                        val bio = newProfileEnrollBio
+                        newProfileName = ""
+                        newProfilePassword = ""
+                        newProfileEnrollBio = false
+                        viewModel.createVaultProfile(
+                            displayName = n,
+                            masterPassword = pw,
+                            enrollBiometric = bio,
+                        )
+                    },
+                    enabled = !uiState.isBusy && newProfileName.isNotBlank() && newProfilePassword.isNotEmpty(),
+                ) {
+                    Text("Create Profile")
+                }
+                HorizontalDivider()
+                Text(
+                    text = "Pair Existing Folder as Profile",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                OutlinedTextField(
+                    value = pairProfileName,
+                    onValueChange = { pairProfileName = it },
+                    label = { Text("Profile name (e.g. Family)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = pairProfileCyq1,
+                    onValueChange = { pairProfileCyq1 = it },
+                    label = { Text("CYQ1-... Recovery Kit Code") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                CoyotePasswordField(
+                    value = pairProfilePassword,
+                    onValueChange = { pairProfilePassword = it },
+                    label = "Existing vault Master Password",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(onClick = { launchPairProfilePicker(null) }) {
+                    Text(
+                        pairProfileFolderUri?.let { "Folder Selected (Change...)" }
+                            ?: "Select Vault Data Folder...",
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Switch(
+                        checked = pairProfileEnrollBio,
+                        onCheckedChange = { pairProfileEnrollBio = it },
+                    )
+                    Text("Enable Biometrics", style = MaterialTheme.typography.labelSmall)
+                }
+                Button(
+                    onClick = {
+                        val uri = pairProfileFolderUri ?: return@Button
+                        val n = pairProfileName.trim()
+                        val cyq1 = pairProfileCyq1
+                        val pw = pairProfilePassword
+                        val bio = pairProfileEnrollBio
+                        pairProfileName = ""
+                        pairProfileCyq1 = ""
+                        pairProfilePassword = ""
+                        pairProfileFolderUri = null
+                        pairProfileEnrollBio = false
+                        viewModel.connectVaultProfile(
+                            displayName = n,
+                            treeUri = uri,
+                            cyq1Code = cyq1,
+                            masterPassword = pw,
+                            enrollBiometric = bio,
+                        )
+                    },
+                    enabled = !uiState.isBusy &&
+                        pairProfileFolderUri != null &&
+                        pairProfileName.isNotBlank() &&
+                        pairProfileCyq1.isNotBlank() &&
+                        pairProfilePassword.isNotEmpty(),
+                ) {
+                    Text("Pair Profile")
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -2082,6 +2360,15 @@ internal fun UnifiedItemDetailDialog(
                                 onCopy = { viewModel.copyPublicField("URL", u) },
                             )
                         }
+                        if (detail.hasPasskey) {
+                            DetailRow(
+                                label = "Passkey",
+                                value = "${detail.passkeyRpId.orEmpty()} (${detail.passkeyUserName.orEmpty().ifBlank { "account" }})",
+                                onCopy = {
+                                    viewModel.copyPublicField("Passkey RP ID", detail.passkeyRpId.orEmpty())
+                                },
+                            )
+                        }
                     }
 
                     MobileItemType.SECURE_NOTE -> {
@@ -2369,9 +2656,9 @@ internal fun UnifiedItemDetailDialog(
                         val pw = unshareMasterPassword
                         unshareMasterPassword = ""
                         showUnsharePrompt = false
-                        viewModel.unshareItemToPersonal(detail.itemId, pw)
+                        viewModel.unshareItemToPersonal(detail.itemId, if (detail.requireStepUp) pw else null)
                     },
-                    enabled = unshareMasterPassword.isNotEmpty(),
+                    enabled = !detail.requireStepUp || unshareMasterPassword.isNotEmpty(),
                 ) {
                     Text("Unshare")
                 }
@@ -2543,6 +2830,10 @@ private fun SshKeyDetailSection(
     if (keyType != null) {
         Text("Algorithm: $keyType", style = MaterialTheme.typography.bodySmall)
     }
+    Text(
+        "SSH Agent: ${if (ssh.sshAgentEnabled) "Enabled (opted in)" else "Disabled"}",
+        style = MaterialTheme.typography.bodySmall,
+    )
     val fp = ssh.fingerprint
     if (!fp.isNullOrEmpty()) {
         DetailRow(
@@ -2632,6 +2923,7 @@ private class ItemEditorDraft(existing: MobileItemDetail?) {
     var itemType by mutableStateOf(MobileItemType.LOGIN)
     var title by mutableStateOf("")
     var favorite by mutableStateOf(false)
+    var requireStepUp by mutableStateOf(existing?.requireStepUp ?: false)
     var tagsCsv by mutableStateOf("")
     var personalFolderId by mutableStateOf<String?>(null)
     var sharedFolderId by mutableStateOf<String?>(null)
@@ -2664,6 +2956,7 @@ private class ItemEditorDraft(existing: MobileItemDetail?) {
     var sshKeyType by mutableStateOf("")
     var sshFingerprint by mutableStateOf("")
     var sshPublicKey by mutableStateOf("")
+    var sshAgentEnabled by mutableStateOf(false)
     var sshPrivateKey by mutableStateOf("")
     var apiAccessKeyId by mutableStateOf("")
     var apiScope by mutableStateOf("")
@@ -2718,6 +3011,7 @@ private class ItemEditorDraft(existing: MobileItemDetail?) {
                 sshKeyType = ssh.keyType.orEmpty()
                 sshFingerprint = ssh.fingerprint.orEmpty()
                 sshPublicKey = ssh.publicKey
+                sshAgentEnabled = ssh.sshAgentEnabled
                 sshPrivateKey = ssh.privateKey
             }
 
@@ -3204,7 +3498,7 @@ private fun SshKeyEditorFields(
         label = { Text("Private Key PEM") },
         minLines = 3,
         keyboardOptions = KeyboardOptions(
-            keyboardType = KeyboardType.Ascii,
+            keyboardType = KeyboardType.Password,
             autoCorrectEnabled = false,
         ),
         modifier = Modifier.fillMaxWidth(),
@@ -3215,6 +3509,16 @@ private fun SshKeyEditorFields(
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,
         )
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Switch(
+            checked = draft.sshAgentEnabled,
+            onCheckedChange = { draft.sshAgentEnabled = it },
+        )
+        Text("Serve over Desktop ssh-agent", style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -3468,6 +3772,7 @@ private fun buildValidatedItemInput(
             privateKey = draft.sshPrivateKey,
             fingerprint = draft.sshFingerprint.trim().ifEmpty { null },
             keyType = draft.sshKeyType.trim().ifEmpty { null },
+            sshAgentEnabled = draft.sshAgentEnabled,
         )
     } else {
         null
@@ -3494,7 +3799,7 @@ private fun buildValidatedItemInput(
         MobileItemType.LOGIN, MobileItemType.SSH_KEY -> draft.username.trim()
         else -> ""
     }
-    val pwStepUp = draft.stepUpPassword.trim().ifEmpty { null }
+    val pwStepUp = draft.stepUpPassword.ifEmpty { null }
     draft.stepUpPassword = ""
 
     return MobileItemInput(
@@ -3512,6 +3817,7 @@ private fun buildValidatedItemInput(
         },
         clearTotp = draft.itemType == MobileItemType.LOGIN && draft.clearTotp,
         favorite = draft.favorite,
+        requireStepUp = draft.requireStepUp,
         personalFolderId = draft.personalFolderId,
         folderId = draft.sharedFolderId,
         stepUpMasterPassword = pwStepUp,
