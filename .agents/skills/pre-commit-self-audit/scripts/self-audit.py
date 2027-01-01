@@ -2408,9 +2408,73 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             webauthn_page_clean,
             re.S,
         )
+        or not re.search(
+            r"allowCredentialIds\.length\s*>\s*64\s*\)\s*\{\s*return\s+origGet\s*\(",
+            webauthn_page_clean,
+            re.S,
+        )
     ):
         errors.append(
-            "apps/coyote-extension/webauthn_page.js: must bind WebIDL prototypes via `Object.create(` and pass `excludeCredentialIds.length > 64` cleanly through to `origCreate(`"
+            "apps/coyote-extension/webauthn_page.js: must bind WebIDL prototypes via `Object.create(` and pass `excludeCredentialIds.length > 64` / `allowCredentialIds.length > 64` cleanly through to `origCreate(` / `origGet(`"
+        )
+
+    content_js_clean = _strip_js_comments(
+        (root / "apps/coyote-extension/content.js").read_text(encoding="utf-8")
+    )
+    m_unpaired = re.search(r"const\s+isUnpairedOrMissing\s*=[^;]+;", content_js_clean, re.S)
+    if (
+        not m_unpaired
+        or '"daemon_offline"' not in m_unpaired.group(0)
+        or len(
+            re.findall(
+                r'code\s*===\s*"invalid_input"\s*\|\|[^\{]+\{\s*finishPasskeyReply\([^)]*domErrorName:\s*"SecurityError"',
+                content_js_clean,
+                re.S,
+            )
+        )
+        < 2
+    ):
+        errors.append(
+            "apps/coyote-extension/content.js: `isUnpairedOrMissing` must include `daemon_offline`, and both get/create must return `domErrorName: \"SecurityError\"` on `invalid_input`/`ineligible_tab`"
+        )
+
+    browser_handlers_path = root / "crates/vault-daemon/src/ipc/browser_handlers.rs"
+    browser_handlers_raw = browser_handlers_path.read_text(encoding="utf-8")
+    m_list_pk = re.search(
+        r"fn\s+browser_list_passkey_candidates\b.*?^pub\(super\)\s+fn\s+browser_create_passkey\b",
+        browser_handlers_raw,
+        re.S | re.M,
+    )
+    if (
+        not m_list_pk
+        or "verify_rp_id_for_origin" not in m_list_pk.group(0)
+        or m_list_pk.group(0).find("verify_rp_id_for_origin")
+        > m_list_pk.group(0).find("lock_session(")
+        or "VaultError::Crypto(" not in m_list_pk.group(0)
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ipc/browser_handlers.rs: `browser_list_passkey_candidates` must call `verify_rp_id_for_origin` before `lock_session(` and map invalid `rpId` to `VaultError::Crypto(` (`DaemonErrorKind::InvalidInput`)"
+        )
+
+    summary_index_path = root / "crates/vault-daemon/src/summary_index.rs"
+    summary_index_raw = summary_index_path.read_text(encoding="utf-8")
+    summary_index_lines = summary_index_raw.splitlines()
+    summary_index_code = strip_rust_non_code_lines(summary_index_raw)
+    summary_index_tests = find_cfg_test_lines(summary_index_lines, summary_index_code)
+    summary_index_non_test = "\n".join(
+        cln
+        for idx, cln in enumerate(summary_index_code)
+        if idx not in summary_index_tests
+    )
+    m_ssh_find = re.search(
+        r"pub\s+fn\s+find_ssh_agent_key_by_blob\b.*?^\s*pub\s+fn\s+match_passkey_candidates\b",
+        summary_index_non_test,
+        re.S | re.M,
+    )
+    ssh_find_compact = re.sub(r"\s+", "", m_ssh_find.group(0)) if m_ssh_find else ""
+    if "!req&&s.require_step_up{(s.id,true)}" not in ssh_find_compact:
+        errors.append(
+            "crates/vault-daemon/src/summary_index.rs: `find_ssh_agent_key_by_blob` must switch matched `item_id` to `(s.id, true)` when `!req && s.require_step_up`"
         )
 
     passkey_activity_clean = _strip_kotlin_comments_and_strings(

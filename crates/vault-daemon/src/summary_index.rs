@@ -2631,7 +2631,13 @@ impl VaultSummaryIndex {
                 && crate::ssh_agent::summary_blob_matches(blob_b64, target_blob)
             {
                 matched = Some(match matched {
-                    Some((id, req)) => (id, req || s.require_step_up),
+                    Some((id, req)) => {
+                        if !req && s.require_step_up {
+                            (s.id, true)
+                        } else {
+                            (id, req)
+                        }
+                    }
                     None => (s.id, s.require_step_up),
                 });
             }
@@ -3380,5 +3386,45 @@ mod tests {
         let corp_hits = index.autofill_candidates(&corp_origin, None, 1_700_100_000, 10);
         assert_eq!(corp_hits.len(), 1);
         assert_eq!(corp_hits[0].title, "Intranet Büro");
+    }
+
+    #[test]
+    fn find_ssh_agent_key_by_blob_prefers_step_up_protected_duplicate_item_id() {
+        use base64::Engine as _;
+
+        let raw_blob = b"ssh-ed25519-dummy-public-key-blob".to_vec();
+        let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_blob);
+
+        let mut unprotected = sample_summary(101, "Dup SSH Unprotected", None, false);
+        unprotected.item_type = ItemType::SshKey;
+        unprotected.ssh_agent_enabled = true;
+        unprotected.ssh_public_key_blob_base64 = Some(blob_b64.clone());
+        unprotected.require_step_up = false;
+
+        let mut protected = sample_summary(102, "Dup SSH Protected", None, false);
+        protected.item_type = ItemType::SshKey;
+        protected.ssh_agent_enabled = true;
+        protected.ssh_public_key_blob_base64 = Some(blob_b64);
+        protected.require_step_up = true;
+
+        let id_b = protected.id;
+        let idx_forward = VaultSummaryIndex::from_parts(
+            vec![unprotected.clone(), protected.clone()],
+            &[],
+            &[],
+            1,
+            1,
+        );
+        assert_eq!(
+            idx_forward.find_ssh_agent_key_by_blob(&raw_blob),
+            Some((id_b, true))
+        );
+
+        let idx_reverse =
+            VaultSummaryIndex::from_parts(vec![protected, unprotected], &[], &[], 1, 1);
+        assert_eq!(
+            idx_reverse.find_ssh_agent_key_by_blob(&raw_blob),
+            Some((id_b, true))
+        );
     }
 }

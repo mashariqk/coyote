@@ -20569,9 +20569,9 @@ fn fido_cxf_export_and_import_round_trip_in_isolated_worker() {
     );
     match client
         .request(&DaemonRequest::BrowserGetPasskeyAssertion {
-            extension_origin: ext_origin,
+            extension_origin: ext_origin.clone(),
             auth: assert_beta_auth,
-            tab_origin: eddsa_origin,
+            tab_origin: eddsa_origin.clone(),
             item_id: beta_id,
             rp_id: "beta.example.com".into(),
             challenge_b64url: chal,
@@ -20587,6 +20587,65 @@ fn fido_cxf_export_and_import_round_trip_in_isolated_worker() {
             assert!(!signature_b64url.is_empty());
         }
         _ => panic!("expected beta assertion"),
+    }
+
+    // Hard-lock daemon and verify pre-lock `rpId` validation still rejects cross-domain claims
+    // with `InvalidInput` while valid `rpId` requests collapse to opaque `Authentication`.
+    match client.request(&DaemonRequest::Lock { hard: true }).unwrap() {
+        DaemonResponse::Locked { .. } => {}
+        _ => panic!("expected locked response"),
+    }
+    let bad_rp_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "list_passkey_candidates",
+            tab_origin: &eddsa_origin,
+            search_query: "evil.example.org",
+            ..BrowserHmacFields::default()
+        },
+    );
+    match client.request_detailed(&DaemonRequest::BrowserListPasskeyCandidates {
+        extension_origin: ext_origin.clone(),
+        auth: bad_rp_auth,
+        tab_origin: eddsa_origin.clone(),
+        rp_id: Some("evil.example.org".into()),
+        allow_credential_ids: Vec::new(),
+    }) {
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::InvalidInput,
+            ..
+        }) => {}
+        _ => panic!("expected InvalidInput for cross-domain rpId while locked"),
+    }
+    let valid_locked_auth = make_auth(
+        &ext_origin,
+        dst_pid,
+        dst_pair_id,
+        &dst_secret,
+        &mut dst_seq,
+        &BrowserHmacFields {
+            operation: "list_passkey_candidates",
+            tab_origin: &eddsa_origin,
+            search_query: "beta.example.com",
+            ..BrowserHmacFields::default()
+        },
+    );
+    match client.request_detailed(&DaemonRequest::BrowserListPasskeyCandidates {
+        extension_origin: ext_origin,
+        auth: valid_locked_auth,
+        tab_origin: eddsa_origin,
+        rp_id: Some("beta.example.com".into()),
+        allow_credential_ids: Vec::new(),
+    }) {
+        Err(DaemonClientError::Remote {
+            kind: DaemonErrorKind::Authentication,
+            ..
+        }) => {}
+        _ => panic!("expected Authentication for valid rpId while locked"),
     }
 
     server.stop();

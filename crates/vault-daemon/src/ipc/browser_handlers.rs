@@ -2250,7 +2250,7 @@ pub(super) fn browser_list_passkey_candidates(
             .iter()
             .any(|c| c.len() > 128 || c.contains(','))
     {
-        return Err(VaultError::Serialization);
+        return Err(VaultError::Crypto("invalid allowCredentials filter"));
     }
     let now_ms = server_unix_millis(inner)?;
     let allow_joined = allow_credential_ids.join(",");
@@ -2269,7 +2269,16 @@ pub(super) fn browser_list_passkey_candidates(
         &fields,
         now_ms,
     )?;
-    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)
+        .map_err(|_| VaultError::Crypto("The Relying Party ID is invalid for this origin."))?;
+    let raw_rp = match rp_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v,
+        None => parsed_origin.web_host().ok_or(VaultError::Crypto(
+            "The Relying Party ID is invalid for this origin.",
+        ))?,
+    };
+    let _ = coyote_vault_core::passkey::verify_rp_id_for_origin(raw_rp, &parsed_origin)
+        .map_err(|_| VaultError::Crypto("The Relying Party ID is invalid for this origin."))?;
     let canonical_origin = parsed_origin.canonical_origin();
     let mut session = lock_session(inner)?;
     let Some((active_entry, _)) = session.unlocked_profile_with_epoch_background(now) else {
@@ -2334,7 +2343,9 @@ pub(super) fn browser_create_passkey(
             .any(|c| c.len() > 128 || c.contains([',', '\0']))
         || user_display_name.contains('\0')
     {
-        return Err(RequestError::Vault(VaultError::Serialization));
+        return Err(RequestError::Vault(VaultError::Crypto(
+            "invalid WebAuthn passkey creation parameters",
+        )));
     }
     let now_ms = server_unix_millis(inner)?;
     let bound_meta = format!(
@@ -2361,7 +2372,8 @@ pub(super) fn browser_create_passkey(
         &fields,
         now_ms,
     )?;
-    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)
+        .map_err(|_| VaultError::Crypto("The Relying Party ID is invalid for this origin."))?;
     let canonical_url = parsed_origin.canonical_origin();
     let now_unix = now_ms / 1000;
     let created = coyote_vault_core::passkey::create_passkey_credential(
@@ -2374,7 +2386,13 @@ pub(super) fn browser_create_passkey(
         &parsed_origin,
         algorithm,
         now_unix,
-    )?;
+    )
+    .map_err(|err| match err {
+        VaultError::Serialization => {
+            VaultError::Crypto("invalid WebAuthn passkey creation parameters")
+        }
+        other => other,
+    })?;
 
     let (bound_epoch, existing_match, excluded_hit) = {
         let mut session = lock_session(inner)?;
@@ -2571,8 +2589,11 @@ pub(super) fn browser_get_passkey_assertion(
         &fields,
         now_ms,
     )?;
-    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)?;
-    let effective_rp = coyote_vault_core::passkey::verify_rp_id_for_origin(rp_id, &parsed_origin)?;
+    let parsed_origin = coyote_vault_core::autofill::ParsedAutofillOrigin::parse(tab_origin)
+        .map_err(|_| VaultError::Crypto("The Relying Party ID is invalid for this origin."))?;
+    let effective_rp =
+        coyote_vault_core::passkey::verify_rp_id_for_origin(rp_id, &parsed_origin)
+            .map_err(|_| VaultError::Crypto("The Relying Party ID is invalid for this origin."))?;
     let now_unix = now_ms / 1000;
     let unlock_epoch = ensure_browser_item_step_up_authorized(
         inner,
@@ -2611,6 +2632,12 @@ pub(super) fn browser_get_passkey_assertion(
                 challenge_b64url,
                 &parsed_origin,
             )
+            .map_err(|err| match err {
+                VaultError::Serialization => {
+                    VaultError::Crypto("invalid WebAuthn assertion challenge")
+                }
+                other => other,
+            })
         },
     )?;
     let b64 = |bytes: &[u8]| {

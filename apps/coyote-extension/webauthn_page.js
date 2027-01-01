@@ -367,16 +367,39 @@
       return origGet(options);
     }
     const rawAllow = Array.isArray(pk.allowCredentials) ? pk.allowCredentials : null;
-    if (rawAllow && rawAllow.length > 64) {
+    if (rawAllow && rawAllow.length > 4096) {
       return origGet(options);
     }
-    const allowCredentialIds = rawAllow
-      ? rawAllow
-          .map((c) => bytesToBase64Url(c?.id))
-          .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(","))
-      : [];
-    if (rawAllow && rawAllow.length > 0 && allowCredentialIds.length === 0) {
-      return origGet(options);
+    const allowCredentialIds = [];
+    if (rawAllow) {
+      for (const entry of rawAllow) {
+        const rawId = entry && typeof entry === "object" ? entry.id : null;
+        const isBuf = rawId instanceof ArrayBuffer || ArrayBuffer.isView(rawId);
+        if (!isBuf || rawId.byteLength === 0) {
+          return origGet(options);
+        }
+        // > 96 raw bytes always encodes to > 128 Base64URL chars (external hardware key; cannot
+        // match a Coyote passkey credential ID of 16..=64 bytes). Skip without O(byteLength) work.
+        if (rawId.byteLength > 96) {
+          continue;
+        }
+        const encoded = bytesToBase64Url(rawId);
+        if (
+          encoded.length === 0 ||
+          encoded.length > 128 ||
+          encoded.includes(",") ||
+          encoded.includes("\0")
+        ) {
+          return origGet(options);
+        }
+        allowCredentialIds.push(encoded);
+        if (allowCredentialIds.length > 64) {
+          return origGet(options);
+        }
+      }
+      if (rawAllow.length > 0 && allowCredentialIds.length === 0) {
+        return origGet(options);
+      }
     }
     const reply = await callContentBridge(
       "get",

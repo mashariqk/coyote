@@ -2620,7 +2620,12 @@ export async function handleExtensionMessage(message, sender) {
         ? message.allowCredentialIds
         : null;
       if (rawAllowIds && rawAllowIds.length > 64) {
-        return { status: "ok", candidates: [] };
+        return {
+          status: "passkey_candidates",
+          origin: tabOrigin,
+          rp_id: cleanRpId,
+          candidates: [],
+        };
       }
       const cleanAllowIds = rawAllowIds
         ? rawAllowIds
@@ -2628,7 +2633,12 @@ export async function handleExtensionMessage(message, sender) {
             .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(","))
         : [];
       if (rawAllowIds && rawAllowIds.length > 0 && cleanAllowIds.length === 0) {
-        return { status: "ok", candidates: [] };
+        return {
+          status: "passkey_candidates",
+          origin: tabOrigin,
+          rp_id: cleanRpId,
+          candidates: [],
+        };
       }
       return callAuthenticatedNative(
         {

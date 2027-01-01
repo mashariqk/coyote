@@ -1813,6 +1813,37 @@ fn native_messaging_passkeys_create_list_zero_decrypt_assert_and_reject_phishing
         _ => panic!("expected PasskeyAssertion"),
     }
 
+    // 6. Hard-lock daemon and verify cross-domain rpId returns `invalid_input` (triggering
+    //    `SecurityError` in content.js) even while locked.
+    match client.request(&DaemonRequest::Lock { hard: true }).unwrap() {
+        DaemonResponse::Locked { .. } => {}
+        _ => panic!("expected Locked"),
+    }
+    seq += 1;
+    match run_nm(&NmRequest::ListPasskeyCandidates {
+        auth: sign_nm_header(
+            &secret,
+            pairing_id,
+            profile_id,
+            &caller_origin,
+            seq,
+            &BrowserHmacFields {
+                operation: "list_passkey_candidates",
+                tab_origin: "https://app.example.com",
+                search_query: "evil.example.org",
+                ..BrowserHmacFields::default()
+            },
+        ),
+        tab_origin: "https://app.example.com".into(),
+        rp_id: Some("evil.example.org".into()),
+        allow_credential_ids: Vec::new(),
+    }) {
+        NmResponse::Error { ref code, .. } => {
+            assert_eq!(code, "invalid_input");
+        }
+        _ => panic!("expected invalid_input Error for cross-domain rpId while locked"),
+    }
+
     server.stop();
 }
 

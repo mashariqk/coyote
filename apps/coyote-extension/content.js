@@ -1751,6 +1751,7 @@
       res?.status === "error" &&
       (res.code === "not_paired" ||
         res.code === "unpaired" ||
+        res.code === "daemon_offline" ||
         res.code === "native_host_missing" ||
         res.code === "native_messaging_unavailable" ||
         res.code === "pairing_revoked");
@@ -1779,6 +1780,14 @@
           return;
         }
         if (res.status === "error") {
+          if (res.code === "invalid_input" || res.code === "ineligible_tab") {
+            finishPasskeyReply(requestId, {
+              ok: false,
+              domErrorName: "SecurityError",
+              message: res.message || "The Relying Party ID is invalid for this origin.",
+            });
+            return;
+          }
           renderPasskeyModal(
             "Coyote Vault Passkey",
             res.message || "Unlock Coyote Vault to use saved passkeys.",
@@ -1873,6 +1882,14 @@
           return;
         }
         if (probe.status === "error") {
+          if (probe.code === "invalid_input" || probe.code === "ineligible_tab") {
+            finishPasskeyReply(requestId, {
+              ok: false,
+              domErrorName: "SecurityError",
+              message: probe.message || "The Relying Party ID is invalid for this origin.",
+            });
+            return;
+          }
           renderPasskeyModal(
             "Coyote Vault Passkey",
             probe.message || "Unlock Coyote Vault to save this passkey.",

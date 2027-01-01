@@ -3008,7 +3008,9 @@ test("Chrome and Firefox manifests share byte-identical content_scripts includin
   assert.ok(contentSrc.includes('createRes?.status === "passkey_created"'));
   assert.ok(!contentSrc.includes('?.op === "passkey_assertion"'));
   assert.ok(!contentSrc.includes('?.op === "passkey_created"'));
-  assert.ok(contentSrc.includes('res.code === "not_paired"'));
+  assert.equal(contentSrc.includes('res.code === "not_paired"'), true);
+  assert.equal(contentSrc.includes('res.code === "daemon_offline"'), true);
+  assert.equal(contentSrc.includes('domErrorName: "SecurityError"'), true);
   assert.ok(contentSrc.includes("PASSKEY_CLICK_ACTIVATION_DELAY_MS"));
   assert.ok(contentSrc.includes("event.origin !== expectedOrigin"));
   assert.ok(contentSrc.includes("PASSKEY_REQUEST_ID_RE.test(requestId)"));
@@ -3246,6 +3248,71 @@ test("webauthn_page.js returns WebIDL-branded PublicKeyCredential and Authentica
   assert.equal(bridgeCalledForHardwareAllow, false);
   assert.equal(origGetCalls, 3);
 
+  // Mixed `allowCredentials` (60 external >96-byte hardware keys + 10 Coyote-sized 32-byte IDs)
+  // skips external IDs without O(byteLength) string work and forwards strictly the 10 IDs.
+  let receivedMixedAllowIds = null;
+  nextBridgeReply = (msg) => {
+    receivedMixedAllowIds = msg.payload.allowCredentialIds;
+    return {
+      ok: true,
+      data: {
+        credential_id_b64url: sampleB64,
+        client_data_json_b64url: sampleB64,
+        authenticator_data_b64url: sampleB64,
+        signature_b64url: sampleB64,
+        user_handle_b64url: sampleB64,
+      },
+    };
+  };
+  const mixedAllow = [
+    ...Array.from({ length: 60 }, (_, i) => ({
+      type: "public-key",
+      id: new Uint8Array(128).fill((i + 1) & 0xff),
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      type: "public-key",
+      id: new Uint8Array(32).fill(i + 1),
+    })),
+  ];
+  const mixedGetRes = await sandboxWindow.navigator.credentials.get({
+    publicKey: {
+      rpId: "example.com",
+      challenge: new Uint8Array(16).fill(12),
+      allowCredentials: mixedAllow,
+    },
+  });
+  assert.equal(mixedGetRes instanceof PublicKeyCredential, true);
+  assert.equal(Array.isArray(receivedMixedAllowIds), true);
+  assert.equal(receivedMixedAllowIds.length, 10);
+  assert.equal(origGetCalls, 3);
+
+  // Malformed or non-Array `allowCredentials` delegates directly to `origGet(options)` rather
+  // than dropping invalid entries.
+  let bridgeCalledForMalformedAllow = false;
+  nextBridgeReply = () => {
+    bridgeCalledForMalformedAllow = true;
+    return { ok: true, data: {} };
+  };
+  for (const badAllow of [
+    new Set([{ type: "public-key", id: new Uint8Array([1, 2, 3, 4]) }]),
+    [
+      { type: "public-key", id: new Uint8Array([1, 2, 3, 4]) },
+      { type: "public-key", id: "not-buffer" },
+    ],
+    [{ type: "public-key", id: new Uint8Array(0) }],
+  ]) {
+    const res = await sandboxWindow.navigator.credentials.get({
+      publicKey: {
+        rpId: "example.com",
+        challenge: new Uint8Array(16).fill(13),
+        allowCredentials: badAllow,
+      },
+    });
+    assert.equal(res.nativeGet, true);
+  }
+  assert.equal(bridgeCalledForMalformedAllow, false);
+  assert.equal(origGetCalls, 6);
+
   nextBridgeReply = () => ({ passthrough: true });
   const passCreate = await sandboxWindow.navigator.credentials.create({
     publicKey: {
@@ -3372,4 +3439,44 @@ test("webauthn_page.js returns WebIDL-branded PublicKeyCredential and Authentica
   });
   assert.equal(tamperedAssert.response instanceof AuthenticatorAssertionResponse, true);
   assert.equal(tamperedAssert.id, sampleB64);
+});
+
+test("passkey_list_candidates returns canonical passkey_candidates status when allowCredentialIds exceeds cap", async () => {
+  const extId = "abcdefghijklmnopabcdefghijklmnop";
+  const tabSender = {
+    id: extId,
+    frameId: 0,
+    origin: "https://github.com",
+    url: "https://github.com/login",
+    tab: { id: 91, url: "https://github.com/login", title: "GitHub" },
+  };
+  const overCapRes = await handleExtensionMessage(
+    {
+      type: "passkey_list_candidates",
+      rpId: "github.com",
+      allowCredentialIds: Array.from({ length: 65 }, (_, i) => `cred-${i}`),
+    },
+    tabSender
+  );
+  assert.deepEqual(overCapRes, {
+    status: "passkey_candidates",
+    origin: "https://github.com",
+    rp_id: "github.com",
+    candidates: [],
+  });
+
+  const externalOnlyRes = await handleExtensionMessage(
+    {
+      type: "passkey_list_candidates",
+      rpId: "github.com",
+      allowCredentialIds: ["x".repeat(160)],
+    },
+    tabSender
+  );
+  assert.deepEqual(externalOnlyRes, {
+    status: "passkey_candidates",
+    origin: "https://github.com",
+    rp_id: "github.com",
+    candidates: [],
+  });
 });
