@@ -26,6 +26,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     private var harvestLocked: Bool = false
     private var didFinishExtensionRequest: Bool = false
     private var reloadSequence: UInt64 = 0
+    private var needsIdentityStoreSyncOnUnlock: Bool = false
 
     private let headerBar = UIView()
     private let titleLabel = UILabel()
@@ -67,6 +68,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         pendingStepUpOrigin = nil
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
+        needsIdentityStoreSyncOnUnlock = false
         vault?.lock()
         vault = nil
     }
@@ -106,6 +108,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         pendingStepUpOrigin = nil
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
+        needsIdentityStoreSyncOnUnlock = false
         originLabel.text = "Credential Provider Enabled"
         cancelButton.isHidden = true
         pickerContainer.isHidden = true
@@ -163,11 +166,23 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
         candidates = []
+        needsIdentityStoreSyncOnUnlock = false
         searchBar.text = ""
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
-        guard let origin = Self.canonicalOrigin(from: serviceIdentifiers) else {
+        var effectiveIdentifiers = serviceIdentifiers
+        if effectiveIdentifiers.isEmpty,
+           #available(iOS 17.0, *),
+           let params = passkeyParameters as? ASPasskeyCredentialRequestParameters {
+            let rpTrimmed = params.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rpTrimmed.isEmpty {
+                effectiveIdentifiers = [
+                    ASCredentialServiceIdentifier(identifier: rpTrimmed, type: .domain)
+                ]
+            }
+        }
+        guard let origin = Self.canonicalOrigin(from: effectiveIdentifiers) else {
             pendingPasskeyListParams = nil
             finishExtensionRequest { ctx in
                 ctx.cancelRequest(
@@ -243,6 +258,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         pendingStepUpOrigin = nil
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
+        needsIdentityStoreSyncOnUnlock = false
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -368,6 +384,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         }
         do {
             _ = try handle.unlockWithBiometricFast(prompt: "Unlock Coyote AutoFill")
+            syncPasskeyStoreAfterProfileSwitchIfNeeded(handle)
             if #available(iOS 17.0, *),
                let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
                 fulfillPasskeyRegistration(passkeyReq)
@@ -456,6 +473,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         do {
             _ = try handle.unlockWithPassword(masterPassword: submitted)
             harvestLocked = false
+            syncPasskeyStoreAfterProfileSwitchIfNeeded(handle)
             if #available(iOS 17.0, *),
                let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
                 fulfillPasskeyRegistration(passkeyReq)
@@ -478,6 +496,17 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
             // so pre-slot Distress PIN execution never leaks a visual coercion oracle!
             unlockNoticeLabel.text = "Authentication failed. Verify your Master Password."
             unlockNoticeLabel.textColor = .systemRed
+        }
+    }
+
+    private func syncPasskeyStoreAfterProfileSwitchIfNeeded(_ handle: CoyoteMobileVault) {
+        guard needsIdentityStoreSyncOnUnlock else { return }
+        needsIdentityStoreSyncOnUnlock = false
+        KeychainSecureStore.setActiveProfileId(
+            availableProfiles.first(where: { $0.isActive })?.profileId
+        )
+        if #available(iOS 17.0, *) {
+            KeychainSecureStore.syncPasskeyCredentialIdentityStore(from: handle)
         }
     }
 
@@ -513,11 +542,18 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 )
                 var pkMatches: [MobilePasskeyCandidate] = []
                 if let allowIds = capturedAllowIds {
-                    var matchedPasskeys = try handle.passkeyCandidatesForRp(
-                        requestOrigin: origin,
-                        rpId: capturedRpOverride,
-                        allowCredentialIds: allowIds
-                    )
+                    var matchedPasskeys: [MobilePasskeyCandidate]
+                    do {
+                        matchedPasskeys = try handle.passkeyCandidatesForRp(
+                            requestOrigin: origin,
+                            rpId: capturedRpOverride,
+                            allowCredentialIds: allowIds
+                        )
+                    } catch MobileVaultError.HarvestLocked {
+                        throw MobileVaultError.HarvestLocked
+                    } catch {
+                        matchedPasskeys = []
+                    }
                     if let queryLower = normalizedQuery?.lowercased() {
                         matchedPasskeys = matchedPasskeys.filter { pk in
                             pk.title.lowercased().contains(queryLower)
@@ -529,7 +565,12 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                     pkMatches = matchedPasskeys
                 }
                 await MainActor.run {
-                    guard let self, self.reloadSequence == seq, self.vault === handle else { return }
+                    guard let self,
+                          self.reloadSequence == seq,
+                          self.vault === handle,
+                          (try? handle.status().unlocked) == true else {
+                        return
+                    }
                     self.candidates = loginMatches
                     self.passkeyCandidates = pkMatches
                     self.tableView.reloadData()
@@ -767,10 +808,11 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                         KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
                         let refreshed = (try? handle.listProfiles()) ?? []
                         await MainActor.run {
-                            guard let self = self else { return }
+                            guard let self = self, self.vault === handle else { return }
                             self.reloadSequence &+= 1
                             self.profileButton.isEnabled = true
                             self.availableProfiles = refreshed
+                            self.needsIdentityStoreSyncOnUnlock = true
                             self.pendingCredentialIdentity = nil
                             self.pendingPasskeyRegistration = nil
                             self.pendingPasskeyAssertion = nil
@@ -823,6 +865,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                           currentActiveId == activeId,
                           (try? handle.status().unlocked) == true else {
                         return
+                    }
+                    if #available(iOS 17.0, *), report.appliedItems > 0 {
+                        KeychainSecureStore.setActiveProfileId(currentActiveId)
+                        KeychainSecureStore.syncPasskeyCredentialIdentityStore(from: handle)
                     }
                     self.syncStatusLabel.text = "Synced \(report.pulledObjects) update(s)"
                     self.syncStatusLabel.isHidden = false
@@ -1214,6 +1260,7 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
         pendingStepUpOrigin = nil
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
+        needsIdentityStoreSyncOnUnlock = false
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -1255,6 +1302,7 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
         pendingStepUpOrigin = nil
         pendingStepUpPasskeyCandidate = nil
         passkeyCandidates = []
+        needsIdentityStoreSyncOnUnlock = false
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -1493,7 +1541,7 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
                     completer.completeIfNeeded()
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(800)) {
                 completer.completeIfNeeded()
             }
         } catch MobileVaultError.StepUpRequired {

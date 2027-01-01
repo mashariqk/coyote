@@ -46,6 +46,9 @@ import androidx.credentials.exceptions.CreateCredentialCancellationException
 import androidx.credentials.exceptions.CreateCredentialUnknownException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialUnknownException
+import androidx.credentials.exceptions.domerrors.SecurityError
+import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
+import androidx.credentials.exceptions.publickeycredential.GetPublicKeyCredentialDomException
 import androidx.credentials.provider.BeginGetCredentialRequest
 import androidx.credentials.provider.BeginGetCredentialResponse
 import androidx.credentials.provider.PendingIntentHandler
@@ -133,17 +136,25 @@ class PasskeyAuthActivity : FragmentActivity() {
         activeAction = action
         getFallbackRpId = intent?.getStringExtra(EXTRA_RP_ID).orEmpty()
         requestedItemId = intent?.getStringExtra(EXTRA_ITEM_ID)?.takeIf { it.isNotBlank() }
+        val requestedOptionId = intent?.getStringExtra(EXTRA_OPTION_ID)?.takeIf { it.isNotBlank() }
+        val requestedOptionJsonSha256 =
+            intent?.getStringExtra(EXTRA_OPTION_REQUEST_SHA256)?.takeIf { it.isNotBlank() }
+        val requestedOptionIndex = intent?.getIntExtra(EXTRA_OPTION_INDEX, -1) ?: -1
 
         when (action) {
             ACTION_UNLOCK -> {
                 PasskeyUnlockHandoffLease.revokeAndLock()
                 val beginReq = PendingIntentHandler.retrieveBeginGetCredentialRequest(intent)
+                if (beginReq == null) {
+                    finishGetError("Passkey unlock request is invalid.")
+                    return
+                }
                 val origin = CoyoteCredentialProviderService.resolveVerifiedBrowserOrigin(
                     this,
-                    beginReq?.callingAppInfo,
+                    beginReq.callingAppInfo,
                 )
-                if (beginReq == null || origin == null) {
-                    finishGetError("Caller origin or passkey unlock request is invalid.")
+                if (origin == null) {
+                    finishGetSecurityError("Caller origin is not verified for passkey unlock.")
                     return
                 }
                 verifiedOrigin = origin
@@ -153,12 +164,16 @@ class PasskeyAuthActivity : FragmentActivity() {
                 PasskeyUnlockHandoffLease.revokeAndLock()
                 val req = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
                 val pkReq = req?.callingRequest as? CreatePublicKeyCredentialRequest
+                if (req == null || pkReq == null) {
+                    finishCreateError("Passkey creation request is invalid.")
+                    return
+                }
                 val origin = CoyoteCredentialProviderService.resolveVerifiedBrowserOrigin(
                     this,
-                    req?.callingAppInfo,
+                    req.callingAppInfo,
                 )
-                if (pkReq == null || origin == null) {
-                    finishCreateError("Caller origin or passkey creation request is invalid.")
+                if (origin == null) {
+                    finishCreateSecurityError("Caller origin is not verified for passkey creation.")
                     return
                 }
                 val parsed = parseCreateRequest(pkReq.requestJson, origin)
@@ -172,16 +187,30 @@ class PasskeyAuthActivity : FragmentActivity() {
             }
             ACTION_GET -> {
                 val req = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)
-                val pkOpt = req?.credentialOptions
-                    ?.firstOrNull { it is GetPublicKeyCredentialOption }
-                    as? GetPublicKeyCredentialOption
+                val allOpts = req?.credentialOptions.orEmpty()
+                val pkOpts = allOpts.filterIsInstance<GetPublicKeyCredentialOption>()
+                val unfilteredIdCandidate = requestedOptionId?.toIntOrNull()
+                    ?.let { allOpts.getOrNull(it) as? GetPublicKeyCredentialOption }
+                val pkOpt = selectMatchingOption(
+                    options = pkOpts,
+                    requestJsonOf = { it.requestJson },
+                    requestedJsonSha256 = requestedOptionJsonSha256,
+                    requestedPkOptionIndex = requestedOptionIndex,
+                    fallbackRpId = getFallbackRpId,
+                    unfilteredOptionById = unfilteredIdCandidate,
+                )
+                if (req == null || pkOpt == null) {
+                    PasskeyUnlockHandoffLease.revokeAndLock()
+                    finishGetError("Passkey assertion request is invalid.")
+                    return
+                }
                 val origin = CoyoteCredentialProviderService.resolveVerifiedBrowserOrigin(
                     this,
-                    req?.callingAppInfo,
+                    req.callingAppInfo,
                 )
-                if (pkOpt == null || origin == null) {
+                if (origin == null) {
                     PasskeyUnlockHandoffLease.revokeAndLock()
-                    finishGetError("Caller origin or passkey assertion request is invalid.")
+                    finishGetSecurityError("Caller origin is not verified for passkey assertion.")
                     return
                 }
                 if (PasskeyUnlockHandoffLease.claimForGet(origin, requestedItemId)) {
@@ -482,7 +511,7 @@ class PasskeyAuthActivity : FragmentActivity() {
 
     private fun completeUnlockAction() {
         val origin = verifiedOrigin ?: run {
-            finishGetError("Caller origin is missing.")
+            finishGetSecurityError("Caller origin is missing.")
             return
         }
         val beginReq = unlockBeginRequest ?: run {
@@ -829,11 +858,31 @@ class PasskeyAuthActivity : FragmentActivity() {
         finish()
     }
 
+    private fun finishCreateSecurityError(message: String) {
+        val out = Intent()
+        PendingIntentHandler.setCreateCredentialException(
+            out,
+            CreatePublicKeyCredentialDomException(SecurityError(), message),
+        )
+        setResult(Activity.RESULT_OK, out)
+        finish()
+    }
+
     private fun finishGetError(message: String) {
         val out = Intent()
         PendingIntentHandler.setGetCredentialException(
             out,
             GetCredentialUnknownException(message),
+        )
+        setResult(Activity.RESULT_OK, out)
+        finish()
+    }
+
+    private fun finishGetSecurityError(message: String) {
+        val out = Intent()
+        PendingIntentHandler.setGetCredentialException(
+            out,
+            GetPublicKeyCredentialDomException(SecurityError(), message),
         )
         setResult(Activity.RESULT_OK, out)
         finish()
@@ -923,10 +972,49 @@ class PasskeyAuthActivity : FragmentActivity() {
         const val EXTRA_ORIGIN = "coyote_passkey_origin"
         const val EXTRA_RP_ID = "coyote_passkey_rp_id"
         const val EXTRA_ITEM_ID = "coyote_passkey_item_id"
+        const val EXTRA_OPTION_ID = "coyote_passkey_option_id"
+        const val EXTRA_OPTION_REQUEST_SHA256 = "coyote_passkey_option_req_sha256"
+        const val EXTRA_OPTION_INDEX = "coyote_passkey_option_index"
         const val ACTION_CREATE = "create"
         const val ACTION_GET = "get"
         const val ACTION_UNLOCK = "unlock"
         private const val STATE_UNLOCKED_BY_THIS_ACTIVITY = "coyote_passkey_unlocked_by_this"
+
+        internal fun <T> selectMatchingOption(
+            options: List<T>,
+            requestJsonOf: (T) -> String,
+            requestedJsonSha256: String?,
+            requestedPkOptionIndex: Int,
+            fallbackRpId: String,
+            unfilteredOptionById: T? = null,
+            rpIdOf: (T) -> String? = {
+                CoyoteCredentialProviderService.extractRpIdFromRequestJson(requestJsonOf(it))
+            },
+        ): T? {
+            if (options.isEmpty()) return null
+            if (!requestedJsonSha256.isNullOrBlank()) {
+                options.firstOrNull {
+                    CoyoteCredentialProviderService.sha256HexUtf8(requestJsonOf(it)) == requestedJsonSha256
+                }?.let { return it }
+            }
+            if (requestedPkOptionIndex in options.indices) {
+                return options[requestedPkOptionIndex]
+            }
+            if (fallbackRpId.isNotBlank()) {
+                options.firstOrNull {
+                    rpIdOf(it)?.equals(fallbackRpId, ignoreCase = true) == true
+                }?.let { return it }
+            }
+            if (unfilteredOptionById != null && options.any { it === unfilteredOptionById || it == unfilteredOptionById }) {
+                return unfilteredOptionById
+            }
+            val hadExplicitHints =
+                !requestedJsonSha256.isNullOrBlank() ||
+                    requestedPkOptionIndex >= 0 ||
+                    fallbackRpId.isNotBlank() ||
+                    unfilteredOptionById != null
+            return if (options.size == 1 || !hadExplicitHints) options.firstOrNull() else null
+        }
     }
 }
 

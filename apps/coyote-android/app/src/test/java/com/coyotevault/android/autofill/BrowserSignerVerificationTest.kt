@@ -380,4 +380,105 @@ class BrowserSignerVerificationTest {
             ),
         )
     }
+
+    @Test
+    fun multi_option_passkey_selector_matches_exact_request_json_digest_index_and_rp_fallback() {
+        val opt0 = """{"rpId":"sub.example.com","challenge":"Y2hhbGxlbmdlLTAwMDAwMQ"}"""
+        val opt1 = """{"rpId":"example.com","challenge":"Y2hhbGxlbmdlLTAwMDAwMg"}"""
+        val rpMap = mapOf(opt0 to "sub.example.com", opt1 to "example.com")
+        val options = listOf(opt0, opt1)
+
+        // 1. Exact SHA-256 requestJson digest selects the matching second option even if indices differ.
+        assertEquals(
+            opt1,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = options,
+                requestJsonOf = { it },
+                requestedJsonSha256 = CoyoteCredentialProviderService.sha256HexUtf8(opt1),
+                requestedPkOptionIndex = 0,
+                fallbackRpId = "sub.example.com",
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+
+        // 2. When JSON digest is absent/unmatched, exact PK option index selects the target option.
+        assertEquals(
+            opt1,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = options,
+                requestJsonOf = { it },
+                requestedJsonSha256 = null,
+                requestedPkOptionIndex = 1,
+                fallbackRpId = "",
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+
+        // 3. Mixed [PasswordOption, PK_0(sub.example.com), PK_1(example.com)]:
+        //    unfiltered option ID "1" maps to PK_0 (`opt0`), NOT `pkOpts[1]` (`opt1`), and
+        //    `fallbackRpId` resolves before unfiltered ID fallback.
+        val allMixedOpts: List<Any> = listOf("PasswordOptionPlaceholder", opt0, opt1)
+        assertEquals(
+            opt0,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = options,
+                requestJsonOf = { it },
+                requestedJsonSha256 = null,
+                requestedPkOptionIndex = -1,
+                fallbackRpId = "",
+                unfilteredOptionById = allMixedOpts.getOrNull(1) as? String,
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+        assertEquals(
+            opt1,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = options,
+                requestJsonOf = { it },
+                requestedJsonSha256 = null,
+                requestedPkOptionIndex = -1,
+                fallbackRpId = "example.com",
+                unfilteredOptionById = allMixedOpts.getOrNull(1) as? String,
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+
+        // 4. Multi-option request with explicit hints that match ZERO options fails closed (`null`)
+        //    instead of silently signing `options[0]`.
+        assertEquals(
+            null,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = options,
+                requestJsonOf = { it },
+                requestedJsonSha256 = "0".repeat(64),
+                requestedPkOptionIndex = -1,
+                fallbackRpId = "other.example.org",
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+
+        // 5. Single-option request returns the sole option cleanly; empty list returns null.
+        assertEquals(
+            opt0,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = listOf(opt0),
+                requestJsonOf = { it },
+                requestedJsonSha256 = "0".repeat(64),
+                requestedPkOptionIndex = -1,
+                fallbackRpId = "other.example.org",
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+        assertEquals(
+            null,
+            PasskeyAuthActivity.selectMatchingOption(
+                options = emptyList<String>(),
+                requestJsonOf = { it },
+                requestedJsonSha256 = null,
+                requestedPkOptionIndex = 0,
+                fallbackRpId = "example.com",
+                rpIdOf = { rpMap[it] },
+            ),
+        )
+    }
 }

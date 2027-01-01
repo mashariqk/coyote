@@ -3258,6 +3258,98 @@ test("webauthn_page.js returns WebIDL-branded PublicKeyCredential and Authentica
   assert.equal(passCreate.nativeCreate, true);
   assert.equal(origCreateCalls, 1);
 
+  // Oversized `excludeCredentials` (> 64 Coyote-sized IDs) delegates cleanly to native WebAuthn
+  // without hitting `coyoted`'s 64-ID cap, whereas external >128-char hardware-key IDs are
+  // filtered out so mixed lists with <= 64 Coyote-sized IDs still proceed through the bridge.
+  let bridgeCalledForOverCapExclude = false;
+  nextBridgeReply = () => {
+    bridgeCalledForOverCapExclude = true;
+    return { ok: true, data: {} };
+  };
+  const overCapExclude = Array.from({ length: 65 }, (_, i) => ({
+    type: "public-key",
+    id: new Uint8Array([i + 1, 9, 8, 7]),
+  }));
+  const overCapCreateRes = await sandboxWindow.navigator.credentials.create({
+    publicKey: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([1, 2]), name: "carol@example.com", displayName: "Carol" },
+      challenge: new Uint8Array(16).fill(8),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      excludeCredentials: overCapExclude,
+    },
+  });
+  assert.equal(overCapCreateRes.nativeCreate, true);
+  assert.equal(bridgeCalledForOverCapExclude, false);
+  assert.equal(origCreateCalls, 2);
+
+  let receivedMixedExcludeIds = null;
+  nextBridgeReply = (msg) => {
+    receivedMixedExcludeIds = msg.payload.excludeCredentialIds;
+    return {
+      ok: true,
+      data: {
+        credential_id_b64url: sampleB64,
+        client_data_json_b64url: sampleB64,
+        attestation_object_b64url: sampleB64,
+        authenticator_data_b64url: sampleB64,
+        public_key_cose_b64url: sampleB64,
+        algorithm: "es256",
+      },
+    };
+  };
+  const mixedExclude = [
+    ...Array.from({ length: 60 }, (_, i) => ({
+      type: "public-key",
+      id: new Uint8Array(128).fill((i + 1) & 0xff),
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      type: "public-key",
+      id: new Uint8Array(32).fill(i + 1),
+    })),
+  ];
+  const mixedCreateRes = await sandboxWindow.navigator.credentials.create({
+    publicKey: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([3, 4]), name: "dave@example.com", displayName: "Dave" },
+      challenge: new Uint8Array(16).fill(10),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      excludeCredentials: mixedExclude,
+    },
+  });
+  assert.equal(mixedCreateRes instanceof PublicKeyCredential, true);
+  assert.equal(Array.isArray(receivedMixedExcludeIds), true);
+  assert.equal(receivedMixedExcludeIds.length, 10);
+  assert.equal(origCreateCalls, 2);
+
+  // Malformed or non-Array `excludeCredentials` (`Set`, `null` entry, string `id`, 0-byte buffer)
+  // must delegate directly to `origCreate(options)` instead of dropping entries and bypassing
+  // WebAuthn `InvalidStateError` deduplication / WebIDL validation.
+  let bridgeCalledForMalformedExclude = false;
+  nextBridgeReply = () => {
+    bridgeCalledForMalformedExclude = true;
+    return { ok: true, data: {} };
+  };
+  for (const badExclude of [
+    new Set([{ type: "public-key", id: new Uint8Array([1, 2, 3, 4]) }]),
+    [null],
+    [{ type: "public-key", id: "not-a-buffer-source" }],
+    [{ type: "public-key", id: new Uint8Array(0) }],
+  ]) {
+    const res = await sandboxWindow.navigator.credentials.create({
+      publicKey: {
+        rp: { id: "example.com", name: "Example" },
+        user: { id: new Uint8Array([3, 4]), name: "eve@example.com", displayName: "Eve" },
+        challenge: new Uint8Array(16).fill(11),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        excludeCredentials: badExclude,
+      },
+    });
+    assert.equal(res.nativeCreate, true);
+  }
+  assert.equal(bridgeCalledForMalformedExclude, false);
+  assert.equal(origCreateCalls, 6);
+
   // 4. Even if page scripts tamper with `Object.prototype` (e.g. `get` trap) or clobber
   //    `PublicKeyCredential.prototype` after `document_start`, cached prototypes & null-proto
   //    descriptors still construct valid WebIDL-branded credentials cleanly.

@@ -12,9 +12,10 @@ import android.os.CancellationSignal
 import android.os.OutcomeReceiver
 import androidx.annotation.RequiresApi
 import androidx.credentials.exceptions.CreateCredentialException
-import androidx.credentials.exceptions.CreateCredentialUnknownException
 import androidx.credentials.exceptions.GetCredentialException
-import androidx.credentials.exceptions.GetCredentialUnknownException
+import androidx.credentials.exceptions.domerrors.SecurityError
+import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
+import androidx.credentials.exceptions.publickeycredential.GetPublicKeyCredentialDomException
 import androidx.credentials.provider.AuthenticationAction
 import androidx.credentials.provider.BeginCreateCredentialRequest
 import androidx.credentials.provider.BeginCreateCredentialResponse
@@ -70,7 +71,12 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
             val origin = resolveVerifiedBrowserOrigin(this, request.callingAppInfo)
             if (origin == null) {
                 if (!cancellationSignal.isCanceled) {
-                    callback.onError(CreateCredentialUnknownException("Caller origin is not verified."))
+                    callback.onError(
+                        CreatePublicKeyCredentialDomException(
+                            SecurityError(),
+                            "Caller origin is not verified.",
+                        ),
+                    )
                 }
                 return@execute
             }
@@ -114,10 +120,21 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
             // Any new `onBeginGetCredentialRequest` revokes any lingering `ACTION_UNLOCK` handoff
             // lease so switching tabs/origins after dismissing a sheet never exposes unlocked items.
             PasskeyUnlockHandoffLease.revokeAndLock()
+            val pkOptions = request.beginGetCredentialOptions
+                .filterIsInstance<BeginGetPublicKeyCredentialOption>()
+            if (pkOptions.isEmpty()) {
+                callback.onResult(BeginGetCredentialResponse())
+                return@execute
+            }
             val origin = resolveVerifiedBrowserOrigin(this, request.callingAppInfo)
             if (origin == null) {
                 if (!cancellationSignal.isCanceled) {
-                    callback.onError(GetCredentialUnknownException("Caller origin is not verified."))
+                    callback.onError(
+                        GetPublicKeyCredentialDomException(
+                            SecurityError(),
+                            "Caller origin is not verified.",
+                        ),
+                    )
                 }
                 return@execute
             }
@@ -125,12 +142,6 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
             val status = runCatching { vault.status() }.getOrNull()
             if (cancellationSignal.isCanceled) return@execute
             if (status == null || !status.vaultExists) {
-                callback.onResult(BeginGetCredentialResponse())
-                return@execute
-            }
-            val pkOptions = request.beginGetCredentialOptions
-                .filterIsInstance<BeginGetPublicKeyCredentialOption>()
-            if (pkOptions.isEmpty()) {
                 callback.onResult(BeginGetCredentialResponse())
                 return@execute
             }
@@ -243,6 +254,11 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
 
         internal fun nextRequestCode(): Int = requestRng.nextInt(Int.MAX_VALUE - 1) + 1
 
+        internal fun sha256HexUtf8(value: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(value.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
         /**
          * Parses optional `rpId` from WebAuthn request JSON, returning `null` on malformed JSON
          * so callers fail closed instead of probing fallback hosts on corrupt inputs.
@@ -354,10 +370,13 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
             val entries = mutableListOf<PublicKeyCredentialEntry>()
             val matchedItemIds = mutableSetOf<String>()
             val seenKeys = mutableSetOf<Pair<String, String>>()
+            var pkOptionIndex = -1
             for (option in options) {
                 val pkOpt = option as? BeginGetPublicKeyCredentialOption ?: continue
+                pkOptionIndex += 1
                 val rpId = extractRpIdFromRequestJson(pkOpt.requestJson) ?: continue
                 val allowIds = extractAllowCredentialIdsFromRequestJson(pkOpt.requestJson) ?: continue
+                val reqSha256 = sha256HexUtf8(pkOpt.requestJson)
                 val matched = runCatching {
                     vault.passkeyCandidatesForRp(origin, rpId.ifBlank { null }, allowIds)
                 }.getOrDefault(emptyList())
@@ -372,6 +391,9 @@ class CoyoteCredentialProviderService : CredentialProviderService() {
                         putExtra(PasskeyAuthActivity.EXTRA_ORIGIN, origin)
                         putExtra(PasskeyAuthActivity.EXTRA_RP_ID, rpId.ifBlank { candidate.rpId })
                         putExtra(PasskeyAuthActivity.EXTRA_ITEM_ID, candidate.itemId)
+                        putExtra(PasskeyAuthActivity.EXTRA_OPTION_ID, pkOpt.id)
+                        putExtra(PasskeyAuthActivity.EXTRA_OPTION_REQUEST_SHA256, reqSha256)
+                        putExtra(PasskeyAuthActivity.EXTRA_OPTION_INDEX, pkOptionIndex)
                     }
                     val pending = PendingIntent.getActivity(
                         context,

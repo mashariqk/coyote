@@ -293,11 +293,41 @@
     if (!algorithm) {
       return origCreate(options);
     }
-    const excludeCredentialIds = Array.isArray(pk.excludeCredentials)
-      ? pk.excludeCredentials
-          .map((c) => bytesToBase64Url(c?.id))
-          .filter((s) => s.length > 0 && s.length <= 128)
-      : [];
+    if (pk.excludeCredentials != null && !Array.isArray(pk.excludeCredentials)) {
+      return origCreate(options);
+    }
+    const rawExclude = Array.isArray(pk.excludeCredentials) ? pk.excludeCredentials : null;
+    if (rawExclude && rawExclude.length > 4096) {
+      return origCreate(options);
+    }
+    const excludeCredentialIds = [];
+    if (rawExclude) {
+      for (const entry of rawExclude) {
+        const rawId = entry && typeof entry === "object" ? entry.id : null;
+        const isBuf = rawId instanceof ArrayBuffer || ArrayBuffer.isView(rawId);
+        if (!isBuf || rawId.byteLength === 0) {
+          return origCreate(options);
+        }
+        // > 96 raw bytes always encodes to > 128 Base64URL chars (external hardware key; cannot
+        // match a Coyote passkey credential ID of 16..=64 bytes). Skip without O(byteLength) work.
+        if (rawId.byteLength > 96) {
+          continue;
+        }
+        const encoded = bytesToBase64Url(rawId);
+        if (
+          encoded.length === 0 ||
+          encoded.length > 128 ||
+          encoded.includes(",") ||
+          encoded.includes("\0")
+        ) {
+          return origCreate(options);
+        }
+        excludeCredentialIds.push(encoded);
+        if (excludeCredentialIds.length > 64) {
+          return origCreate(options);
+        }
+      }
+    }
     const reply = await callContentBridge(
       "create",
       {
@@ -333,6 +363,9 @@
       return origGet(options);
     }
     const pk = options.publicKey;
+    if (pk.allowCredentials != null && !Array.isArray(pk.allowCredentials)) {
+      return origGet(options);
+    }
     const rawAllow = Array.isArray(pk.allowCredentials) ? pk.allowCredentials : null;
     if (rawAllow && rawAllow.length > 64) {
       return origGet(options);

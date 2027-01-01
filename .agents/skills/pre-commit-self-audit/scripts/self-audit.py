@@ -2378,9 +2378,11 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         )
         or ".supportedAlgorithms" not in ios_autofill_clean
         or ".excludedCredentials" not in ios_autofill_clean
+        or "syncPasskeyCredentialIdentityStore" not in ios_autofill_clean
+        or ".milliseconds(800)" not in ios_autofill_clean
     ):
         errors.append(
-            "apps/coyote-ios/AutoFillExtension/CredentialProviderViewController.swift: must implement `prepareCredentialList(for:requestParameters: ASPasskeyCredentialRequestParameters)` and inspect `.supportedAlgorithms` and `.excludedCredentials`"
+            "apps/coyote-ios/AutoFillExtension/CredentialProviderViewController.swift: must implement `prepareCredentialList(for:requestParameters: ASPasskeyCredentialRequestParameters)`, inspect `.supportedAlgorithms`/`.excludedCredentials`, sync QuickType identities via `syncPasskeyCredentialIdentityStore`, and use `.milliseconds(800)` XPC registration fallback"
         )
 
     webauthn_page_clean = _strip_js_comments(
@@ -2401,9 +2403,32 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
         or not re.search(
             r"\bAuthenticatorAssertionResponse\??\.prototype\b", webauthn_page_clean
         )
+        or not re.search(
+            r"excludeCredentialIds\.length\s*>\s*64\s*\)\s*\{\s*return\s+origCreate\s*\(",
+            webauthn_page_clean,
+            re.S,
+        )
     ):
         errors.append(
-            "apps/coyote-extension/webauthn_page.js: must bind `PublicKeyCredential.prototype`, `AuthenticatorAttestationResponse.prototype`, and `AuthenticatorAssertionResponse.prototype` via `Object.create(`"
+            "apps/coyote-extension/webauthn_page.js: must bind WebIDL prototypes via `Object.create(` and pass `excludeCredentialIds.length > 64` cleanly through to `origCreate(`"
+        )
+
+    passkey_activity_clean = _strip_kotlin_comments_and_strings(
+        (
+            root
+            / "apps/coyote-android/app/src/main/java/com/coyotevault/android/autofill/PasskeyAuthActivity.kt"
+        ).read_text(encoding="utf-8")
+    )
+    if (
+        not re.search(r"\bGetPublicKeyCredentialDomException\s*\(", passkey_activity_clean)
+        or not re.search(r"\bCreatePublicKeyCredentialDomException\s*\(", passkey_activity_clean)
+        or not re.search(r"\bSecurityError\s*\(\s*\)", passkey_activity_clean)
+        or not re.search(r"\bselectMatchingOption\s*\(", passkey_activity_clean)
+        or "EXTRA_OPTION_REQUEST_SHA256" not in passkey_activity_clean
+        or "EXTRA_OPTION_INDEX" not in passkey_activity_clean
+    ):
+        errors.append(
+            "apps/coyote-android/.../PasskeyAuthActivity.kt: must call `selectMatchingOption(` with `EXTRA_OPTION_REQUEST_SHA256`/`EXTRA_OPTION_INDEX` and construct `GetPublicKeyCredentialDomException`/`CreatePublicKeyCredentialDomException` with `SecurityError()` on unverified origins"
         )
 
     cred_provider_clean = _strip_kotlin_comments_and_strings(
@@ -2415,13 +2440,18 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
     if (
         not re.search(r"\bAuthenticationAction\s*\(", cred_provider_clean)
         or not re.search(r"\bmayHavePasskeyForRp\s*\(", cred_provider_clean)
+        or not re.search(r"\bGetPublicKeyCredentialDomException\s*\(", cred_provider_clean)
+        or not re.search(r"\bCreatePublicKeyCredentialDomException\s*\(", cred_provider_clean)
+        or not re.search(r"\bSecurityError\s*\(\s*\)", cred_provider_clean)
+        or "EXTRA_OPTION_REQUEST_SHA256" not in cred_provider_clean
+        or "EXTRA_OPTION_INDEX" not in cred_provider_clean
         or not re.search(
             r"(?:(?<!!)!\s*\(*\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\)|\s*[?!]*\.\s*[A-Za-z_][A-Za-z0-9_]*)*\s*[?!]*\.\s*vaultExists\b|\bvaultExists\s*(?:!=\s*true|==\s*false))",
             cred_provider_clean,
         )
     ):
         errors.append(
-            "apps/coyote-android/.../CoyoteCredentialProviderService.kt: must gate on `!status.vaultExists`, check `mayHavePasskeyForRp`, and use `AuthenticationAction` when locked rather than unconditionally emitting `PublicKeyCredentialEntry`"
+            "apps/coyote-android/.../CoyoteCredentialProviderService.kt: must gate on `!status.vaultExists`, check `mayHavePasskeyForRp`, emit `EXTRA_OPTION_REQUEST_SHA256`/`EXTRA_OPTION_INDEX`, construct `SecurityError()` DOM exceptions on unverified origins, and use `AuthenticationAction` when locked"
         )
 
     app_gradle_clean = _strip_kotlin_comments_and_strings(app_gradle_txt)
@@ -2447,11 +2477,13 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
     if (
         not re.search(r"(?i)WaitForConnectionAsync", ssh_agent_non_test)
         or not re.search(r"(?i)GetProcessById\s*\(\s*\$\w+\s*\)", ssh_agent_non_test)
+        or "WellKnownSidType.NetworkSid" not in ssh_agent_non_test
+        or "AccessControlType.Deny" not in ssh_agent_non_test
         or re.search(r"(?i)['\"]InOut['\"]\s*,\s*1\b", ssh_agent_non_test)
         or re.search(r"(?i)\.WaitForConnection\s*\(\s*\)", ssh_agent_non_test)
     ):
         errors.append(
-            "crates/vault-daemon/src/ssh_agent.rs: Windows pipe relay must use `WaitForConnectionAsync`, `$parentPid` liveness polling, and multi-instance capacity (never `'InOut', 1,` or unpolled `$pipe.WaitForConnection()`)"
+            "crates/vault-daemon/src/ssh_agent.rs: Windows pipe relay must use `WaitForConnectionAsync`, `$parentPid` liveness polling, `WellKnownSidType.NetworkSid` `AccessControlType.Deny` SMB protection, and multi-instance capacity"
         )
 
     passkey_rs_path = root / "crates/vault-core/src/passkey.rs"

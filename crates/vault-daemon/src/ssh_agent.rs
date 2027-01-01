@@ -7,8 +7,9 @@
 //! - Disabled by default (`<state_dir>/ssh-agent.json`, `0600`, `enabled: false`, `confirm_every_sign: true`).
 //! - Serves `0` identities while `ColdLocked` or `SoftLocked` and rejects all key-add/remove/lock mutations.
 //! - Uses private `0700` runtime directory + `0600` Unix domain socket on Unix, and a zero-port
-//!   windowless PowerShell `.NET` `NamedPipeServerStream` relay with current-user SID `PipeSecurity`
-//!   DACL on Windows.
+//!   windowless PowerShell `.NET` `NamedPipeServerStream` relay with current-user SID `Allow` plus
+//!   `WellKnownSidType.NetworkSid` (`NT AUTHORITY\NETWORK`) SMB `Deny` `PipeSecurity` DACL on
+//!   Windows.
 
 #[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
@@ -359,6 +360,7 @@ public static class CoyoteSshRelay {
         var sid = WindowsIdentity.GetCurrent().User;
         var ps = new PipeSecurity();
         ps.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
         using (var cts = new CancellationTokenSource())
         using (var slots = new SemaphoreSlim(16, 16))
         using (var stdioLock = new SemaphoreSlim(1, 1)) {
@@ -950,5 +952,7 @@ mod tests {
         );
         assert!(WINDOWS_SSH_RELAY_CSHARP.contains("WaitForConnectionAsync"));
         assert!(WINDOWS_SSH_RELAY_CSHARP.contains("PipeDirection.InOut,\n            16,"));
+        assert!(WINDOWS_SSH_RELAY_CSHARP.contains("WellKnownSidType.NetworkSid"));
+        assert!(WINDOWS_SSH_RELAY_CSHARP.contains("AccessControlType.Deny"));
     }
 }
