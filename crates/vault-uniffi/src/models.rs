@@ -443,6 +443,7 @@ pub struct MobilePasskeyCandidate {
     pub rp_id: String,
     pub credential_id_b64url: String,
     pub user_name: String,
+    pub user_handle_b64url: String,
     pub require_step_up: bool,
 }
 

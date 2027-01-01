@@ -6,6 +6,7 @@
 // Distress peppers, and Secure-Enclave-gated (`biometryCurrentSet`) biometric split-secret halves
 // this-device-only.
 
+import AuthenticationServices
 import Foundation
 import LocalAuthentication
 import Security
@@ -14,11 +15,48 @@ import Security
 public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
     public static let sharedAppGroupId = "group.com.coyotevault.shared"
     public static let sharedKeychainGroupSuffix = "com.coyotevault.shared"
+    private static let activeProfileLock = NSLock()
+    private static var activeProfileId: String?
+    private static var storeGeneration: UInt64 = 0
 
     private let accessGroup: String?
 
     public init(accessGroup: String? = nil) {
         self.accessGroup = accessGroup
+    }
+
+    /// Records the active profile UUID so deleting an inactive sibling profile's Device Key does
+    /// not wipe the active profile's `ASCredentialIdentityStore` entries, while Emergency Distress
+    /// PIN deletion of the active profile's Device Key still wipes immediately in both app and
+    /// AutoFill extension processes. Bumps `storeGeneration` on profile switch so in-flight
+    /// background store syncs from a previous profile cannot resurrect stale QuickType entries.
+    public static func setActiveProfileId(_ profileId: String?) {
+        activeProfileLock.lock()
+        if activeProfileId != profileId {
+            activeProfileId = profileId
+            storeGeneration &+= 1
+        }
+        activeProfileLock.unlock()
+    }
+
+    private static func currentStoreGeneration() -> UInt64 {
+        activeProfileLock.lock()
+        let gen = storeGeneration
+        activeProfileLock.unlock()
+        return gen
+    }
+
+    private static func shouldWipeStoreOnSlotKeyDelete(account: String) -> Bool {
+        activeProfileLock.lock()
+        let current = activeProfileId
+        activeProfileLock.unlock()
+        guard let active = current, !active.isEmpty else {
+            return true
+        }
+        if account.hasPrefix("device_key:") {
+            return account == "device_key:\(active)"
+        }
+        return true
     }
 
     /// Constructs a `KeychainSecureStore` bound to `<TeamIdentifierPrefix>com.coyotevault.shared`
@@ -140,7 +178,7 @@ public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
         secretValue: String,
         requireBiometric: Bool
     ) throws {
-        try deleteSecret(service: service, account: account)
+        try deleteSecretDirect(service: service, account: account)
         guard let secretData = secretValue.data(using: .utf8) else {
             throw MobileVaultError.InvalidInput(reason: "UTF-8 encoding failed for Keychain item.")
         }
@@ -221,7 +259,7 @@ public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
         }
     }
 
-    public func deleteSecret(service: String, account: String) throws {
+    private func deleteSecretDirect(service: String, account: String) throws {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -233,6 +271,203 @@ public final class KeychainSecureStore: MobileSecureStore, @unchecked Sendable {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw MobileVaultError.Storage(reason: "iOS Keychain delete failed (\(status)).")
+        }
+    }
+
+    public func deleteSecret(service: String, account: String) throws {
+        try deleteSecretDirect(service: service, account: account)
+        if service == "coyote.mobile.slot-key.v1"
+            && Self.shouldWipeStoreOnSlotKeyDelete(account: account) {
+            // Wipe OS inline passkey identities whenever the active profile's slot Device Key is
+            // destroyed (including Emergency Distress PIN execution in either the main app or AutoFill).
+            Self.wipeAllCredentialIdentitiesFromStore()
+        }
+    }
+
+    /// Synchronizes all active passkey identities from an unlocked `CoyoteMobileVault` into
+    /// Apple's `ASCredentialIdentityStore` via a single non-reentrant FIFO worker queue,
+    /// snapshotting `storeGeneration` atomically under `activeProfileLock` so profile switches,
+    /// deletions, or Distress wipes can never be overwritten or reordered by an in-flight sync.
+    @available(iOS 17.0, macOS 14.0, *)
+    public static func syncPasskeyCredentialIdentityStore(
+        from vault: CoyoteMobileVault,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
+        activeProfileLock.lock()
+        let expectedGen = storeGeneration
+        CredentialIdentityStoreQueue.shared.enqueue(
+            .syncAll(
+                expectedGeneration: expectedGen,
+                vault: vault,
+                currentGeneration: { currentStoreGeneration() },
+                completion: completion
+            )
+        )
+        activeProfileLock.unlock()
+    }
+
+    /// Incrementally saves a single newly registered passkey identity into Apple's
+    /// `ASCredentialIdentityStore` in `O(1)` (`0` vault decrypts) via the non-reentrant FIFO queue.
+    @available(iOS 17.0, macOS 14.0, *)
+    public static func saveSinglePasskeyCredentialIdentity(
+        rpId: String,
+        userName: String,
+        credentialId: Data,
+        userHandle: Data,
+        recordIdentifier: String,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
+        guard !credentialId.isEmpty, !userHandle.isEmpty else {
+            completion?()
+            return
+        }
+        activeProfileLock.lock()
+        let expectedGen = storeGeneration
+        CredentialIdentityStoreQueue.shared.enqueue(
+            .saveSingle(
+                expectedGeneration: expectedGen,
+                rpId: rpId,
+                userName: userName,
+                credentialId: credentialId,
+                userHandle: userHandle,
+                recordIdentifier: recordIdentifier,
+                currentGeneration: { currentStoreGeneration() },
+                completion: completion
+            )
+        )
+        activeProfileLock.unlock()
+    }
+
+    /// Removes all Coyote Vault identities from Apple's `ASCredentialIdentityStore`, atomically
+    /// bumping `storeGeneration` and enqueuing `.wipeAll` onto the FIFO queue under
+    /// `activeProfileLock` so every prior in-flight sync finishes strictly before `.wipeAll` and
+    /// every subsequent profile's sync runs strictly after `.wipeAll`.
+    public static func wipeAllCredentialIdentitiesFromStore() {
+        activeProfileLock.lock()
+        storeGeneration &+= 1
+        CredentialIdentityStoreQueue.shared.enqueue(.wipeAll)
+        activeProfileLock.unlock()
+    }
+
+    fileprivate static func decodeBase64UrlNoPad(_ value: String) -> Data? {
+        var b64 = value
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64 += String(repeating: "=", count: 4 - rem)
+        }
+        return Data(base64Encoded: b64)
+    }
+}
+
+/// Non-reentrant FIFO queue draining every `ASCredentialIdentityStore` mutation (`syncAll`,
+/// `saveSingle`, `wipeAll`) strictly in synchronous submission order, awaiting each XPC call to
+/// completion before dequeuing the next so profile switches and Distress wipes cannot race.
+private final class CredentialIdentityStoreQueue: @unchecked Sendable {
+    enum Operation: @unchecked Sendable {
+        case syncAll(
+            expectedGeneration: UInt64,
+            vault: CoyoteMobileVault,
+            currentGeneration: @Sendable () -> UInt64,
+            completion: (@Sendable () -> Void)?
+        )
+        case saveSingle(
+            expectedGeneration: UInt64,
+            rpId: String,
+            userName: String,
+            credentialId: Data,
+            userHandle: Data,
+            recordIdentifier: String,
+            currentGeneration: @Sendable () -> UInt64,
+            completion: (@Sendable () -> Void)?
+        )
+        case wipeAll
+    }
+
+    static let shared = CredentialIdentityStoreQueue()
+
+    private let continuation: AsyncStream<Operation>.Continuation
+
+    private init() {
+        var captured: AsyncStream<Operation>.Continuation!
+        let stream = AsyncStream<Operation> { cont in
+            captured = cont
+        }
+        self.continuation = captured
+        Task.detached(priority: .userInitiated) {
+            for await op in stream {
+                await Self.execute(op)
+            }
+        }
+    }
+
+    func enqueue(_ operation: Operation) {
+        _ = continuation.yield(operation)
+    }
+
+    private static func execute(_ operation: Operation) async {
+        switch operation {
+        case .wipeAll:
+            try? await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
+        case let .syncAll(expectedGen, vault, currentGen, completion):
+            defer { completion?() }
+            if #available(iOS 17.0, macOS 14.0, *) {
+                guard currentGen() == expectedGen else { return }
+                guard let candidates = try? vault.listPasskeyIdentities() else { return }
+                guard currentGen() == expectedGen else { return }
+                let identities: [ASCredentialIdentity] = candidates.compactMap { item in
+                    guard let credId = KeychainSecureStore.decodeBase64UrlNoPad(item.credentialIdB64url),
+                          !credId.isEmpty,
+                          let userHandle = KeychainSecureStore.decodeBase64UrlNoPad(item.userHandleB64url),
+                          !userHandle.isEmpty else {
+                        return nil
+                    }
+                    let displayUser = !item.userName.isEmpty
+                        ? item.userName
+                        : (!item.username.isEmpty ? item.username : item.title)
+                    return ASPasskeyCredentialIdentity(
+                        relyingPartyIdentifier: item.rpId,
+                        userName: displayUser,
+                        credentialID: credId,
+                        userHandle: userHandle,
+                        recordIdentifier: item.itemId
+                    )
+                }
+                let store = ASCredentialIdentityStore.shared
+                let state = await store.state()
+                guard state.isEnabled, currentGen() == expectedGen else { return }
+                if identities.isEmpty {
+                    try? await store.removeAllCredentialIdentities()
+                } else {
+                    try? await store.replaceCredentialIdentities(identities)
+                }
+            }
+        case let .saveSingle(
+            expectedGen,
+            rpId,
+            userName,
+            credentialId,
+            userHandle,
+            recordIdentifier,
+            currentGen,
+            completion
+        ):
+            defer { completion?() }
+            if #available(iOS 17.0, macOS 14.0, *) {
+                guard currentGen() == expectedGen else { return }
+                let identity = ASPasskeyCredentialIdentity(
+                    relyingPartyIdentifier: rpId,
+                    userName: userName.isEmpty ? rpId : userName,
+                    credentialID: credentialId,
+                    userHandle: userHandle,
+                    recordIdentifier: recordIdentifier
+                )
+                let store = ASCredentialIdentityStore.shared
+                let state = await store.state()
+                guard state.isEnabled, currentGen() == expectedGen else { return }
+                try? await store.saveCredentialIdentities([identity])
+            }
         }
     }
 }

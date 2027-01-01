@@ -517,6 +517,7 @@ pub(super) fn wipe_all_local_vault_artifacts(
     );
     wipe_biometric_directory(&guard.state_dir, profile_id, guard.store.as_ref());
     wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), true);
+    let _ = wipe_passkey_rp_tag_index(&guard.state_dir, profile_id, guard.store.as_ref(), true);
     let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
     let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
     let _ = guard.store.delete_secret(
@@ -766,4 +767,1090 @@ pub(super) fn enroll_biometric_internal(
         return Err(err);
     }
     Ok(())
+}
+
+impl CoyoteMobileVault {
+    /// Initializes a brand-new encrypted vault, seals its 512-bit Device Key and slot integrity
+    /// stamp inside [`MobileSecureStore`], registers it in `profiles.json`, optionally enrolls
+    /// biometric AutoFill, publishes the initial `512 KiB` blind pool when `initial_transport` is
+    /// provided, and returns the immutable 37-byte `CYQ1` Recovery Kit.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `master_password` - User's chosen Master Password.
+    /// * `device_label` - Human-readable mobile device label (e.g., `"iPhone"` or `"Pixel"`).
+    /// * `enroll_biometric` - Whether to immediately enroll a hardware-biometric AutoFill slot.
+    /// * `initial_transport` - Optional [`MobileBlindPoolTransport`] to seed the Vault Data Folder.
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultCreated)` carrying the `CYQ1` QR matrix and grouped code, or `Err(MobileVaultError)`.
+    pub(super) fn create_vault_impl(
+        &self,
+        master_password: String,
+        device_label: String,
+        enroll_biometric: bool,
+        initial_transport: Option<Box<dyn MobileBlindPoolTransport>>,
+    ) -> Result<MobileVaultCreated, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if let Some(dead_pid) = guard.active_profile_id
+            && !is_nonempty_regular_file(&guard.vault_path)
+        {
+            let _ = wipe_all_local_vault_artifacts(&mut guard, dead_pid);
+        }
+        let has_existing_active =
+            guard.active_profile_id.is_some() && is_nonempty_regular_file(&guard.vault_path);
+        drop(guard);
+        if has_existing_active {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "A local vault cache already exists in this container.".to_owned(),
+            });
+        }
+        self.create_vault_profile(
+            DEFAULT_MOBILE_PROFILE_NAME.to_owned(),
+            master_password,
+            device_label,
+            enroll_biometric,
+            initial_transport,
+        )
+    }
+
+    /// Creates a new named vault profile (up to `16` total profiles in `profiles.json`), seals a
+    /// per-profile 512-bit Device Key in [`MobileSecureStore`], optionally enrolls biometrics and
+    /// seeds `initial_transport` outside `self.inner`, and activates the new profile strictly after creation succeeds.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `display_name` - Profile display label (`1..=64` printable chars).
+    /// * `master_password` - User's chosen Master Password.
+    /// * `device_label` - Human-readable device label.
+    /// * `enroll_biometric` - Whether to immediately enroll a biometric split-secret slot.
+    /// * `initial_transport` - Optional [`MobileBlindPoolTransport`] to seed the Vault Data Folder.
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultCreated)` or `Err(MobileVaultError)`.
+    pub(super) fn create_vault_profile_impl(
+        &self,
+        display_name: String,
+        master_password: String,
+        device_label: String,
+        enroll_biometric: bool,
+        initial_transport: Option<Box<dyn MobileBlindPoolTransport>>,
+    ) -> Result<MobileVaultCreated, MobileVaultError> {
+        let clean_name = validate_profile_display_name(&display_name)?;
+        let pw_zero = Zeroizing::new(master_password);
+        validate_password_input(&pw_zero)?;
+        let clean_label = sanitize_label(&device_label, "Mobile Device");
+
+        let (state_dir, use_testing_kdf, store) = {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            let disk_reg = load_mobile_profile_registry(&guard.state_dir)?;
+            if disk_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+                });
+            }
+            (
+                guard.state_dir.clone(),
+                guard.use_testing_kdf,
+                Arc::clone(&guard.store),
+            )
+        };
+        let profile_id = Uuid::new_v4();
+        let target_vault_path = profile_vault_path(&state_dir, profile_id);
+        let dk_account = profile_device_key_account(profile_id);
+        if let Some(parent) = target_vault_path.parent() {
+            create_private_dir(parent)?;
+        }
+
+        let keyfile_factor = create_and_seal_device_key(store.as_ref(), &dk_account)?;
+        let kdf_params = make_human_kdf(use_testing_kdf)?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+
+        let mut vault = match Vault::init_with_enrollment(
+            &target_vault_path,
+            NewSlotEnrollment {
+                label: clean_label.clone(),
+                master_password: &secret_pw,
+                keyfile_factor: &keyfile_factor,
+                yubikey: None,
+                kdf_params,
+            },
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+                remove_sqlite_and_sidecars(&target_vault_path);
+                return Err(err.into());
+            }
+        };
+
+        let mut bio_ok = false;
+        if enroll_biometric {
+            bio_ok = enroll_biometric_internal(
+                &mut vault,
+                &state_dir,
+                profile_id,
+                store.as_ref(),
+                &secret_pw,
+                &keyfile_factor,
+                &clean_label,
+            )
+            .is_ok();
+        }
+
+        let post_create_result: Result<(_, _, String), MobileVaultError> = (|| {
+            if let Some(ref transport) = initial_transport {
+                let _ = sync_vault_with_transport(&mut vault, transport.as_ref())?;
+            }
+            sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &vault);
+            let seed = vault.recovery_seed()?;
+            let qr = seal_recovery_seed(&seed)?;
+            let channel_id = vault.sync_channel_id_hex()?;
+            Ok((seed, qr, channel_id))
+        })();
+        let (_seed, qr, channel_id) = match post_create_result {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                drop(vault);
+                wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+                let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+                let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+                remove_sqlite_and_sidecars(&target_vault_path);
+                return Err(err);
+            }
+        };
+        let fp = vault.public_key().short_fingerprint();
+        vault.set_defer_wal_checkpoint(true);
+
+        let mut guard = self.lock_inner()?;
+        let mut updated_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        if updated_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+            drop(vault);
+            wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+            let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+            });
+        }
+        updated_reg.profiles.push(MobileProfileEntry {
+            profile_id,
+            display_name: clean_name,
+            blind_channel_id: Some(channel_id.clone()),
+            last_opened_unix: current_unix_secs(),
+        });
+        updated_reg.active_profile_id = Some(profile_id);
+        if let Err(err) = save_mobile_profile_registry(&guard.state_dir, &updated_reg) {
+            drop(vault);
+            wipe_biometric_directory(&state_dir, profile_id, store.as_ref());
+            let _ = store.delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(err);
+        }
+
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        let _ = write_passkey_rp_tag_index(
+            &guard.state_dir,
+            profile_id,
+            guard.store.as_ref(),
+            &std::collections::BTreeSet::new(),
+        );
+        guard.registry = updated_reg;
+        guard.active_profile_id = Some(profile_id);
+        guard.vault_path = target_vault_path;
+        guard.in_process_velocity_instants.remove(&profile_id);
+        guard.guardian_claim_timers.clear();
+        guard.locked_by_harvest_guard = false;
+        guard.unlocked = Some(new_unlocked_state(vault, false));
+
+        Ok(MobileVaultCreated {
+            blind_channel_id: channel_id,
+            recovery_compact_code: qr.compact_code.clone(),
+            recovery_grouped_code: qr.grouped_code.clone(),
+            recovery_qr_size: u32::try_from(qr.qr_size).unwrap_or(41),
+            recovery_qr_modules: qr.qr_modules.clone(),
+            public_key_fingerprint: fp,
+            biometric_enrolled: bio_ok,
+        })
+    }
+
+    /// Connects this mobile device to an existing synced Vault Data Folder using the user's
+    /// immutable 37-byte `CYQ1` Recovery Kit and current Master Password, staging into a temporary
+    /// `.vault` cache first and refusing unauthenticated overwrite when an active local `.vault`
+    /// already exists.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `transport` - [`MobileBlindPoolTransport`] pointing at the user's Vault Data Folder.
+    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` Recovery Kit code.
+    /// * `master_password` - Current Master Password authenticating the Setup Capsule.
+    /// * `enroll_biometric` - Whether to immediately enroll a hardware-biometric AutoFill slot.
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` once bootstrapped and synchronized, or `Err(MobileVaultError)`.
+    pub(super) fn connect_vault_with_cyq1_impl(
+        &self,
+        transport: Box<dyn MobileBlindPoolTransport>,
+        recovery_qr_code: String,
+        master_password: String,
+        enroll_biometric: bool,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if let Some(dead_pid) = guard.active_profile_id
+            && !is_nonempty_regular_file(&guard.vault_path)
+        {
+            let _ = wipe_all_local_vault_artifacts(&mut guard, dead_pid);
+        }
+        let has_existing_active =
+            guard.active_profile_id.is_some() && is_nonempty_regular_file(&guard.vault_path);
+        drop(guard);
+        if has_existing_active {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "A local vault already exists on this device. Reset the existing vault after authenticating before pairing another folder.".to_owned(),
+            });
+        }
+        self.connect_vault_profile_with_cyq1(
+            DEFAULT_MOBILE_PROFILE_NAME.to_owned(),
+            transport,
+            recovery_qr_code,
+            master_password,
+            enroll_biometric,
+        )
+    }
+
+    /// Convenience wrapper around [`Self::connect_vault_with_cyq1`] accepting a local POSIX
+    /// directory path (for security-scoped folder mounts and tests).
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `data_dir_path` - Local Vault Data Folder path.
+    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+    /// * `master_password` - Current Master Password.
+    /// * `enroll_biometric` - Whether to enroll biometric AutoFill.
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+    pub(super) fn connect_vault_directory_with_cyq1_impl(
+        &self,
+        data_dir_path: String,
+        recovery_qr_code: String,
+        master_password: String,
+        enroll_biometric: bool,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let transport = DirectoryBlindPoolTransport::new(PathBuf::from(data_dir_path))?;
+        self.connect_vault_with_cyq1(
+            Box::new(transport),
+            recovery_qr_code,
+            master_password,
+            enroll_biometric,
+        )
+    }
+
+    /// Connects an existing Vault Data Folder using its immutable 37-byte `CYQ1` Recovery Kit +
+    /// Master Password and registers it as a new named mobile profile in `<state_dir>/profiles.json`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `display_name` - Profile display label (`1..=64` printable chars).
+    /// * `transport` - Platform [`MobileBlindPoolTransport`] pointing at the Vault Data Folder.
+    /// * `recovery_qr_code` - Scanned or pasted `CYQ1` code.
+    /// * `master_password` - Current Master Password.
+    /// * `enroll_biometric` - Whether to enroll a biometric split-secret slot.
+    ///
+    /// # Returns
+    /// * `Ok(MobileSyncReport)` or `Err(MobileVaultError)`.
+    pub(super) fn connect_vault_profile_with_cyq1_impl(
+        &self,
+        display_name: String,
+        transport: Box<dyn MobileBlindPoolTransport>,
+        recovery_qr_code: String,
+        master_password: String,
+        enroll_biometric: bool,
+    ) -> Result<MobileSyncReport, MobileVaultError> {
+        let clean_name = validate_profile_display_name(&display_name)?;
+        let qr_zero = Zeroizing::new(recovery_qr_code);
+        let pw_zero = Zeroizing::new(master_password);
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+
+        let (vaults_dir, use_testing_kdf) = {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            if guard.registry.profiles.len() >= MAX_MOBILE_PROFILES {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+                });
+            }
+            let dir = guard.state_dir.join("vaults");
+            (dir, guard.use_testing_kdf)
+        };
+        create_private_dir(&vaults_dir)?;
+
+        let recovery_seed =
+            open_recovery_qr(qr_zero.trim()).map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        let sync_root = derive_sync_root_key(recovery_seed.expose())?;
+        let channel_hex = blind_channel_id_hex(&sync_root, SYNC_OBJECT_BYTES_V1)?;
+        let capsule_frame = find_bootstrap_capsule_frame(
+            transport.as_ref(),
+            &channel_hex,
+            &sync_root,
+            pw_zero.as_bytes(),
+        )?;
+
+        let device_key_material = generate_keyfile_bytes()?;
+        let staged_trimmed = Zeroizing::new(device_key_material.trim_ascii().to_owned());
+        let staged_canonical = Zeroizing::new(format!("{}\n", staged_trimmed.as_str()));
+        let staged_factor = derive_keyfile_slices_factor(&[staged_canonical.as_bytes()])?;
+        let kdf_params = make_human_kdf(use_testing_kdf)?;
+        let staging_path = vaults_dir.join(format!(".bootstrap-{}.vault", Uuid::new_v4()));
+
+        let report = {
+            let mut staged_vault = match Vault::create_from_bootstrap_capsule(
+                &staging_path,
+                pw_zero.as_bytes(),
+                &recovery_seed,
+                &capsule_frame,
+                kdf_params,
+                &staged_factor,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    remove_sqlite_and_sidecars(&staging_path);
+                    return Err(err.into());
+                }
+            };
+            match sync_vault_with_transport(&mut staged_vault, transport.as_ref()) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    drop(staged_vault);
+                    remove_sqlite_and_sidecars(&staging_path);
+                    return Err(err);
+                }
+            }
+        };
+        remove_sidecars_only(&staging_path);
+        drop(staged_factor);
+
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let mut updated_reg = load_mobile_profile_registry(&guard.state_dir)?;
+        if updated_reg.profiles.len() >= MAX_MOBILE_PROFILES {
+            remove_sqlite_and_sidecars(&staging_path);
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Maximum of 16 local vault profiles reached.".to_owned(),
+            });
+        }
+        let profile_id = Uuid::new_v4();
+        let target_vault_path = profile_vault_path(&guard.state_dir, profile_id);
+        let dk_account = profile_device_key_account(profile_id);
+        if let Some(parent) = target_vault_path.parent() {
+            create_private_dir(parent)?;
+        }
+
+        if let Err(err) = fs::rename(&staging_path, &target_vault_path) {
+            remove_sqlite_and_sidecars(&staging_path);
+            return Err(MobileVaultError::Storage {
+                reason: err.to_string(),
+            });
+        }
+
+        let keyfile_factor = match seal_device_key_material(
+            guard.store.as_ref(),
+            &dk_account,
+            device_key_material.as_str(),
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                remove_sqlite_and_sidecars(&target_vault_path);
+                return Err(err);
+            }
+        };
+
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        let mut vault = Vault::open_with_factors(
+            &target_vault_path,
+            UnlockFactors {
+                master_password: &secret_pw,
+                keyfile_factor: &keyfile_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .map_err(|err| {
+            remove_sqlite_and_sidecars(&target_vault_path);
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account.clone());
+            MobileVaultError::from(err)
+        })?;
+
+        if enroll_biometric {
+            let _ = enroll_biometric_internal(
+                &mut vault,
+                &guard.state_dir,
+                profile_id,
+                guard.store.as_ref(),
+                &secret_pw,
+                &keyfile_factor,
+                "Mobile Biometrics",
+            );
+        }
+
+        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id, &vault);
+        let channel_id = vault.sync_channel_id_hex().ok();
+        vault.set_defer_wal_checkpoint(true);
+
+        updated_reg.profiles.push(MobileProfileEntry {
+            profile_id,
+            display_name: clean_name,
+            blind_channel_id: channel_id,
+            last_opened_unix: current_unix_secs(),
+        });
+        updated_reg.active_profile_id = Some(profile_id);
+        if let Err(err) = save_mobile_profile_registry(&guard.state_dir, &updated_reg) {
+            drop(vault);
+            wipe_biometric_directory(&guard.state_dir, profile_id, guard.store.as_ref());
+            let _ = guard
+                .store
+                .delete_secret(MOBILE_SLOT_KEY_SERVICE.to_owned(), dk_account);
+            let _ = wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id);
+            remove_sqlite_and_sidecars(&target_vault_path);
+            return Err(err);
+        }
+
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        let unlocked_state = new_unlocked_state(vault, false);
+        let _ = sync_passkey_rp_tag_index_from_state(
+            &guard.state_dir,
+            profile_id,
+            guard.store.as_ref(),
+            &unlocked_state,
+        );
+        guard.registry = updated_reg;
+        guard.active_profile_id = Some(profile_id);
+        guard.vault_path = target_vault_path;
+        guard.in_process_velocity_instants.remove(&profile_id);
+        guard.guardian_claim_timers.clear();
+        guard.locked_by_harvest_guard = false;
+        guard.unlocked = Some(unlocked_state);
+        Ok(report)
+    }
+
+    /// Removes local profile `profile_id` (and its local `.vault`, `.bio`, and OS keystore keys)
+    /// without deleting any remote cloud `data_dir` files. Requires Master Password + Device Key
+    /// authentication when the local `.vault` cache is intact, or `confirm_shredded_removal == true`
+    /// strictly when the local cache is missing or proven shredded/unopenable.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `profile_id` - Registered profile UUID string to delete locally.
+    /// * `master_password` - Optional Master Password required for intact profiles.
+    /// * `confirm_shredded_removal` - Required `true` when removing a shredded/missing profile.
+    ///
+    /// # Returns
+    /// * `Ok(())` once local artifacts are wiped and removed from `profiles.json`.
+    pub(super) fn delete_local_profile_impl(
+        &self,
+        profile_id: String,
+        master_password: Option<String>,
+        confirm_shredded_removal: bool,
+    ) -> Result<(), MobileVaultError> {
+        let pid = parse_uuid(&profile_id)?;
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        if !guard.registry.profiles.iter().any(|e| e.profile_id == pid) {
+            return Err(MobileVaultError::NotFound);
+        }
+        let target_vault_path = profile_vault_path(&guard.state_dir, pid);
+        let exists = is_nonempty_regular_file(&target_vault_path);
+        if !exists {
+            if !confirm_shredded_removal {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Confirm removal to delete a missing local profile.".to_owned(),
+                });
+            }
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                if let Some(ref prev) = guard.unlocked {
+                    prev.vault.flush_deferred_wal_checkpoint();
+                }
+            }
+            wipe_all_local_vault_artifacts(&mut guard, pid)?;
+            return Ok(());
+        }
+        let shredded = is_local_vault_shredded_or_unopenable(
+            &guard.state_dir,
+            pid,
+            guard.store.as_ref(),
+            &target_vault_path,
+        )?;
+        if shredded {
+            if !confirm_shredded_removal {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Confirm removal to clear a shredded local profile.".to_owned(),
+                });
+            }
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                if let Some(ref prev) = guard.unlocked {
+                    prev.vault.flush_deferred_wal_checkpoint();
+                }
+            }
+            wipe_all_local_vault_artifacts(&mut guard, pid)?;
+            return Ok(());
+        }
+        let pw_zero =
+            Zeroizing::new(master_password.ok_or(MobileVaultError::AuthenticationFailed)?);
+        if let Some(locator) = verify_mobile_distress_candidate(
+            &guard.state_dir,
+            pid,
+            guard.store.as_ref(),
+            &target_vault_path,
+            &pw_zero,
+        )? {
+            if guard.active_profile_id == Some(pid) {
+                self.bump_session_epoch();
+                guard.unlocked = None;
+                guard.locked_by_harvest_guard = false;
+                guard.guardian_claim_timers.clear();
+            }
+            guard.in_process_velocity_instants.remove(&pid);
+            let state_dir = guard.state_dir.clone();
+            let store = Arc::clone(&guard.store);
+            return Err(execute_verified_mobile_distress(
+                &state_dir,
+                pid,
+                store.as_ref(),
+                &target_vault_path,
+                &locator,
+            ));
+        }
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let keyfile_factor =
+            load_device_key_factor(guard.store.as_ref(), &profile_device_key_account(pid))?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        if guard.active_profile_id == Some(pid)
+            && let Some(ref active) = guard.unlocked
+        {
+            active
+                .vault
+                .verify_slot(UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                })
+                .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        } else {
+            let _ = Vault::open_with_factors(
+                &target_vault_path,
+                UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            )
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        }
+        if guard.active_profile_id == Some(pid) {
+            self.bump_session_epoch();
+            if let Some(ref prev) = guard.unlocked {
+                prev.vault.flush_deferred_wal_checkpoint();
+            }
+        }
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
+        Ok(())
+    }
+
+    /// Authenticates `current_master_password` + 512-bit Device Key (screening pre-slot for any
+    /// enrolled Distress PIN first) and resets the active local mobile profile without touching `data_dir`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `current_master_password` - Active human Master Password.
+    ///
+    /// # Returns
+    /// * `Ok(())` once local credentials and `.vault` are removed, or `Err(MobileVaultError)`.
+    pub(super) fn reset_local_vault_impl(
+        &self,
+        current_master_password: String,
+    ) -> Result<(), MobileVaultError> {
+        let pw_zero = Zeroizing::new(current_master_password);
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        let Some(pid) = guard.active_profile_id else {
+            return Ok(());
+        };
+        let target_vault_path = profile_vault_path(&guard.state_dir, pid);
+        if !is_nonempty_regular_file(&target_vault_path) {
+            return Err(MobileVaultError::NotFound);
+        }
+        screen_distress_quiescing_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let keyfile_factor =
+            load_device_key_factor(guard.store.as_ref(), &profile_device_key_account(pid))?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        if let Some(ref active) = guard.unlocked {
+            active
+                .vault
+                .verify_slot(UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                })
+                .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        } else {
+            let _ = Vault::open_with_factors(
+                &target_vault_path,
+                UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+            )
+            .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+        }
+        self.bump_session_epoch();
+        if let Some(ref prev) = guard.unlocked {
+            prev.vault.flush_deferred_wal_checkpoint();
+        }
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
+        Ok(())
+    }
+
+    /// Removes a post-Distress or provably unopenable active `.vault` cache **strictly** when
+    /// it exists on disk AND pre-authentication SQLite header/slot inspection +
+    /// [`MobileSecureStore`] checks prove its unlock headers, slots, or mandatory Device Key were
+    /// shredded/destroyed—failing closed with [`MobileVaultError::AuthenticationFailed`] on every
+    /// intact vault.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    ///
+    /// # Returns
+    /// * `Ok(())` once unbricked, `Err(MobileVaultError::NotFound)` if no active profile exists,
+    ///   or `Err(MobileVaultError::AuthenticationFailed)` if the vault is still intact.
+    pub(super) fn reset_shredded_local_vault_impl(&self) -> Result<(), MobileVaultError> {
+        let mut guard = self.lock_inner()?;
+        if guard.unlocked.is_some() {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let Some(pid) = guard.active_profile_id else {
+            return Err(MobileVaultError::NotFound);
+        };
+        let exists = fs::symlink_metadata(&guard.vault_path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+        if !exists {
+            return Err(MobileVaultError::NotFound);
+        }
+        let shredded = is_local_vault_shredded_or_unopenable(
+            &guard.state_dir,
+            pid,
+            guard.store.as_ref(),
+            &guard.vault_path,
+        )?;
+        if !shredded {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        self.bump_session_epoch();
+        wipe_all_local_vault_artifacts(&mut guard, pid)?;
+        Ok(())
+    }
+
+    /// Unlocks the local mobile vault using the user's Master Password + OS-sealed 512-bit Device
+    /// Key, screening pre-slot for any enrolled Emergency Distress PIN first without eagerly
+    /// hydrating `100k` item summaries.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `master_password` - Submitted Master Password (or Distress PIN under coercion).
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultStatus)` on unlock, or opaque `Err(MobileVaultError::AuthenticationFailed)`.
+    pub(super) fn unlock_with_password_impl(
+        &self,
+        master_password: String,
+    ) -> Result<MobileVaultStatus, MobileVaultError> {
+        let pw_zero = Zeroizing::new(master_password);
+        let mut guard = self.lock_inner()?;
+        sync_registry_from_disk_if_locked(&mut guard)?;
+        self.bump_session_epoch();
+        guard.unlocked = None;
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        if !is_nonempty_regular_file(&guard.vault_path) {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+
+        screen_distress_quiescing_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+
+        let keyfile_factor = load_device_key_factor(
+            guard.store.as_ref(),
+            &profile_device_key_account(profile_id),
+        )?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        let vault = Vault::open_with_factors(
+            &guard.vault_path,
+            UnlockFactors {
+                master_password: &secret_pw,
+                keyfile_factor: &keyfile_factor,
+                hardware_provider: None,
+                target_slot_id: None,
+            },
+        )
+        .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+
+        sync_or_wipe_authenticated_slot_stamp(guard.store.as_ref(), profile_id, &vault);
+        vault.set_defer_wal_checkpoint(true);
+        let _ = clear_harvest_lock_flag(&guard.state_dir, profile_id);
+        wipe_velocity_window(&guard.state_dir, profile_id, guard.store.as_ref(), false);
+        let unlocked_state = new_unlocked_state(vault, false);
+        if !profile_passkey_rp_tags_path(&guard.state_dir, profile_id).is_file() {
+            let _ = sync_passkey_rp_tag_index_from_state(
+                &guard.state_dir,
+                profile_id,
+                guard.store.as_ref(),
+                &unlocked_state,
+            );
+        }
+        guard.in_process_velocity_instants.remove(&profile_id);
+        guard.locked_by_harvest_guard = false;
+        guard.unlocked = Some(unlocked_state);
+        drop(guard);
+        self.status()
+    }
+
+    /// Enrolls a `< 20 MB` RAM hardware-biometric split-secret AutoFill slot after re-verifying
+    /// the human Master Password + 512-bit Device Key (revoking any previously enrolled biometric slot).
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `current_master_password` - Active human Master Password.
+    /// * `device_label` - Human-readable biometric slot label.
+    ///
+    /// # Returns
+    /// * `Ok(())` once enrolled, or `Err(MobileVaultError)`.
+    pub(super) fn enroll_biometric_autofill_impl(
+        &self,
+        current_master_password: String,
+        device_label: String,
+    ) -> Result<(), MobileVaultError> {
+        let pw_zero = Zeroizing::new(current_master_password);
+        let mut guard = self.lock_inner()?;
+        if guard.unlocked.is_none() {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        screen_distress_quiescing_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+        if pw_zero.is_empty() || pw_zero.len() > MAX_MOBILE_PASSWORD_BYTES {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let state_dir = guard.state_dir.clone();
+        let store = Arc::clone(&guard.store);
+        let keyfile_factor =
+            load_device_key_factor(store.as_ref(), &profile_device_key_account(profile_id))?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        let label = sanitize_label(&device_label, "Mobile Biometrics");
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        invalidate_stale_caches_pre_mutation(active);
+        enroll_biometric_internal(
+            &mut active.vault,
+            &state_dir,
+            profile_id,
+            store.as_ref(),
+            &secret_pw,
+            &keyfile_factor,
+            &label,
+        )?;
+        active.vault.flush_deferred_wal_checkpoint();
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
+        Ok(())
+    }
+
+    /// Revokes any enrolled hardware-biometric split-secret AutoFill slot and wipes its OS Keychain
+    /// / Keystore and `.bio` split-secret artifacts after re-verifying the human Master Password +
+    /// 512-bit Device Key.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `current_master_password` - Active human Master Password.
+    ///
+    /// # Returns
+    /// * `Ok(())` once revoked and verified wiped, or `Err(MobileVaultError)`.
+    pub(super) fn revoke_biometric_autofill_impl(
+        &self,
+        current_master_password: String,
+    ) -> Result<(), MobileVaultError> {
+        let pw_zero = Zeroizing::new(current_master_password);
+        let mut guard = self.lock_inner()?;
+        let (_secret_pw, keyfile_factor) =
+            verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &pw_zero)?;
+        let secret_pw = SecretString::from(pw_zero.as_str().to_owned());
+        let Some(profile_id) = guard.active_profile_id else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        let state_dir = guard.state_dir.clone();
+        let store = Arc::clone(&guard.store);
+        let Some(ref mut active) = guard.unlocked else {
+            return Err(MobileVaultError::AuthenticationFailed);
+        };
+        invalidate_stale_caches_pre_mutation(active);
+
+        let mut slot_ids = enrolled_biometric_slot_ids(&state_dir, profile_id);
+        for summary in active.vault.list_slots()? {
+            if summary.label.starts_with("biometric:") && !slot_ids.contains(&summary.slot_id) {
+                slot_ids.push(summary.slot_id);
+            }
+        }
+        for bio_slot_id in slot_ids {
+            let _ = active.vault.revoke_slot(
+                UnlockFactors {
+                    master_password: &secret_pw,
+                    keyfile_factor: &keyfile_factor,
+                    hardware_provider: None,
+                    target_slot_id: None,
+                },
+                &bio_slot_id,
+            );
+        }
+        active.vault.flush_deferred_wal_checkpoint();
+        sync_or_wipe_authenticated_slot_stamp(store.as_ref(), profile_id, &active.vault);
+        if !wipe_biometric_directory_verified(&state_dir, profile_id, store.as_ref()) {
+            return Err(MobileVaultError::Storage {
+                reason: "Failed to verify removal of local biometric split-secret artifacts."
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Unlocks the vault via the hardware-biometric split-secret slot (`19 MiB` RFC 9106 Argon2id
+    /// floor, `< 20 MB` Jetsam RAM for iOS `ASCredentialProviderViewController` and Android
+    /// `CoyoteAutofillService`) **without** eagerly loading `100k` item summaries, failing closed
+    /// if the persistent `harvest-lock.flag` requires a human Master Password unlock.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `prompt` - Localized OS biometric prompt string.
+    ///
+    /// # Returns
+    /// * `Ok(MobileVaultStatus)` on unlock, or `Err(MobileVaultError)`.
+    pub(super) fn unlock_with_biometric_fast_impl(
+        &self,
+        prompt: String,
+    ) -> Result<MobileVaultStatus, MobileVaultError> {
+        // Release `self.inner` before invoking the blocking OS biometric prompt so lifecycle
+        // lock calls (e.g., Android `onStop` -> `vault.lock()`) never deadlock with `BiometricPrompt`.
+        let (start_epoch, profile_id, state_dir, vault_path, store) = {
+            let mut guard = self.lock_inner()?;
+            sync_registry_from_disk_if_locked(&mut guard)?;
+            let Some(profile_id) = guard.active_profile_id else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            if guard.locked_by_harvest_guard || has_harvest_lock_flag(&guard.state_dir, profile_id)
+            {
+                self.bump_session_epoch();
+                guard.unlocked = None;
+                guard.locked_by_harvest_guard = true;
+                return Err(MobileVaultError::HarvestLocked);
+            }
+            self.bump_session_epoch();
+            let start_epoch = self.session_epoch.load(AtomicOrdering::SeqCst);
+            guard.unlocked = None;
+            if !is_nonempty_regular_file(&guard.vault_path) {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            (
+                start_epoch,
+                profile_id,
+                guard.state_dir.clone(),
+                guard.vault_path.clone(),
+                Arc::clone(&guard.store),
+            )
+        };
+        let (slot_id, os_half, file_factor) =
+            load_biometric_split_halves(&state_dir, profile_id, store.as_ref(), &prompt)?;
+        let vault = Vault::open_with_factors(
+            &vault_path,
+            UnlockFactors {
+                master_password: &os_half,
+                keyfile_factor: &file_factor,
+                hardware_provider: None,
+                target_slot_id: Some(slot_id),
+            },
+        )
+        .map_err(|_| MobileVaultError::AuthenticationFailed)?;
+
+        let mut guard = self.lock_inner()?;
+        if self.session_epoch.load(AtomicOrdering::SeqCst) != start_epoch
+            || guard.active_profile_id != Some(profile_id)
+            || guard.locked_by_harvest_guard
+            || has_harvest_lock_flag(&guard.state_dir, profile_id)
+        {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        vault.set_defer_wal_checkpoint(true);
+        guard.unlocked = Some(new_unlocked_state(vault, true));
+        drop(guard);
+        self.status()
+    }
+
+    /// Enrolls an Emergency Distress PIN after re-verifying the current Master Password + Device Key.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `current_master_password` - Active human Master Password.
+    /// * `distress_pin` - New Emergency Distress PIN (`>= 8` chars, distinct from Master Password).
+    ///
+    /// # Returns
+    /// * `Ok(())` or `Err(MobileVaultError)`.
+    pub(super) fn set_distress_pin_impl(
+        &self,
+        current_master_password: String,
+        distress_pin: String,
+    ) -> Result<(), MobileVaultError> {
+        let cur_zero = Zeroizing::new(current_master_password);
+        let pin_zero = Zeroizing::new(distress_pin);
+        let mut guard = self.lock_inner()?;
+        let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
+
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
+        let state_dir = guard.state_dir.clone();
+        let vault_path = guard.vault_path.clone();
+        let store = Arc::clone(&guard.store);
+        let use_test_kdf = guard.use_testing_kdf;
+
+        let kdf = make_human_kdf(use_test_kdf)?;
+        let enroll_res = enroll_mobile_distress_pin(
+            &state_dir,
+            profile_id,
+            store.as_ref(),
+            &vault_path,
+            cur_zero.as_str(),
+            pin_zero.as_str(),
+            kdf,
+        );
+        if let Some(ref mut active) = guard.unlocked {
+            active.distress_configured_cache = match enroll_res {
+                Ok(()) => Some(true),
+                Err(_) => None,
+            };
+        }
+        enroll_res
+    }
+
+    /// Verifies a remembered Emergency Distress PIN on an active **unlocked** session in a
+    /// rate-limited (`5` per `60s`), non-destructive check that NEVER triggers Distress shredding
+    /// or locks the vault.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `candidate_pin` - Remembered Distress PIN candidate to test.
+    ///
+    /// # Returns
+    /// * `Ok(true)` if `candidate_pin` matches the enrolled Distress PIN, `Ok(false)` otherwise,
+    ///   or `Err(MobileVaultError)` if locked or rate-limited.
+    pub(super) fn verify_distress_pin_impl(
+        &self,
+        candidate_pin: String,
+    ) -> Result<bool, MobileVaultError> {
+        let pin_zero = Zeroizing::new(candidate_pin);
+        let mut guard = self.lock_inner()?;
+        if guard.unlocked.is_none() {
+            return Err(MobileVaultError::AuthenticationFailed);
+        }
+        let now = Instant::now();
+        while let Some(&front) = guard.verify_distress_attempts.front() {
+            if now.saturating_duration_since(front) > VERIFY_DISTRESS_WINDOW {
+                guard.verify_distress_attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.verify_distress_attempts.len() >= VERIFY_DISTRESS_MAX_ATTEMPTS {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Too many Distress PIN verification attempts. Wait 60 seconds and retry."
+                    .to_owned(),
+            });
+        }
+        guard.verify_distress_attempts.push_back(now);
+
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
+        let state_dir = guard.state_dir.clone();
+        let vault_path = guard.vault_path.clone();
+        let store = Arc::clone(&guard.store);
+        let matched = verify_mobile_distress_candidate(
+            &state_dir,
+            profile_id,
+            store.as_ref(),
+            &vault_path,
+            &pin_zero,
+        )?;
+        Ok(matched.is_some())
+    }
+
+    /// Clears any enrolled Emergency Distress PIN after re-verifying the current Master Password.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `current_master_password` - Active human Master Password.
+    ///
+    /// # Returns
+    /// * `Ok(())` or `Err(MobileVaultError)`.
+    pub(super) fn clear_distress_pin_impl(
+        &self,
+        current_master_password: String,
+    ) -> Result<(), MobileVaultError> {
+        let cur_zero = Zeroizing::new(current_master_password);
+        let mut guard = self.lock_inner()?;
+        let _ = verify_human_step_up_on_guard(&mut guard, &self.session_epoch, &cur_zero)?;
+
+        let profile_id = guard
+            .active_profile_id
+            .ok_or(MobileVaultError::AuthenticationFailed)?;
+        let state_dir = guard.state_dir.clone();
+        let vault_path = guard.vault_path.clone();
+        let store = Arc::clone(&guard.store);
+        clear_mobile_distress_pin(&state_dir, profile_id, store.as_ref(), &vault_path)?;
+        if let Some(ref mut active) = guard.unlocked {
+            active.distress_configured_cache = Some(false);
+        }
+        Ok(())
+    }
 }

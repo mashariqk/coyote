@@ -118,7 +118,9 @@ fn read_module_tree_lf(root_file: PathBuf, subdir: PathBuf) -> String {
         let mut sub_files = rust_files(&subdir);
         sub_files.sort();
         for p in sub_files {
-            parts.push(read_lf(&p));
+            if p != root_file {
+                parts.push(read_lf(&p));
+            }
         }
     }
     parts.join("\n")
@@ -779,7 +781,11 @@ fn test_daemon_desktop_and_frontend_guardrails() {
         !sync_transport_source.contains("pub fn read_object_prefix"),
         "read_object_prefix must not be pub in sync_transport.rs"
     );
-    let cli_source = read_lf(root.join("crates/vault-cli/src/main.rs"));
+    let cli_root = read_lf(root.join("crates/vault-cli/src/main.rs"));
+    let cli_source = read_module_tree_lf(
+        root.join("crates/vault-cli/src/main.rs"),
+        root.join("crates/vault-cli/src"),
+    );
     assert!(!cli_source.contains("fn resolve_with_existing_ancestor"));
     let bridge = read_module_tree_lf(
         root.join("apps/coyote-desktop/src-tauri/src/lib.rs"),
@@ -794,7 +800,7 @@ fn test_daemon_desktop_and_frontend_guardrails() {
             "vault-daemon-bin",
             read_lf(root.join("crates/vault-daemon/src/main.rs")),
         ),
-        ("vault-cli", cli_source.clone()),
+        ("vault-cli", cli_root.clone()),
         ("vault-nm-host", nm_host_lib.clone()),
         (
             "vault-nm-host-bin",
@@ -1710,7 +1716,10 @@ fn test_antigravity_context_architecture_and_loader_invariants() {
         root.join("crates/vault-daemon/src/ipc.rs"),
         root.join("crates/vault-daemon/src/ipc"),
     );
-    let cli_main = read_lf(root.join("crates/vault-cli/src/main.rs"));
+    let cli_main = read_module_tree_lf(
+        root.join("crates/vault-cli/src/main.rs"),
+        root.join("crates/vault-cli/src"),
+    );
     assert!(
         daemon_biometrics.contains("pub fn create_new_external_user_file_sync(")
             && daemon_biometrics.contains("pub fn should_tolerate_windows_icacls_exit_code(")
@@ -2036,7 +2045,13 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             .replace('\\', "/");
         let js_src = read_lf(&js_path);
         let js_lines: Vec<&str> = js_src.lines().collect();
-        if js_path.parent() == Some(modules_dir.as_path()) {
+        if js_path == root.join("apps/coyote-desktop/ui/app.js") {
+            assert!(
+                js_lines.len() <= 4_500,
+                "{rel_js} root length {} exceeds 4,500-line ceiling",
+                js_lines.len()
+            );
+        } else if js_path.parent() == Some(modules_dir.as_path()) {
             assert!(
                 js_lines.len() <= 3_500,
                 "{rel_js} submodule length {} exceeds 3,500-line ceiling",
@@ -2197,7 +2212,10 @@ fn test_all_files_and_non_test_methods_carry_structured_documentation() {
             && !worker_src.contains("run_command_with_timeout_bounded("),
         "archive_worker.rs must stream child stdout directly and canonicalize current_exe()"
     );
-    let cli_main_src = read_lf(root.join("crates/vault-cli/src/main.rs"));
+    let cli_main_src = read_module_tree_lf(
+        root.join("crates/vault-cli/src/main.rs"),
+        root.join("crates/vault-cli/src"),
+    );
     assert!(
         cli_main_src.contains("maybe_run_internal_archive_worker_from_args()")
             && cli_main_src.contains("--internal-parse-archive"),

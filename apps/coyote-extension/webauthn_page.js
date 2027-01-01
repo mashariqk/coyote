@@ -34,6 +34,29 @@
   const REQUEST_TIMEOUT_MS = 120_000;
   const origCreate = globalThis.navigator.credentials.create.bind(globalThis.navigator.credentials);
   const origGet = globalThis.navigator.credentials.get.bind(globalThis.navigator.credentials);
+  const objectCreate = Object.create;
+  const objectDefineProperties = Object.defineProperties;
+  const objectEntries = Object.entries;
+  const defaultObjectProto = Object.prototype;
+  // Snapshot native WebIDL prototypes at `document_start` before page scripts execute.
+  const nativePublicKeyCredentialProto =
+    typeof globalThis.PublicKeyCredential === "function" &&
+    globalThis.PublicKeyCredential.prototype &&
+    typeof globalThis.PublicKeyCredential.prototype === "object"
+      ? globalThis.PublicKeyCredential.prototype
+      : defaultObjectProto;
+  const nativeAttestationResponseProto =
+    typeof globalThis.AuthenticatorAttestationResponse === "function" &&
+    globalThis.AuthenticatorAttestationResponse.prototype &&
+    typeof globalThis.AuthenticatorAttestationResponse.prototype === "object"
+      ? globalThis.AuthenticatorAttestationResponse.prototype
+      : defaultObjectProto;
+  const nativeAssertionResponseProto =
+    typeof globalThis.AuthenticatorAssertionResponse === "function" &&
+    globalThis.AuthenticatorAssertionResponse.prototype &&
+    typeof globalThis.AuthenticatorAssertionResponse.prototype === "object"
+      ? globalThis.AuthenticatorAssertionResponse.prototype
+      : defaultObjectProto;
   const pending = new Map();
 
   function bytesToBase64Url(input) {
@@ -172,6 +195,20 @@
     handler(event.data);
   });
 
+  function defineWebIdlProps(target, descriptors) {
+    const props = objectCreate(null);
+    for (const [key, value] of objectEntries(descriptors)) {
+      const desc = objectCreate(null);
+      desc.value = value;
+      desc.enumerable = true;
+      desc.configurable = true;
+      desc.writable = false;
+      props[key] = desc;
+    }
+    objectDefineProperties(target, props);
+    return target;
+  }
+
   function buildAttestationCredential(data) {
     const rawId = base64UrlToBuffer(data.credential_id_b64url);
     const clientDataJSON = base64UrlToBuffer(data.client_data_json_b64url);
@@ -179,15 +216,15 @@
     const authenticatorData = base64UrlToBuffer(data.authenticator_data_b64url);
     const publicKeyCose = base64UrlToBuffer(data.public_key_cose_b64url);
     const coseAlg = data.algorithm === "eddsa" ? -8 : -7;
-    const response = {
+    const response = defineWebIdlProps(objectCreate(nativeAttestationResponseProto), {
       clientDataJSON,
       attestationObject,
       getAuthenticatorData: () => authenticatorData,
       getPublicKey: () => publicKeyCose,
       getPublicKeyAlgorithm: () => coseAlg,
       getTransports: () => ["internal", "hybrid"],
-    };
-    return {
+    });
+    return defineWebIdlProps(objectCreate(nativePublicKeyCredentialProto), {
       id: data.credential_id_b64url,
       rawId,
       type: "public-key",
@@ -209,7 +246,7 @@
         },
         clientExtensionResults: {},
       }),
-    };
+    });
   }
 
   function buildAssertionCredential(data) {
@@ -218,13 +255,13 @@
     const authenticatorData = base64UrlToBuffer(data.authenticator_data_b64url);
     const signature = base64UrlToBuffer(data.signature_b64url);
     const userHandle = data.user_handle_b64url ? base64UrlToBuffer(data.user_handle_b64url) : null;
-    const response = {
+    const response = defineWebIdlProps(objectCreate(nativeAssertionResponseProto), {
       clientDataJSON,
       authenticatorData,
       signature,
       userHandle,
-    };
-    return {
+    });
+    return defineWebIdlProps(objectCreate(nativePublicKeyCredentialProto), {
       id: data.credential_id_b64url,
       rawId,
       type: "public-key",
@@ -244,7 +281,7 @@
         },
         clientExtensionResults: {},
       }),
-    };
+    });
   }
 
   globalThis.navigator.credentials.create = async function coyoteCredentialsCreate(options) {
@@ -296,11 +333,18 @@
       return origGet(options);
     }
     const pk = options.publicKey;
-    const allowCredentialIds = Array.isArray(pk.allowCredentials)
-      ? pk.allowCredentials
+    const rawAllow = Array.isArray(pk.allowCredentials) ? pk.allowCredentials : null;
+    if (rawAllow && rawAllow.length > 64) {
+      return origGet(options);
+    }
+    const allowCredentialIds = rawAllow
+      ? rawAllow
           .map((c) => bytesToBase64Url(c?.id))
-          .filter((s) => s.length > 0 && s.length <= 128)
+          .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(","))
       : [];
+    if (rawAllow && rawAllow.length > 0 && allowCredentialIds.length === 0) {
+      return origGet(options);
+    }
     const reply = await callContentBridge(
       "get",
       {

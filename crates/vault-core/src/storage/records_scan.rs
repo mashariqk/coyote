@@ -1008,6 +1008,10 @@ pub(super) fn build_item_summary(
             .as_ref()
             .map(|pk| pk.credential_id_b64url.clone()),
         passkey_user_name: record.passkey.as_ref().map(|pk| pk.user_name.clone()),
+        passkey_user_handle_b64url: record
+            .passkey
+            .as_ref()
+            .map(|pk| pk.user_handle_b64url.clone()),
         folder_id: record.folder_id,
         attachment_count,
         attachment_bytes,

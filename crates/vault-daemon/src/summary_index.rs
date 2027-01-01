@@ -1942,6 +1942,7 @@ impl VaultSummaryIndex {
                 passkey_rp_id: entry.summary.passkey_rp_id.clone(),
                 passkey_credential_id_b64url: entry.summary.passkey_credential_id_b64url.clone(),
                 passkey_user_name: entry.summary.passkey_user_name.clone(),
+                passkey_user_handle_b64url: None,
             });
         }
         out
@@ -2776,6 +2777,7 @@ mod tests {
             passkey_rp_id: None,
             passkey_credential_id_b64url: None,
             passkey_user_name: None,
+            passkey_user_handle_b64url: None,
             folder_id: None,
             attachment_count: 0,
             attachment_bytes: 0,

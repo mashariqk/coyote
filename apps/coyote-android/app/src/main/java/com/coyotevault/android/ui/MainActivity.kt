@@ -8,6 +8,7 @@
 package com.coyotevault.android.ui
 
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.ManagedActivityResultLauncher
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.coyotevault.android.autofill.PasskeyUnlockHandoffLease
 import com.coyotevault.android.security.AndroidKeystoreStore
 import com.coyotevault.android.security.SensitiveClipboard
 import com.coyotevault.android.sync.SafBlindPoolTransport
@@ -123,6 +125,9 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         AndroidKeystoreStore.attachForegroundActivity(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PasskeyUnlockHandoffLease.revokeAndLock()
+        }
         if (!viewModel.isExternalDocumentPickerActive()) {
             viewModel.refresh()
         }

@@ -19,9 +19,11 @@ import android.os.CancellationSignal
 import android.os.SystemClock
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
+import android.service.autofill.Field
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.Presentations
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
@@ -53,6 +55,9 @@ class CoyoteAutofillService : AutofillService() {
         }
 
         val vault = CoyoteVaultRuntime.get(applicationContext)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PasskeyUnlockHandoffLease.revokeAndLock()
+        }
         try {
             val st = vault.status()
             if (!st.vaultExists) {
@@ -89,7 +94,23 @@ class CoyoteAutofillService : AutofillService() {
                     setTextViewText(android.R.id.text1, label)
                 }
                 val responseBuilder = FillResponse.Builder()
-                    .setAuthentication(autofillIds, pendingIntent.intentSender, authPresentation)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val presentations = Presentations.Builder()
+                        .setMenuPresentation(authPresentation)
+                        .build()
+                    responseBuilder.setAuthentication(
+                        autofillIds,
+                        pendingIntent.intentSender,
+                        presentations,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    responseBuilder.setAuthentication(
+                        autofillIds,
+                        pendingIntent.intentSender,
+                        authPresentation,
+                    )
+                }
                 attachSaveInfo(responseBuilder, resolved)
                 callback.onSuccess(responseBuilder.build())
                 return
@@ -130,11 +151,28 @@ class CoyoteAutofillService : AutofillService() {
                 }
                 val datasetBuilder = Dataset.Builder()
                     .setAuthentication(datasetPendingIntent.intentSender)
-                resolved.usernameId?.let { uid ->
-                    datasetBuilder.setValue(uid, null, presentation)
-                }
-                resolved.passwordId?.let { pid ->
-                    datasetBuilder.setValue(pid, null, presentation)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val presentations = Presentations.Builder()
+                        .setMenuPresentation(presentation)
+                        .build()
+                    val field = Field.Builder()
+                        .setPresentations(presentations)
+                        .build()
+                    resolved.usernameId?.let { uid ->
+                        datasetBuilder.setField(uid, field)
+                    }
+                    resolved.passwordId?.let { pid ->
+                        datasetBuilder.setField(pid, field)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    resolved.usernameId?.let { uid ->
+                        datasetBuilder.setValue(uid, null, presentation)
+                    }
+                    @Suppress("DEPRECATION")
+                    resolved.passwordId?.let { pid ->
+                        datasetBuilder.setValue(pid, null, presentation)
+                    }
                 }
                 responseBuilder.addDataset(datasetBuilder.build())
                 addedDatasets += 1
@@ -166,6 +204,9 @@ class CoyoteAutofillService : AutofillService() {
         val username = resolved.usernameValue.orEmpty().trim()
 
         val vault = CoyoteVaultRuntime.get(applicationContext)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PasskeyUnlockHandoffLease.revokeAndLock()
+        }
         try {
             val st = vault.status()
             if (!st.vaultExists) {

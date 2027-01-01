@@ -230,4 +230,154 @@ class BrowserSignerVerificationTest {
             ),
         )
     }
+
+    @Test
+    fun credential_provider_begin_get_strategy_prevents_hijacking_unmatched_and_uninitialized_sites() {
+        // 1. No vault configured -> EMPTY (never advertise passkeys before setup).
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.EMPTY,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = false,
+                unlocked = false,
+                lockedByHarvestGuard = false,
+                hasMatchingUnlockedCandidates = true,
+                mayHaveLockedPasskeyForRp = true,
+            ),
+        )
+        // 2. Locked with no Keystore-HMAC RP tag match -> EMPTY (zero hijacking).
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.EMPTY,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = true,
+                unlocked = false,
+                lockedByHarvestGuard = false,
+                hasMatchingUnlockedCandidates = false,
+                mayHaveLockedPasskeyForRp = false,
+            ),
+        )
+        // 3. Locked with Keystore-HMAC RP tag match -> LOCKED_AUTH_ACTION.
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.LOCKED_AUTH_ACTION,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = true,
+                unlocked = false,
+                lockedByHarvestGuard = false,
+                hasMatchingUnlockedCandidates = false,
+                mayHaveLockedPasskeyForRp = true,
+            ),
+        )
+        // 4. Unlocked with matching passkeys -> UNLOCKED_ENTRIES.
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.UNLOCKED_ENTRIES,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = true,
+                unlocked = true,
+                lockedByHarvestGuard = false,
+                hasMatchingUnlockedCandidates = true,
+                mayHaveLockedPasskeyForRp = false,
+            ),
+        )
+        // 5. Unlocked with zero matching passkeys -> EMPTY.
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.EMPTY,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = true,
+                unlocked = true,
+                lockedByHarvestGuard = false,
+                hasMatchingUnlockedCandidates = false,
+                mayHaveLockedPasskeyForRp = true,
+            ),
+        )
+        // 6. Harvest-locked with RP tag match -> LOCKED_AUTH_ACTION (forces Master Password unlock).
+        assertEquals(
+            CoyoteCredentialProviderService.BeginGetStrategy.LOCKED_AUTH_ACTION,
+            CoyoteCredentialProviderService.decideBeginGetStrategy(
+                vaultExists = true,
+                unlocked = true,
+                lockedByHarvestGuard = true,
+                hasMatchingUnlockedCandidates = true,
+                mayHaveLockedPasskeyForRp = true,
+            ),
+        )
+    }
+
+    @Test
+    fun credential_provider_allow_credentials_validator_fails_closed_on_oversized_or_unusable_lists() {
+        // Discoverable request (absent or empty allowCredentials) -> emptyList().
+        assertEquals(
+            emptyList<String>(),
+            CoyoteCredentialProviderService.validateAllowCredentialIds(
+                hadNonEmptyArray = false,
+                totalCount = 0,
+                rawIds = emptyList(),
+            ),
+        )
+        // Normal valid Coyote-sized credential IDs -> retained verbatim.
+        assertEquals(
+            listOf("cred-1", "cred-2"),
+            CoyoteCredentialProviderService.validateAllowCredentialIds(
+                hadNonEmptyArray = true,
+                totalCount = 2,
+                rawIds = listOf("cred-1", "cred-2"),
+            ),
+        )
+        // Non-empty allowCredentials containing ONLY > 128-char external/hardware IDs MUST fail
+        // closed (`null`), NEVER widening to `emptyList()` (discoverable match-all).
+        assertEquals(
+            null,
+            CoyoteCredentialProviderService.validateAllowCredentialIds(
+                hadNonEmptyArray = true,
+                totalCount = 1,
+                rawIds = listOf("a".repeat(256)),
+            ),
+        )
+        // > 64 allowCredentials entries -> fail closed (`null`).
+        assertEquals(
+            null,
+            CoyoteCredentialProviderService.validateAllowCredentialIds(
+                hadNonEmptyArray = true,
+                totalCount = 65,
+                rawIds = List(65) { "cred-$it" },
+            ),
+        )
+        // Mixed list (one external 256-char ID + one valid Coyote ID) -> retains only valid Coyote ID.
+        assertEquals(
+            listOf("coyote-id"),
+            CoyoteCredentialProviderService.validateAllowCredentialIds(
+                hadNonEmptyArray = true,
+                totalCount = 2,
+                rawIds = listOf("x".repeat(256), "coyote-id"),
+            ),
+        )
+        // `excludeCredentials` skips external >128-char hardware-key IDs (returning emptyList()
+        // when all excluded IDs are external) while still failing closed on >64 or blank/NUL IDs.
+        assertEquals(
+            emptyList<String>(),
+            CoyoteCredentialProviderService.validateExcludeCredentialIds(
+                totalCount = 1,
+                rawIds = listOf("y".repeat(200)),
+            ),
+        )
+        assertEquals(
+            listOf("coyote-id"),
+            CoyoteCredentialProviderService.validateExcludeCredentialIds(
+                totalCount = 2,
+                rawIds = listOf("y".repeat(200), "coyote-id"),
+            ),
+        )
+        assertEquals(
+            null,
+            CoyoteCredentialProviderService.validateExcludeCredentialIds(
+                totalCount = 65,
+                rawIds = List(65) { "cred-$it" },
+            ),
+        )
+        assertEquals(
+            null,
+            CoyoteCredentialProviderService.validateExcludeCredentialIds(
+                totalCount = 1,
+                rawIds = listOf("bad,id"),
+            ),
+        )
+    }
 }

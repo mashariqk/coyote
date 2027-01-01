@@ -1666,6 +1666,8 @@ pub struct CloudSyncMergeReport {
     pub imported_files: usize,
     pub pending_files: usize,
     pub applied_frames: usize,
+    pub added_active_passkey_rps: BTreeSet<String>,
+    pub removed_active_passkey: bool,
 }
 
 /// Decrypted 16-byte locator descriptor from bytes `32..64` of a sharded sync object.

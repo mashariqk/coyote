@@ -946,6 +946,15 @@ pub fn publish_emergency_cutover_channel(
     }
 }
 
+/// Exact `O(|delta|)` active passkey RP delta observed across inbound sync merges so mobile
+/// callers update `passkey-rp-tags-<profile_id>.bin` without rescanning `100,000` rows on
+/// non-passkey syncs and without missing updates when a later outbound upload fails.
+#[derive(Debug, Default)]
+pub struct PasskeyRpSyncDelta {
+    pub added_rps: BTreeSet<String>,
+    pub removed_any: bool,
+}
+
 /// Synchronizes `vault` bi-directionally against `transport` when the caller already owns `vault`
 /// exclusively (e.g., staged bootstrap or vault initialization).
 ///
@@ -962,7 +971,13 @@ pub fn sync_vault_with_transport(
     let mut with_vault =
         |step: &mut dyn FnMut(&mut Vault) -> Result<(), MobileVaultError>| step(vault);
     let check_preempted = || Ok(());
-    sync_vault_with_transport_preemptible(&mut with_vault, &check_preempted, transport)
+    let mut rp_delta = PasskeyRpSyncDelta::default();
+    sync_vault_with_transport_preemptible(
+        &mut with_vault,
+        &check_preempted,
+        transport,
+        &mut rp_delta,
+    )
 }
 
 /// Mutable step closure executed briefly under the controller lock against [`Vault`].
@@ -1123,6 +1138,7 @@ pub fn publish_shared_revocation_bundle_preemptible(
 /// * `with_vault` - Step-scoped mutable [`Vault`] accessor bound to `session_epoch`.
 /// * `check_preempted` - Cooperative preemption callback checked around every `transport` call.
 /// * `transport` - Platform [`MobileBlindPoolTransport`] (directory, iCloud, or Android SAF tree).
+/// * `rp_delta` - Accumulator recording exact `O(|delta|)` active passkey RP changes before any outbound step.
 ///
 /// # Returns
 /// * `Ok(MobileSyncReport)` summarizing pulled, merged, pushed, and chaff objects, or `Err(MobileVaultError)`.
@@ -1130,6 +1146,7 @@ pub fn sync_vault_with_transport_preemptible(
     with_vault: &mut PreemptibleVaultRunner<'_>,
     check_preempted: &PreemptCheckFn<'_>,
     transport: &dyn MobileBlindPoolTransport,
+    rp_delta: &mut PasskeyRpSyncDelta,
 ) -> Result<MobileSyncReport, MobileVaultError> {
     let channel_hex = run_vault_step(with_vault, |vault| Ok(vault.sync_channel_id_hex()?))?;
     let mut report = MobileSyncReport {
@@ -1167,6 +1184,7 @@ pub fn sync_vault_with_transport_preemptible(
         &disk_ids,
         None,
         &mut report,
+        rp_delta,
     )?;
 
     // 4. Materialize pending `0x04` CAS files and zero-byte/stale `pending_file_manifests`.
@@ -1185,6 +1203,7 @@ pub fn sync_vault_with_transport_preemptible(
         check_preempted,
         transport,
         &mut report,
+        rp_delta,
     )?;
 
     // 6. Push local dirty personal deltas (`0x02`) and CAS attachment slices (`0x04`).
@@ -1261,6 +1280,7 @@ pub fn sync_vault_with_transport_preemptible(
 /// * `check_preempted` - Cooperative preemption callback checked around every `transport` call.
 /// * `transport` - Platform [`MobileBlindPoolTransport`].
 /// * `max_new_shards` - Requested upper bound on newly pulled personal shards (`1..=16`).
+/// * `rp_delta` - Accumulator recording exact `O(|delta|)` active passkey RP changes.
 ///
 /// # Returns
 /// * `Ok(MobileSyncReport)` summarizing newly pulled and merged shards, or `Err(MobileVaultError)`.
@@ -1269,6 +1289,7 @@ pub fn autofill_quick_sync_preemptible(
     check_preempted: &PreemptCheckFn<'_>,
     transport: &dyn MobileBlindPoolTransport,
     max_new_shards: usize,
+    rp_delta: &mut PasskeyRpSyncDelta,
 ) -> Result<MobileSyncReport, MobileVaultError> {
     let channel_hex = run_vault_step(with_vault, |vault| Ok(vault.sync_channel_id_hex()?))?;
     let mut report = MobileSyncReport {
@@ -1286,6 +1307,7 @@ pub fn autofill_quick_sync_preemptible(
         &disk_ids,
         Some(cap),
         &mut report,
+        rp_delta,
     )?;
     Ok(report)
 }
@@ -1414,6 +1436,7 @@ fn unlink_retired_emergency_capsules_preemptible(
 ///
 /// # Returns
 /// * `Ok(())` or `Err(MobileVaultError)`.
+#[allow(clippy::too_many_arguments)]
 fn pull_personal_frames_streaming_preemptible(
     with_vault: &mut PreemptibleVaultRunner<'_>,
     check_preempted: &PreemptCheckFn<'_>,
@@ -1422,6 +1445,7 @@ fn pull_personal_frames_streaming_preemptible(
     disk_ids: &[[u8; 16]],
     max_new_shards: Option<usize>,
     report: &mut MobileSyncReport,
+    rp_delta: &mut PasskeyRpSyncDelta,
 ) -> Result<(), MobileVaultError> {
     let (channel_secrets, known_structured, applied_ops, ignored_ids, local_chaff) =
         run_vault_step(with_vault, |vault| {
@@ -1508,7 +1532,7 @@ fn pull_personal_frames_streaming_preemptible(
         }
         if freshly_queued >= MOBILE_STREAM_BATCH_FRAMES {
             run_vault_step(with_vault, |vault| {
-                merge_personal_batch(vault, &mut batch_frames, report)
+                merge_personal_batch(vault, &mut batch_frames, report, rp_delta)
             })?;
             freshly_queued = 0;
         }
@@ -1522,7 +1546,7 @@ fn pull_personal_frames_streaming_preemptible(
     }
     if freshly_queued > 0 {
         run_vault_step(with_vault, |vault| {
-            merge_personal_batch(vault, &mut batch_frames, report)
+            merge_personal_batch(vault, &mut batch_frames, report, rp_delta)
         })?;
     }
     Ok(())
@@ -1603,6 +1627,7 @@ fn sync_inbound_shared_folders_preemptible(
     check_preempted: &PreemptCheckFn<'_>,
     transport: &dyn MobileBlindPoolTransport,
     report: &mut MobileSyncReport,
+    rp_delta: &mut PasskeyRpSyncDelta,
 ) -> Result<BTreeSet<Uuid>, MobileVaultError> {
     let descriptors = run_vault_step(with_vault, |vault| {
         let mut out = Vec::new();
@@ -1735,6 +1760,10 @@ fn sync_inbound_shared_folders_preemptible(
                             local_epoch = local_epoch.max(object.bundle.key_epoch);
                             let delta_changed = merge_rep.inserted.saturating_add(merge_rep.merged);
                             changed_items = changed_items.saturating_add(delta_changed);
+                            rp_delta
+                                .added_rps
+                                .extend(merge_rep.added_active_passkey_rps);
+                            rp_delta.removed_any |= merge_rep.removed_active_passkey;
                         }
                         Err(
                             VaultError::AuthenticationFailed
@@ -2128,7 +2157,8 @@ fn pull_personal_frames_streaming(
             newly_ignored.clear();
         }
         if freshly_queued >= MOBILE_STREAM_BATCH_FRAMES {
-            merge_personal_batch(vault, &mut batch_frames, report)?;
+            let mut ignored_rp_delta = PasskeyRpSyncDelta::default();
+            merge_personal_batch(vault, &mut batch_frames, report, &mut ignored_rp_delta)?;
             freshly_queued = 0;
         }
     }
@@ -2137,7 +2167,8 @@ fn pull_personal_frames_streaming(
         vault.record_sync_ignored_object_ids(&newly_ignored)?;
     }
     if freshly_queued > 0 {
-        merge_personal_batch(vault, &mut batch_frames, report)?;
+        let mut ignored_rp_delta = PasskeyRpSyncDelta::default();
+        merge_personal_batch(vault, &mut batch_frames, report, &mut ignored_rp_delta)?;
     }
     Ok(())
 }
@@ -2156,6 +2187,7 @@ fn merge_personal_batch(
     vault: &mut Vault,
     batch_frames: &mut Vec<CloudSyncFrame>,
     report: &mut MobileSyncReport,
+    rp_delta: &mut PasskeyRpSyncDelta,
 ) -> Result<(), MobileVaultError> {
     let isolated = vault.merge_sync_frames_isolated_with_budget(
         batch_frames,
@@ -2166,6 +2198,10 @@ fn merge_personal_batch(
         .report
         .inserted
         .saturating_add(isolated.report.merged);
+    rp_delta
+        .added_rps
+        .extend(isolated.report.added_active_passkey_rps);
+    rp_delta.removed_any |= isolated.report.removed_active_passkey;
     report.applied_items = report
         .applied_items
         .saturating_add(u32::try_from(applied_total).unwrap_or(u32::MAX));

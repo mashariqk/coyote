@@ -3036,6 +3036,7 @@ impl Vault {
                 MergeOutcome::Merged => report.merged += 1,
                 MergeOutcome::Unchanged => report.unchanged += 1,
             }
+            folders::record_merge_step_passkey_delta(&mut report, &step);
         }
         let mut post_merge_dirty_ids = Vec::new();
         if folder_scope.is_none() {

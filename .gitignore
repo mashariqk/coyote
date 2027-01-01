@@ -28,6 +28,7 @@ coyoted.auth
 /apps/coyote-ios/*.xcodeproj/
 /apps/coyote-ios/*.xcworkspace/
 /apps/coyote-android/.gradle/
+/apps/coyote-android/.kotlin/
 /apps/coyote-android/build/
 /apps/coyote-android/app/build/
 /apps/coyote-android/local.properties

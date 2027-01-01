@@ -1394,6 +1394,7 @@ impl Vault {
                 MergeOutcome::Merged => report.merged += 1,
                 MergeOutcome::Unchanged => report.unchanged += 1,
             }
+            record_merge_step_passkey_delta(&mut report, &step);
         }
         if let Some(hlc) = folder_hlc {
             let mut folder_record = local_folder_record.clone();
@@ -2369,7 +2370,53 @@ pub(super) struct MergeStepOutput {
     pub(super) outcome: MergeOutcome,
     pub(super) blocks_mutated: bool,
     pub(super) previous_kind: Option<RecordKind>,
+    pub(super) previous_active_passkey_rp: Option<String>,
     pub(super) final_record: VaultRecord,
+}
+
+/// Folds active passkey RP additions and removals from a single `MergeStepOutput` into `report`
+/// in `O(1)` across both personal and shared-folder CRDT merges.
+///
+/// # Arguments
+/// * `report` - Mutable [`SyncMergeReport`] accumulator for the transaction.
+/// * `step` - Completed [`MergeStepOutput`] describing the previous and merged record states.
+///
+/// # Returns
+/// `()` after updating `report.added_active_passkey_rps` and `report.removed_active_passkey`.
+pub(super) fn record_merge_step_passkey_delta(
+    report: &mut SyncMergeReport,
+    step: &MergeStepOutput,
+) {
+    if matches!(step.outcome, MergeOutcome::Unchanged) {
+        return;
+    }
+    let final_active_passkey_rp = (step.final_record.kind == RecordKind::Real
+        && step.final_record.trashed_at_unix.is_none()
+        && step.final_record.item_type == crate::envelope::ItemType::Login)
+        .then(|| {
+            step.final_record
+                .passkey
+                .as_ref()
+                .map(|pk| pk.rp_id.as_str())
+        })
+        .flatten();
+    match (
+        step.previous_active_passkey_rp.as_deref(),
+        final_active_passkey_rp,
+    ) {
+        (Some(prev_rp), Some(next_rp)) if prev_rp == next_rp => {}
+        (Some(_), Some(next_rp)) => {
+            report.removed_active_passkey = true;
+            report.added_active_passkey_rps.insert(next_rp.to_owned());
+        }
+        (Some(_), None) => {
+            report.removed_active_passkey = true;
+        }
+        (None, Some(next_rp)) => {
+            report.added_active_passkey_rps.insert(next_rp.to_owned());
+        }
+        (None, None) => {}
+    }
 }
 
 /// Merges a single incoming `(id, remote)` record against any existing `vault_items` row using
@@ -2454,10 +2501,16 @@ pub(super) fn merge_record_row_indexed(
             outcome: MergeOutcome::Inserted,
             blocks_mutated,
             previous_kind: None,
+            previous_active_passkey_rp: None,
             final_record: inserted,
         });
     };
     let previous_kind = Some(local.kind);
+    let previous_active_passkey_rp = (local.kind == RecordKind::Real
+        && local.trashed_at_unix.is_none()
+        && local.item_type == crate::envelope::ItemType::Login)
+        .then(|| local.passkey.as_ref().map(|pk| pk.rp_id.clone()))
+        .flatten();
     let mut merged = merge_crdt_records(&local, remote)?;
     let mut replace_local_blocks = false;
     if merged.kind == RecordKind::File {
@@ -2562,6 +2615,7 @@ pub(super) fn merge_record_row_indexed(
             outcome: MergeOutcome::Unchanged,
             blocks_mutated,
             previous_kind,
+            previous_active_passkey_rp,
             final_record: merged,
         });
     }
@@ -2571,6 +2625,7 @@ pub(super) fn merge_record_row_indexed(
         outcome: MergeOutcome::Merged,
         blocks_mutated,
         previous_kind,
+        previous_active_passkey_rp,
         final_record: merged,
     })
 }

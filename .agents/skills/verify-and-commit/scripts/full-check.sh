@@ -126,6 +126,26 @@ for cross_target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-apple
       cargo clippy --manifest-path "${UNIFFI_MANIFEST}" --lib --tests --target "${cross_target}" --locked -- -D warnings
   fi
 done
+if printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "aarch64-apple-ios-sim"; then
+  IOS_SIM_SDK="$(/usr/bin/xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)"
+  if [ -n "${IOS_SIM_SDK}" ]; then
+    echo "    -> Checking UniFFI mobile target aarch64-apple-ios-sim (iphonesimulator SDK)"
+    SDKROOT="${IOS_SIM_SDK}" \
+      cargo clippy --manifest-path "${UNIFFI_MANIFEST}" --lib --target aarch64-apple-ios-sim --locked -- -D warnings
+  else
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*) ;;
+      *)
+        echo "    -> Checking UniFFI mobile target aarch64-apple-ios-sim (stubbed C toolchain, no Xcode)"
+        SDKROOT="${CROSS_STUB_DIR}" IPHONEOS_DEPLOYMENT_TARGET="17.0" \
+        CC_aarch64_apple_ios_sim="${CROSS_STUB_DIR}/cc-stub" \
+        AR_aarch64_apple_ios_sim="${CROSS_STUB_DIR}/ar-stub" \
+        LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/tmp SQLITE3_INCLUDE_DIR=/tmp \
+          cargo clippy --manifest-path "${UNIFFI_MANIFEST}" --lib --target aarch64-apple-ios-sim --locked -- -D warnings
+        ;;
+    esac
+  fi
+fi
 if [ "x86_64-apple-darwin" != "${HOST_TRIPLE}" ] && printf '%s\n' "${INSTALLED_TARGETS}" | grep -qx "x86_64-apple-darwin"; then
   echo "    -> Checking Tauri desktop target x86_64-apple-darwin"
   cargo clippy --manifest-path "${TAURI_MANIFEST}" --lib --bins --tests --target x86_64-apple-darwin --locked -- -D warnings
@@ -211,6 +231,29 @@ if [ "$(uname -s)" = "Darwin" ]; then
         apps/coyote-ios/AutoFillExtension/*.swift
     )
   else
+    echo "    -> Typechecking iOS Foundation/Keychain/Sync + UniFFI Swift layer against MacOSX.sdk (no Xcode)"
+    (
+      TMP_IOS_HDR="$(mktemp -d)"
+      TMP_IOS_CACHE="$(mktemp -d)"
+      trap 'rm -rf "${TMP_IOS_HDR}" "${TMP_IOS_CACHE}"' EXIT
+      cp apps/coyote-ios/Generated/coyote_mobileFFI.h "${TMP_IOS_HDR}/coyote_mobileFFI.h"
+      cp apps/coyote-ios/Generated/coyote_mobileFFI.modulemap "${TMP_IOS_HDR}/module.modulemap"
+      MACOS_SDK="$(/usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+      if [ -n "${MACOS_SDK}" ]; then
+        /usr/bin/xcrun --sdk macosx swiftc -typecheck \
+          -sdk "${MACOS_SDK}" \
+          -I "${TMP_IOS_HDR}" -module-cache-path "${TMP_IOS_CACHE}" \
+          apps/coyote-ios/Generated/coyote_mobile.swift \
+          apps/coyote-ios/CoyoteVault/Security/KeychainSecureStore.swift \
+          apps/coyote-ios/CoyoteVault/Sync/ICloudFolderTransport.swift
+      else
+        /usr/bin/swiftc -typecheck \
+          -I "${TMP_IOS_HDR}" -module-cache-path "${TMP_IOS_CACHE}" \
+          apps/coyote-ios/Generated/coyote_mobile.swift \
+          apps/coyote-ios/CoyoteVault/Security/KeychainSecureStore.swift \
+          apps/coyote-ios/CoyoteVault/Sync/ICloudFolderTransport.swift
+      fi
+    )
     /usr/bin/swiftc -parse \
       apps/coyote-ios/Generated/coyote_mobile.swift \
       apps/coyote-ios/CoyoteVault/Security/*.swift \
@@ -224,6 +267,55 @@ if [ "$(uname -s)" = "Darwin" ]; then
       apps/coyote-ios/AutoFillExtension/*.swift
   fi
 fi
+(
+  ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "${ANDROID_SDK_DIR}" ]; then
+    if [ -d "${HOME}/Library/Android/sdk" ]; then
+      ANDROID_SDK_DIR="${HOME}/Library/Android/sdk"
+    elif [ -d "${HOME}/Android/Sdk" ]; then
+      ANDROID_SDK_DIR="${HOME}/Android/Sdk"
+    fi
+  fi
+  GRADLE_BIN=""
+  if [ -x "${ROOT_DIR}/apps/coyote-android/gradlew" ]; then
+    GRADLE_BIN="${ROOT_DIR}/apps/coyote-android/gradlew"
+  elif command -v gradle >/dev/null 2>&1; then
+    GRADLE_BIN="$(command -v gradle)"
+  elif [ -x "${HOME}/.local/bin/gradle" ]; then
+    GRADLE_BIN="${HOME}/.local/bin/gradle"
+  fi
+  if [ -n "${ANDROID_SDK_DIR}" ] && [ -d "${ANDROID_SDK_DIR}" ] && [ -n "${GRADLE_BIN}" ]; then
+    if [ -z "${JAVA_HOME:-}" ]; then
+      DETECTED_JAVA_HOME=""
+      if [ -x /usr/libexec/java_home ]; then
+        DETECTED_JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
+      fi
+      if [ -z "${DETECTED_JAVA_HOME}" ] || [ ! -x "${DETECTED_JAVA_HOME}/bin/java" ]; then
+        for jdk_cand in \
+          "${HOME}/Library/Java/JavaVirtualMachines/"*17*/Contents/Home \
+          /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+          /usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+          /Library/Java/JavaVirtualMachines/*17*/Contents/Home; do
+          if [ -x "${jdk_cand}/bin/java" ]; then
+            DETECTED_JAVA_HOME="${jdk_cand}"
+            break
+          fi
+        done
+      fi
+      if [ -n "${DETECTED_JAVA_HOME}" ] && [ -x "${DETECTED_JAVA_HOME}/bin/java" ]; then
+        export JAVA_HOME="${DETECTED_JAVA_HOME}"
+      fi
+    fi
+    if [ -n "${JAVA_HOME:-}" ] || java -version >/dev/null 2>&1; then
+      echo "    -> Compiling Android Kotlin (API 36) & running JUnit tests via ${GRADLE_BIN}"
+      ANDROID_HOME="${ANDROID_SDK_DIR}" ANDROID_SDK_ROOT="${ANDROID_SDK_DIR}" \
+        "${GRADLE_BIN}" -p "${ROOT_DIR}/apps/coyote-android" --no-daemon \
+        :app:compileDebugKotlin :app:testDebugUnitTest
+    else
+      echo "    -> Skipping local Android Gradle gate (JDK 17 not found in JAVA_HOME or standard paths)" >&2
+    fi
+  fi
+)
 
 echo "==> [7/10] Rustdoc zero-warning gates (host + cross-target Windows/Linux/x86_64 macOS public + private items + doctests)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked

@@ -1575,6 +1575,19 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func listHarvestIncidents() throws  -> [MobileHarvestIncidentView]
     
     /**
+     * Lists all active (non-trashed) WebAuthn passkey identity descriptors in the unlocked mobile
+     * vault (`0` SQLite decrypts when warm, or Jetsam-safe `< 20 MB` streaming when cold) for
+     * populating OS inline credential stores such as iOS `ASCredentialIdentityStore`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePasskeyCandidate>)` of all active passkeys, or `Err(MobileVaultError)`.
+     */
+    func listPasskeyIdentities() throws  -> [MobilePasskeyCandidate]
+    
+    /**
      * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
      *
      * # Arguments
@@ -1633,6 +1646,24 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
      * * `()`.
      */
     func lock() 
+    
+    /**
+     * Checks in `O(|unique_rps|)` (`0` SQLite decrypts when locked!) whether the active mobile
+     * profile may hold an active WebAuthn passkey for `(request_origin, rp_id)`.
+     *
+     * When locked, queries `<state_dir>/passkey-rp-tags-<profile_id>.bin` via constant-time
+     * `HMAC-SHA256` tag matching under the profile's OS Keystore RP key so Android Credential
+     * Manager only displays an `AuthenticationAction` when a passkey for that RP actually exists.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `request_origin` - Verified caller web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     *
+     * # Returns
+     * * `true` if a passkey for the validated RP may exist in the active profile; `false` otherwise.
+     */
+    func mayHavePasskeyForRp(requestOrigin: String, rpId: String?)  -> Bool
     
     /**
      * Decrypts a `CYDP1-` Coyote Drop token. Passphrase-mode drops decrypt even while locked;
@@ -3592,6 +3623,24 @@ open func listHarvestIncidents()throws  -> [MobileHarvestIncidentView]  {
 }
     
     /**
+     * Lists all active (non-trashed) WebAuthn passkey identity descriptors in the unlocked mobile
+     * vault (`0` SQLite decrypts when warm, or Jetsam-safe `< 20 MB` streaming when cold) for
+     * populating OS inline credential stores such as iOS `ASCredentialIdentityStore`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePasskeyCandidate>)` of all active passkeys, or `Err(MobileVaultError)`.
+     */
+open func listPasskeyIdentities()throws  -> [MobilePasskeyCandidate]  {
+    return try  FfiConverterSequenceTypeMobilePasskeyCandidate.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_passkey_identities(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
      *
      * # Arguments
@@ -3674,6 +3723,31 @@ open func lock()  {try! rustCall() {
     uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_lock(self.uniffiClonePointer(),$0
     )
 }
+}
+    
+    /**
+     * Checks in `O(|unique_rps|)` (`0` SQLite decrypts when locked!) whether the active mobile
+     * profile may hold an active WebAuthn passkey for `(request_origin, rp_id)`.
+     *
+     * When locked, queries `<state_dir>/passkey-rp-tags-<profile_id>.bin` via constant-time
+     * `HMAC-SHA256` tag matching under the profile's OS Keystore RP key so Android Credential
+     * Manager only displays an `AuthenticationAction` when a passkey for that RP actually exists.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `request_origin` - Verified caller web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     *
+     * # Returns
+     * * `true` if a passkey for the validated RP may exist in the active profile; `false` otherwise.
+     */
+open func mayHavePasskeyForRp(requestOrigin: String, rpId: String?) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_may_have_passkey_for_rp(self.uniffiClonePointer(),
+        FfiConverterString.lower(requestOrigin),
+        FfiConverterOptionString.lower(rpId),$0
+    )
+})
 }
     
     /**
@@ -7700,17 +7774,19 @@ public struct MobilePasskeyCandidate {
     public var rpId: String
     public var credentialIdB64url: String
     public var userName: String
+    public var userHandleB64url: String
     public var requireStepUp: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(itemId: String, title: String, username: String, rpId: String, credentialIdB64url: String, userName: String, requireStepUp: Bool) {
+    public init(itemId: String, title: String, username: String, rpId: String, credentialIdB64url: String, userName: String, userHandleB64url: String, requireStepUp: Bool) {
         self.itemId = itemId
         self.title = title
         self.username = username
         self.rpId = rpId
         self.credentialIdB64url = credentialIdB64url
         self.userName = userName
+        self.userHandleB64url = userHandleB64url
         self.requireStepUp = requireStepUp
     }
 }
@@ -7740,6 +7816,9 @@ extension MobilePasskeyCandidate: Equatable, Hashable {
         if lhs.userName != rhs.userName {
             return false
         }
+        if lhs.userHandleB64url != rhs.userHandleB64url {
+            return false
+        }
         if lhs.requireStepUp != rhs.requireStepUp {
             return false
         }
@@ -7753,6 +7832,7 @@ extension MobilePasskeyCandidate: Equatable, Hashable {
         hasher.combine(rpId)
         hasher.combine(credentialIdB64url)
         hasher.combine(userName)
+        hasher.combine(userHandleB64url)
         hasher.combine(requireStepUp)
     }
 }
@@ -7772,6 +7852,7 @@ public struct FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer {
                 rpId: FfiConverterString.read(from: &buf), 
                 credentialIdB64url: FfiConverterString.read(from: &buf), 
                 userName: FfiConverterString.read(from: &buf), 
+                userHandleB64url: FfiConverterString.read(from: &buf), 
                 requireStepUp: FfiConverterBool.read(from: &buf)
         )
     }
@@ -7783,6 +7864,7 @@ public struct FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer {
         FfiConverterString.write(value.rpId, into: &buf)
         FfiConverterString.write(value.credentialIdB64url, into: &buf)
         FfiConverterString.write(value.userName, into: &buf)
+        FfiConverterString.write(value.userHandleB64url, into: &buf)
         FfiConverterBool.write(value.requireStepUp, into: &buf)
     }
 }
@@ -11204,6 +11286,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_harvest_incidents() != 5685) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_passkey_identities() != 9573) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders() != 5693) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -11217,6 +11302,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock() != 27325) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_may_have_passkey_for_rp() != 40016) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_open_coyote_drop() != 25803) {

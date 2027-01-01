@@ -16,11 +16,16 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     private var pendingCredentialIdentity: ASPasswordCredentialIdentity?
     private var pendingPasskeyRegistration: AnyObject?
     private var pendingPasskeyAssertion: AnyObject?
+    private var pendingPasskeyListParams: AnyObject?
     private var pendingStepUpItemId: String?
     private var pendingStepUpOrigin: String?
+    private var pendingStepUpPasskeyCandidate: MobilePasskeyCandidate?
+    private var passkeyCandidates: [MobilePasskeyCandidate] = []
     private var candidates: [MobileAutofillCandidate] = []
     private var biometricAvailable: Bool = false
     private var harvestLocked: Bool = false
+    private var didFinishExtensionRequest: Bool = false
+    private var reloadSequence: UInt64 = 0
 
     private let headerBar = UIView()
     private let titleLabel = UILabel()
@@ -57,8 +62,11 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         super.viewDidDisappear(animated)
         pendingPasskeyRegistration = nil
         pendingPasskeyAssertion = nil
+        pendingPasskeyListParams = nil
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         vault?.lock()
         vault = nil
     }
@@ -73,17 +81,31 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         buildConfigurationUI()
     }
 
+    private func finishExtensionRequest(
+        _ complete: (ASCredentialProviderExtensionContext) -> Void
+    ) {
+        guard !didFinishExtensionRequest else { return }
+        didFinishExtensionRequest = true
+        cancelButton.isEnabled = false
+        complete(extensionContext)
+    }
+
     /// Presents the iOS Settings -> Passwords -> AutoFill configuration confirmation screen.
     public override func prepareInterfaceForExtensionConfiguration() {
         loadViewIfNeeded()
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
         vault?.lock()
         vault = nil
         activeOrigin = nil
         pendingCredentialIdentity = nil
         pendingPasskeyRegistration = nil
         pendingPasskeyAssertion = nil
+        pendingPasskeyListParams = nil
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         originLabel.text = "Credential Provider Enabled"
         cancelButton.isHidden = true
         pickerContainer.isHidden = true
@@ -94,27 +116,67 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     public override func prepareCredentialList(
         for serviceIdentifiers: [ASCredentialServiceIdentifier]
     ) {
+        beginCredentialList(for: serviceIdentifiers, passkeyParameters: nil)
+    }
+
+    /// Presents matching WebAuthn passkeys and password logins when iOS 17+ requests a credential
+    /// list during an active passkey sign-in ceremony (including passkeys synced from other
+    /// devices before `ASCredentialIdentityStore` has been refreshed).
+    @available(iOS 17.0, *)
+    public override func prepareCredentialList(
+        for serviceIdentifiers: [ASCredentialServiceIdentifier],
+        requestParameters: ASPasskeyCredentialRequestParameters
+    ) {
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
+        guard requestParameters.clientDataHash.count == 32 else {
+            finishExtensionRequest { ctx in
+                ctx.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+            }
+            return
+        }
+        beginCredentialList(for: serviceIdentifiers, passkeyParameters: requestParameters)
+    }
+
+    private func beginCredentialList(
+        for serviceIdentifiers: [ASCredentialServiceIdentifier],
+        passkeyParameters: AnyObject?
+    ) {
         loadViewIfNeeded()
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
+        reloadSequence &+= 1
         vault?.lock()
         vault = nil
         activeOrigin = nil
         pendingCredentialIdentity = nil
         pendingPasskeyRegistration = nil
         pendingPasskeyAssertion = nil
+        pendingPasskeyListParams = passkeyParameters
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         candidates = []
         searchBar.text = ""
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
         guard let origin = Self.canonicalOrigin(from: serviceIdentifiers) else {
-            extensionContext.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.credentialIdentityNotFound.rawValue
+            pendingPasskeyListParams = nil
+            finishExtensionRequest { ctx in
+                ctx.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
                 )
-            )
+            }
             return
         }
         activeOrigin = origin
@@ -169,24 +231,31 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         for credentialIdentity: ASPasswordCredentialIdentity
     ) {
         loadViewIfNeeded()
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
         vault?.lock()
         vault = nil
         pendingCredentialIdentity = nil
         pendingPasskeyRegistration = nil
         pendingPasskeyAssertion = nil
+        pendingPasskeyListParams = nil
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
         guard let itemId = credentialIdentity.recordIdentifier,
               let origin = Self.canonicalOrigin(from: [credentialIdentity.serviceIdentifier]) else {
-            extensionContext.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.credentialIdentityNotFound.rawValue
+            finishExtensionRequest { ctx in
+                ctx.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
                 )
-            )
+            }
             return
         }
         activeOrigin = origin
@@ -254,8 +323,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
             do {
                 try handle.authorizeItemStepUpWithBiometric(itemId: stepUpId)
                 let stepUpOrigin = pendingStepUpOrigin ?? activeOrigin
+                let stepUpPasskey = pendingStepUpPasskeyCandidate
                 pendingStepUpItemId = nil
                 pendingStepUpOrigin = nil
+                pendingStepUpPasskeyCandidate = nil
                 if #available(iOS 17.0, *),
                    let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
                     fulfillPasskeyRegistration(passkeyReq)
@@ -266,6 +337,12 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                     fulfillPasskeyAssertion(passkeyReq)
                     return
                 }
+                if #available(iOS 17.0, *),
+                   let candidate = stepUpPasskey,
+                   let params = pendingPasskeyListParams as? ASPasskeyCredentialRequestParameters {
+                    fulfillPasskeyCandidateFromList(candidate, params: params)
+                    return
+                }
                 if let origin = stepUpOrigin {
                     fulfillSingleCredential(origin: origin, itemId: stepUpId)
                     return
@@ -274,6 +351,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 ExpiringPasteboard.clearNow()
                 pendingStepUpItemId = nil
                 pendingStepUpOrigin = nil
+                pendingStepUpPasskeyCandidate = nil
                 harvestLocked = true
                 biometricAvailable = false
                 presentPasswordFallback(
@@ -333,8 +411,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
             do {
                 try handle.authorizeItemStepUpWithPassword(itemId: stepUpId, masterPassword: submitted)
                 let stepUpOrigin = pendingStepUpOrigin ?? activeOrigin
+                let stepUpPasskey = pendingStepUpPasskeyCandidate
                 pendingStepUpItemId = nil
                 pendingStepUpOrigin = nil
+                pendingStepUpPasskeyCandidate = nil
                 if #available(iOS 17.0, *),
                    let passkeyReq = pendingPasskeyRegistration as? ASPasskeyCredentialRequest {
                     fulfillPasskeyRegistration(passkeyReq)
@@ -345,6 +425,12 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                     fulfillPasskeyAssertion(passkeyReq)
                     return
                 }
+                if #available(iOS 17.0, *),
+                   let candidate = stepUpPasskey,
+                   let params = pendingPasskeyListParams as? ASPasskeyCredentialRequestParameters {
+                    fulfillPasskeyCandidateFromList(candidate, params: params)
+                    return
+                }
                 if let origin = stepUpOrigin {
                     fulfillSingleCredential(origin: origin, itemId: stepUpId)
                     return
@@ -353,6 +439,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 ExpiringPasteboard.clearNow()
                 pendingStepUpItemId = nil
                 pendingStepUpOrigin = nil
+                pendingStepUpPasskeyCandidate = nil
                 harvestLocked = true
                 biometricAvailable = false
                 presentPasswordFallback(
@@ -406,37 +493,81 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
         guard let handle = vault, let origin = activeOrigin else { return }
         let trimmed = searchText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedQuery = (trimmed?.isEmpty == false) ? trimmed : nil
-        do {
-            candidates = try handle.autofillCandidatesForOrigin(
-                requestOrigin: origin,
-                searchQuery: normalizedQuery
-            )
-            tableView.reloadData()
-            if candidates.isEmpty {
-                emptyStateLabel.text = normalizedQuery == nil
-                    ? "No matching logins stored for \(origin)."
-                    : "No logins matching \"\(normalizedQuery ?? "")\" for \(origin)."
-                emptyStateLabel.isHidden = false
-            } else {
-                emptyStateLabel.isHidden = true
+        reloadSequence &+= 1
+        let seq = reloadSequence
+        var rpOverride: String? = nil
+        var allowIds: [String]? = nil
+        if #available(iOS 17.0, *),
+           let params = pendingPasskeyListParams as? ASPasskeyCredentialRequestParameters {
+            let rpTrimmed = params.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            rpOverride = rpTrimmed.isEmpty ? nil : rpTrimmed
+            allowIds = params.allowedCredentials.map { Self.base64UrlNoPad($0) }
+        }
+        let capturedRpOverride = rpOverride
+        let capturedAllowIds = allowIds
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let loginMatches = try handle.autofillCandidatesForOrigin(
+                    requestOrigin: origin,
+                    searchQuery: normalizedQuery
+                )
+                var pkMatches: [MobilePasskeyCandidate] = []
+                if let allowIds = capturedAllowIds {
+                    var matchedPasskeys = try handle.passkeyCandidatesForRp(
+                        requestOrigin: origin,
+                        rpId: capturedRpOverride,
+                        allowCredentialIds: allowIds
+                    )
+                    if let queryLower = normalizedQuery?.lowercased() {
+                        matchedPasskeys = matchedPasskeys.filter { pk in
+                            pk.title.lowercased().contains(queryLower)
+                                || pk.username.lowercased().contains(queryLower)
+                                || pk.userName.lowercased().contains(queryLower)
+                                || pk.rpId.lowercased().contains(queryLower)
+                        }
+                    }
+                    pkMatches = matchedPasskeys
+                }
+                await MainActor.run {
+                    guard let self, self.reloadSequence == seq, self.vault === handle else { return }
+                    self.candidates = loginMatches
+                    self.passkeyCandidates = pkMatches
+                    self.tableView.reloadData()
+                    if self.passkeyCandidates.isEmpty && self.candidates.isEmpty {
+                        self.emptyStateLabel.text = normalizedQuery == nil
+                            ? "No matching credentials stored for \(origin)."
+                            : "No credentials matching \"\(normalizedQuery ?? "")\" for \(origin)."
+                        self.emptyStateLabel.isHidden = false
+                    } else {
+                        self.emptyStateLabel.isHidden = true
+                    }
+                }
+            } catch MobileVaultError.HarvestLocked {
+                await MainActor.run {
+                    guard let self, self.reloadSequence == seq else { return }
+                    ExpiringPasteboard.clearNow()
+                    self.harvestLocked = true
+                    self.biometricAvailable = false
+                    self.presentPasswordFallback(
+                        message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                        allowInputs: true
+                    )
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self, self.reloadSequence == seq else { return }
+                    self.passkeyCandidates = []
+                    self.candidates = []
+                    self.tableView.reloadData()
+                    self.emptyStateLabel.text = Self.describeError(error)
+                    self.emptyStateLabel.isHidden = false
+                }
             }
-        } catch MobileVaultError.HarvestLocked {
-            ExpiringPasteboard.clearNow()
-            harvestLocked = true
-            biometricAvailable = false
-            presentPasswordFallback(
-                message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
-                allowInputs: true
-            )
-        } catch {
-            candidates = []
-            tableView.reloadData()
-            emptyStateLabel.text = Self.describeError(error)
-            emptyStateLabel.isHidden = false
         }
     }
 
     private func presentPasswordFallback(message: String, allowInputs: Bool) {
+        reloadSequence &+= 1
         pickerContainer.isHidden = true
         quickSyncButton.isHidden = true
         configContainer.isHidden = true
@@ -462,7 +593,9 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 ExpiringPasteboard.copySecret(totp)
             }
             let credential = ASPasswordCredential(user: filled.username, password: filled.password)
-            extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+            finishExtensionRequest { ctx in
+                ctx.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+            }
         } catch MobileVaultError.StepUpRequired {
             pendingStepUpItemId = itemId
             pendingStepUpOrigin = origin
@@ -505,29 +638,35 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     @objc private func cancelTapped() {
         vault?.lock()
         vault = nil
-        extensionContext.cancelRequest(
-            withError: NSError(
-                domain: ASExtensionErrorDomain,
-                code: ASExtensionError.userCanceled.rawValue
+        finishExtensionRequest { ctx in
+            ctx.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.userCanceled.rawValue
+                )
             )
-        )
+        }
     }
 
     @objc private func configurationDoneTapped() {
         vault?.lock()
         vault = nil
-        extensionContext.completeExtensionConfigurationRequest()
+        finishExtensionRequest { ctx in
+            ctx.completeExtensionConfigurationRequest()
+        }
     }
 
     private func cancelWithFailed() {
         vault?.lock()
         vault = nil
-        extensionContext.cancelRequest(
-            withError: NSError(
-                domain: ASExtensionErrorDomain,
-                code: ASExtensionError.failed.rawValue
+        finishExtensionRequest { ctx in
+            ctx.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
             )
-        )
+        }
     }
 
     // MARK: - Programmatic AutoFill Layout
@@ -602,6 +741,7 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
     }
 
     private func refreshProfileSelectorUI() {
+        KeychainSecureStore.setActiveProfileId(availableProfiles.first(where: { $0.isActive })?.profileId)
         let isUnlocked = !pickerContainer.isHidden
         let isPasskeyCeremony = pendingPasskeyRegistration != nil || pendingPasskeyAssertion != nil
         guard availableProfiles.count > 1, !isPasskeyCeremony else {
@@ -619,13 +759,16 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                 state: entry.isActive ? .on : .off
             ) { [weak self] _ in
                 guard let self = self, let handle = self.vault else { return }
+                self.reloadSequence &+= 1
                 self.profileButton.isEnabled = false
                 Task.detached(priority: .userInitiated) { [weak self] in
                     do {
                         let updated = try handle.switchProfile(profileId: entry.profileId)
+                        KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
                         let refreshed = (try? handle.listProfiles()) ?? []
                         await MainActor.run {
                             guard let self = self else { return }
+                            self.reloadSequence &+= 1
                             self.profileButton.isEnabled = true
                             self.availableProfiles = refreshed
                             self.pendingCredentialIdentity = nil
@@ -633,8 +776,10 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
                             self.pendingPasskeyAssertion = nil
                             self.pendingStepUpItemId = nil
                             self.pendingStepUpOrigin = nil
+                            self.pendingStepUpPasskeyCandidate = nil
                             self.searchBar.text = ""
                             self.passwordField.text = ""
+                            self.passkeyCandidates = []
                             self.candidates = []
                             self.tableView.reloadData()
                             self.syncStatusLabel.text = nil
@@ -951,8 +1096,47 @@ public final class CredentialProviderViewController: ASCredentialProviderViewCon
 }
 
 extension CredentialProviderViewController: UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate, UITextFieldDelegate {
+    private enum PickerSection {
+        case passkeys
+        case passwords
+    }
+
+    private func activePickerSections() -> [PickerSection] {
+        var sections: [PickerSection] = []
+        if !passkeyCandidates.isEmpty {
+            sections.append(.passkeys)
+        }
+        if !candidates.isEmpty || sections.isEmpty {
+            sections.append(.passwords)
+        }
+        return sections
+    }
+
+    public func numberOfSections(in tableView: UITableView) -> Int {
+        activePickerSections().count
+    }
+
+    public func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        guard pendingPasskeyListParams != nil else { return nil }
+        let sections = activePickerSections()
+        guard section < sections.count else { return nil }
+        switch sections[section] {
+        case .passkeys:
+            return "Passkeys"
+        case .passwords:
+            return candidates.isEmpty ? nil : "Passwords"
+        }
+    }
+
     public func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        candidates.count
+        let sections = activePickerSections()
+        guard section < sections.count else { return 0 }
+        switch sections[section] {
+        case .passkeys:
+            return passkeyCandidates.count
+        case .passwords:
+            return candidates.count
+        }
     }
 
     public func tableView(
@@ -960,18 +1144,40 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
         cellForRowAt indexPath: IndexPath
     ) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        let candidate = candidates[indexPath.row]
+        let sections = activePickerSections()
+        guard indexPath.section < sections.count else { return cell }
         var content = cell.defaultContentConfiguration()
-        content.text = candidate.hasTotp ? "\(candidate.title)  [2FA]" : candidate.title
-        content.secondaryText = candidate.username
+        switch sections[indexPath.section] {
+        case .passkeys:
+            let pk = passkeyCandidates[indexPath.row]
+            content.text = "\(pk.title.isEmpty ? pk.rpId : pk.title)  [Passkey]"
+            content.secondaryText = !pk.userName.isEmpty ? pk.userName : pk.username
+            content.image = UIImage(systemName: "person.badge.key.fill")
+        case .passwords:
+            let candidate = candidates[indexPath.row]
+            content.text = candidate.hasTotp ? "\(candidate.title)  [2FA]" : candidate.title
+            content.secondaryText = candidate.username
+        }
         cell.contentConfiguration = content
         return cell
     }
 
     public func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard let origin = activeOrigin, indexPath.row < candidates.count else { return }
-        fulfillSingleCredential(origin: origin, itemId: candidates[indexPath.row].itemId)
+        guard let origin = activeOrigin else { return }
+        let sections = activePickerSections()
+        guard indexPath.section < sections.count else { return }
+        switch sections[indexPath.section] {
+        case .passkeys:
+            guard indexPath.row < passkeyCandidates.count else { return }
+            if #available(iOS 17.0, *),
+               let params = pendingPasskeyListParams as? ASPasskeyCredentialRequestParameters {
+                fulfillPasskeyCandidateFromList(passkeyCandidates[indexPath.row], params: params)
+            }
+        case .passwords:
+            guard indexPath.row < candidates.count else { return }
+            fulfillSingleCredential(origin: origin, itemId: candidates[indexPath.row].itemId)
+        }
     }
 
     public func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
@@ -996,13 +1202,18 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
         forPasskeyRegistration registrationRequest: ASCredentialRequest
     ) {
         loadViewIfNeeded()
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
         vault?.lock()
         vault = nil
         pendingCredentialIdentity = nil
         pendingPasskeyAssertion = nil
         pendingPasskeyRegistration = nil
+        pendingPasskeyListParams = nil
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -1010,12 +1221,14 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
               let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
               let origin = canonicalizeAutofillOrigin(rawOrigin: "https://\(identity.relyingPartyIdentifier)"),
               passkeyReq.clientDataHash.count == 32 else {
-            extensionContext.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.failed.rawValue
+            finishExtensionRequest { ctx in
+                ctx.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.failed.rawValue
+                    )
                 )
-            )
+            }
             return
         }
         activeOrigin = origin
@@ -1030,13 +1243,18 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
         for credentialRequest: ASCredentialRequest
     ) {
         loadViewIfNeeded()
+        didFinishExtensionRequest = false
+        cancelButton.isEnabled = true
         vault?.lock()
         vault = nil
         pendingCredentialIdentity = nil
         pendingPasskeyRegistration = nil
         pendingPasskeyAssertion = nil
+        pendingPasskeyListParams = nil
         pendingStepUpItemId = nil
         pendingStepUpOrigin = nil
+        pendingStepUpPasskeyCandidate = nil
+        passkeyCandidates = []
         cancelButton.isHidden = false
         configContainer.isHidden = true
 
@@ -1044,12 +1262,14 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
               let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
               let origin = canonicalizeAutofillOrigin(rawOrigin: "https://\(identity.relyingPartyIdentifier)"),
               passkeyReq.clientDataHash.count == 32 else {
-            extensionContext.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.failed.rawValue
+            finishExtensionRequest { ctx in
+                ctx.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.failed.rawValue
+                    )
                 )
-            )
+            }
             return
         }
         activeOrigin = origin
@@ -1063,14 +1283,17 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
     public override func provideCredentialWithoutUserInteraction(
         for credentialRequest: ASCredentialRequest
     ) {
+        didFinishExtensionRequest = false
         // Fresh AutoFill extension processes hold zero unlocked RAM state; require interactive
         // biometric/password unlock via `prepareInterfaceToProvideCredential(for:)`.
-        extensionContext.cancelRequest(
-            withError: NSError(
-                domain: ASExtensionErrorDomain,
-                code: ASExtensionError.userInteractionRequired.rawValue
+        finishExtensionRequest { ctx in
+            ctx.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.userInteractionRequired.rawValue
+                )
             )
-        )
+        }
     }
 
     @available(iOS 17.0, *)
@@ -1125,12 +1348,103 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
     }
 
     @available(iOS 17.0, *)
+    private func fulfillPasskeyCandidateFromList(
+        _ candidate: MobilePasskeyCandidate,
+        params: ASPasskeyCredentialRequestParameters
+    ) {
+        guard let handle = vault, let origin = activeOrigin else {
+            cancelWithFailed()
+            return
+        }
+        let rpTrimmed = params.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRp = rpTrimmed.isEmpty ? candidate.rpId : rpTrimmed
+        do {
+            let assertion = try handle.assertPasskeyWithClientDataHash(
+                itemId: candidate.itemId,
+                requestOrigin: origin,
+                rpId: effectiveRp,
+                clientDataHash: params.clientDataHash
+            )
+            pendingPasskeyListParams = nil
+            pendingStepUpPasskeyCandidate = nil
+            handle.lock()
+            self.vault = nil
+            guard let credIdData = Self.decodeBase64UrlNoPad(assertion.credentialIdB64url),
+                  let authData = Self.decodeBase64UrlNoPad(assertion.authenticatorDataB64url),
+                  let sigData = Self.decodeBase64UrlNoPad(assertion.signatureB64url),
+                  let userHandleData = Self.decodeBase64UrlNoPad(assertion.userHandleB64url) else {
+                cancelWithFailed()
+                return
+            }
+            let cred = ASPasskeyAssertionCredential(
+                userHandle: userHandleData,
+                relyingParty: effectiveRp,
+                signature: sigData,
+                clientDataHash: params.clientDataHash,
+                authenticatorData: authData,
+                credentialID: credIdData
+            )
+            finishExtensionRequest { ctx in
+                ctx.completeAssertionRequest(using: cred)
+            }
+        } catch MobileVaultError.StepUpRequired {
+            pendingStepUpItemId = candidate.itemId
+            pendingStepUpOrigin = origin
+            pendingStepUpPasskeyCandidate = candidate
+            if biometricAvailable && !harvestLocked {
+                attemptBiometricUnlock()
+            } else {
+                presentPasswordFallback(
+                    message: "Step-Up verification is required to sign in with this protected passkey.",
+                    allowInputs: true
+                )
+            }
+        } catch MobileVaultError.HarvestLocked {
+            ExpiringPasteboard.clearNow()
+            pendingStepUpItemId = nil
+            pendingStepUpOrigin = nil
+            pendingStepUpPasskeyCandidate = nil
+            handle.lock()
+            harvestLocked = true
+            biometricAvailable = false
+            presentPasswordFallback(
+                message: "Rapid secret reads tripped Velocity Guard. Enter your Master Password.",
+                allowInputs: true
+            )
+        } catch {
+            pendingStepUpPasskeyCandidate = nil
+            cancelWithFailed()
+        }
+    }
+
+    @available(iOS 17.0, *)
     private func fulfillPasskeyRegistration(_ passkeyReq: ASPasskeyCredentialRequest) {
         guard let handle = vault,
               let identity = passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity,
               let origin = activeOrigin else {
             cancelWithFailed()
             return
+        }
+        let selectedAlgorithm: String
+        if passkeyReq.supportedAlgorithms.isEmpty {
+            selectedAlgorithm = "es256"
+        } else {
+            let rawAlgs = Set(passkeyReq.supportedAlgorithms.map(\.rawValue))
+            if rawAlgs.contains(-7) {
+                selectedAlgorithm = "es256"
+            } else if rawAlgs.contains(-8) {
+                selectedAlgorithm = "eddsa"
+            } else {
+                pendingPasskeyRegistration = nil
+                cancelWithFailed()
+                return
+            }
+        }
+        var excludeCredentialIds: [String] = []
+        if #available(iOS 18.0, *) {
+            if let excluded = passkeyReq.excludedCredentials {
+                excludeCredentialIds = excluded.map { Self.base64UrlNoPad($0.credentialID) }
+            }
         }
         let userHandleB64 = Self.base64UrlNoPad(identity.userHandle)
         do {
@@ -1142,14 +1456,14 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
                 userName: identity.userName,
                 userDisplayName: identity.userName,
                 clientDataHash: passkeyReq.clientDataHash,
-                algorithm: "es256",
-                excludeCredentialIds: []
+                algorithm: selectedAlgorithm,
+                excludeCredentialIds: excludeCredentialIds
             )
             pendingPasskeyRegistration = nil
-            handle.lock()
-            self.vault = nil
             guard let credIdData = Self.decodeBase64UrlNoPad(created.credentialIdB64url),
                   let attObj = Self.decodeBase64UrlNoPad(created.attestationObjectB64url) else {
+                handle.lock()
+                self.vault = nil
                 cancelWithFailed()
                 return
             }
@@ -1159,7 +1473,29 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
                 credentialID: credIdData,
                 attestationObject: attObj
             )
-            extensionContext.completeRegistrationRequest(using: cred)
+            handle.lock()
+            self.vault = nil
+            guard !didFinishExtensionRequest else { return }
+            didFinishExtensionRequest = true
+            cancelButton.isEnabled = false
+            let completer = PasskeyRegistrationCompleter(
+                context: self.extensionContext,
+                credential: cred
+            )
+            KeychainSecureStore.saveSinglePasskeyCredentialIdentity(
+                rpId: identity.relyingPartyIdentifier,
+                userName: identity.userName,
+                credentialId: credIdData,
+                userHandle: identity.userHandle,
+                recordIdentifier: created.itemId
+            ) {
+                Task { @MainActor in
+                    completer.completeIfNeeded()
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
+                completer.completeIfNeeded()
+            }
         } catch MobileVaultError.StepUpRequired {
             if let protectedId = try? handle.findPasskeyItemIdForUserHandle(
                 requestOrigin: origin,
@@ -1231,7 +1567,9 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
                 authenticatorData: authData,
                 credentialID: credIdData
             )
-            extensionContext.completeAssertionRequest(using: cred)
+            finishExtensionRequest { ctx in
+                ctx.completeAssertionRequest(using: cred)
+            }
         } catch MobileVaultError.StepUpRequired {
             pendingStepUpItemId = recordId
             pendingStepUpOrigin = origin
@@ -1276,5 +1614,30 @@ extension CredentialProviderViewController: UITableViewDataSource, UITableViewDe
             b64 += String(repeating: "=", count: 4 - rem)
         }
         return Data(base64Encoded: b64)
+    }
+}
+
+/// Main-actor-isolated single-fire helper completing `ASPasskeyRegistrationCredential` requests
+/// cleanly under Swift 5.10/6 strict concurrency without capturing mutable `var` or non-`Sendable`
+/// `NSExtensionContext` references inside `@Sendable` closures.
+@available(iOS 17.0, *)
+@MainActor
+private final class PasskeyRegistrationCompleter {
+    private var completed = false
+    private let context: ASCredentialProviderExtensionContext
+    private let credential: ASPasskeyRegistrationCredential
+
+    init(
+        context: ASCredentialProviderExtensionContext,
+        credential: ASPasskeyRegistrationCredential
+    ) {
+        self.context = context
+        self.credential = credential
+    }
+
+    func completeIfNeeded() {
+        guard !completed else { return }
+        completed = true
+        context.completeRegistrationRequest(using: credential)
     }
 }

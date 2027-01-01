@@ -43,7 +43,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use sha2::Sha384;
+use sha2::{Sha256, Sha384};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -62,6 +62,8 @@ pub const MOBILE_EMERGENCY_CEREMONY_KEY_SERVICE: &str = "coyote.mobile.emergency
 pub const MOBILE_VELOCITY_KEY_SERVICE: &str = "coyote.mobile.velocity-window.v1";
 /// OS credential service identifier storing the authenticated pre-auth slot integrity stamp.
 pub const MOBILE_SLOT_STAMP_SERVICE: &str = "coyote.mobile.slot-stamp.v1";
+/// OS credential service identifier storing each profile's HMAC-SHA256 passkey RP tag key.
+pub const MOBILE_PASSKEY_RP_TAG_KEY_SERVICE: &str = "coyote.mobile.passkey-rp-key.v1";
 /// Account name used for the active mobile Trusted Contact recovery ceremony sealing key.
 pub const PRIMARY_EMERGENCY_CEREMONY_ACCOUNT: &str = "active-emergency-ceremony";
 /// Hard pre-KDF byte ceiling (`1,024` bytes) enforced on password and Distress PIN inputs.
@@ -76,6 +78,11 @@ const VELOCITY_WINDOW_SUBKEY_INFO: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-win
 const VELOCITY_WINDOW_AAD: &[u8] = b"coyote:v1:cnsa2:mobile-velocity-window-aad:v1";
 /// Maximum encrypted byte length (`64 KiB`) accepted for a profile's velocity window file.
 const MAX_VELOCITY_WINDOW_FILE_BYTES: u64 = 64 * 1024;
+/// Domain-separation prefix bound into each 32-byte Keystore-keyed passkey RP tag.
+const PASSKEY_RP_TAG_DOMAIN: &[u8] = b"coyote:v1:cnsa2:mobile-passkey-rp-tag:";
+/// Maximum distinct passkey RP tags (`65,536` * 32 bytes = `2 MiB`) permitted in one profile index.
+const MAX_PASSKEY_RP_TAGS: usize = 65_536;
+const MAX_PASSKEY_RP_TAG_FILE_BYTES: u64 = (MAX_PASSKEY_RP_TAGS as u64) * 32;
 
 /// Returns the `MobileSecureStore` account name for `profile_id`'s 512-bit Device Key.
 ///
@@ -194,6 +201,30 @@ pub fn profile_velocity_window_path(state_dir: &Path, profile_id: Uuid) -> PathB
     state_dir.join(format!("velocity-window-{profile_id}.bin"))
 }
 
+/// Returns the `MobileSecureStore` account name for `profile_id`'s passkey RP HMAC tag key.
+///
+/// # Arguments
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * Canonical `passkey_rp_key:<profile_id>` account string.
+pub fn profile_passkey_rp_key_account(profile_id: Uuid) -> String {
+    format!("passkey_rp_key:{profile_id}")
+}
+
+/// Returns the sorted Keystore-HMAC-keyed passkey RP tag index path for `profile_id`.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `<state_dir>/passkey-rp-tags-<profile_id>.bin`.
+pub fn profile_passkey_rp_tags_path(state_dir: &Path, profile_id: Uuid) -> PathBuf {
+    state_dir.join(format!("passkey-rp-tags-{profile_id}.bin"))
+}
+
+type HmacSha256 = Hmac<Sha256>;
 type HmacSha384 = Hmac<Sha384>;
 
 /// AEAD-sealed outer envelope persisted at `<state_dir>/distress/<locator_id>.bin` under `distress_pepper`.
@@ -1474,6 +1505,7 @@ pub fn execute_verified_mobile_distress(
     );
     let device_key_verified_gone = delete_dk_ok && probe_dk_gone;
     let biometrics_verified_gone = wipe_biometric_directory_verified(state_dir, profile_id, store);
+    let rp_tags_verified_gone = wipe_passkey_rp_tag_index(state_dir, profile_id, store, true);
     if device_key_verified_gone && biometrics_verified_gone {
         let _ = wipe_authenticated_slot_stamp(store, profile_id);
     }
@@ -1484,10 +1516,16 @@ pub fn execute_verified_mobile_distress(
     let stage1_ok = Vault::shred_slot_keys_and_manifests_at_path(vault_path).is_ok();
     let stage2_ok = device_key_verified_gone
         && biometrics_verified_gone
+        && rp_tags_verified_gone
         && stage1_ok
         && Vault::shred_unlock_headers_at_path(vault_path).is_ok();
 
-    if device_key_verified_gone && biometrics_verified_gone && stage1_ok && stage2_ok {
+    if device_key_verified_gone
+        && biometrics_verified_gone
+        && rp_tags_verified_gone
+        && stage1_ok
+        && stage2_ok
+    {
         let dir = profile_distress_dir(state_dir, profile_id);
         let enroll_path = dir.join(format!("{locator}.bin"));
         let _ = store.delete_secret(
@@ -1702,8 +1740,8 @@ pub fn write_private_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// Overwrites a small regular file (`<= 1 MiB`) with zeroes, flushes it, unlinks it, and verifies
-/// the path is absent afterward.
+/// Overwrites a small regular file (`<= 4 MiB`, covering `MAX_PASSKEY_RP_TAG_FILE_BYTES`) with
+/// zeroes, flushes it, unlinks it, and verifies the path is absent afterward.
 ///
 /// # Arguments
 /// * `path` - File path to wipe and remove.
@@ -1713,7 +1751,7 @@ pub fn write_private_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(),
 pub fn zero_wipe_and_unlink(path: &Path) -> Result<(), MobileVaultError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            if meta.len() > 0 && meta.len() <= 1024 * 1024 {
+            if meta.len() > 0 && meta.len() <= 4 * 1024 * 1024 {
                 let mut file = fs::OpenOptions::new()
                     .write(true)
                     .open(path)
@@ -1760,4 +1798,269 @@ pub fn zero_wipe_and_unlink(path: &Path) -> Result<(), MobileVaultError> {
         });
     }
     Ok(())
+}
+
+/// Computes the 32-byte domain-separated `HMAC-SHA256` passkey RP tag for `canonical_rp_id`.
+///
+/// # Arguments
+/// * `key` - Profile's 256-bit Keystore-sealed RP tag key.
+/// * `canonical_rp_id` - Canonical lowercase Relying Party identifier.
+///
+/// # Returns
+/// * `Ok([u8; 32])` tag bytes, or `Err(MobileVaultError)`.
+fn compute_passkey_rp_tag(
+    key: &LockedKey,
+    canonical_rp_id: &str,
+) -> Result<[u8; 32], MobileVaultError> {
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key.expose())
+        .map_err(|_| VaultError::Crypto("invalid passkey RP tag key"))?;
+    Mac::update(&mut mac, PASSKEY_RP_TAG_DOMAIN);
+    Mac::update(&mut mac, canonical_rp_id.as_bytes());
+    let mut digest = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    digest.as_mut_slice().zeroize();
+    Ok(out)
+}
+
+/// Loads `profile_id`'s existing 256-bit passkey RP tag key from `store` without creating one.
+///
+/// # Arguments
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `Ok(Some(LockedKey))` if present and valid, `Ok(None)` if absent or malformed, or `Err(...)`.
+fn load_passkey_rp_tag_key(
+    store: &dyn MobileSecureStore,
+    profile_id: Uuid,
+) -> Result<Option<LockedKey>, MobileVaultError> {
+    let Some(existing_b64) = store
+        .load_secret(
+            MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.to_owned(),
+            profile_passkey_rp_key_account(profile_id),
+            String::new(),
+        )?
+        .map(Zeroizing::new)
+    else {
+        return Ok(None);
+    };
+    let Ok(decoded) = STANDARD_NO_PAD
+        .decode(existing_b64.trim_ascii().as_bytes())
+        .map(Zeroizing::new)
+    else {
+        return Ok(None);
+    };
+    let Ok(arr) = <[u8; 32]>::try_from(decoded.as_slice()) else {
+        return Ok(None);
+    };
+    let mut zero_arr = Zeroizing::new(arr);
+    Ok(Some(LockedKey::from_mut_array(&mut zero_arr)?))
+}
+
+/// Loads or generates `profile_id`'s 256-bit passkey RP tag key inside `store`.
+///
+/// # Arguments
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `profile_id` - Vault profile UUID.
+///
+/// # Returns
+/// * `Ok(LockedKey)` 32-byte HMAC key, or `Err(MobileVaultError)`.
+fn load_or_create_passkey_rp_tag_key(
+    store: &dyn MobileSecureStore,
+    profile_id: Uuid,
+) -> Result<LockedKey, MobileVaultError> {
+    if let Some(existing) = load_passkey_rp_tag_key(store, profile_id)? {
+        return Ok(existing);
+    }
+    let fresh = LockedKey::generate()?;
+    let encoded = Zeroizing::new(STANDARD_NO_PAD.encode(fresh.expose()));
+    store.store_secret(
+        MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.to_owned(),
+        profile_passkey_rp_key_account(profile_id),
+        encoded.as_str().to_owned(),
+        false,
+    )?;
+    Ok(fresh)
+}
+
+/// Atomically writes sorted, deduplicated 32-byte `HMAC-SHA256` tags for all active `rp_ids` of
+/// `profile_id` to `<state_dir>/passkey-rp-tags-<profile_id>.bin` (`0600`).
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `rp_ids` - Active (non-trashed) canonical passkey `rp_id` strings for this profile.
+///
+/// # Returns
+/// * `Ok(())` once atomically persisted, or `Err(MobileVaultError)`.
+pub fn write_passkey_rp_tag_index(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+    rp_ids: &BTreeSet<String>,
+) -> Result<(), MobileVaultError> {
+    let key = load_or_create_passkey_rp_tag_key(store, profile_id)?;
+    let mut tags: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for rp_id in rp_ids.iter().take(MAX_PASSKEY_RP_TAGS) {
+        tags.insert(compute_passkey_rp_tag(&key, rp_id)?);
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(tags.len().saturating_mul(32)));
+    for tag in &tags {
+        buf.extend_from_slice(tag);
+    }
+    write_private_file_atomic(
+        &profile_passkey_rp_tags_path(state_dir, profile_id),
+        buf.as_slice(),
+    )
+}
+
+/// Incrementally inserts one or more canonical `rp_ids` into `profile_id`'s existing sorted
+/// `<state_dir>/passkey-rp-tags-<profile_id>.bin` file (`O(|unique_rps|)`, `0` SQLite decrypts),
+/// refusing to poison a partial tag file when either the Keystore RP key or an existing valid tag
+/// file is absent.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `added_rp_ids` - Newly created or imported canonical `rp_id` values.
+///
+/// # Returns
+/// * `Ok(true)` once atomically updated against an already-initialized tag file and key,
+///   `Ok(false)` if a full rebuild via `write_passkey_rp_tag_index` is required, or `Err(...)`.
+pub fn insert_passkey_rp_tags_incremental(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+    added_rp_ids: &[String],
+) -> Result<bool, MobileVaultError> {
+    if added_rp_ids.is_empty() {
+        return Ok(true);
+    }
+    let Some(key) = load_passkey_rp_tag_key(store, profile_id)? else {
+        return Ok(false);
+    };
+    let path = profile_passkey_rp_tags_path(state_dir, profile_id);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_PASSKEY_RP_TAG_FILE_BYTES
+        || !meta.len().is_multiple_of(32)
+    {
+        return Ok(false);
+    }
+    let existing = fs::read(&path).map_err(|err| MobileVaultError::Storage {
+        reason: err.to_string(),
+    })?;
+    if !existing.len().is_multiple_of(32) {
+        return Ok(false);
+    }
+    let mut tags: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for &arr in existing.as_chunks::<32>().0 {
+        tags.insert(arr);
+    }
+    for rp_id in added_rp_ids {
+        if tags.len() >= MAX_PASSKEY_RP_TAGS {
+            break;
+        }
+        tags.insert(compute_passkey_rp_tag(&key, rp_id)?);
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(tags.len().saturating_mul(32)));
+    for tag in &tags {
+        buf.extend_from_slice(tag);
+    }
+    write_private_file_atomic(&path, buf.as_slice())?;
+    Ok(true)
+}
+
+/// Checks in constant time whether `canonical_rp_id`'s `HMAC-SHA256` tag is present in
+/// `<state_dir>/passkey-rp-tags-<profile_id>.bin` without decrypting SQLite or minting keys.
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `canonical_rp_id` - Already-validated canonical Relying Party ID.
+///
+/// # Returns
+/// * `true` if a matching 32-byte tag is present; `false` if absent, invalid, or unreadable.
+pub fn lookup_passkey_rp_tag(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+    canonical_rp_id: &str,
+) -> bool {
+    let path = profile_passkey_rp_tags_path(state_dir, profile_id);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_PASSKEY_RP_TAG_FILE_BYTES
+        || !meta.len().is_multiple_of(32)
+    {
+        return false;
+    }
+    let Ok(Some(key)) = load_passkey_rp_tag_key(store, profile_id) else {
+        return false;
+    };
+    let Ok(target_tag) = compute_passkey_rp_tag(&key, canonical_rp_id) else {
+        return false;
+    };
+    let Ok(raw) = fs::read(&path) else {
+        return false;
+    };
+    if !raw.len().is_multiple_of(32) {
+        return false;
+    }
+    let mut matched = 0u8;
+    for chunk in raw.as_chunks::<32>().0 {
+        matched |= chunk.ct_eq(&target_tag).unwrap_u8();
+    }
+    matched == 1
+}
+
+/// Zero-wipes `<state_dir>/passkey-rp-tags-<profile_id>.bin` and optionally removes and verifies
+/// removal of `profile_id`'s RP tag HMAC key from [`MobileSecureStore`].
+///
+/// # Arguments
+/// * `state_dir` - Private mobile container directory.
+/// * `profile_id` - Vault profile UUID.
+/// * `store` - Platform [`MobileSecureStore`].
+/// * `delete_key` - Whether to also delete and verify removal of the profile's Keystore HMAC key.
+///
+/// # Returns
+/// * `true` when the file (and, when `delete_key`, the keystore key) are verified removed.
+pub fn wipe_passkey_rp_tag_index(
+    state_dir: &Path,
+    profile_id: Uuid,
+    store: &dyn MobileSecureStore,
+    delete_key: bool,
+) -> bool {
+    let file_ok =
+        zero_wipe_and_unlink(&profile_passkey_rp_tags_path(state_dir, profile_id)).is_ok();
+    if !delete_key {
+        return file_ok;
+    }
+    let account = profile_passkey_rp_key_account(profile_id);
+    let del_ok = store
+        .delete_secret(
+            MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.to_owned(),
+            account.clone(),
+        )
+        .is_ok();
+    let probe_gone = matches!(
+        store.load_secret(
+            MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.to_owned(),
+            account,
+            String::new(),
+        ),
+        Ok(None)
+    );
+    file_ok && del_ok && probe_gone
 }

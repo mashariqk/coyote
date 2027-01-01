@@ -237,10 +237,11 @@ impl PasskeyCredential {
             32,
             32,
         )?);
-        let seed: [u8; 32] = seed_raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| VaultError::Crypto("invalid passkey seed length"))?;
+        if seed_raw.len() != 32 {
+            return Err(VaultError::Crypto("invalid passkey seed length"));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&seed_raw);
         let cose_stored =
             decode_b64url_bounded(&self.public_key_cose_b64url, 1, MAX_PASSKEY_COSE_BYTES)?;
         let cose_expected = derive_cose_public_key(self.algorithm, &seed)?;
@@ -565,14 +566,15 @@ pub fn sign_passkey_assertion_with_client_data_hash(
         32,
         32,
     )?);
-    let seed: [u8; 32] = seed_raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| VaultError::Crypto("invalid passkey seed length"))?;
+    if seed_raw.len() != 32 {
+        return Err(VaultError::Crypto("invalid passkey seed length"));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&seed_raw);
 
     let signature = match passkey.algorithm {
         PasskeyAlgorithm::Es256 => {
-            let signing_key = P256SigningKey::from_slice(&seed)
+            let signing_key = P256SigningKey::from_slice(seed.as_slice())
                 .map_err(|_| VaultError::Crypto("invalid ES256 passkey scalar"))?;
             let sig: P256Signature = signing_key.sign(&message);
             sig.to_der().as_bytes().to_vec()
@@ -792,13 +794,15 @@ pub fn decode_b64url_bounded(
     {
         return Err(VaultError::Serialization);
     }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(raw.as_bytes())
-        .map_err(|_| VaultError::Serialization)?;
+    let mut decoded = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(raw.as_bytes())
+            .map_err(|_| VaultError::Serialization)?,
+    );
     if decoded.len() < min_len || decoded.len() > max_len {
         return Err(VaultError::Serialization);
     }
-    Ok(decoded)
+    Ok(std::mem::take(&mut *decoded))
 }
 
 /// Appends a CBOR major-type-0 unsigned integer to `out`.

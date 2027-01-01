@@ -1016,6 +1016,10 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1171,6 +1175,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_guardian_p
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_harvest_incidents(
 ): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_passkey_identities(
+): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_profiles(
@@ -1180,6 +1186,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_fol
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_shared_folders(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_may_have_passkey_for_rp(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_open_coyote_drop(
 ): Short
@@ -1450,6 +1458,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_guardian_passes(
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_harvest_incidents(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_passkey_identities(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_personal_folders(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_profiles(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1460,6 +1470,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_shared_folders(`
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_lock(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_may_have_passkey_for_rp(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Byte
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_open_coyote_drop(`ptr`: Pointer,`token`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_passkey_candidates_for_rp(`ptr`: Pointer,`requestOrigin`: RustBuffer.ByValue,`rpId`: RustBuffer.ByValue,`allowCredentialIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1854,6 +1866,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_harvest_incidents() != 5685.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_passkey_identities() != 9573.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_list_personal_folders() != 5693.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1867,6 +1882,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_lock() != 27325.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_may_have_passkey_for_rp() != 40016.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_open_coyote_drop() != 25803.toShort()) {
@@ -3473,6 +3491,19 @@ public interface CoyoteMobileVaultInterface {
     fun `listHarvestIncidents`(): List<MobileHarvestIncidentView>
     
     /**
+     * Lists all active (non-trashed) WebAuthn passkey identity descriptors in the unlocked mobile
+     * vault (`0` SQLite decrypts when warm, or Jetsam-safe `< 20 MB` streaming when cold) for
+     * populating OS inline credential stores such as iOS `ASCredentialIdentityStore`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePasskeyCandidate>)` of all active passkeys, or `Err(MobileVaultError)`.
+     */
+    fun `listPasskeyIdentities`(): List<MobilePasskeyCandidate>
+    
+    /**
      * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
      *
      * # Arguments
@@ -3531,6 +3562,24 @@ public interface CoyoteMobileVaultInterface {
      * * `()`.
      */
     fun `lock`()
+    
+    /**
+     * Checks in `O(|unique_rps|)` (`0` SQLite decrypts when locked!) whether the active mobile
+     * profile may hold an active WebAuthn passkey for `(request_origin, rp_id)`.
+     *
+     * When locked, queries `<state_dir>/passkey-rp-tags-<profile_id>.bin` via constant-time
+     * `HMAC-SHA256` tag matching under the profile's OS Keystore RP key so Android Credential
+     * Manager only displays an `AuthenticationAction` when a passkey for that RP actually exists.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `request_origin` - Verified caller web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     *
+     * # Returns
+     * * `true` if a passkey for the validated RP may exist in the active profile; `false` otherwise.
+     */
+    fun `mayHavePasskeyForRp`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String?): kotlin.Boolean
     
     /**
      * Decrypts a `CYDP1-` Coyote Drop token. Passphrase-mode drops decrypt even while locked;
@@ -5773,6 +5822,30 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Lists all active (non-trashed) WebAuthn passkey identity descriptors in the unlocked mobile
+     * vault (`0` SQLite decrypts when warm, or Jetsam-safe `< 20 MB` streaming when cold) for
+     * populating OS inline credential stores such as iOS `ASCredentialIdentityStore`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     *
+     * # Returns
+     * * `Ok(Vec<MobilePasskeyCandidate>)` of all active passkeys, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `listPasskeyIdentities`(): List<MobilePasskeyCandidate> {
+            return FfiConverterSequenceTypeMobilePasskeyCandidate.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_list_passkey_identities(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Lists all Personal Folders (`RecordKind::PersonalFolder`) sorted case-insensitively by name.
      *
      * # Arguments
@@ -5882,6 +5955,34 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 }
     }
     
+    
+
+    
+    /**
+     * Checks in `O(|unique_rps|)` (`0` SQLite decrypts when locked!) whether the active mobile
+     * profile may hold an active WebAuthn passkey for `(request_origin, rp_id)`.
+     *
+     * When locked, queries `<state_dir>/passkey-rp-tags-<profile_id>.bin` via constant-time
+     * `HMAC-SHA256` tag matching under the profile's OS Keystore RP key so Android Credential
+     * Manager only displays an `AuthenticationAction` when a passkey for that RP actually exists.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `request_origin` - Verified caller web origin (e.g. `https://app.example.com`).
+     * * `rp_id` - Optional Relying Party ID override (defaults to origin host).
+     *
+     * # Returns
+     * * `true` if a passkey for the validated RP may exist in the active profile; `false` otherwise.
+     */override fun `mayHavePasskeyForRp`(`requestOrigin`: kotlin.String, `rpId`: kotlin.String?): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_may_have_passkey_for_rp(
+        it, FfiConverterString.lower(`requestOrigin`),FfiConverterOptionalString.lower(`rpId`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -8255,6 +8356,7 @@ data class MobilePasskeyCandidate (
     var `rpId`: kotlin.String, 
     var `credentialIdB64url`: kotlin.String, 
     var `userName`: kotlin.String, 
+    var `userHandleB64url`: kotlin.String, 
     var `requireStepUp`: kotlin.Boolean
 ) {
     
@@ -8273,6 +8375,7 @@ public object FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer<Mob
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
         )
     }
@@ -8284,6 +8387,7 @@ public object FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer<Mob
             FfiConverterString.allocationSize(value.`rpId`) +
             FfiConverterString.allocationSize(value.`credentialIdB64url`) +
             FfiConverterString.allocationSize(value.`userName`) +
+            FfiConverterString.allocationSize(value.`userHandleB64url`) +
             FfiConverterBoolean.allocationSize(value.`requireStepUp`)
     )
 
@@ -8294,6 +8398,7 @@ public object FfiConverterTypeMobilePasskeyCandidate: FfiConverterRustBuffer<Mob
             FfiConverterString.write(value.`rpId`, buf)
             FfiConverterString.write(value.`credentialIdB64url`, buf)
             FfiConverterString.write(value.`userName`, buf)
+            FfiConverterString.write(value.`userHandleB64url`, buf)
             FfiConverterBoolean.write(value.`requireStepUp`, buf)
     }
 }

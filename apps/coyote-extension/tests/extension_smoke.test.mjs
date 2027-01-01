@@ -3013,3 +3013,271 @@ test("Chrome and Firefox manifests share byte-identical content_scripts includin
   assert.ok(contentSrc.includes("event.origin !== expectedOrigin"));
   assert.ok(contentSrc.includes("PASSKEY_REQUEST_ID_RE.test(requestId)"));
 });
+
+test("webauthn_page.js returns WebIDL-branded PublicKeyCredential and AuthenticatorResponse instances over strict getter-only prototypes", async () => {
+  const waSrc = fs.readFileSync(path.join(EXT_DIR, "webauthn_page.js"), "utf8");
+  const listeners = new Map();
+  let origCreateCalls = 0;
+  let origGetCalls = 0;
+
+  // Simulate strict WebIDL constructors whose prototype getters throw Illegal invocation when
+  // accessed via the prototype (and are getter-only / non-writable on prototype).
+  function Credential() {}
+  function PublicKeyCredential() {
+    throw new TypeError("Illegal constructor");
+  }
+  PublicKeyCredential.prototype = Object.create(Credential.prototype);
+  PublicKeyCredential.prototype.constructor = PublicKeyCredential;
+  for (const prop of ["id", "rawId", "type", "authenticatorAttachment", "response"]) {
+    Object.defineProperty(PublicKeyCredential.prototype, prop, {
+      get() {
+        throw new TypeError(`Illegal invocation: PublicKeyCredential.${prop}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  PublicKeyCredential.prototype.getClientExtensionResults = function () {
+    throw new TypeError("Illegal invocation: getClientExtensionResults");
+  };
+  PublicKeyCredential.prototype.toJSON = function () {
+    throw new TypeError("Illegal invocation: toJSON");
+  };
+
+  function AuthenticatorResponse() {}
+  function AuthenticatorAttestationResponse() {
+    throw new TypeError("Illegal constructor");
+  }
+  AuthenticatorAttestationResponse.prototype = Object.create(AuthenticatorResponse.prototype);
+  AuthenticatorAttestationResponse.prototype.constructor = AuthenticatorAttestationResponse;
+  for (const prop of ["clientDataJSON", "attestationObject"]) {
+    Object.defineProperty(AuthenticatorAttestationResponse.prototype, prop, {
+      get() {
+        throw new TypeError(`Illegal invocation: AuthenticatorAttestationResponse.${prop}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  AuthenticatorAttestationResponse.prototype.getAuthenticatorData = function () {
+    throw new TypeError("Illegal invocation: getAuthenticatorData");
+  };
+  AuthenticatorAttestationResponse.prototype.getPublicKey = function () {
+    throw new TypeError("Illegal invocation: getPublicKey");
+  };
+  AuthenticatorAttestationResponse.prototype.getPublicKeyAlgorithm = function () {
+    throw new TypeError("Illegal invocation: getPublicKeyAlgorithm");
+  };
+  AuthenticatorAttestationResponse.prototype.getTransports = function () {
+    throw new TypeError("Illegal invocation: getTransports");
+  };
+
+  function AuthenticatorAssertionResponse() {
+    throw new TypeError("Illegal constructor");
+  }
+  AuthenticatorAssertionResponse.prototype = Object.create(AuthenticatorResponse.prototype);
+  AuthenticatorAssertionResponse.prototype.constructor = AuthenticatorAssertionResponse;
+  for (const prop of ["clientDataJSON", "authenticatorData", "signature", "userHandle"]) {
+    Object.defineProperty(AuthenticatorAssertionResponse.prototype, prop, {
+      get() {
+        throw new TypeError(`Illegal invocation: AuthenticatorAssertionResponse.${prop}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  let nextBridgeReply = null;
+  let vmWindow = null;
+  const sandboxWindow = {
+    location: { origin: "https://auth.example.com", hostname: "auth.example.com" },
+    document: { title: "Example Auth" },
+    crypto: globalThis.crypto,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    DOMException: globalThis.DOMException,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    Credential,
+    PublicKeyCredential,
+    AuthenticatorResponse,
+    AuthenticatorAttestationResponse,
+    AuthenticatorAssertionResponse,
+    navigator: {
+      credentials: {
+        async create(opts) {
+          origCreateCalls += 1;
+          return { nativeCreate: true, opts };
+        },
+        async get(opts) {
+          origGetCalls += 1;
+          return { nativeGet: true, opts };
+        },
+      },
+    },
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    postMessage(msg, targetOrigin) {
+      assert.equal(targetOrigin, "https://auth.example.com");
+      if (msg.source !== "coyote-webauthn-page" || msg.action === "cancel") return;
+      const reply = nextBridgeReply(msg);
+      queueMicrotask(() => {
+        for (const fn of listeners.get("message") || []) {
+          fn({
+            source: vmWindow,
+            origin: "https://auth.example.com",
+            data: { source: "coyote-webauthn-content", requestId: msg.requestId, ...reply },
+          });
+        }
+      });
+    },
+  };
+  const ctx = vm.createContext(sandboxWindow);
+  vmWindow = vm.runInContext("this.window = this; this.top = this; this;", ctx);
+
+  vm.runInContext(`"use strict";\n${waSrc}`, ctx);
+
+  // 1. Registration returns a branded `PublicKeyCredential` + `AuthenticatorAttestationResponse`.
+  const sampleB64 = "AQIDBA";
+  nextBridgeReply = (msg) => {
+    assert.equal(msg.action, "create");
+    return {
+      ok: true,
+      data: {
+        credential_id_b64url: sampleB64,
+        client_data_json_b64url: sampleB64,
+        attestation_object_b64url: sampleB64,
+        authenticator_data_b64url: sampleB64,
+        public_key_cose_b64url: sampleB64,
+        algorithm: "es256",
+      },
+    };
+  };
+  const created = await sandboxWindow.navigator.credentials.create({
+    publicKey: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([1, 2, 3, 4]), name: "alice@example.com", displayName: "Alice" },
+      challenge: new Uint8Array(32).fill(7),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    },
+  });
+  assert.equal(created instanceof PublicKeyCredential, true);
+  assert.equal(created instanceof Credential, true);
+  assert.equal(created.response instanceof AuthenticatorAttestationResponse, true);
+  assert.equal(created.response instanceof AuthenticatorResponse, true);
+  assert.equal(created.id, sampleB64);
+  assert.equal(created.type, "public-key");
+  assert.equal(created.authenticatorAttachment, "platform");
+  assert.equal(created.rawId.byteLength, 4);
+  assert.equal(created.response.getPublicKeyAlgorithm(), -7);
+  assert.deepEqual(Array.from(created.response.getTransports()), ["internal", "hybrid"]);
+  assert.equal(created.response.getAuthenticatorData().byteLength, 4);
+  assert.equal(created.response.getPublicKey().byteLength, 4);
+  assert.deepEqual(JSON.parse(JSON.stringify(created.getClientExtensionResults())), {});
+  assert.equal(created.toJSON().response.publicKeyAlgorithm, -7);
+
+  // 2. Assertion returns a branded `PublicKeyCredential` + `AuthenticatorAssertionResponse`.
+  nextBridgeReply = (msg) => {
+    assert.equal(msg.action, "get");
+    return {
+      ok: true,
+      data: {
+        credential_id_b64url: sampleB64,
+        client_data_json_b64url: sampleB64,
+        authenticator_data_b64url: sampleB64,
+        signature_b64url: sampleB64,
+        user_handle_b64url: sampleB64,
+      },
+    };
+  };
+  const asserted = await sandboxWindow.navigator.credentials.get({
+    publicKey: {
+      rpId: "example.com",
+      challenge: new Uint8Array(32).fill(9),
+    },
+  });
+  assert.equal(asserted instanceof PublicKeyCredential, true);
+  assert.equal(asserted.response instanceof AuthenticatorAssertionResponse, true);
+  assert.equal(asserted.response instanceof AuthenticatorResponse, true);
+  assert.equal(asserted.response.signature.byteLength, 4);
+  assert.equal(asserted.response.userHandle.byteLength, 4);
+  assert.equal(asserted.toJSON().response.signature, sampleB64);
+
+  // 3. Conditional mediation, non-empty hardware-key/oversized `allowCredentials`, and explicit
+  //    `{ passthrough: true }` delegate to native credentials API without hijacking the ceremony.
+  const condRes = await sandboxWindow.navigator.credentials.get({
+    mediation: "conditional",
+    publicKey: { rpId: "example.com", challenge: new Uint8Array(16).fill(1) },
+  });
+  assert.equal(condRes.nativeGet, true);
+  assert.equal(origGetCalls, 1);
+
+  let bridgeCalledForHardwareAllow = false;
+  nextBridgeReply = () => {
+    bridgeCalledForHardwareAllow = true;
+    return { ok: true, data: {} };
+  };
+  const hwKeyRes = await sandboxWindow.navigator.credentials.get({
+    publicKey: {
+      rpId: "example.com",
+      challenge: new Uint8Array(16).fill(4),
+      allowCredentials: [{ type: "public-key", id: new Uint8Array(128).fill(5) }],
+    },
+  });
+  assert.equal(hwKeyRes.nativeGet, true);
+  assert.equal(bridgeCalledForHardwareAllow, false);
+  assert.equal(origGetCalls, 2);
+
+  const overCapAllow = Array.from({ length: 65 }, (_, i) => ({
+    type: "public-key",
+    id: new Uint8Array([i + 1, 2, 3, 4]),
+  }));
+  const overCapRes = await sandboxWindow.navigator.credentials.get({
+    publicKey: {
+      rpId: "example.com",
+      challenge: new Uint8Array(16).fill(6),
+      allowCredentials: overCapAllow,
+    },
+  });
+  assert.equal(overCapRes.nativeGet, true);
+  assert.equal(bridgeCalledForHardwareAllow, false);
+  assert.equal(origGetCalls, 3);
+
+  nextBridgeReply = () => ({ passthrough: true });
+  const passCreate = await sandboxWindow.navigator.credentials.create({
+    publicKey: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([1, 2]), name: "bob@example.com", displayName: "Bob" },
+      challenge: new Uint8Array(16).fill(2),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    },
+  });
+  assert.equal(passCreate.nativeCreate, true);
+  assert.equal(origCreateCalls, 1);
+
+  // 4. Even if page scripts tamper with `Object.prototype` (e.g. `get` trap) or clobber
+  //    `PublicKeyCredential.prototype` after `document_start`, cached prototypes & null-proto
+  //    descriptors still construct valid WebIDL-branded credentials cleanly.
+  vm.runInContext(
+    'Object.defineProperty(Object.prototype, "get", { value: () => "evil", configurable: true }); PublicKeyCredential.prototype = "tampered";',
+    ctx
+  );
+  nextBridgeReply = () => ({
+    ok: true,
+    data: {
+      credential_id_b64url: sampleB64,
+      client_data_json_b64url: sampleB64,
+      authenticator_data_b64url: sampleB64,
+      signature_b64url: sampleB64,
+      user_handle_b64url: sampleB64,
+    },
+  });
+  const tamperedAssert = await sandboxWindow.navigator.credentials.get({
+    publicKey: { rpId: "example.com", challenge: new Uint8Array(16).fill(3) },
+  });
+  assert.equal(tamperedAssert.response instanceof AuthenticatorAssertionResponse, true);
+  assert.equal(tamperedAssert.id, sampleB64);
+});

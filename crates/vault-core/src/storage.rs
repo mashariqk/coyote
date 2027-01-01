@@ -332,6 +332,8 @@ pub struct ItemSummary {
     pub passkey_credential_id_b64url: Option<String>,
     /// Account username projected from `record.passkey` for non-secret picker labels.
     pub passkey_user_name: Option<String>,
+    /// Base64URL WebAuthn `user.id` handle projected from `record.passkey` for `0`-decrypt identity sync.
+    pub passkey_user_handle_b64url: Option<String>,
 }
 
 /// Summary metadata for a user-created personal organizational folder (`RecordKind::PersonalFolder`).

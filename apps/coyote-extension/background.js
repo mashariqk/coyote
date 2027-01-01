@@ -2616,12 +2616,20 @@ export async function handleExtensionMessage(message, sender) {
         };
       }
       const cleanRpId = String(message.rpId || "").trim().slice(0, 253);
-      const cleanAllowIds = Array.isArray(message.allowCredentialIds)
+      const rawAllowIds = Array.isArray(message.allowCredentialIds)
         ? message.allowCredentialIds
+        : null;
+      if (rawAllowIds && rawAllowIds.length > 64) {
+        return { status: "ok", candidates: [] };
+      }
+      const cleanAllowIds = rawAllowIds
+        ? rawAllowIds
             .map((v) => String(v || "").trim())
             .filter((s) => s.length > 0 && s.length <= 128 && !s.includes(","))
-            .slice(0, 64)
         : [];
+      if (rawAllowIds && rawAllowIds.length > 0 && cleanAllowIds.length === 0) {
+        return { status: "ok", candidates: [] };
+      }
       return callAuthenticatedNative(
         {
           operation: "list_passkey_candidates",

@@ -229,6 +229,111 @@ fn percent_decode(input: &str) -> Result<Zeroizing<String>, VaultError> {
     Ok(Zeroizing::new(decoded))
 }
 
+/// Returns whether `byte` is an RFC 3986 unreserved ASCII byte (`A-Z`, `a-z`, `0-9`, `-`, `.`,
+/// `_`, `~`) that requires no percent-encoding in `otpauth://` labels or query parameters.
+///
+/// # Arguments
+///
+/// * `byte` - Single UTF-8 byte to test.
+///
+/// # Returns
+///
+/// Returns `true` when `byte` may appear literally, or `false` when it must be emitted as `%XX`.
+fn is_rfc3986_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+/// RFC 3986 percent-encodes the longest UTF-8 scalar prefix of `input` whose encoded ASCII form
+/// fits within `max_encoded_bytes`, pre-allocating exact capacity so no heap reallocation occurs.
+///
+/// # Arguments
+///
+/// * `input` - Raw UTF-8 issuer or account label string to percent-encode.
+/// * `max_encoded_bytes` - Upper bound on the returned ASCII byte length.
+///
+/// # Returns
+///
+/// Returns a [`Zeroizing<String>`] containing the percent-encoded ASCII prefix (`<= max_encoded_bytes`).
+fn percent_encode_bounded(input: &str, max_encoded_bytes: usize) -> Zeroizing<String> {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut prefix_bytes = 0usize;
+    let mut exact_out_len = 0usize;
+    let mut utf8_buf = [0u8; 4];
+    for ch in input.chars() {
+        let encoded_utf8 = ch.encode_utf8(&mut utf8_buf);
+        let mut char_out_len = 0usize;
+        for &byte in encoded_utf8.as_bytes() {
+            char_out_len =
+                char_out_len.saturating_add(if is_rfc3986_unreserved(byte) { 1 } else { 3 });
+        }
+        if exact_out_len.saturating_add(char_out_len) > max_encoded_bytes {
+            break;
+        }
+        exact_out_len = exact_out_len.saturating_add(char_out_len);
+        prefix_bytes = prefix_bytes.saturating_add(ch.len_utf8());
+    }
+    let mut encoded = Zeroizing::new(String::with_capacity(exact_out_len));
+    if let Some(prefix) = input.get(..prefix_bytes) {
+        for byte in prefix.bytes() {
+            if is_rfc3986_unreserved(byte) {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push('%');
+                let hi = usize::from((byte >> 4) & 0x0f);
+                let lo = usize::from(byte & 0x0f);
+                if let Some(&ch) = HEX_UPPER.get(hi) {
+                    encoded.push(char::from(ch));
+                }
+                if let Some(&ch) = HEX_UPPER.get(lo) {
+                    encoded.push(char::from(ch));
+                }
+            }
+        }
+    }
+    encoded
+}
+
+/// Encodes raw binary secret bytes into canonical uppercase unpadded RFC 4648 Base32 (`A-Z`,
+/// `2-7`) inside a [`Zeroizing<String>`].
+///
+/// # Arguments
+///
+/// * `bytes` - Decoded binary TOTP shared secret slice.
+///
+/// # Returns
+///
+/// Returns a [`Zeroizing<String>`] containing the uppercase unpadded RFC 4648 Base32 secret.
+fn encode_base32_unpadded(bytes: &[u8]) -> Zeroizing<String> {
+    const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let capacity = bytes.len().saturating_mul(8).saturating_add(4) / 5;
+    let mut output = Zeroizing::new(String::with_capacity(capacity));
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for &byte in bytes {
+        accumulator = (accumulator << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = usize::try_from((accumulator >> bits) & 0x1f).unwrap_or(0);
+            if let Some(&ch) = BASE32_ALPHABET.get(idx) {
+                output.push(char::from(ch));
+            }
+            accumulator &= if bits == 0 {
+                0
+            } else {
+                (1u32 << bits).saturating_sub(1)
+            };
+        }
+    }
+    if bits > 0 {
+        let idx = usize::try_from((accumulator << (5 - bits)) & 0x1f).unwrap_or(0);
+        if let Some(&ch) = BASE32_ALPHABET.get(idx) {
+            output.push(char::from(ch));
+        }
+    }
+    output
+}
+
 /// Strips ASCII whitespace and hyphens, validates RFC 4648 Base32 alphabet (`A-Z`, `2-7`,
 /// case-insensitive) and optional `=` quantum padding, and decodes `1..=512` secret bytes into a
 /// `Zeroizing<Vec<u8>>`.
@@ -588,6 +693,192 @@ impl TotpConfig {
         })
     }
 
+    /// Encodes this [`TotpConfig`]'s binary shared secret as canonical uppercase unpadded RFC 4648
+    /// Base32 (`A-Z`, `2-7`) inside a [`Zeroizing<String>`] for standard interchange formats such
+    /// as FIDO Alliance `CXF`.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpConfig`] whose decoded shared secret should be Base32-encoded.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`Zeroizing<String>`] containing the uppercase unpadded RFC 4648 Base32 secret.
+    pub fn encode_base32_secret(&self) -> Zeroizing<String> {
+        encode_base32_unpadded(self.secret.as_slice())
+    }
+
+    /// Formats this [`TotpConfig`] as a canonical RFC 3986 percent-encoded `otpauth://totp/...`
+    /// URI preserving `secret`, `algorithm`, `digits`, `period`, and optional `issuer` metadata
+    /// strictly within [`MAX_TOTP_URI_CHARS`] (`2048` ASCII chars) with zero post-secret heap
+    /// reallocation.
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The [`TotpConfig`] to serialize.
+    /// * `fallback_account` - Account name used in the URI label when `self.account_name` is
+    ///   absent or blank (defaults to `"account"` if both are empty after sanitization).
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`Zeroizing<String>`] holding the canonical `otpauth://totp/...` URI.
+    pub fn to_otpauth_uri(&self, fallback_account: &str) -> Zeroizing<String> {
+        let raw_account = self
+            .account_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && valid_metadata(value))
+            .unwrap_or_else(|| fallback_account.trim());
+        let mut cleaned_account = Zeroizing::new(String::with_capacity(raw_account.len()));
+        for character in raw_account.chars() {
+            if !character.is_control() && !crate::envelope::is_bidi_control(character) {
+                cleaned_account.push(character);
+            }
+        }
+        let issuer = self
+            .issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && valid_metadata(value));
+
+        let encoded_secret = self.encode_base32_secret();
+        let alg_str = self.algorithm.as_str();
+        let digits_str = self.digits.to_string();
+        let period_str = self.period.to_string();
+
+        // Fixed ASCII frame: "otpauth://totp/" + "?secret=" + secret + "&algorithm=" + alg
+        //                  + "&digits=" + digits + "&period=" + period
+        const SCHEME_PREFIX: &str = "otpauth://totp/";
+        const SECRET_PARAM: &str = "?secret=";
+        const ALG_PARAM: &str = "&algorithm=";
+        const DIGITS_PARAM: &str = "&digits=";
+        const PERIOD_PARAM: &str = "&period=";
+        const ISSUER_PARAM: &str = "&issuer=";
+
+        let fixed_len = SCHEME_PREFIX
+            .len()
+            .saturating_add(SECRET_PARAM.len())
+            .saturating_add(encoded_secret.len())
+            .saturating_add(ALG_PARAM.len())
+            .saturating_add(alg_str.len())
+            .saturating_add(DIGITS_PARAM.len())
+            .saturating_add(digits_str.len())
+            .saturating_add(PERIOD_PARAM.len())
+            .saturating_add(period_str.len());
+        let mut remaining_budget = MAX_TOTP_URI_CHARS.saturating_sub(fixed_len);
+
+        // Allocate query `&issuer=` first (up to half of remaining budget while reserving space
+        // for the path label so long non-ASCII issuers never truncate the URI past 2048 chars).
+        let encoded_query_issuer: Option<Zeroizing<String>> = issuer.and_then(|iss| {
+            let reserve_for_label = 64usize.min(remaining_budget);
+            let avail_for_issuer_param = remaining_budget.saturating_sub(reserve_for_label);
+            if avail_for_issuer_param <= ISSUER_PARAM.len() {
+                return None;
+            }
+            let max_iss_bytes = (avail_for_issuer_param - ISSUER_PARAM.len()).min(512);
+            let enc = percent_encode_bounded(iss, max_iss_bytes);
+            if enc.is_empty() {
+                return None;
+            }
+            remaining_budget =
+                remaining_budget.saturating_sub(ISSUER_PARAM.len().saturating_add(enc.len()));
+            Some(enc)
+        });
+
+        // Emit a colon-free `<label_issuer>:` prefix before `<account>` when an issuer is present
+        // and fits within budget so `parse_uri`'s `split_once(':')` preserves colons inside
+        // `account` (while `&issuer=` preserves any colons inside `issuer`).
+        let encoded_label_issuer: Option<Zeroizing<String>> =
+            if let (Some(iss), Some(_)) = (issuer, encoded_query_issuer.as_ref()) {
+                let mut colon_free = Zeroizing::new(String::with_capacity(iss.len()));
+                for ch in iss.chars() {
+                    colon_free.push(if ch == ':' { ' ' } else { ch });
+                }
+                let label_iss_trimmed = colon_free.trim();
+                let label_iss_src = if label_iss_trimmed.is_empty() {
+                    "issuer"
+                } else {
+                    label_iss_trimmed
+                };
+                // Leave room for ':' plus at least 32 bytes for the account label.
+                if remaining_budget > 33 {
+                    let max_prefix = remaining_budget.saturating_sub(33).min(256);
+                    let enc = percent_encode_bounded(label_iss_src, max_prefix);
+                    if !enc.is_empty() {
+                        remaining_budget = remaining_budget.saturating_sub(enc.len() + 1);
+                        Some(enc)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        // Without an `<issuer>:` prefix, `parse_uri` splits any `:` in the path label into a
+        // phantom `issuer`; sanitize `:` from the path account when no prefix is emitted.
+        let mut sanitized_account = Zeroizing::new(String::with_capacity(cleaned_account.len()));
+        if encoded_label_issuer.is_none() {
+            for seg in cleaned_account
+                .split(|ch: char| ch == ':' || ch.is_whitespace())
+                .filter(|seg| !seg.is_empty())
+            {
+                if !sanitized_account.is_empty() {
+                    sanitized_account.push(' ');
+                }
+                sanitized_account.push_str(seg);
+            }
+        } else {
+            sanitized_account.push_str(cleaned_account.trim());
+        }
+        let account_src = if sanitized_account.is_empty() {
+            "account"
+        } else {
+            sanitized_account.as_str()
+        };
+        let mut encoded_account = percent_encode_bounded(account_src, remaining_budget);
+        if encoded_account.is_empty() && remaining_budget >= "account".len() {
+            encoded_account = Zeroizing::new("account".to_owned());
+        }
+
+        // Compute exact total ASCII byte length before allocating `uri` so `Zeroizing<String>`
+        // NEVER reallocates after `encoded_secret` is pushed into the buffer.
+        let mut exact_total_len = fixed_len.saturating_add(encoded_account.len());
+        if let Some(ref prefix) = encoded_label_issuer {
+            exact_total_len = exact_total_len
+                .saturating_add(prefix.len())
+                .saturating_add(1);
+        }
+        if let Some(ref q_iss) = encoded_query_issuer {
+            exact_total_len = exact_total_len
+                .saturating_add(ISSUER_PARAM.len())
+                .saturating_add(q_iss.len());
+        }
+
+        let mut uri = Zeroizing::new(String::with_capacity(exact_total_len));
+        uri.push_str(SCHEME_PREFIX);
+        if let Some(ref prefix) = encoded_label_issuer {
+            uri.push_str(prefix.as_str());
+            uri.push(':');
+        }
+        uri.push_str(encoded_account.as_str());
+        uri.push_str(SECRET_PARAM);
+        uri.push_str(encoded_secret.as_str());
+        uri.push_str(ALG_PARAM);
+        uri.push_str(alg_str);
+        uri.push_str(DIGITS_PARAM);
+        uri.push_str(&digits_str);
+        uri.push_str(PERIOD_PARAM);
+        uri.push_str(&period_str);
+        if let Some(ref q_iss) = encoded_query_issuer {
+            uri.push_str(ISSUER_PARAM);
+            uri.push_str(q_iss.as_str());
+        }
+        uri
+    }
+
     /// Reads the current wall-clock Unix timestamp from [`SystemTime::now`] and generates the live
     /// RFC 6238 [`TotpSnapshot`].
     ///
@@ -605,5 +896,88 @@ impl TotpConfig {
             .map_err(|_| VaultError::Crypto("system clock is before Unix epoch"))?
             .as_secs();
         self.generate_at(unix_seconds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_base32_and_to_otpauth_uri_round_trip() {
+        for raw in [
+            b"1".as_slice(),
+            b"12".as_slice(),
+            b"123".as_slice(),
+            b"1234".as_slice(),
+            b"12345".as_slice(),
+            b"12345678901234567890".as_slice(),
+        ] {
+            let cfg = TotpConfig {
+                secret: Zeroizing::new(raw.to_vec()),
+                algorithm: TotpAlgorithm::Sha256,
+                digits: 8,
+                period: 60,
+                issuer: Some("Acme:Corp & Co/Sec".to_owned()),
+                account_name: Some("team:alice+tag@example.com".to_owned()),
+            };
+            let b32 = cfg.encode_base32_secret();
+            assert!(!b32.contains('='));
+            assert_eq!(decode_base32(&b32).unwrap().as_slice(), raw);
+
+            let uri = cfg.to_otpauth_uri("fallback");
+            assert!(uri.chars().count() <= MAX_TOTP_URI_CHARS);
+            let reparsed = TotpConfig::parse(&uri).unwrap();
+            assert_eq!(reparsed.secret.as_slice(), raw);
+            assert_eq!(reparsed.algorithm, TotpAlgorithm::Sha256);
+            assert_eq!(reparsed.digits, 8);
+            assert_eq!(reparsed.period, 60);
+            assert_eq!(reparsed.issuer.as_deref(), Some("Acme:Corp & Co/Sec"));
+            assert_eq!(
+                reparsed.account_name.as_deref(),
+                Some("team:alice+tag@example.com")
+            );
+            assert_eq!(
+                cfg.generate_at(1_750_000_000).unwrap().code.as_str(),
+                reparsed.generate_at(1_750_000_000).unwrap().code.as_str()
+            );
+        }
+
+        // Without an issuer, colons in account/fallback labels must never inject a phantom issuer.
+        for (acct, expected) in [("AWS: Root", "AWS Root"), (":alice", "alice")] {
+            let cfg = TotpConfig {
+                secret: Zeroizing::new(b"12345678901234567890".to_vec()),
+                algorithm: TotpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                issuer: None,
+                account_name: Some(acct.to_owned()),
+            };
+            let uri = cfg.to_otpauth_uri("fallback");
+            let reparsed = TotpConfig::parse(&uri).unwrap();
+            assert_eq!(reparsed.issuer, None);
+            assert_eq!(reparsed.account_name.as_deref(), Some(expected));
+        }
+
+        // Long non-ASCII issuer + 4,096-char CJK account must stay strictly <= MAX_TOTP_URI_CHARS
+        // and parse cleanly without dropping the TOTP secret.
+        let huge_issuer = "日本語発行者".repeat(25);
+        let huge_account = "利用者名".repeat(1024);
+        let cfg = TotpConfig {
+            secret: Zeroizing::new(vec![0x5Au8; MAX_TOTP_SECRET_BYTES]),
+            algorithm: TotpAlgorithm::Sha512,
+            digits: 8,
+            period: 60,
+            issuer: Some(huge_issuer),
+            account_name: None,
+        };
+        let uri = cfg.to_otpauth_uri(&huge_account);
+        assert!(uri.chars().count() <= MAX_TOTP_URI_CHARS);
+        let reparsed = TotpConfig::parse(&uri).unwrap();
+        assert_eq!(reparsed.secret.as_slice(), cfg.secret.as_slice());
+        assert_eq!(reparsed.digits, 8);
+        assert_eq!(reparsed.period, 60);
+        assert_eq!(reparsed.algorithm, TotpAlgorithm::Sha512);
+        assert!(reparsed.issuer.is_some());
     }
 }

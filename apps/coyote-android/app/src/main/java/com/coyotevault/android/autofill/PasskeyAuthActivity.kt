@@ -7,6 +7,8 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.annotation.RequiresApi
@@ -44,6 +46,8 @@ import androidx.credentials.exceptions.CreateCredentialCancellationException
 import androidx.credentials.exceptions.CreateCredentialUnknownException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialUnknownException
+import androidx.credentials.provider.BeginGetCredentialRequest
+import androidx.credentials.provider.BeginGetCredentialResponse
 import androidx.credentials.provider.PendingIntentHandler
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -80,6 +84,8 @@ class PasskeyAuthActivity : FragmentActivity() {
     private var createRequestJson: String? = null
     private var getRequestJson: String? = null
     private var getFallbackRpId: String = ""
+    private var requestedItemId: String? = null
+    private var unlockBeginRequest: BeginGetCredentialRequest? = null
 
     private var isBusy by mutableStateOf(false)
     private var unlockedForAction by mutableStateOf(false)
@@ -126,9 +132,25 @@ class PasskeyAuthActivity : FragmentActivity() {
         val action = intent?.getStringExtra(EXTRA_ACTION)
         activeAction = action
         getFallbackRpId = intent?.getStringExtra(EXTRA_RP_ID).orEmpty()
+        requestedItemId = intent?.getStringExtra(EXTRA_ITEM_ID)?.takeIf { it.isNotBlank() }
 
         when (action) {
+            ACTION_UNLOCK -> {
+                PasskeyUnlockHandoffLease.revokeAndLock()
+                val beginReq = PendingIntentHandler.retrieveBeginGetCredentialRequest(intent)
+                val origin = CoyoteCredentialProviderService.resolveVerifiedBrowserOrigin(
+                    this,
+                    beginReq?.callingAppInfo,
+                )
+                if (beginReq == null || origin == null) {
+                    finishGetError("Caller origin or passkey unlock request is invalid.")
+                    return
+                }
+                verifiedOrigin = origin
+                unlockBeginRequest = beginReq
+            }
             ACTION_CREATE -> {
+                PasskeyUnlockHandoffLease.revokeAndLock()
                 val req = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
                 val pkReq = req?.callingRequest as? CreatePublicKeyCredentialRequest
                 val origin = CoyoteCredentialProviderService.resolveVerifiedBrowserOrigin(
@@ -158,11 +180,16 @@ class PasskeyAuthActivity : FragmentActivity() {
                     req?.callingAppInfo,
                 )
                 if (pkOpt == null || origin == null) {
+                    PasskeyUnlockHandoffLease.revokeAndLock()
                     finishGetError("Caller origin or passkey assertion request is invalid.")
                     return
                 }
+                if (PasskeyUnlockHandoffLease.claimForGet(origin, requestedItemId)) {
+                    unlockedByThisActivity = true
+                }
                 val parsed = parseGetRequest(pkOpt.requestJson, getFallbackRpId, origin)
                 if (parsed == null) {
+                    lockIfOwnedOrHarvested(forceLock = false)
                     finishGetError("Malformed passkey assertion request.")
                     return
                 }
@@ -171,6 +198,7 @@ class PasskeyAuthActivity : FragmentActivity() {
                 getParsed = parsed
             }
             else -> {
+                PasskeyUnlockHandoffLease.revokeAndLock()
                 finishGetError("Unsupported passkey action.")
                 return
             }
@@ -192,6 +220,10 @@ class PasskeyAuthActivity : FragmentActivity() {
         }
         if (status.unlocked && !status.lockedByHarvestGuard) {
             unlockedForAction = true
+            if (action == ACTION_UNLOCK) {
+                completeUnlockAction()
+                return
+            }
             if (action == ACTION_GET) {
                 loadCandidates()
             }
@@ -208,10 +240,10 @@ class PasskeyAuthActivity : FragmentActivity() {
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(
-                            text = if (action == ACTION_CREATE) {
-                                "Save Passkey in Coyote Vault"
-                            } else {
-                                "Sign in with Coyote Passkey"
+                            text = when (action) {
+                                ACTION_CREATE -> "Save Passkey in Coyote Vault"
+                                ACTION_UNLOCK -> "Unlock Coyote Vault Passkeys"
+                                else -> "Sign in with Coyote Passkey"
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
@@ -366,9 +398,8 @@ class PasskeyAuthActivity : FragmentActivity() {
             passwordInput = ""
             if (!isFinishing) {
                 cancelByUser()
-            } else {
-                lockIfOwnedOrHarvested(forceLock = false)
             }
+            lockIfOwnedOrHarvested(forceLock = false)
         }
         super.onStop()
     }
@@ -399,7 +430,10 @@ class PasskeyAuthActivity : FragmentActivity() {
                 }
                 unlockedByThisActivity = true
                 unlockedForAction = true
-                if (activeAction == ACTION_GET) loadCandidates()
+                when (activeAction) {
+                    ACTION_UNLOCK -> completeUnlockAction()
+                    ACTION_GET -> loadCandidates()
+                }
             } catch (_: MobileVaultException.HarvestLocked) {
                 SensitiveClipboard.clearNow(this@PasskeyAuthActivity)
                 lockIfOwnedOrHarvested(forceLock = true)
@@ -425,7 +459,10 @@ class PasskeyAuthActivity : FragmentActivity() {
                 }
                 unlockedByThisActivity = true
                 unlockedForAction = true
-                if (activeAction == ACTION_GET) loadCandidates()
+                when (activeAction) {
+                    ACTION_UNLOCK -> completeUnlockAction()
+                    ACTION_GET -> loadCandidates()
+                }
             } catch (_: MobileVaultException.HarvestLocked) {
                 SensitiveClipboard.clearNow(this@PasskeyAuthActivity)
                 lockIfOwnedOrHarvested(forceLock = true)
@@ -439,6 +476,52 @@ class PasskeyAuthActivity : FragmentActivity() {
                 errorMessage = "Authentication failed. Verify your credentials."
             } finally {
                 isBusy = false
+            }
+        }
+    }
+
+    private fun completeUnlockAction() {
+        val origin = verifiedOrigin ?: run {
+            finishGetError("Caller origin is missing.")
+            return
+        }
+        val beginReq = unlockBeginRequest ?: run {
+            finishGetError("Credential unlock request is missing.")
+            return
+        }
+        lifecycleScope.launch {
+            isBusy = true
+            errorMessage = null
+            val entriesResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    CoyoteCredentialProviderService.buildPublicKeyCredentialEntries(
+                        context = this@PasskeyAuthActivity,
+                        origin = origin,
+                        options = beginReq.beginGetCredentialOptions,
+                        vault = vault,
+                    )
+                }
+            }
+            isBusy = false
+            entriesResult.onSuccess { (entries, matchedItemIds) ->
+                if (unlockedByThisActivity) {
+                    if (entries.isNotEmpty() && matchedItemIds.isNotEmpty()) {
+                        PasskeyUnlockHandoffLease.arm(vault, origin, matchedItemIds)
+                        unlockedByThisActivity = false
+                    } else {
+                        lockIfOwnedOrHarvested(forceLock = true)
+                    }
+                }
+                val out = Intent()
+                PendingIntentHandler.setBeginGetCredentialResponse(
+                    out,
+                    BeginGetCredentialResponse(credentialEntries = entries),
+                )
+                setResult(Activity.RESULT_OK, out)
+                finish()
+            }.onFailure { err ->
+                lockIfOwnedOrHarvested(forceLock = false)
+                finishGetError(err.message ?: "Unable to enumerate matching passkeys.")
             }
         }
     }
@@ -460,6 +543,14 @@ class PasskeyAuthActivity : FragmentActivity() {
             isBusy = false
             result.onSuccess { list ->
                 candidates = list
+                val directId = requestedItemId
+                if (directId != null) {
+                    requestedItemId = null
+                    val matched = list.firstOrNull { it.itemId == directId }
+                    if (matched != null) {
+                        executeAssertPasskey(matched, req)
+                    }
+                }
             }.onFailure { err ->
                 errorMessage = err.message ?: "Unable to load matching passkeys."
             }
@@ -711,6 +802,7 @@ class PasskeyAuthActivity : FragmentActivity() {
     }
 
     private fun cancelByUser() {
+        lockIfOwnedOrHarvested(forceLock = false)
         val out = Intent()
         if (activeAction == ACTION_CREATE) {
             PendingIntentHandler.setCreateCredentialException(
@@ -769,8 +861,9 @@ class PasskeyAuthActivity : FragmentActivity() {
             val challenge = parsed.optString("challenge")
             if (rpId.isBlank() || userId.isBlank() || challenge.isBlank()) return null
             val alg = selectAlgorithm(parsed.optJSONArray("pubKeyCredParams")) ?: return null
-            val excludeIds = extractCredentialIds(parsed.optJSONArray("excludeCredentials"))
-                ?: return null
+            val excludeIds =
+                CoyoteCredentialProviderService.extractExcludeCredentialIdsFromRequestJson(rawJson)
+                    ?: return null
             ParsedCreateRequest(
                 rpId = rpId,
                 rpName = rpName,
@@ -795,8 +888,9 @@ class PasskeyAuthActivity : FragmentActivity() {
             .ifBlank { fallbackHost }
         val challenge = parsed.optString("challenge")
         if (challenge.isBlank()) return null
-        val allowIds = extractCredentialIds(parsed.optJSONArray("allowCredentials"))
-            ?: return null
+        val allowIds =
+            CoyoteCredentialProviderService.extractAllowCredentialIdsFromRequestJson(rawJson)
+                ?: return null
         ParsedGetRequest(
             rpId = rpId,
             challengeB64Url = challenge,
@@ -824,27 +918,94 @@ class PasskeyAuthActivity : FragmentActivity() {
         }
     }
 
-    private fun extractCredentialIds(arr: JSONArray?): List<String>? {
-        if (arr == null || arr.length() == 0) return emptyList()
-        if (arr.length() > 64) return null
-        val out = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: return null
-            val id = obj.optString("id")
-            if (id.isBlank() || id.length > 128 || id.contains(',') || id.contains('\u0000')) {
-                return null
-            }
-            out.add(id)
-        }
-        return out
-    }
-
     companion object {
         const val EXTRA_ACTION = "coyote_passkey_action"
         const val EXTRA_ORIGIN = "coyote_passkey_origin"
         const val EXTRA_RP_ID = "coyote_passkey_rp_id"
+        const val EXTRA_ITEM_ID = "coyote_passkey_item_id"
         const val ACTION_CREATE = "create"
         const val ACTION_GET = "get"
+        const val ACTION_UNLOCK = "unlock"
         private const val STATE_UNLOCKED_BY_THIS_ACTIVITY = "coyote_passkey_unlocked_by_this"
+    }
+}
+
+/**
+ * Origin- and item-scoped bounded 30-second handoff lease transferring session-lock ownership from
+ * `ACTION_UNLOCK` (`AuthenticationAction`) strictly to the matching `ACTION_GET`
+ * (`PublicKeyCredentialEntry`) for the exact same verified web origin and enumerated item set.
+ *
+ * Revoked and locked immediately if:
+ * - Any other origin, `ACTION_CREATE`, `MainActivity`, `CoyoteAutofillService`, or
+ *   `AutofillAuthActivity` runs before `ACTION_GET` claims it, or
+ * - 30 seconds elapse (e.g., user dismissed the Credential Manager sheet without selecting an entry).
+ */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+internal object PasskeyUnlockHandoffLease {
+    private const val HANDOFF_TIMEOUT_MS = 30_000L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lockObj = Any()
+    private var ownedByHandoff: Boolean = false
+    private var leasedVault: CoyoteMobileVault? = null
+    private var leasedOrigin: String? = null
+    private var leasedItemIds: Set<String> = emptySet()
+    private var pendingAutoLock: Runnable? = null
+
+    fun isActive(): Boolean = synchronized(lockObj) { ownedByHandoff }
+
+    fun arm(vault: CoyoteMobileVault, origin: String, itemIds: Set<String>) {
+        synchronized(lockObj) {
+            pendingAutoLock?.let { mainHandler.removeCallbacks(it) }
+            ownedByHandoff = true
+            leasedVault = vault
+            leasedOrigin = origin
+            leasedItemIds = itemIds.toSet()
+            val task = Runnable { revokeAndLock() }
+            pendingAutoLock = task
+            mainHandler.postDelayed(task, HANDOFF_TIMEOUT_MS)
+        }
+    }
+
+    fun revokeAndLock() {
+        val toLock: CoyoteMobileVault? = synchronized(lockObj) {
+            pendingAutoLock?.let { mainHandler.removeCallbacks(it) }
+            pendingAutoLock = null
+            val wasOwned = ownedByHandoff
+            val v = leasedVault
+            ownedByHandoff = false
+            leasedVault = null
+            leasedOrigin = null
+            leasedItemIds = emptySet()
+            if (wasOwned) v else null
+        }
+        if (toLock != null) {
+            runCatching { toLock.lock() }
+        }
+    }
+
+    fun claimForGet(origin: String, itemId: String?): Boolean {
+        var mismatchedVault: CoyoteMobileVault? = null
+        val claimed = synchronized(lockObj) {
+            if (!ownedByHandoff) return@synchronized false
+            pendingAutoLock?.let { mainHandler.removeCallbacks(it) }
+            pendingAutoLock = null
+            val matchesOrigin = leasedOrigin == origin
+            val matchesItem = itemId != null && itemId in leasedItemIds
+            val v = leasedVault
+            ownedByHandoff = false
+            leasedVault = null
+            leasedOrigin = null
+            leasedItemIds = emptySet()
+            if (matchesOrigin && matchesItem) {
+                true
+            } else {
+                mismatchedVault = v
+                false
+            }
+        }
+        if (mismatchedVault != null) {
+            runCatching { mismatchedVault?.lock() }
+        }
+        return claimed
     }
 }

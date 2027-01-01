@@ -4236,3 +4236,503 @@ fn fido_cxf_passkey_export_and_import_round_trip() {
     assert_eq!(beta_assert.credential_id_b64url, eddsa.credential_id_b64url);
     assert!(!beta_assert.signature_b64url.is_empty());
 }
+
+#[test]
+fn mobile_passkey_rp_tag_index_zero_hijack_and_distress_wipe() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use coyote_vault_uniffi::keystore::{
+        MOBILE_PASSKEY_RP_TAG_KEY_SERVICE, profile_passkey_rp_key_account,
+        profile_passkey_rp_tags_path,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("rp-tag-state");
+    let sync_dir = tmp.path().join("rp-tag-sync");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let ks = SharedKeystore::new();
+
+    let mobile = CoyoteMobileVault::new_for_testing(
+        state_dir.to_string_lossy().into_owned(),
+        Box::new(ks.clone()),
+    )
+    .unwrap();
+
+    // 0. Before any vault exists, `may_have_passkey_for_rp` fails closed (`false`).
+    assert!(!mobile.may_have_passkey_for_rp("https://alpha.example.com".into(), None));
+
+    let _ = mobile
+        .create_vault(
+            "PasskeyTagPass!2026".into(),
+            "iPhone".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let pid1 =
+        uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
+
+    // 1. Fresh empty vault holds zero passkeys (unlocked & locked).
+    assert!(mobile.list_passkey_identities().unwrap().is_empty());
+    assert!(!mobile.may_have_passkey_for_rp("https://alpha.example.com".into(), None));
+    mobile.lock();
+    assert!(!mobile.may_have_passkey_for_rp("https://alpha.example.com".into(), None));
+
+    // 2. Unlock, create an ES256 passkey for `alpha.example.com`, verify `list_passkey_identities`
+    //    carries `user_handle_b64url`, and confirm locked `may_have_passkey_for_rp` matches strictly
+    //    `alpha.example.com` (and its subdomain origins) while returning `false` for other RPs!
+    mobile
+        .unlock_with_password("PasskeyTagPass!2026".into())
+        .unwrap();
+    let chal = URL_SAFE_NO_PAD.encode([0x41u8; 32]);
+    let handle_b64 = URL_SAFE_NO_PAD.encode([0x19u8; 16]);
+    let created = mobile
+        .create_passkey_credential(
+            "https://login.alpha.example.com".into(),
+            "alpha.example.com".into(),
+            "Alpha".into(),
+            handle_b64.clone(),
+            "alice@alpha.example.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    let identities = mobile.list_passkey_identities().unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].item_id, created.item_id);
+    assert_eq!(identities[0].rp_id, "alpha.example.com");
+    assert_eq!(identities[0].user_handle_b64url, handle_b64);
+
+    // 0-decrypt `find_passkey_item_id_for_user_handle` resolves the exact item UUID.
+    assert_eq!(
+        mobile
+            .find_passkey_item_id_for_user_handle(
+                "https://login.alpha.example.com".into(),
+                "alpha.example.com".into(),
+                handle_b64.clone(),
+            )
+            .unwrap(),
+        Some(created.item_id.clone())
+    );
+
+    // Verify locked Keystore-HMAC RP tag file carries zero plaintext domain strings!
+    let tag_file = profile_passkey_rp_tags_path(&state_dir, pid1);
+    let raw_tags = std::fs::read(&tag_file).unwrap();
+    assert_eq!(raw_tags.len(), 32);
+    assert!(
+        !raw_tags
+            .windows("alpha".len())
+            .any(|w| w.eq_ignore_ascii_case(b"alpha")),
+        "passkey-rp-tags file must store only keyed HMAC-SHA256 digests, never plaintext RP names"
+    );
+
+    mobile.lock();
+    assert!(mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+    assert!(!mobile.may_have_passkey_for_rp("https://beta.example.com".into(), None));
+    assert!(!mobile.may_have_passkey_for_rp("http://alpha.example.com".into(), None));
+
+    // 3. Trash -> tag removed (`false` when locked); Restore -> tag restored (`true` when locked).
+    mobile
+        .unlock_with_password("PasskeyTagPass!2026".into())
+        .unwrap();
+    mobile
+        .set_item_trashed(created.item_id.clone(), true)
+        .unwrap();
+    assert!(mobile.list_passkey_identities().unwrap().is_empty());
+    mobile.lock();
+    assert!(!mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+
+    mobile
+        .unlock_with_password("PasskeyTagPass!2026".into())
+        .unwrap();
+    mobile
+        .set_item_trashed(created.item_id.clone(), false)
+        .unwrap();
+    assert_eq!(mobile.list_passkey_identities().unwrap().len(), 1);
+    mobile.lock();
+    assert!(mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+
+    // 4. Multi-profile isolation: creating Profile 2 switches active profile; locked lookup for
+    //    Profile 1's RP returns `false` while Profile 2 is active, and `true` again after switching
+    //    back to Profile 1.
+    let _ = mobile
+        .create_vault_profile(
+            "Work".into(),
+            "WorkPass!2026".into(),
+            "iPhone".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    let pid2 =
+        uuid::Uuid::try_parse(&mobile.active_profile().unwrap().unwrap().profile_id).unwrap();
+    mobile.lock();
+    assert!(!mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+    mobile
+        .delete_local_profile(pid2.to_string(), Some("WorkPass!2026".into()), false)
+        .unwrap();
+    assert!(!profile_passkey_rp_tags_path(&state_dir, pid2).exists());
+    assert!(
+        ks.0.load_secret(
+            MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.into(),
+            profile_passkey_rp_key_account(pid2),
+            String::new(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+
+    // 5. Emergency Distress PIN verified wipe destroys both `passkey-rp-tags-<pid>.bin` and
+    //    its OS Keystore HMAC key without touching the cloud blind pool.
+    mobile
+        .unlock_with_password("PasskeyTagPass!2026".into())
+        .unwrap();
+    mobile
+        .set_distress_pin("PasskeyTagPass!2026".into(), "7788-Duress!".into())
+        .unwrap();
+    mobile.lock();
+    assert_eq!(
+        mobile
+            .unlock_with_password("7788-Duress!".into())
+            .unwrap_err(),
+        MobileVaultError::AuthenticationFailed
+    );
+    assert!(!tag_file.exists());
+    assert!(
+        ks.0.load_secret(
+            MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.into(),
+            profile_passkey_rp_key_account(pid1),
+            String::new(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(!mobile.may_have_passkey_for_rp(
+        "https://login.alpha.example.com".into(),
+        Some("alpha.example.com".into()),
+    ));
+}
+
+#[test]
+fn mobile_passkey_rp_tags_survive_biometric_upgrade_and_partial_pull_sync_error() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use coyote_vault_uniffi::keystore::{
+        MOBILE_PASSKEY_RP_TAG_KEY_SERVICE, profile_passkey_rp_key_account,
+        profile_passkey_rp_tags_path,
+    };
+
+    struct FailOnWriteTransport {
+        inner: DirectoryBlindPoolTransport,
+    }
+    impl MobileBlindPoolTransport for FailOnWriteTransport {
+        fn list_channels(&self) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channels()
+        }
+        fn list_channel_objects(
+            &self,
+            channel_hex: String,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner.list_channel_objects(channel_hex)
+        }
+        fn read_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.inner.read_channel_object(channel_hex, object_id_hex)
+        }
+        fn read_channel_object_prefix(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+            expected_bytes: u32,
+            prefix_bytes: u32,
+        ) -> Result<Vec<u8>, MobileVaultError> {
+            self.inner.read_channel_object_prefix(
+                channel_hex,
+                object_id_hex,
+                expected_bytes,
+                prefix_bytes,
+            )
+        }
+        fn probe_future_object_ids(
+            &self,
+            channel_hex: String,
+            expected_bytes: u32,
+        ) -> Result<Vec<String>, MobileVaultError> {
+            self.inner
+                .probe_future_object_ids(channel_hex, expected_bytes)
+        }
+        fn write_channel_object(
+            &self,
+            _channel_hex: String,
+            _object_id_hex: String,
+            _bytes: Vec<u8>,
+        ) -> Result<(), MobileVaultError> {
+            Err(MobileVaultError::Network {
+                reason: "Simulated upload failure after pulling passkey shard.".to_owned(),
+            })
+        }
+        fn delete_channel_object(
+            &self,
+            channel_hex: String,
+            object_id_hex: String,
+        ) -> Result<(), MobileVaultError> {
+            self.inner.delete_channel_object(channel_hex, object_id_hex)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sync_dir = tmp.path().join("upgrade-sync");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let dev_a_state = tmp.path().join("dev-a");
+    let dev_a_ks = SharedKeystore::new();
+    let dev_a = CoyoteMobileVault::new_for_testing(
+        dev_a_state.to_string_lossy().into_owned(),
+        Box::new(dev_a_ks.clone()),
+    )
+    .unwrap();
+    let created_kit = dev_a
+        .create_vault(
+            "UpgradePass!2026".into(),
+            "iPhone A".into(),
+            true,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let pid_a =
+        uuid::Uuid::try_parse(&dev_a.active_profile().unwrap().unwrap().profile_id).unwrap();
+    let chal = URL_SAFE_NO_PAD.encode([0x55u8; 32]);
+    let _ = dev_a
+        .create_passkey_credential(
+            "https://github.com".into(),
+            "github.com".into(),
+            "GitHub".into(),
+            URL_SAFE_NO_PAD.encode([0x01u8; 16]),
+            "alice@github.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = dev_a
+        .sync_directory(sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    dev_a.lock();
+
+    // 1. Simulate pre-v0.2.10 upgrade where `passkey-rp-tags-<pid>.bin` and Keystore RP key are
+    //    both absent, then unlock via `unlock_with_biometric_fast` and create a NEW passkey for
+    //    `example.com`: `insert_passkey_rp_tags_incremental` must fall back to full rebuild so
+    //    pre-existing `github.com` is NOT silently dropped!
+    let _ = std::fs::remove_file(profile_passkey_rp_tags_path(&dev_a_state, pid_a));
+    let _ = dev_a_ks.0.delete_secret(
+        MOBILE_PASSKEY_RP_TAG_KEY_SERVICE.into(),
+        profile_passkey_rp_key_account(pid_a),
+    );
+    dev_a
+        .unlock_with_biometric_fast("Biometric Unlock".into())
+        .unwrap();
+    let _ = dev_a
+        .create_passkey_credential(
+            "https://example.com".into(),
+            "example.com".into(),
+            "Example".into(),
+            URL_SAFE_NO_PAD.encode([0x02u8; 16]),
+            "alice@example.com".into(),
+            "Alice".into(),
+            chal.clone(),
+            "eddsa".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    dev_a.lock();
+    assert!(
+        dev_a.may_have_passkey_for_rp("https://github.com".into(), None),
+        "pre-existing github.com passkey must survive biometric unlock + new passkey creation"
+    );
+    assert!(dev_a.may_have_passkey_for_rp("https://example.com".into(), None));
+
+    // 2. Pair Device B, push a new `gitlab.com` passkey from Device B, then have Device A run a
+    //    sync that pulls Device B's passkey and FAILS on outbound upload (`FailOnWriteTransport`):
+    //    Device A's locked `may_have_passkey_for_rp("https://gitlab.com")` MUST still be `true`!
+    let dev_b = CoyoteMobileVault::new_for_testing(
+        tmp.path().join("dev-b").to_string_lossy().into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = dev_b
+        .connect_vault_directory_with_cyq1(
+            sync_dir.to_string_lossy().into_owned(),
+            created_kit.recovery_grouped_code,
+            "UpgradePass!2026".into(),
+            false,
+        )
+        .unwrap();
+    let _ = dev_b
+        .create_passkey_credential(
+            "https://gitlab.com".into(),
+            "gitlab.com".into(),
+            "GitLab".into(),
+            URL_SAFE_NO_PAD.encode([0x03u8; 16]),
+            "alice@gitlab.com".into(),
+            "Alice".into(),
+            chal,
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = dev_b
+        .sync_directory(sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    dev_b.lock();
+
+    dev_a
+        .unlock_with_password("UpgradePass!2026".into())
+        .unwrap();
+    let sync_err = dev_a.sync_with_transport(Box::new(FailOnWriteTransport {
+        inner: DirectoryBlindPoolTransport::new(sync_dir).unwrap(),
+    }));
+    assert!(sync_err.is_err());
+    dev_a.lock();
+    assert!(
+        dev_a.may_have_passkey_for_rp("https://gitlab.com".into(), None),
+        "partial-pull sync failure must still persist pulled passkey RP tags"
+    );
+
+    // 3. Shared-folder passkey sync: when Owner promotes a passkey into a Shared Folder and syncs,
+    //    Member's `merge_shared_folder_bundle` must propagate `added_active_passkey_rps` so Member's
+    //    locked `may_have_passkey_for_rp` returns `true`, and when Owner trashes the shared passkey
+    //    and syncs, `removed_active_passkey` must remove the stale RP tag on Member!
+    let shared_sync_dir = tmp.path().join("shared-passkey-sync");
+    std::fs::create_dir_all(&shared_sync_dir).unwrap();
+    let owner = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("shared-owner")
+            .to_string_lossy()
+            .into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = owner
+        .create_vault(
+            "OwnerSharedPass!2026".into(),
+            "Owner".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(shared_sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let member = CoyoteMobileVault::new_for_testing(
+        tmp.path()
+            .join("shared-member")
+            .to_string_lossy()
+            .into_owned(),
+        Box::new(InMemoryMobileKeystore::default()),
+    )
+    .unwrap();
+    let _ = member
+        .create_vault(
+            "MemberSharedPass!2026".into(),
+            "Member".into(),
+            false,
+            Some(Box::new(
+                DirectoryBlindPoolTransport::new(shared_sync_dir.clone()).unwrap(),
+            )),
+        )
+        .unwrap();
+    let member_card = member.export_contact_card_json().unwrap();
+    let folder_id = owner.create_shared_folder("Team Passkeys".into()).unwrap();
+    let invite_json = owner
+        .invite_shared_folder_member_json(folder_id.clone(), "Member".into(), member_card)
+        .unwrap();
+    let _ = member
+        .accept_shared_folder_invite_json(invite_json)
+        .unwrap();
+    let shared_pk = owner
+        .create_passkey_credential(
+            "https://team.example.org".into(),
+            "team.example.org".into(),
+            "Team".into(),
+            URL_SAFE_NO_PAD.encode([0x77u8; 16]),
+            "ops@team.example.org".into(),
+            "Ops".into(),
+            URL_SAFE_NO_PAD.encode([0x88u8; 32]),
+            "es256".into(),
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = owner
+        .save_item(MobileItemInput {
+            item_id: Some(shared_pk.item_id.clone()),
+            item_type: MobileItemType::Login,
+            title: "Team".into(),
+            username: "ops@team.example.org".into(),
+            password: String::new(),
+            url: Some("https://team.example.org".into()),
+            notes: None,
+            totp_uri: None,
+            clear_totp: false,
+            favorite: false,
+            require_step_up: false,
+            personal_folder_id: None,
+            folder_id: Some(folder_id),
+            step_up_master_password: Some("OwnerSharedPass!2026".into()),
+            tags: Vec::new(),
+            custom_fields: Vec::new(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let _ = owner
+        .sync_directory(shared_sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    let _ = member
+        .sync_directory(shared_sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    member.lock();
+    assert!(
+        member.may_have_passkey_for_rp("https://team.example.org".into(), None),
+        "shared-folder passkey merge must populate locked RP tags on member"
+    );
+
+    owner.set_item_trashed(shared_pk.item_id, true).unwrap();
+    let _ = owner
+        .sync_directory(shared_sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    member
+        .unlock_with_password("MemberSharedPass!2026".into())
+        .unwrap();
+    let _ = member
+        .sync_directory(shared_sync_dir.to_string_lossy().into_owned())
+        .unwrap();
+    member.lock();
+    assert!(
+        !member.may_have_passkey_for_rp("https://team.example.org".into(), None),
+        "trashing a shared-folder passkey must clear locked RP tags on member"
+    );
+}

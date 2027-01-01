@@ -2176,6 +2176,8 @@ impl Vault {
                 imported_files,
                 pending_files: filtered_pending.len(),
                 applied_frames: 0,
+                added_active_passkey_rps: report.added_active_passkey_rps,
+                removed_active_passkey: report.removed_active_passkey,
             },
             touched_ids,
             filtered_pending,
@@ -3231,6 +3233,10 @@ fn accumulate(total: &mut CloudSyncMergeReport, report: CloudSyncMergeReport) {
     total.imported_files = total.imported_files.saturating_add(report.imported_files);
     total.pending_files = total.pending_files.saturating_add(report.pending_files);
     total.applied_frames = total.applied_frames.saturating_add(report.applied_frames);
+    total
+        .added_active_passkey_rps
+        .extend(report.added_active_passkey_rps);
+    total.removed_active_passkey |= report.removed_active_passkey;
 }
 
 /// Maps local slot [`KdfParams`] to the matching [`BootstrapKdfProfile`] so test-cost vaults keep

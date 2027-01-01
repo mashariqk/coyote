@@ -50,7 +50,10 @@ use crate::{
         PasskeyCredential, decode_b64url_bounded, derive_cose_public_key,
         normalize_and_validate_rp_id,
     },
-    totp::TotpConfig,
+    totp::{
+        MAX_TOTP_DIGITS, MAX_TOTP_PERIOD, MIN_TOTP_DIGITS, MIN_TOTP_PERIOD, TotpAlgorithm,
+        TotpConfig,
+    },
 };
 
 /// 7-byte magic prefix identifying an encrypted `.coyote-cxf` binary container (`CYCXF1` + v1).
@@ -68,6 +71,12 @@ pub const MAX_ENCRYPTED_CXF_BYTES: usize = MAX_CXF_JSON_BYTES + 16 * 1024;
 pub const MAX_CXF_ACCOUNTS: usize = 16;
 /// Maximum number of items permitted across one CXF document (`100,000`).
 pub const MAX_CXF_ITEMS: usize = 100_000;
+/// Maximum number of credential entries permitted inside a single CXF item (`256`).
+pub const MAX_CREDENTIALS_PER_CXF_ITEM: usize = 256;
+/// Maximum number of passkey credentials permitted inside a single CXF item (`64`).
+pub const MAX_PASSKEYS_PER_CXF_ITEM: usize = 64;
+/// Maximum cumulative expanded record payload bytes permitted across one CXF import (`64 MiB`).
+pub const MAX_CXF_EXPANDED_RECORD_BYTES: usize = MAX_CXF_JSON_BYTES;
 /// Maximum PKCS#8 DER byte length accepted for a passkey private key (`256` bytes).
 pub const MAX_PKCS8_KEY_DER_BYTES: usize = 256;
 /// Production Argon2id memory cost (`64 MiB`) for `.coyote-cxf` exports.
@@ -422,7 +431,7 @@ pub fn parse_passkey_pkcs8_der(
                 }
                 seen_attrs = true;
             }
-            0x81 if ver_val == [0x01] && outer_pub_bitstring.is_none() => {
+            0x81 if outer_pub_bitstring.is_none() => {
                 outer_pub_bitstring = Some(opt_val);
             }
             _ => return Err(VaultError::Serialization),
@@ -594,11 +603,12 @@ pub fn export_fido_cxf_json(
         if let Some(totp_raw) = record.totp.as_deref().filter(|s| !s.trim().is_empty())
             && let Ok(cfg) = TotpConfig::parse(totp_raw)
         {
+            let secret_b32 = cfg.encode_base32_secret();
             credentials.push(OutboundCxfCredential::Totp {
-                secret: totp_raw.to_owned(),
+                secret: secret_b32.as_str().to_owned(),
                 period: u64::from(cfg.period),
                 digits: u32::from(cfg.digits),
-                algorithm: format!("{:?}", cfg.algorithm).to_ascii_lowercase(),
+                algorithm: cfg.algorithm.as_str().to_ascii_lowercase(),
                 issuer: cfg.issuer.clone(),
             });
         }
@@ -654,6 +664,60 @@ pub fn export_fido_cxf_json(
     Ok((json_bytes, exported_count))
 }
 
+/// Parses a structured inbound FIDO CXF `"totp"` credential object, combining its `secret`
+/// (raw Base32 or `otpauth://totp/...` URI) with optional sibling `digits`, `period`, `algorithm`,
+/// and `issuer` fields into a validated [`TotpConfig`].
+///
+/// # Arguments
+/// * `cred_val` - JSON object for one `"type": "totp"` entry in `item.credentials`.
+///
+/// # Returns
+/// `Some(TotpConfig)` when `secret` and every present sibling parameter are valid, or `None` if
+/// any field is missing, malformed, or out of Coyote's TOTP bounds.
+fn parse_inbound_cxf_totp(cred_val: &serde_json::Value) -> Option<TotpConfig> {
+    let secret = cred_val.get("secret").and_then(serde_json::Value::as_str)?;
+    let mut cfg = TotpConfig::parse(secret).ok()?;
+
+    if let Some(digits_val) = cred_val.get("digits").filter(|v| !v.is_null()) {
+        let digits_u64 = digits_val.as_u64()?;
+        let digits = u8::try_from(digits_u64).ok()?;
+        if !(MIN_TOTP_DIGITS..=MAX_TOTP_DIGITS).contains(&digits) {
+            return None;
+        }
+        cfg.digits = digits;
+    }
+
+    if let Some(period_val) = cred_val.get("period").filter(|v| !v.is_null()) {
+        let period_u64 = period_val.as_u64()?;
+        let period = u16::try_from(period_u64).ok()?;
+        if !(MIN_TOTP_PERIOD..=MAX_TOTP_PERIOD).contains(&period) {
+            return None;
+        }
+        cfg.period = period;
+    }
+
+    if let Some(alg_val) = cred_val.get("algorithm").filter(|v| !v.is_null()) {
+        let alg_raw = alg_val.as_str()?;
+        let normalized = alg_raw.trim().to_ascii_uppercase().replace('-', "");
+        cfg.algorithm = match normalized.as_str() {
+            "SHA1" | "HMACSHA1" => TotpAlgorithm::Sha1,
+            "SHA256" | "HMACSHA256" => TotpAlgorithm::Sha256,
+            "SHA512" | "HMACSHA512" => TotpAlgorithm::Sha512,
+            _ => return None,
+        };
+    }
+
+    if let Some(issuer_val) = cred_val.get("issuer").filter(|v| !v.is_null()) {
+        let issuer_raw = issuer_val.as_str()?;
+        let cleaned = sanitize_cxf_label(issuer_raw, 128);
+        if !cleaned.is_empty() {
+            cfg.issuer = Some(cleaned);
+        }
+    }
+
+    Some(cfg)
+}
+
 /// Parses and validates a standard FIDO Alliance `CXF` v1.0 JSON payload into validated
 /// passkey-bearing [`VaultRecord`] entries, verifying every PKCS#8 private key cryptographically.
 ///
@@ -686,6 +750,7 @@ pub fn parse_fido_cxf_json(
     let mut records = Vec::new();
     let mut skipped_non_passkey_items = 0usize;
     let mut total_seen = 0usize;
+    let mut total_expanded_bytes = 0usize;
 
     for account in doc.accounts {
         for mut item in account.items {
@@ -695,10 +760,15 @@ pub fn parse_fido_cxf_json(
                     "CXF document exceeds maximum item count",
                 ));
             }
-            let mut passkey_opt: Option<PasskeyCredential> = None;
+            if item.credentials.len() > MAX_CREDENTIALS_PER_CXF_ITEM {
+                return Err(VaultError::Crypto(
+                    "CXF item exceeds maximum credential count",
+                ));
+            }
+            let mut passkeys: Vec<PasskeyCredential> = Vec::new();
             let mut username = Zeroizing::new(String::new());
             let mut password = Zeroizing::new(String::new());
-            let mut totp: Option<Zeroizing<String>> = None;
+            let mut totp_cfg: Option<TotpConfig> = None;
             let mut notes: Option<Zeroizing<String>> = None;
 
             for cred_val in &item.credentials {
@@ -707,7 +777,17 @@ pub fn parse_fido_cxf_json(
                     continue;
                 };
                 match cred_type {
-                    "passkey" if passkey_opt.is_none() => {
+                    "passkey" => {
+                        if passkeys.len() >= MAX_PASSKEYS_PER_CXF_ITEM {
+                            return Err(VaultError::Crypto(
+                                "CXF item exceeds maximum passkey count",
+                            ));
+                        }
+                        if records.len().saturating_add(passkeys.len()) >= MAX_CXF_ITEMS {
+                            return Err(VaultError::Crypto(
+                                "CXF document exceeds maximum item count",
+                            ));
+                        }
                         let cred_id_raw = cred_val
                             .get("credentialId")
                             .and_then(serde_json::Value::as_str)
@@ -783,7 +863,7 @@ pub fn parse_fido_cxf_json(
                             created_at_unix: item.creation_at.unwrap_or(fallback_ts).max(0),
                         };
                         pk.validate()?;
-                        passkey_opt = Some(pk);
+                        passkeys.push(pk);
                     }
                     "basic-auth" => {
                         if let Some(u) =
@@ -799,11 +879,8 @@ pub fn parse_fido_cxf_json(
                         }
                     }
                     "totp" => {
-                        if let Some(secret) =
-                            cred_val.get("secret").and_then(serde_json::Value::as_str)
-                            && TotpConfig::parse(secret).is_ok()
-                        {
-                            totp = Some(Zeroizing::new(secret.to_owned()));
+                        if totp_cfg.is_none() {
+                            totp_cfg = parse_inbound_cxf_totp(cred_val);
                         }
                     }
                     "note" => {
@@ -819,69 +896,140 @@ pub fn parse_fido_cxf_json(
                 }
             }
 
-            let Some(passkey) = passkey_opt else {
+            if passkeys.is_empty() {
                 skipped_non_passkey_items = skipped_non_passkey_items.saturating_add(1);
                 continue;
-            };
-
-            let title = {
-                let candidate = sanitize_cxf_label(&item.title, MAX_ITEM_TITLE_CHARS);
-                if candidate.is_empty() {
-                    sanitize_cxf_label(&passkey.rp_id, MAX_ITEM_TITLE_CHARS)
-                } else {
-                    candidate
-                }
-            };
-            if username.is_empty() {
-                username =
-                    Zeroizing::new(truncate_chars(&passkey.user_name, MAX_ITEM_USERNAME_CHARS));
             }
-            let url = item
+
+            let base_title = sanitize_cxf_label(&item.title, MAX_ITEM_TITLE_CHARS);
+            let scope_url = item
                 .scope
                 .as_ref()
                 .and_then(|s| s.urls.first())
                 .map(|u| sanitize_cxf_label(u, MAX_ITEM_URL_CHARS))
-                .filter(|u| !u.is_empty())
-                .or_else(|| Some(format!("https://{}", passkey.rp_id)));
-            let tags = std::mem::take(&mut item.tags)
+                .filter(|u| !u.is_empty());
+            let base_tags = std::mem::take(&mut item.tags)
                 .into_iter()
                 .map(|t| sanitize_cxf_label(&t, 64))
                 .filter(|t| !t.is_empty())
                 .take(MAX_TAGS_PER_ITEM)
                 .collect::<Vec<_>>();
+            let base_tags_bytes: usize = base_tags.iter().map(String::len).sum();
             let updated_at_unix = item.modified_at.unwrap_or(fallback_ts).max(0);
-            let record = VaultRecord {
-                kind: RecordKind::Real,
-                item_type: ItemType::Login,
-                revision: 1,
-                title,
-                username: std::mem::take(&mut *username),
-                password: std::mem::take(&mut *password),
-                totp: totp.map(|mut t| std::mem::take(&mut *t)),
-                url,
-                notes: notes.map(|mut n| std::mem::take(&mut *n)),
-                tags,
-                favorite: item.favorite,
-                details: None,
-                custom_fields: Vec::new(),
-                password_history: Vec::new(),
-                history_cleared_hlc: crate::sync::HlcTimestamp::default(),
-                updated_at_unix,
-                hlc: crate::sync::HlcTimestamp::default(),
-                clocks: None,
-                folder_id: None,
-                personal_folder_id: None,
-                trashed_at_unix: None,
-                require_step_up: false,
-                shared_folder: None,
-                file: None,
-                integration_settings: None,
-                emergency_policy: None,
-                guardian_pass: None,
-                passkey: Some(passkey),
-            };
-            record.validate_real_payload()?;
-            records.push(record);
+
+            for passkey in passkeys {
+                if records.len() >= MAX_CXF_ITEMS {
+                    return Err(VaultError::Crypto(
+                        "CXF document exceeds maximum item count",
+                    ));
+                }
+                let title_len = if base_title.is_empty() {
+                    passkey.rp_id.len()
+                } else {
+                    base_title.len()
+                };
+                let username_len = if username.is_empty() {
+                    passkey.user_name.len()
+                } else {
+                    username.len()
+                };
+                let url_len = scope_url
+                    .as_ref()
+                    .map_or_else(|| 8usize.saturating_add(passkey.rp_id.len()), String::len);
+                let fallback_acct = if !username.is_empty() {
+                    username.as_str()
+                } else if !passkey.user_name.is_empty() {
+                    passkey.user_name.as_str()
+                } else if !base_title.is_empty() {
+                    base_title.as_str()
+                } else {
+                    passkey.rp_id.as_str()
+                };
+                let rec_totp = totp_cfg.as_ref().and_then(|cfg| {
+                    let uri = cfg.to_otpauth_uri(fallback_acct);
+                    TotpConfig::parse(uri.as_str()).ok().map(|_| uri)
+                });
+                let totp_actual_len = rec_totp.as_ref().map_or(0, |t| t.len());
+                let passkey_bytes = passkey
+                    .credential_id_b64url
+                    .len()
+                    .saturating_add(passkey.rp_id.len())
+                    .saturating_add(passkey.rp_name.len())
+                    .saturating_add(passkey.user_handle_b64url.len())
+                    .saturating_add(passkey.user_name.len())
+                    .saturating_add(passkey.user_display_name.len())
+                    .saturating_add(passkey.private_key_seed_b64url.len())
+                    .saturating_add(passkey.public_key_cose_b64url.len());
+                let estimated_record_bytes = title_len
+                    .saturating_add(username_len)
+                    .saturating_add(password.len())
+                    .saturating_add(notes.as_ref().map_or(0, |n| n.len()))
+                    .saturating_add(url_len)
+                    .saturating_add(totp_actual_len)
+                    .saturating_add(base_tags_bytes)
+                    .saturating_add(passkey_bytes);
+                let next_total_bytes = total_expanded_bytes
+                    .checked_add(estimated_record_bytes)
+                    .ok_or(VaultError::Crypto(
+                        "CXF expanded payload exceeds memory cap",
+                    ))?;
+                if next_total_bytes > MAX_CXF_EXPANDED_RECORD_BYTES {
+                    return Err(VaultError::Crypto(
+                        "CXF expanded payload exceeds memory cap",
+                    ));
+                }
+                total_expanded_bytes = next_total_bytes;
+
+                let title = if base_title.is_empty() {
+                    sanitize_cxf_label(&passkey.rp_id, MAX_ITEM_TITLE_CHARS)
+                } else {
+                    base_title.clone()
+                };
+                let mut rec_username = if username.is_empty() {
+                    Zeroizing::new(truncate_chars(&passkey.user_name, MAX_ITEM_USERNAME_CHARS))
+                } else {
+                    Zeroizing::new(username.as_str().to_owned())
+                };
+                let mut rec_password = Zeroizing::new(password.as_str().to_owned());
+                let rec_notes = notes
+                    .as_ref()
+                    .map(|n| Zeroizing::new(n.as_str().to_owned()));
+                let url = scope_url
+                    .clone()
+                    .or_else(|| Some(format!("https://{}", passkey.rp_id)));
+                let record = VaultRecord {
+                    kind: RecordKind::Real,
+                    item_type: ItemType::Login,
+                    revision: 1,
+                    title,
+                    username: std::mem::take(&mut *rec_username),
+                    password: std::mem::take(&mut *rec_password),
+                    totp: rec_totp.map(|mut t| std::mem::take(&mut *t)),
+                    url,
+                    notes: rec_notes.map(|mut n| std::mem::take(&mut *n)),
+                    tags: base_tags.clone(),
+                    favorite: item.favorite,
+                    details: None,
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    history_cleared_hlc: crate::sync::HlcTimestamp::default(),
+                    updated_at_unix,
+                    hlc: crate::sync::HlcTimestamp::default(),
+                    clocks: None,
+                    folder_id: None,
+                    personal_folder_id: None,
+                    trashed_at_unix: None,
+                    require_step_up: false,
+                    shared_folder: None,
+                    file: None,
+                    integration_settings: None,
+                    emergency_policy: None,
+                    guardian_pass: None,
+                    passkey: Some(passkey),
+                };
+                record.validate_real_payload()?;
+                records.push(record);
+            }
         }
     }
 
@@ -1438,5 +1586,350 @@ mod tests {
             let assertion = sign_passkey_assertion(pk, &pk.rp_id, &challenge, &origin).unwrap();
             assert!(!assertion.signature.is_empty());
         }
+    }
+
+    #[test]
+    fn pkcs8_v0_with_0x81_public_key_round_trips_and_rejects_mismatch() {
+        // 1. Ed25519 PKCS#8 version=0 with RFC 5958/8410 [1] IMPLICIT BIT STRING (0x81) public key
+        //    (emitted by WebCrypto / BoringSSL / ring dialects).
+        let ed_seed = [0x42u8; 32];
+        let ed_pub = Ed25519SigningKey::from_bytes(&ed_seed)
+            .verifying_key()
+            .to_bytes();
+        let mut ed_alg = Vec::new();
+        der_push_tlv(&mut ed_alg, 0x06, OID_ED25519).unwrap();
+        let mut ed_inner = Vec::new();
+        der_push_tlv(&mut ed_inner, 0x04, &ed_seed).unwrap();
+        let mut ed_bit = vec![0x00u8];
+        ed_bit.extend_from_slice(&ed_pub);
+        let mut ed_body = Vec::new();
+        der_push_tlv(&mut ed_body, 0x02, &[0x00]).unwrap(); // version = 0
+        der_push_tlv(&mut ed_body, 0x30, &ed_alg).unwrap();
+        der_push_tlv(&mut ed_body, 0x04, &ed_inner).unwrap();
+        der_push_tlv(&mut ed_body, 0x81, &ed_bit).unwrap();
+        let mut ed_v0_der = Vec::new();
+        der_push_tlv(&mut ed_v0_der, 0x30, &ed_body).unwrap();
+
+        let (parsed_alg, parsed_seed) = parse_passkey_pkcs8_der(&ed_v0_der).unwrap();
+        assert_eq!(parsed_alg, PasskeyAlgorithm::EdDsa);
+        assert_eq!(*parsed_seed, ed_seed);
+
+        let mut tampered_ed = ed_v0_der.clone();
+        let last = tampered_ed.len() - 1;
+        tampered_ed[last] ^= 0x01;
+        assert!(parse_passkey_pkcs8_der(&tampered_ed).is_err());
+
+        // 2. P-256 PKCS#8 version=0 with [1] IMPLICIT BIT STRING (0x81) public key.
+        let p256_seed = [0x24u8; 32];
+        let p256_sk = P256SigningKey::from_slice(&p256_seed).unwrap();
+        let p256_pub = p256_sk.verifying_key().to_sec1_point(false);
+        let mut ec_alg = Vec::new();
+        der_push_tlv(&mut ec_alg, 0x06, OID_EC_PUBLIC_KEY).unwrap();
+        der_push_tlv(&mut ec_alg, 0x06, OID_PRIME256V1).unwrap();
+        let mut ec_priv_body = Vec::new();
+        der_push_tlv(&mut ec_priv_body, 0x02, &[0x01]).unwrap();
+        der_push_tlv(&mut ec_priv_body, 0x04, &p256_seed).unwrap();
+        let mut ec_priv = Vec::new();
+        der_push_tlv(&mut ec_priv, 0x30, &ec_priv_body).unwrap();
+        let mut p256_bit = vec![0x00u8];
+        p256_bit.extend_from_slice(p256_pub.as_bytes());
+        let mut p256_body = Vec::new();
+        der_push_tlv(&mut p256_body, 0x02, &[0x00]).unwrap(); // version = 0
+        der_push_tlv(&mut p256_body, 0x30, &ec_alg).unwrap();
+        der_push_tlv(&mut p256_body, 0x04, &ec_priv).unwrap();
+        der_push_tlv(&mut p256_body, 0x81, &p256_bit).unwrap();
+        let mut p256_v0_der = Vec::new();
+        der_push_tlv(&mut p256_v0_der, 0x30, &p256_body).unwrap();
+
+        let (parsed_p256_alg, parsed_p256_seed) = parse_passkey_pkcs8_der(&p256_v0_der).unwrap();
+        assert_eq!(parsed_p256_alg, PasskeyAlgorithm::Es256);
+        assert_eq!(*parsed_p256_seed, p256_seed);
+
+        let mut tampered_p256 = p256_v0_der.clone();
+        let last = tampered_p256.len() - 1;
+        tampered_p256[last] ^= 0x01;
+        assert!(parse_passkey_pkcs8_der(&tampered_p256).is_err());
+    }
+
+    #[test]
+    fn cxf_exports_raw_base32_totp_and_reconstructs_structured_inbound_totp() {
+        let origin = ParsedAutofillOrigin::parse("https://github.com").unwrap();
+        let challenge = URL_SAFE_NO_PAD.encode([0x66u8; 32]);
+        let user_handle = URL_SAFE_NO_PAD.encode([0x77u8; 16]);
+        let created = create_passkey_credential(
+            "github.com",
+            "GitHub",
+            &user_handle,
+            "octocat@github.com",
+            "Octocat",
+            &challenge,
+            &origin,
+            PasskeyAlgorithm::Es256,
+            1_750_000_000,
+        )
+        .unwrap();
+        let orig_totp = "otpauth://totp/GitHub:octocat%40github.com?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=60&issuer=GitHub";
+        let orig_cfg = TotpConfig::parse(orig_totp).unwrap();
+
+        let rec = VaultRecord {
+            kind: RecordKind::Real,
+            item_type: ItemType::Login,
+            revision: 1,
+            title: "GitHub".into(),
+            username: "octocat@github.com".into(),
+            password: "backup-pw".into(),
+            totp: Some(orig_totp.into()),
+            url: Some("https://github.com".into()),
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            details: None,
+            custom_fields: Vec::new(),
+            password_history: Vec::new(),
+            history_cleared_hlc: crate::sync::HlcTimestamp::default(),
+            updated_at_unix: 1_750_000_000,
+            hlc: crate::sync::HlcTimestamp::default(),
+            clocks: None,
+            folder_id: None,
+            personal_folder_id: None,
+            trashed_at_unix: None,
+            require_step_up: false,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
+            passkey: Some(created.credential.clone()),
+        };
+
+        // 1. Outbound CXF must emit raw uppercase Base32 `secret` (not `otpauth://...`).
+        let (json_bytes, count) = export_fido_cxf_json(
+            "acct-1",
+            "Personal",
+            &[(Uuid::new_v4(), rec)],
+            1_750_000_100,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        let parsed_json: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        let creds = parsed_json["accounts"][0]["items"][0]["credentials"]
+            .as_array()
+            .unwrap();
+        let totp_cred = creds.iter().find(|c| c["type"] == "totp").unwrap();
+        assert_eq!(totp_cred["secret"], "JBSWY3DPEHPK3PXP");
+        assert!(!totp_cred["secret"].as_str().unwrap().contains("otpauth://"));
+        assert_eq!(totp_cred["digits"], 8);
+        assert_eq!(totp_cred["period"], 60);
+        assert_eq!(totp_cred["algorithm"], "sha256");
+        assert_eq!(totp_cred["issuer"], "GitHub");
+
+        // 2. Inbound external CXF with `"totp"` preceding `"passkey"` reconstructs full metadata.
+        let mut reordered = parsed_json.clone();
+        reordered["accounts"][0]["items"][0]["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let reordered_bytes = serde_json::to_vec(&reordered).unwrap();
+        let bundle = parse_fido_cxf_json(&reordered_bytes, 1_750_000_200).unwrap();
+        assert_eq!(bundle.records.len(), 1);
+        let imported_totp = bundle.records[0].totp.as_deref().unwrap();
+        let imported_cfg = TotpConfig::parse(imported_totp).unwrap();
+        assert_eq!(imported_cfg.digits, 8);
+        assert_eq!(imported_cfg.period, 60);
+        assert_eq!(imported_cfg.algorithm, TotpAlgorithm::Sha256);
+        assert_eq!(imported_cfg.issuer.as_deref(), Some("GitHub"));
+        assert_eq!(
+            imported_cfg
+                .generate_at(1_750_000_500)
+                .unwrap()
+                .code
+                .as_str(),
+            orig_cfg.generate_at(1_750_000_500).unwrap().code.as_str()
+        );
+
+        // 3. Invalid sibling TOTP parameters (e.g. digits=99 or algorithm="md5") are rejected safely.
+        let mut bad_totp_doc = parsed_json;
+        for c in bad_totp_doc["accounts"][0]["items"][0]["credentials"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if c["type"] == "totp" {
+                c["algorithm"] = serde_json::json!("md5");
+            }
+        }
+        let bad_bundle =
+            parse_fido_cxf_json(&serde_json::to_vec(&bad_totp_doc).unwrap(), 1_750_000_200)
+                .unwrap();
+        assert_eq!(bad_bundle.records.len(), 1);
+        assert!(bad_bundle.records[0].totp.is_none());
+    }
+
+    #[test]
+    fn cxf_imports_all_passkeys_from_multi_passkey_item() {
+        let origin = ParsedAutofillOrigin::parse("https://app.example.com").unwrap();
+        let challenge = URL_SAFE_NO_PAD.encode([0x88u8; 32]);
+        let pk1 = create_passkey_credential(
+            "example.com",
+            "Example",
+            &URL_SAFE_NO_PAD.encode([0x11u8; 16]),
+            "alice@example.com",
+            "Alice",
+            &challenge,
+            &origin,
+            PasskeyAlgorithm::Es256,
+            1_750_000_000,
+        )
+        .unwrap();
+        let pk2 = create_passkey_credential(
+            "example.com",
+            "Example",
+            &URL_SAFE_NO_PAD.encode([0x22u8; 16]),
+            "alice-work@example.com",
+            "Alice Work",
+            &challenge,
+            &origin,
+            PasskeyAlgorithm::EdDsa,
+            1_750_000_010,
+        )
+        .unwrap();
+
+        let seed1: [u8; 32] =
+            decode_b64url_bounded(&pk1.credential.private_key_seed_b64url, 32, 32)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let seed2: [u8; 32] =
+            decode_b64url_bounded(&pk2.credential.private_key_seed_b64url, 32, 32)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let key1 = URL_SAFE_NO_PAD.encode(
+            encode_passkey_pkcs8_der(PasskeyAlgorithm::Es256, &seed1)
+                .unwrap()
+                .as_slice(),
+        );
+        let key2 = URL_SAFE_NO_PAD.encode(
+            encode_passkey_pkcs8_der(PasskeyAlgorithm::EdDsa, &seed2)
+                .unwrap()
+                .as_slice(),
+        );
+
+        let multi_doc = serde_json::json!({
+            "version": { "major": 1, "minor": 0 },
+            "timestamp": 1_750_000_100,
+            "accounts": [{
+                "id": "acct-multi",
+                "items": [{
+                    "title": "Example Multi-Passkey",
+                    "scope": { "urls": ["https://app.example.com"] },
+                    "tags": ["shared-team"],
+                    "credentials": [
+                        {
+                            "type": "passkey",
+                            "credentialId": pk1.credential.credential_id_b64url,
+                            "rpId": "example.com",
+                            "rpName": "Example",
+                            "userName": "alice@example.com",
+                            "userDisplayName": "Alice",
+                            "userHandle": pk1.credential.user_handle_b64url,
+                            "key": key1
+                        },
+                        {
+                            "type": "passkey",
+                            "credentialId": pk2.credential.credential_id_b64url,
+                            "rpId": "example.com",
+                            "rpName": "Example",
+                            "userName": "alice-work@example.com",
+                            "userDisplayName": "Alice Work",
+                            "userHandle": pk2.credential.user_handle_b64url,
+                            "key": key2
+                        },
+                        {
+                            "type": "totp",
+                            "secret": "JBSWY3DPEHPK3PXP",
+                            "digits": 7,
+                            "period": 45,
+                            "algorithm": "sha512",
+                            "issuer": "Example"
+                        }
+                    ]
+                }]
+            }]
+        });
+
+        let bundle =
+            parse_fido_cxf_json(&serde_json::to_vec(&multi_doc).unwrap(), 1_750_000_200).unwrap();
+        assert_eq!(bundle.records.len(), 2);
+        assert_eq!(bundle.skipped_non_passkey_items, 0);
+        assert_eq!(bundle.records[0].username, "alice@example.com");
+        assert_eq!(bundle.records[1].username, "alice-work@example.com");
+        for rec in &bundle.records {
+            let pk = rec.passkey.as_ref().unwrap();
+            let assertion = sign_passkey_assertion(pk, &pk.rp_id, &challenge, &origin).unwrap();
+            assert!(!assertion.signature.is_empty());
+            let totp = TotpConfig::parse(rec.totp.as_deref().unwrap()).unwrap();
+            assert_eq!(totp.digits, 7);
+            assert_eq!(totp.period, 45);
+            assert_eq!(totp.algorithm, TotpAlgorithm::Sha512);
+        }
+
+        // Long CJK issuer + long title must still import TOTP cleanly without exceeding 2048 chars.
+        let mut long_meta_doc = multi_doc.clone();
+        long_meta_doc["accounts"][0]["items"][0]["title"] =
+            serde_json::json!("タイトル".repeat(500));
+        long_meta_doc["accounts"][0]["items"][0]["credentials"][2]["issuer"] =
+            serde_json::json!("発行者".repeat(42));
+        let long_bundle =
+            parse_fido_cxf_json(&serde_json::to_vec(&long_meta_doc).unwrap(), 1_750_000_200)
+                .unwrap();
+        assert_eq!(long_bundle.records.len(), 2);
+        for rec in &long_bundle.records {
+            let totp = TotpConfig::parse(rec.totp.as_deref().unwrap()).unwrap();
+            assert_eq!(totp.digits, 7);
+            assert_eq!(totp.period, 45);
+            assert_eq!(totp.algorithm, TotpAlgorithm::Sha512);
+        }
+
+        // Per-item passkey cap (> MAX_PASSKEYS_PER_CXF_ITEM) and credential cap must fail closed.
+        let mut fanout_creds = Vec::new();
+        for _ in 0..=MAX_PASSKEYS_PER_CXF_ITEM {
+            fanout_creds.push(multi_doc["accounts"][0]["items"][0]["credentials"][0].clone());
+        }
+        let fanout_doc = serde_json::json!({
+            "version": { "major": 1, "minor": 0 },
+            "accounts": [{ "id": "a", "items": [{ "title": "Flood", "credentials": fanout_creds }] }]
+        });
+        assert!(
+            parse_fido_cxf_json(&serde_json::to_vec(&fanout_doc).unwrap(), 1_750_000_200).is_err()
+        );
+
+        // Per-item credential cap (> MAX_CREDENTIALS_PER_CXF_ITEM) must fail closed even on empty entries.
+        let dummy_creds = vec![serde_json::json!({}); MAX_CREDENTIALS_PER_CXF_ITEM + 1];
+        let dummy_doc = serde_json::json!({
+            "version": { "major": 1, "minor": 0 },
+            "accounts": [{ "id": "a", "items": [{ "title": "FloodCreds", "credentials": dummy_creds }] }]
+        });
+        assert!(
+            parse_fido_cxf_json(&serde_json::to_vec(&dummy_doc).unwrap(), 1_750_000_200).is_err()
+        );
+
+        // Cumulative expanded-byte cap must block quadratic password*passkeys amplification.
+        let big_password = "A".repeat(MAX_ITEM_PASSWORD_BYTES);
+        let mut amp_creds = vec![serde_json::json!({
+            "type": "basic-auth",
+            "username": "alice",
+            "password": big_password
+        })];
+        for _ in 0..MAX_PASSKEYS_PER_CXF_ITEM {
+            amp_creds.push(multi_doc["accounts"][0]["items"][0]["credentials"][0].clone());
+        }
+        let amp_item = serde_json::json!({ "title": "Amp", "credentials": amp_creds });
+        let amp_doc = serde_json::json!({
+            "version": { "major": 1, "minor": 0 },
+            "accounts": [{ "id": "a", "items": [amp_item.clone(), amp_item] }]
+        });
+        assert!(
+            parse_fido_cxf_json(&serde_json::to_vec(&amp_doc).unwrap(), 1_750_000_200).is_err()
+        );
     }
 }

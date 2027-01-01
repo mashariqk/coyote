@@ -109,6 +109,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
             }
             self.profiles = (try? handle.listProfiles()) ?? []
             self.activeProfile = try? handle.activeProfile()
+            KeychainSecureStore.setActiveProfileId(self.activeProfile?.profileId)
             self.ceremonyStatus = try? handle.emergencyRecoveryCeremonyStatus()
             if self.ceremonyStatus?.locatorApplied == true {
                 self.ceremonyChallenges = (try? handle.issueEmergencyShareChallenges()) ?? []
@@ -199,6 +200,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
             status = try handle.status()
             profiles = (try? handle.listProfiles()) ?? []
             activeProfile = try? handle.activeProfile()
+            KeychainSecureStore.setActiveProfileId(activeProfile?.profileId)
             ceremonyStatus = try? handle.emergencyRecoveryCeremonyStatus()
             if ceremonyStatus?.locatorApplied == true {
                 ceremonyChallenges = (try? handle.issueEmergencyShareChallenges()) ?? []
@@ -211,6 +213,12 @@ public final class CoyoteMobileViewModel: ObservableObject {
                 harvestIncidents = (try? handle.listHarvestIncidents()) ?? []
                 Task { [weak self] in
                     await self?.executeQueryPage(reset: true, expectedSeq: seq)
+                    if #available(iOS 17.0, *),
+                       let self,
+                       self.status.unlocked,
+                       let activeHandle = self.vault {
+                        KeychainSecureStore.syncPasskeyCredentialIdentityStore(from: activeHandle)
+                    }
                 }
             } else {
                 dismissDetail()
@@ -440,6 +448,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
         await runAsync {
             try handle.resetShreddedLocalVault()
         } onSuccess: { _ in
+            KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
             self.bannerMessage = "Removed unopenable local cache. You can now pair or create a vault."
             self.refreshStatusAndList()
         }
@@ -450,6 +459,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
         await runAsync {
             try handle.resetLocalVault(currentMasterPassword: masterPassword)
         } onSuccess: { _ in
+            KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
             self.createdKit = nil
             self.viewedRecoveryKit = nil
             self.bannerMessage = "Local vault cache reset."
@@ -961,10 +971,12 @@ public final class CoyoteMobileViewModel: ObservableObject {
         guard let handle = vault else { return }
         profiles = (try? handle.listProfiles()) ?? []
         activeProfile = try? handle.activeProfile()
+        KeychainSecureStore.setActiveProfileId(activeProfile?.profileId)
     }
 
     public func switchProfile(profileId: String) async {
         guard let handle = vault else { return }
+        KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
         clearProfileSessionState()
         vault?.lock()
         await runAsync {
@@ -1030,6 +1042,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
                 self.folderStore.clearSavedFolder(forProfileId: nil)
             }
             if wasActive || remaining.isEmpty {
+                KeychainSecureStore.wipeAllCredentialIdentitiesFromStore()
                 self.clearProfileSessionState()
             }
             self.refreshStatusAndList()
@@ -1048,6 +1061,9 @@ public final class CoyoteMobileViewModel: ObservableObject {
         } onSuccess: { result in
             report = result
             self.lastSyncReport = result
+            if #available(iOS 17.0, *) {
+                KeychainSecureStore.syncPasskeyCredentialIdentityStore(from: handle)
+            }
             self.bannerMessage = "Synced \(result.pulledObjects) update(s)."
         }
         return report

@@ -634,12 +634,15 @@ pub fn validate_and_observe_record_hlcs(
     Ok(())
 }
 
-/// Counts of inserted, merged, and unchanged records produced by an atomic CRDT merge transaction.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Counts of inserted, merged, and unchanged records produced by an atomic CRDT merge transaction,
+/// plus exact `O(|delta|)` active passkey RP changes for mobile RP-tag index maintenance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncMergeReport {
     pub inserted: usize,
     pub merged: usize,
     pub unchanged: usize,
+    pub added_active_passkey_rps: std::collections::BTreeSet<String>,
+    pub removed_active_passkey: bool,
 }
 
 /// Decoded attachment payload (`file_id`, 48-byte `SHA-384`, and bounded Base64 bytes) carried in [`SyncWirePayload`].

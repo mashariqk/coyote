@@ -637,7 +637,9 @@ def rust_module_tree_files(root: pathlib.Path, root_rel: str, sub_rel: str) -> l
         files.append(root_path)
     sub_dir = root / sub_rel
     if sub_dir.is_dir():
-        files.extend(rust_files_under(sub_dir))
+        for p in rust_files_under(sub_dir):
+            if p != root_path:
+                files.append(p)
     return files
 
 
@@ -669,7 +671,12 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
     for js_file in js_targets:
         rel_js = js_file.relative_to(root).as_posix()
         lines = js_file.read_text(encoding="utf-8").splitlines()
-        if js_file.parent == modules_dir and len(lines) > 3500:
+        if js_file == ui_dir / "app.js":
+            if len(lines) > 4500:
+                errors.append(
+                    f"{rel_js}: root WebView orchestrator length {len(lines)} exceeds 4,500-line ceiling"
+                )
+        elif len(lines) > 3500:
             errors.append(
                 f"{rel_js}: JS submodule length {len(lines)} exceeds 3,500-line ceiling"
             )
@@ -823,18 +830,37 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
     ctrl_files = rust_module_tree_files(
         root, "crates/vault-uniffi/src/controller.rs", "crates/vault-uniffi/src/controller"
     )
-    for sub_dir_rel in (
-        "crates/vault-core/src/storage",
-        "crates/vault-daemon/src/ipc",
-        "crates/vault-uniffi/src/controller",
+    for root_rel in (
+        "crates/vault-core/src/storage.rs",
+        "crates/vault-daemon/src/ipc.rs",
+        "crates/vault-uniffi/src/controller.rs",
+        "crates/vault-cli/src/main.rs",
+        "apps/coyote-desktop/src-tauri/src/lib.rs",
+    ):
+        root_rs = root / root_rel
+        if root_rs.is_file():
+            root_lines = len(root_rs.read_text(encoding="utf-8").splitlines())
+            if root_lines > 4500:
+                errors.append(
+                    f"{root_rel}: root Rust orchestrator length {root_lines} exceeds 4,500-line ceiling"
+                )
+    for sub_dir_rel, excluded_rel in (
+        ("crates/vault-core/src/storage", None),
+        ("crates/vault-daemon/src/ipc", None),
+        ("crates/vault-uniffi/src/controller", None),
+        ("crates/vault-cli/src", "crates/vault-cli/src/main.rs"),
+        ("apps/coyote-desktop/src-tauri/src", "apps/coyote-desktop/src-tauri/src/lib.rs"),
     ):
         sub_dir = root / sub_dir_rel
         if sub_dir.is_dir():
             for sub_rs in rust_files_under(sub_dir):
+                rel_sub = sub_rs.relative_to(root).as_posix()
+                if excluded_rel is not None and rel_sub == excluded_rel:
+                    continue
                 sub_lines = len(sub_rs.read_text(encoding="utf-8").splitlines())
                 if sub_lines > 3500:
                     errors.append(
-                        f"{sub_rs.relative_to(root).as_posix()}: Rust submodule length {sub_lines} exceeds 3,500-line ceiling"
+                        f"{rel_sub}: Rust submodule length {sub_lines} exceeds 3,500-line ceiling"
                     )
 
     storage_txt = "\n".join(p.read_text(encoding="utf-8") for p in storage_files)
@@ -922,13 +948,16 @@ def gate_5_and_6_greenfield_zones_and_ipc_locks(
         )
 
     cli_main_txt = (root / "crates/vault-cli/src/main.rs").read_text(encoding="utf-8")
+    cli_tree_txt = read_rust_module_tree_text(
+        root, "crates/vault-cli/src/main.rs", "crates/vault-cli/src"
+    )
     if "maybe_run_internal_archive_worker_from_args()" not in cli_main_txt:
         errors.append(
             "crates/vault-cli/src/main.rs: must dispatch --internal-parse-archive before Cli::parse() for standalone installs"
         )
-    if ".merge_sync_frames(" in cli_main_txt or ".retry_pending_files(" in cli_main_txt:
+    if ".merge_sync_frames(" in cli_tree_txt or ".retry_pending_files(" in cli_tree_txt:
         errors.append(
-            "crates/vault-cli/src/main.rs: production CLI sync/connect flows must use merge_sync_frames_isolated and retry_pending_files_isolated"
+            "crates/vault-cli/src/: production CLI sync/connect flows must use merge_sync_frames_isolated and retry_pending_files_isolated"
         )
 
     bio_txt = (root / "crates/vault-daemon/src/biometrics.rs").read_text(encoding="utf-8")
@@ -1251,6 +1280,745 @@ def _snake_to_camel(name: str) -> str:
     if len(parts) <= 1:
         return name
     return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:] if p)
+
+
+def _scan_kotlin_segment(text: str, start: int, stop_on_rbrace: bool) -> tuple[str, int]:
+    out: list[str] = []
+    i = start
+    n = len(text)
+    brace_depth = 0
+    while i < n:
+        ch = text[i]
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "}":
+                if brace_depth == 0:
+                    return ("".join(out), i + 1)
+                brace_depth -= 1
+                out.append(ch)
+                i += 1
+                continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                i = n
+                break
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        if text.startswith('"""', i):
+            out.append("   ")
+            i += 3
+            while i < n:
+                if text.startswith("${", i):
+                    out.append("  ")
+                    i += 2
+                    inner, next_i = _scan_kotlin_segment(text, i, stop_on_rbrace=True)
+                    out.append("".join("\n" if c == "\n" else " " for c in inner))
+                    out.append(" ")
+                    i = next_i
+                    continue
+                if text.startswith('"""', i):
+                    j = i + 3
+                    while j < n and text[j] == '"':
+                        j += 1
+                    out.append(" " * (j - i))
+                    i = j
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if text.startswith("${", i):
+                    out.append("  ")
+                    i += 2
+                    inner, next_i = _scan_kotlin_segment(text, i, stop_on_rbrace=True)
+                    out.append("".join("\n" if c2 == "\n" else " " for c2 in inner))
+                    out.append(" ")
+                    i = next_i
+                    continue
+                if c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "'":
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ("".join(out), i)
+
+
+def _strip_kotlin_comments_and_strings(text: str) -> str:
+    cleaned, _ = _scan_kotlin_segment(text, 0, stop_on_rbrace=False)
+    return cleaned
+
+
+def _js_slash_starts_regex(prev_sig_tok: str, prev_ident: str) -> bool:
+    if prev_sig_tok == "":
+        return True
+    if prev_sig_tok in ("++", "--"):
+        return False
+    if len(prev_sig_tok) == 1 and prev_sig_tok in "([{:;,=!?&|+-*%^~<>":
+        return True
+    if prev_ident in ("return", "case", "throw", "typeof", "void", "delete", "in", "of", "else", "do"):
+        return True
+    return False
+
+
+def _scan_js_segment(text: str, start: int, stop_on_rbrace: bool) -> tuple[str, int]:
+    out: list[str] = []
+    i = start
+    n = len(text)
+    brace_depth = 0
+    prev_sig_tok = ""
+    prev_ident = ""
+    ident_open = False
+    while i < n:
+        ch = text[i]
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+                out.append(ch)
+                prev_sig_tok = "{"
+                prev_ident = ""
+                ident_open = False
+                i += 1
+                continue
+            if ch == "}":
+                if brace_depth == 0:
+                    return ("".join(out), i + 1)
+                brace_depth -= 1
+                out.append(ch)
+                prev_sig_tok = "}"
+                prev_ident = ""
+                ident_open = False
+                i += 1
+                continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                i = n
+                break
+            out.append(" " * (end - i))
+            ident_open = False
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                out.append("".join("\n" if c == "\n" else " " for c in text[i:]))
+                i = n
+                break
+            out.append("".join("\n" if c == "\n" else " " for c in text[i : end + 2]))
+            ident_open = False
+            i = end + 2
+            continue
+        if ch == "/" and _js_slash_starts_regex(prev_sig_tok, prev_ident):
+            out.append("/")
+            i += 1
+            in_class = False
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    i += 1
+                    break
+                elif c == "\n":
+                    i += 1
+                    break
+                i += 1
+            prev_sig_tok = "/"
+            prev_ident = ""
+            ident_open = False
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            prev_sig_tok = quote
+            prev_ident = ""
+            ident_open = False
+            continue
+        if ch == "`":
+            out.append("`")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(c)
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                if text.startswith("${", i):
+                    out.append("${")
+                    i += 2
+                    inner, next_i = _scan_js_segment(text, i, stop_on_rbrace=True)
+                    out.append(inner)
+                    if next_i <= n and next_i > i and text[next_i - 1] == "}":
+                        out.append("}")
+                    i = next_i
+                    continue
+                out.append(c)
+                i += 1
+                if c == "`":
+                    break
+            prev_sig_tok = "`"
+            prev_ident = ""
+            ident_open = False
+            continue
+        if ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
+            out.append(ch + ch)
+            prev_sig_tok = ch + ch
+            prev_ident = ""
+            ident_open = False
+            i += 2
+            continue
+        out.append(ch)
+        if ch.isalnum() or ch in ("_", "$"):
+            if ident_open:
+                prev_ident += ch
+            else:
+                prev_ident = ch
+                ident_open = True
+            prev_sig_tok = ch
+        elif ch.isspace():
+            ident_open = False
+        else:
+            prev_sig_tok = ch
+            prev_ident = ""
+            ident_open = False
+        i += 1
+    return ("".join(out), i)
+
+
+def _strip_js_comments(text: str) -> str:
+    cleaned, _ = _scan_js_segment(text, 0, stop_on_rbrace=False)
+    return cleaned
+
+
+def _strip_rust_comments_keep_strings(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                break
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        if ch in ("r", "b", "c") and not (
+            i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            prefix_end = -1
+            if text[i] in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+                prefix_end = i + 2
+            elif text[i] == "r":
+                prefix_end = i + 1
+            if prefix_end != -1:
+                hashes = 0
+                while prefix_end + hashes < n and text[prefix_end + hashes] == "#":
+                    hashes += 1
+                if prefix_end + hashes < n and text[prefix_end + hashes] == '"':
+                    q_open = prefix_end + hashes
+                    out.append(text[i : q_open + 1])
+                    i = q_open + 1
+                    closer = '"' + ("#" * hashes)
+                    while i < n:
+                        if text.startswith(closer, i):
+                            out.append(closer)
+                            i += len(closer)
+                            break
+                        out.append(text[i])
+                        i += 1
+                    continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == "'":
+            if i + 2 < n and text[i + 1] == "\\" and text[i + 2] != "\n":
+                end_q = i + 3
+                while end_q < n and text[end_q] != "\n" and text[end_q] != "'":
+                    end_q += 1
+                if end_q < n and text[end_q] == "'":
+                    out.append(text[i : end_q + 1])
+                    i = end_q + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append(text[i : i + 3])
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_swift_segment(text: str, start: int, stop_on_rparen: bool) -> tuple[str, int, bool]:
+    out: list[str] = []
+    i = start
+    n = len(text)
+    paren_depth = 0
+    while i < n:
+        ch = text[i]
+        if stop_on_rparen:
+            if ch == "(":
+                paren_depth += 1
+                out.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                if paren_depth == 0:
+                    return ("".join(out), i + 1, True)
+                paren_depth -= 1
+                out.append(ch)
+                i += 1
+                continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                i = n
+                break
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        hashes = 0
+        if ch == "#":
+            j = i
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - i
+        if hashes > 0 or ch == '"':
+            q_start = i + hashes
+            is_multiline = text.startswith('"""', q_start)
+            quote_token = '"""' if is_multiline else '"'
+            close_token = quote_token + ("#" * hashes)
+            esc_prefix = "\\" + ("#" * hashes)
+            interp_prefix = esc_prefix + "("
+            out.append(" " * hashes + " " * len(quote_token))
+            i = q_start + len(quote_token)
+            while i < n:
+                if text.startswith(interp_prefix, i):
+                    out.append(" " * len(esc_prefix) + "(")
+                    i += len(interp_prefix)
+                    inner_code, next_i, closed = _scan_swift_segment(
+                        text, i, stop_on_rparen=True
+                    )
+                    out.append(inner_code)
+                    if closed:
+                        out.append(")")
+                    i = next_i
+                    continue
+                if text.startswith(esc_prefix, i):
+                    out.append(" " * len(esc_prefix))
+                    i += len(esc_prefix)
+                    if i < n:
+                        out.append("\n" if text[i] == "\n" else " ")
+                        i += 1
+                    continue
+                if text.startswith(close_token, i):
+                    out.append(" " * len(close_token))
+                    i += len(close_token)
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ("".join(out), i, False)
+
+
+def strip_swift_comments_and_strings(text: str) -> str:
+    cleaned, _, _ = _scan_swift_segment(text, 0, stop_on_rparen=False)
+    return cleaned
+
+
+def _split_top_level_commas(text: str, track_angles: bool = False) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = 0
+    bracket = 0
+    brace = 0
+    angle = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if track_angles and ch == "-" and i + 1 < n and text[i + 1] == ">":
+            cur.append("->")
+            i += 2
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif track_angles and ch == "<":
+            angle += 1
+        elif track_angles and ch == ">":
+            angle = max(0, angle - 1)
+        elif ch == "," and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur)
+    if tail.strip() or parts:
+        parts.append(tail)
+    return parts
+
+
+def _parse_swift_param_label_sets(params_src: str) -> set[tuple[str, ...]]:
+    if not params_src.strip():
+        return {()}
+    parsed_params: list[tuple[str, bool]] = []
+    for chunk in _split_top_level_commas(params_src, track_angles=True):
+        c = chunk.strip()
+        if not c:
+            continue
+        head, _, tail = c.partition(":")
+        tokens = head.strip().split()
+        if not tokens or tokens[0] == "_":
+            lbl = ""
+        else:
+            lbl = tokens[0]
+        has_default = "=" in tail
+        parsed_params.append((lbl, has_default))
+    # Generate all valid label combinations allowing optional omission of defaulted parameters.
+    results: set[tuple[str, ...]] = {()}
+    for lbl, has_default in parsed_params:
+        next_results: set[tuple[str, ...]] = set()
+        for existing in results:
+            next_results.add(existing + (lbl,))
+            if has_default:
+                next_results.add(existing)
+        results = next_results
+    return results
+
+
+def _parse_swift_call_labels(args_src: str) -> tuple[str, ...]:
+    if not args_src.strip():
+        return ()
+    labels: list[str] = []
+    for chunk in _split_top_level_commas(args_src, track_angles=False):
+        c = chunk.strip()
+        if not c:
+            continue
+        m_lbl = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)", c)
+        labels.append(m_lbl.group(1) if m_lbl else "")
+    return tuple(labels)
+
+
+def _scan_matching_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    n = len(text)
+    i = open_idx
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _extract_swift_brace_body(clean: str, open_brace_end: int) -> str:
+    brace_depth = 1
+    pos = open_brace_end
+    n = len(clean)
+    while pos < n and brace_depth > 0:
+        if clean[pos] == "{":
+            brace_depth += 1
+        elif clean[pos] == "}":
+            brace_depth -= 1
+        pos += 1
+    return clean[open_brace_end : max(open_brace_end, pos - 1)]
+
+
+def check_ios_swift_ffi_signatures(root: pathlib.Path, errors: list[str]) -> None:
+    gen_path = root / "apps/coyote-ios/Generated/coyote_mobile.swift"
+    if not gen_path.is_file():
+        errors.append("apps/coyote-ios/Generated/coyote_mobile.swift: missing generated Swift bindings")
+        return
+    gen_clean = strip_swift_comments_and_strings(gen_path.read_text(encoding="utf-8"))
+    m_proto = re.search(r"public\s+protocol\s+CoyoteMobileVaultProtocol\b[^{]*\{", gen_clean)
+    if not m_proto:
+        errors.append(
+            "apps/coyote-ios/Generated/coyote_mobile.swift: unable to locate CoyoteMobileVaultProtocol"
+        )
+        return
+    proto_body = _extract_swift_brace_body(gen_clean, m_proto.end())
+
+    protocol_methods: dict[str, set[tuple[str, ...]]] = {}
+    for m_fn in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", proto_body):
+        fn_name = m_fn.group(1)
+        close_idx = _scan_matching_paren(proto_body, m_fn.end() - 1)
+        if close_idx != -1:
+            protocol_methods.setdefault(fn_name, set()).update(
+                _parse_swift_param_label_sets(proto_body[m_fn.end() : close_idx])
+            )
+
+    init_signatures: set[tuple[str, ...]] = set()
+    m_cls = re.search(r"open\s+class\s+CoyoteMobileVault\b[^{]*\{", gen_clean)
+    if m_cls:
+        cls_body = _extract_swift_brace_body(gen_clean, m_cls.end())
+        for m_fn in re.finditer(r"\bopen\s+func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", cls_body):
+            fn_name = m_fn.group(1)
+            close_idx = _scan_matching_paren(cls_body, m_fn.end() - 1)
+            if close_idx != -1:
+                protocol_methods.setdefault(fn_name, set()).update(
+                    _parse_swift_param_label_sets(cls_body[m_fn.end() : close_idx])
+                )
+        for m_init in re.finditer(r"\bpublic\s+convenience\s+init\s*\(", cls_body):
+            close_idx = _scan_matching_paren(cls_body, m_init.end() - 1)
+            if close_idx != -1:
+                init_signatures.update(
+                    _parse_swift_param_label_sets(cls_body[m_init.end() : close_idx])
+                )
+
+    if not protocol_methods:
+        errors.append(
+            "apps/coyote-ios/Generated/coyote_mobile.swift: parsed 0 methods from CoyoteMobileVaultProtocol"
+        )
+        return
+
+    free_ffi_funcs: dict[str, set[tuple[str, ...]]] = {}
+    for m_free in re.finditer(
+        r"(?m)^public\s+func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", gen_clean
+    ):
+        fn_name = m_free.group(1)
+        if fn_name.startswith(("uniffi", "FfiConverter")):
+            continue
+        close_idx = _scan_matching_paren(gen_clean, m_free.end() - 1)
+        if close_idx != -1:
+            free_ffi_funcs.setdefault(fn_name, set()).update(
+                _parse_swift_param_label_sets(gen_clean[m_free.end() : close_idx])
+            )
+    if "canonicalizeAutofillOrigin" not in free_ffi_funcs:
+        errors.append(
+            "apps/coyote-ios/Generated/coyote_mobile.swift: missing top-level `public func canonicalizeAutofillOrigin`"
+        )
+
+    file_handle_skip = {
+        "read",
+        "readToEnd",
+        "write",
+        "synchronize",
+        "close",
+        "seek",
+        "seekToEnd",
+        "offset",
+        "truncate",
+        "availableData",
+    }
+    swift_files = sorted((root / "apps/coyote-ios/CoyoteVault").rglob("*.swift")) + sorted(
+        (root / "apps/coyote-ios/AutoFillExtension").rglob("*.swift")
+    )
+    for sw_path in swift_files:
+        rel = sw_path.relative_to(root).as_posix()
+        clean = strip_swift_comments_and_strings(sw_path.read_text(encoding="utf-8"))
+        uses_vault = "CoyoteMobileVault" in clean
+        has_file_handle_var = bool(re.search(r"\b(?:let|var)\s+handle\s*=\s*try\??\s*FileHandle\s*\(", clean))
+        check_handle_receiver = uses_vault and not has_file_handle_var
+        recv_pat = (
+            r"(?<![A-Za-z0-9_.])(?:self[?!]?\s*\.\s*)?(vault|handle)[?!]?\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
+            if check_handle_receiver
+            else r"(?<![A-Za-z0-9_.])(?:self[?!]?\s*\.\s*)?(vault)[?!]?\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        )
+        for m_call in re.finditer(recv_pat, clean):
+            receiver = m_call.group(1)
+            method = m_call.group(2)
+            if receiver == "handle" and method in file_handle_skip:
+                continue
+            line_no = clean[: m_call.start()].count("\n") + 1
+            close_idx = _scan_matching_paren(clean, m_call.end() - 1)
+            if close_idx == -1:
+                errors.append(
+                    f"{rel}:{line_no}: unbalanced parentheses while inspecting Swift FFI call `{receiver}.{method}(...`"
+                )
+                continue
+            if method not in protocol_methods:
+                errors.append(
+                    f"{rel}:{line_no}: Swift FFI call `{receiver}.{method}(...)` does not exist on `CoyoteMobileVaultProtocol`"
+                )
+                continue
+            actual_labels = _parse_swift_call_labels(clean[m_call.end() : close_idx])
+            expected_sets = protocol_methods[method]
+            if actual_labels not in expected_sets:
+                errors.append(
+                    f"{rel}:{line_no}: Swift FFI call `{receiver}.{method}` label mismatch: got {actual_labels}, expected one of {sorted(expected_sets)}"
+                )
+        if init_signatures:
+            for m_init_call in re.finditer(r"(?<![A-Za-z0-9_.])CoyoteMobileVault\s*\(", clean):
+                line_no = clean[: m_init_call.start()].count("\n") + 1
+                close_idx = _scan_matching_paren(clean, m_init_call.end() - 1)
+                if close_idx == -1:
+                    errors.append(
+                        f"{rel}:{line_no}: unbalanced parentheses while inspecting `CoyoteMobileVault(...`"
+                    )
+                    continue
+                actual_labels = _parse_swift_call_labels(clean[m_init_call.end() : close_idx])
+                if actual_labels not in init_signatures:
+                    errors.append(
+                        f"{rel}:{line_no}: Swift FFI `CoyoteMobileVault(...)` init label mismatch: got {actual_labels}, expected one of {sorted(init_signatures)}"
+                    )
+        for free_fn, expected_sets in free_ffi_funcs.items():
+            for m_call in re.finditer(
+                rf"(?<![A-Za-z0-9_.]){re.escape(free_fn)}\s*\(", clean
+            ):
+                prefix = clean[max(0, m_call.start() - 12) : m_call.start()]
+                if re.search(r"\bfunc\s+$", prefix):
+                    continue
+                line_no = clean[: m_call.start()].count("\n") + 1
+                close_idx = _scan_matching_paren(clean, m_call.end() - 1)
+                if close_idx == -1:
+                    errors.append(
+                        f"{rel}:{line_no}: unbalanced parentheses while inspecting Swift FFI call `{free_fn}(...`"
+                    )
+                    continue
+                actual_labels = _parse_swift_call_labels(clean[m_call.end() : close_idx])
+                if actual_labels not in expected_sets:
+                    errors.append(
+                        f"{rel}:{line_no}: Swift FFI call `{free_fn}` label mismatch: got {actual_labels}, expected one of {sorted(expected_sets)}"
+                    )
 
 
 def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> None:
@@ -1598,6 +2366,110 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
                     f"{kt_file.relative_to(root)}: missing `import uniffi.coyote_mobile.*` for {', '.join(missing)}"
                 )
 
+    # Post-audit v0.2.10 static bug-class & No-Xcode Swift FFI signature guards:
+    check_ios_swift_ffi_signatures(root, errors)
+
+    ios_autofill_clean = strip_swift_comments_and_strings(ios_autofill_swift)
+    if (
+        not re.search(
+            r"\bfunc\s+prepareCredentialList\s*\([^)]*\brequestParameters(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*:\s*(?:AuthenticationServices\.)?ASPasskeyCredentialRequestParameters\b",
+            ios_autofill_clean,
+            re.S,
+        )
+        or ".supportedAlgorithms" not in ios_autofill_clean
+        or ".excludedCredentials" not in ios_autofill_clean
+    ):
+        errors.append(
+            "apps/coyote-ios/AutoFillExtension/CredentialProviderViewController.swift: must implement `prepareCredentialList(for:requestParameters: ASPasskeyCredentialRequestParameters)` and inspect `.supportedAlgorithms` and `.excludedCredentials`"
+        )
+
+    webauthn_page_clean = _strip_js_comments(
+        (root / "apps/coyote-extension/webauthn_page.js").read_text(encoding="utf-8")
+    )
+    if (
+        not (
+            re.search(r"\bObject\.(?:create|setPrototypeOf)\s*\(", webauthn_page_clean)
+            or (
+                "Object.create" in webauthn_page_clean
+                and re.search(r"\bobjectCreate\s*\(", webauthn_page_clean)
+            )
+        )
+        or not re.search(r"\bPublicKeyCredential\??\.prototype\b", webauthn_page_clean)
+        or not re.search(
+            r"\bAuthenticatorAttestationResponse\??\.prototype\b", webauthn_page_clean
+        )
+        or not re.search(
+            r"\bAuthenticatorAssertionResponse\??\.prototype\b", webauthn_page_clean
+        )
+    ):
+        errors.append(
+            "apps/coyote-extension/webauthn_page.js: must bind `PublicKeyCredential.prototype`, `AuthenticatorAttestationResponse.prototype`, and `AuthenticatorAssertionResponse.prototype` via `Object.create(`"
+        )
+
+    cred_provider_clean = _strip_kotlin_comments_and_strings(
+        (
+            root
+            / "apps/coyote-android/app/src/main/java/com/coyotevault/android/autofill/CoyoteCredentialProviderService.kt"
+        ).read_text(encoding="utf-8")
+    )
+    if (
+        not re.search(r"\bAuthenticationAction\s*\(", cred_provider_clean)
+        or not re.search(r"\bmayHavePasskeyForRp\s*\(", cred_provider_clean)
+        or not re.search(
+            r"(?:(?<!!)!\s*\(*\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\)|\s*[?!]*\.\s*[A-Za-z_][A-Za-z0-9_]*)*\s*[?!]*\.\s*vaultExists\b|\bvaultExists\s*(?:!=\s*true|==\s*false))",
+            cred_provider_clean,
+        )
+    ):
+        errors.append(
+            "apps/coyote-android/.../CoyoteCredentialProviderService.kt: must gate on `!status.vaultExists`, check `mayHavePasskeyForRp`, and use `AuthenticationAction` when locked rather than unconditionally emitting `PublicKeyCredentialEntry`"
+        )
+
+    app_gradle_clean = _strip_kotlin_comments_and_strings(app_gradle_txt)
+    if not re.search(
+        r"\ballWarningsAsErrors\s*(?:=\s*true|\.\s*set\s*\(\s*true\s*\))",
+        app_gradle_clean,
+    ):
+        errors.append(
+            "apps/coyote-android/app/build.gradle.kts: must enable `allWarningsAsErrors = true` in `kotlinOptions`"
+        )
+
+    ssh_agent_path = root / "crates/vault-daemon/src/ssh_agent.rs"
+    ssh_agent_raw = ssh_agent_path.read_text(encoding="utf-8")
+    ssh_agent_lines = ssh_agent_raw.splitlines()
+    ssh_agent_code = strip_rust_non_code_lines(ssh_agent_raw)
+    ssh_agent_tests = find_cfg_test_lines(ssh_agent_lines, ssh_agent_code)
+    ssh_agent_no_comments_lines = _strip_rust_comments_keep_strings(ssh_agent_raw).splitlines()
+    ssh_agent_non_test = "\n".join(
+        ln
+        for idx, ln in enumerate(ssh_agent_no_comments_lines)
+        if idx not in ssh_agent_tests
+    )
+    if (
+        not re.search(r"(?i)WaitForConnectionAsync", ssh_agent_non_test)
+        or not re.search(r"(?i)GetProcessById\s*\(\s*\$\w+\s*\)", ssh_agent_non_test)
+        or re.search(r"(?i)['\"]InOut['\"]\s*,\s*1\b", ssh_agent_non_test)
+        or re.search(r"(?i)\.WaitForConnection\s*\(\s*\)", ssh_agent_non_test)
+    ):
+        errors.append(
+            "crates/vault-daemon/src/ssh_agent.rs: Windows pipe relay must use `WaitForConnectionAsync`, `$parentPid` liveness polling, and multi-instance capacity (never `'InOut', 1,` or unpolled `$pipe.WaitForConnection()`)"
+        )
+
+    passkey_rs_path = root / "crates/vault-core/src/passkey.rs"
+    passkey_lines = passkey_rs_path.read_text(encoding="utf-8").splitlines()
+    passkey_code = strip_rust_non_code_lines("\n".join(passkey_lines))
+    passkey_tests = find_cfg_test_lines(passkey_lines, passkey_code)
+    passkey_non_test_code = "\n".join(
+        "" if idx in passkey_tests else cln for idx, cln in enumerate(passkey_code)
+    )
+    for m_seed in re.finditer(
+        r"\blet\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*\[\s*u8\s*;\s*32\s*\]|<\s*\[\s*u8\s*;\s*32\s*\]\s*>::try_from",
+        passkey_non_test_code,
+    ):
+        line_no = passkey_non_test_code[: m_seed.start()].count("\n") + 1
+        errors.append(
+            f"crates/vault-core/src/passkey.rs:{line_no}: unzeroized stack `[u8; 32]` key-seed binding is forbidden; wrap in `Zeroizing::new([0u8; 32])`"
+        )
+
 
 def emit_delta_brief(root: pathlib.Path) -> None:
     diff_out = subprocess.check_output(
@@ -1770,6 +2642,9 @@ def main() -> int:
     gate_5_and_6_greenfield_zones_and_ipc_locks(root, errors)
     gate_7_workflows_and_packaging(root, errors)
 
+    if args.emit_delta_brief:
+        emit_delta_brief(root)
+
     if errors:
         print(f"SELF-AUDIT FAILED ({len(errors)} violation(s)):", file=sys.stderr)
         for err in errors:
@@ -1779,8 +2654,6 @@ def main() -> int:
     print(
         f"==> Static self-audit passed (7/7 gates green: {rust_fn_count} Rust fns, {js_fn_count} WebView JS fns)."
     )
-    if args.emit_delta_brief:
-        emit_delta_brief(root)
     return 0
 
 

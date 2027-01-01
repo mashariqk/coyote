@@ -15,6 +15,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.service.autofill.Dataset
+import android.service.autofill.Field
+import android.service.autofill.Presentations
 import android.view.WindowManager
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
@@ -104,6 +106,9 @@ class AutofillAuthActivity : FragmentActivity() {
         unlockedByThisActivity =
             savedInstanceState?.getBoolean(STATE_UNLOCKED_BY_THIS_ACTIVITY, false) ?: false
         AndroidKeystoreStore.attachForegroundActivity(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PasskeyUnlockHandoffLease.revokeAndLock()
+        }
         vault = CoyoteVaultRuntime.get(applicationContext)
 
         val saveTicketId = intent?.getStringExtra(AutofillPendingTicketStore.EXTRA_SAVE_TICKET_ID)
@@ -686,21 +691,49 @@ class AutofillAuthActivity : FragmentActivity() {
             }
             val datasetBuilder = Dataset.Builder()
             var populated = false
-            activeTicket.usernameId?.let { uid ->
-                datasetBuilder.setValue(
-                    uid,
-                    AutofillValue.forText(credential.username),
-                    presentation,
-                )
-                populated = true
-            }
-            activeTicket.passwordId?.let { pid ->
-                datasetBuilder.setValue(
-                    pid,
-                    AutofillValue.forText(credential.password),
-                    presentation,
-                )
-                populated = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val presentations = Presentations.Builder()
+                    .setMenuPresentation(presentation)
+                    .build()
+                activeTicket.usernameId?.let { uid ->
+                    datasetBuilder.setField(
+                        uid,
+                        Field.Builder()
+                            .setValue(AutofillValue.forText(credential.username))
+                            .setPresentations(presentations)
+                            .build(),
+                    )
+                    populated = true
+                }
+                activeTicket.passwordId?.let { pid ->
+                    datasetBuilder.setField(
+                        pid,
+                        Field.Builder()
+                            .setValue(AutofillValue.forText(credential.password))
+                            .setPresentations(presentations)
+                            .build(),
+                    )
+                    populated = true
+                }
+            } else {
+                activeTicket.usernameId?.let { uid ->
+                    @Suppress("DEPRECATION")
+                    datasetBuilder.setValue(
+                        uid,
+                        AutofillValue.forText(credential.username),
+                        presentation,
+                    )
+                    populated = true
+                }
+                activeTicket.passwordId?.let { pid ->
+                    @Suppress("DEPRECATION")
+                    datasetBuilder.setValue(
+                        pid,
+                        AutofillValue.forText(credential.password),
+                        presentation,
+                    )
+                    populated = true
+                }
             }
             if (!populated) {
                 setResult(Activity.RESULT_CANCELED)

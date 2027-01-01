@@ -265,6 +265,156 @@ impl Drop for SshClientSlotGuard<'_> {
     }
 }
 
+/// Once-compiled C# named-pipe relay embedded inside a PowerShell single-quoted literal on Windows.
+/// Must NEVER contain ASCII single quotes (`'`) so PowerShell `'...'` string framing stays valid.
+#[cfg(any(windows, test))]
+const WINDOWS_SSH_RELAY_CSHARP: &str = r#"using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class CoyoteSshRelay {
+    private static async Task<bool> ReadExactAsync(Stream s, byte[] buf, int count, CancellationToken ct) {
+        int off = 0;
+        while (off < count) {
+            int r = await s.ReadAsync(buf, off, count - off, ct).ConfigureAwait(false);
+            if (r <= 0) return false;
+            off += r;
+        }
+        return true;
+    }
+
+    private static NamedPipeServerStream NewPipe(string pipeName, PipeSecurity ps) {
+        return new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            16,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            65536,
+            65536,
+            ps
+        );
+    }
+
+    private static async Task HandleClientAsync(
+        NamedPipeServerStream pipe,
+        SemaphoreSlim stdioLock,
+        SemaphoreSlim slots,
+        CancellationTokenSource rootCts
+    ) {
+        try {
+            byte[] hdr = new byte[4];
+            while (!rootCts.IsCancellationRequested && pipe.IsConnected) {
+                byte[] body;
+                // Dispose readCts BEFORE acquiring stdioLock / Console.In.ReadLine() so a
+                // >15s interactive Windows Hello prompt never disposes the client pipe mid-prompt,
+                // while .NET Framework 4.8 PipeStream.ReadAsync (which ignores CancellationToken
+                // mid-flight) aborts immediately at 15s or parent exit via pipe.Dispose().
+                using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(rootCts.Token)) {
+                    readCts.CancelAfter(15000);
+                    using (readCts.Token.Register(() => { try { pipe.Dispose(); } catch { } })) {
+                        if (!await ReadExactAsync(pipe, hdr, 4, readCts.Token).ConfigureAwait(false)) break;
+                        uint len = ((uint)hdr[0] << 24) | ((uint)hdr[1] << 16) | ((uint)hdr[2] << 8) | (uint)hdr[3];
+                        if (len == 0 || len > 262144) break;
+                        body = new byte[len];
+                        if (!await ReadExactAsync(pipe, body, (int)len, readCts.Token).ConfigureAwait(false)) break;
+                    }
+                }
+                string respLine;
+                await stdioLock.WaitAsync(rootCts.Token).ConfigureAwait(false);
+                try {
+                    Console.Out.WriteLine(Convert.ToBase64String(body));
+                    Console.Out.Flush();
+                    respLine = Console.In.ReadLine();
+                } finally {
+                    stdioLock.Release();
+                }
+                if (string.IsNullOrEmpty(respLine)) {
+                    try { rootCts.Cancel(); } catch { }
+                    break;
+                }
+                byte[] respBytes = Convert.FromBase64String(respLine);
+                using (var writeCts = CancellationTokenSource.CreateLinkedTokenSource(rootCts.Token)) {
+                    writeCts.CancelAfter(15000);
+                    using (writeCts.Token.Register(() => { try { pipe.Dispose(); } catch { } })) {
+                        await pipe.WriteAsync(respBytes, 0, respBytes.Length, writeCts.Token).ConfigureAwait(false);
+                        await pipe.FlushAsync(writeCts.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+        } catch {
+        } finally {
+            try { if (pipe.IsConnected) pipe.Disconnect(); } catch { }
+            try { pipe.Dispose(); } catch { }
+            try { slots.Release(); } catch { }
+        }
+    }
+
+    public static void Run(string pipeName, Process parentProc) {
+        var sid = WindowsIdentity.GetCurrent().User;
+        var ps = new PipeSecurity();
+        ps.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        using (var cts = new CancellationTokenSource())
+        using (var slots = new SemaphoreSlim(16, 16))
+        using (var stdioLock = new SemaphoreSlim(1, 1)) {
+            var watchParent = Task.Run(() => {
+                try { parentProc.WaitForExit(); } catch { }
+                try { cts.Cancel(); } catch { }
+            });
+            if (parentProc.HasExited) {
+                try { cts.Cancel(); } catch { }
+                return;
+            }
+            NamedPipeServerStream firstPipe = NewPipe(pipeName, ps);
+            Console.Out.WriteLine("READY");
+            Console.Out.Flush();
+            var loopTask = Task.Run(async () => {
+                NamedPipeServerStream pendingPipe = firstPipe;
+                firstPipe = null;
+                try {
+                    while (!cts.IsCancellationRequested) {
+                        await slots.WaitAsync(cts.Token).ConfigureAwait(false);
+                        NamedPipeServerStream pipe = pendingPipe;
+                        pendingPipe = null;
+                        if (pipe == null) {
+                            try {
+                                pipe = NewPipe(pipeName, ps);
+                            } catch {
+                                try { slots.Release(); } catch { }
+                                try { await Task.Delay(50, cts.Token).ConfigureAwait(false); } catch { break; }
+                                continue;
+                            }
+                        }
+                        try {
+                            using (cts.Token.Register(() => { try { pipe.Dispose(); } catch { } })) {
+                                await pipe.WaitForConnectionAsync(cts.Token).ConfigureAwait(false);
+                            }
+                        } catch {
+                            try { pipe.Dispose(); } catch { }
+                            try { slots.Release(); } catch { }
+                            if (cts.IsCancellationRequested) break;
+                            continue;
+                        }
+                        var _clientTask = Task.Run(() => HandleClientAsync(pipe, stdioLock, slots, cts));
+                    }
+                } catch {
+                } finally {
+                    if (pendingPipe != null) {
+                        try { pendingPipe.Dispose(); } catch { }
+                    }
+                }
+            });
+            try { loopTask.GetAwaiter().GetResult(); } catch { }
+            try { watchParent.Wait(200); } catch { }
+        }
+    }
+}"#;
+
 /// Shared runtime state held by the `ssh-agent` listener thread and daemon RPC handlers.
 pub struct SshAgentCoordinator {
     state_dir: PathBuf,
@@ -577,50 +727,20 @@ impl SshAgentCoordinator {
                 return Ok(());
             }
             let leaf_name = windows_pipe_leaf_name(&self.state_dir);
+            let parent_pid = std::process::id();
+            let escaped_cs = WINDOWS_SSH_RELAY_CSHARP.replace('\'', "''");
             let relay_script = format!(
                 "$ErrorActionPreference = 'Stop'; \
-                 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; \
-                 $ps = New-Object System.IO.Pipes.PipeSecurity; \
-                 $rule = New-Object System.IO.Pipes.PipeAccessRule($sid, 'FullControl', 'Allow'); \
-                 $ps.AddAccessRule($rule); \
-                 $pipe = New-Object System.IO.Pipes.NamedPipeServerStream('{leaf_name}', 'InOut', 1, 'Byte', 'Asynchronous', 65536, 65536, $ps); \
-                 [Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); \
-                 function Read-Exact([System.IO.Stream]$s, [int]$n) {{ \
-                   $buf = New-Object byte[] $n; $off = 0; \
-                   $deadline = [System.Diagnostics.Stopwatch]::StartNew(); \
-                   while ($off -lt $n) {{ \
-                     $rem = [int][Math]::Max(1, 15000 - $deadline.Elapsed.TotalMilliseconds); \
-                     if ($deadline.Elapsed.TotalMilliseconds -ge 15000) {{ return $null }}; \
-                     $task = $s.ReadAsync($buf, $off, $n - $off); \
-                     if (-not $task.Wait($rem)) {{ return $null }}; \
-                     $r = $task.Result; \
-                     if ($r -le 0) {{ return $null }}; \
-                     $off += $r; \
-                   }}; \
-                   return ,$buf; \
-                 }}; \
-                 while ($true) {{ \
-                   $pipe.WaitForConnection(); \
-                   try {{ \
-                     while ($pipe.IsConnected) {{ \
-                       $hdr = Read-Exact $pipe 4; \
-                       if ($null -eq $hdr) {{ break }}; \
-                       $len = ([uint32]$hdr[0] -shl 24) -bor ([uint32]$hdr[1] -shl 16) -bor ([uint32]$hdr[2] -shl 8) -bor [uint32]$hdr[3]; \
-                       if ($len -eq 0 -or $len -gt 262144) {{ break }}; \
-                       $body = Read-Exact $pipe ([int]$len); \
-                       if ($null -eq $body) {{ break }}; \
-                       [Console]::Out.WriteLine([Convert]::ToBase64String($body)); \
-                       [Console]::Out.Flush(); \
-                       $respLine = [Console]::In.ReadLine(); \
-                       if ($null -eq $respLine -or $respLine.Length -eq 0) {{ exit 0 }}; \
-                       $respBytes = [Convert]::FromBase64String($respLine); \
-                       $pipe.Write($respBytes, 0, $respBytes.Length); \
-                       $pipe.Flush(); \
-                     }} \
-                   }} catch {{ \
-                   }} finally {{ \
-                     if ($pipe.IsConnected) {{ $pipe.Disconnect() }}; \
-                   }} \
+                 $parentPid = {parent_pid}; \
+                 $parentProc = $null; \
+                 try {{ \
+                   $parentProc = [System.Diagnostics.Process]::GetProcessById($parentPid); \
+                   if ($parentProc.HasExited) {{ exit 0 }}; \
+                   $cs = '{escaped_cs}'; \
+                   Add-Type -TypeDefinition $cs -ReferencedAssemblies 'System.Core'; \
+                   [CoyoteSshRelay]::Run('{leaf_name}', $parentProc); \
+                 }} finally {{ \
+                   if ($null -ne $parentProc) {{ try {{ $parentProc.Dispose() }} catch {{ }} }}; \
                  }}"
             );
             let powershell = crate::biometrics::system_powershell_path()?;
@@ -816,4 +936,19 @@ pub(crate) fn identities_from_summary_iter<'a>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WINDOWS_SSH_RELAY_CSHARP;
+
+    #[test]
+    fn windows_ssh_relay_csharp_contains_no_powershell_single_quotes() {
+        assert!(
+            !WINDOWS_SSH_RELAY_CSHARP.contains('\''),
+            "WINDOWS_SSH_RELAY_CSHARP is embedded in a PowerShell single-quoted literal and must contain zero single quotes"
+        );
+        assert!(WINDOWS_SSH_RELAY_CSHARP.contains("WaitForConnectionAsync"));
+        assert!(WINDOWS_SSH_RELAY_CSHARP.contains("PipeDirection.InOut,\n            16,"));
+    }
 }
