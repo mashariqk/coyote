@@ -493,8 +493,87 @@ impl CoyoteMobileVault {
         Ok(new_id.to_string())
     }
 
+    /// Normalizes and validates an optional Coyote Drop sender note before Velocity Guard
+    /// accounting so overlong or malformed notes never consume a burst slot.
+    ///
+    /// # Arguments
+    /// * `sender_note` - Optional raw sender note string (`<= 512` chars).
+    ///
+    /// # Returns
+    /// * `Ok(Option<String>)` cleaned note or `Err(MobileVaultError::InvalidInput)`.
+    fn validate_drop_sender_note(
+        sender_note: Option<String>,
+    ) -> Result<Option<String>, MobileVaultError> {
+        let cleaned = sender_note.and_then(|note| {
+            let trimmed = note.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        if let Some(ref note) = cleaned
+            && (note.chars().count() > coyote_vault_core::drop_share::MAX_DROP_NOTE_CHARS
+                || note.chars().any(|ch| {
+                    coyote_vault_core::envelope::is_bidi_control(ch)
+                        || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                }))
+        {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Sender note must be 512 characters or fewer without control characters."
+                    .to_owned(),
+            });
+        }
+        Ok(cleaned)
+    }
+
+    /// Performs an `O(1)` pre-charge check verifying `item_id` exists, is not in Trash, and
+    /// satisfies any active `require_step_up` lease **before** charging the Velocity Guard
+    /// (without hydrating a `100k`-item `MobileSummaryIndex` on cold sessions).
+    ///
+    /// # Arguments
+    /// * `active` - Mutable [`UnlockedMobileState`].
+    /// * `item_id` - Source vault item [`Uuid`].
+    ///
+    /// # Returns
+    /// * `Ok(())` when eligible to charge and seal, or `Err(MobileVaultError)` (`NotFound`,
+    ///   `InvalidInput`, or `StepUpRequired`).
+    fn verify_drop_source_item_pre_charge(
+        active: &mut UnlockedMobileState,
+        item_id: &Uuid,
+    ) -> Result<(), MobileVaultError> {
+        let (is_trashed, requires_step_up) = if let Some(ref idx) = active.summary_index
+            && idx.is_fresh(&active.vault)?
+        {
+            if let Some(entry) = idx
+                .index_by_id
+                .get(item_id)
+                .and_then(|&pos| idx.entries.get(pos))
+            {
+                (
+                    entry.summary.trashed_at_unix.is_some(),
+                    entry.summary.require_step_up,
+                )
+            } else {
+                let s = active.vault.get_item_summary(item_id)?;
+                (s.trashed_at_unix.is_some(), s.require_step_up)
+            }
+        } else {
+            let s = active.vault.get_item_summary(item_id)?;
+            (s.trashed_at_unix.is_some(), s.require_step_up)
+        };
+        if is_trashed {
+            return Err(MobileVaultError::InvalidInput {
+                reason: "Restore item from Trash before sharing.".to_owned(),
+            });
+        }
+        let now = Instant::now();
+        active.item_step_up_leases.retain(|_, expiry| now < *expiry);
+        if requires_step_up && !active.item_step_up_leases.contains_key(item_id) {
+            return Err(MobileVaultError::StepUpRequired);
+        }
+        Ok(())
+    }
+
     /// Seals a vault item into a hybrid `X25519 + ML-KEM-1024` `CYDP1-` Coyote Drop token for a
-    /// recipient Contact Card, enforcing `require_step_up` and Velocity Guard accounting.
+    /// recipient Contact Card, enforcing existence/Trash checks, `require_step_up`, and Velocity
+    /// Guard accounting.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
@@ -514,6 +593,7 @@ impl CoyoteMobileVault {
     ) -> Result<MobileCoyoteDropCreated, MobileVaultError> {
         let iid = parse_uuid(&item_id)?;
         let bundle = parse_canonical_contact_card(&recipient_contact_json)?;
+        let cleaned_note = Self::validate_drop_sender_note(sender_note)?;
         let core_ttl = match ttl {
             MobileCoyoteDropTtl::OneHour => coyote_vault_core::drop_share::CoyoteDropTtl::OneHour,
             MobileCoyoteDropTtl::TwentyFourHours => {
@@ -526,40 +606,52 @@ impl CoyoteMobileVault {
                 coyote_vault_core::drop_share::CoyoteDropTtl::ThirtyDays
             }
         };
-        let mut guard = self.lock_inner()?;
-        if let Some(ref mut active) = guard.unlocked {
-            ensure_mobile_item_step_up_lease(active, &iid)?;
-        } else {
-            return Err(MobileVaultError::AuthenticationFailed);
-        }
-        check_and_record_velocity_guard(
-            &mut guard,
-            &self.session_epoch,
-            iid,
-            false,
-            SecretAccessKind::DropShare,
-        )?;
-        let Some(ref active) = guard.unlocked else {
-            return Err(MobileVaultError::AuthenticationFailed);
+        let (start_epoch, payload) = {
+            let mut guard = self.lock_inner()?;
+            if let Some(ref mut active) = guard.unlocked {
+                Self::verify_drop_source_item_pre_charge(active, &iid)?;
+            } else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            check_and_record_velocity_guard(
+                &mut guard,
+                &self.session_epoch,
+                iid,
+                false,
+                SecretAccessKind::DropShare,
+            )?;
+            let Some(ref active) = guard.unlocked else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            let record = active.vault.get_item(&iid)?;
+            if record.trashed_at_unix.is_some() {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Restore item from Trash before sharing.".to_owned(),
+                });
+            }
+            let now_unix = current_unix_secs();
+            let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
+                &record,
+                cleaned_note,
+                now_unix,
+                core_ttl,
+            )?;
+            (self.session_epoch.load(AtomicOrdering::SeqCst), payload)
         };
-        let record = active.vault.get_item(&iid)?;
-        let now_unix = current_unix_secs();
-        let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
-            &record,
-            sender_note,
-            now_unix,
-            core_ttl,
-        )?;
-        let token = coyote_vault_core::drop_share::seal_coyote_drop_pqc(&payload, &bundle)?;
+        let token = Zeroizing::new(coyote_vault_core::drop_share::seal_coyote_drop_pqc(
+            &payload, &bundle,
+        )?);
+        self.ensure_session_epoch(start_epoch)?;
         Ok(MobileCoyoteDropCreated {
-            token,
+            token: token.as_str().to_owned(),
             passphrase: None,
             expires_at_unix: payload.expires_at_unix,
         })
     }
 
     /// Seals a vault item into a passphrase-protected `CYDP1-` Coyote Drop token using a freshly
-    /// generated 5-word EFF diceware passphrase, enforcing `require_step_up` and Velocity Guard.
+    /// generated 5-word EFF diceware passphrase, enforcing existence/Trash checks,
+    /// `require_step_up`, and Velocity Guard accounting.
     ///
     /// # Arguments
     /// * `&self` - Mobile vault handle.
@@ -576,6 +668,7 @@ impl CoyoteMobileVault {
         sender_note: Option<String>,
     ) -> Result<MobileCoyoteDropCreated, MobileVaultError> {
         let iid = parse_uuid(&item_id)?;
+        let cleaned_note = Self::validate_drop_sender_note(sender_note)?;
         let core_ttl = match ttl {
             MobileCoyoteDropTtl::OneHour => coyote_vault_core::drop_share::CoyoteDropTtl::OneHour,
             MobileCoyoteDropTtl::TwentyFourHours => {
@@ -588,36 +681,46 @@ impl CoyoteMobileVault {
                 coyote_vault_core::drop_share::CoyoteDropTtl::ThirtyDays
             }
         };
-        let mut guard = self.lock_inner()?;
-        if let Some(ref mut active) = guard.unlocked {
-            ensure_mobile_item_step_up_lease(active, &iid)?;
-        } else {
-            return Err(MobileVaultError::AuthenticationFailed);
-        }
-        check_and_record_velocity_guard(
-            &mut guard,
-            &self.session_epoch,
-            iid,
-            false,
-            SecretAccessKind::DropShare,
-        )?;
-        let Some(ref active) = guard.unlocked else {
-            return Err(MobileVaultError::AuthenticationFailed);
+        let (start_epoch, payload) = {
+            let mut guard = self.lock_inner()?;
+            if let Some(ref mut active) = guard.unlocked {
+                Self::verify_drop_source_item_pre_charge(active, &iid)?;
+            } else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            }
+            check_and_record_velocity_guard(
+                &mut guard,
+                &self.session_epoch,
+                iid,
+                false,
+                SecretAccessKind::DropShare,
+            )?;
+            let Some(ref active) = guard.unlocked else {
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            let record = active.vault.get_item(&iid)?;
+            if record.trashed_at_unix.is_some() {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Restore item from Trash before sharing.".to_owned(),
+                });
+            }
+            let now_unix = current_unix_secs();
+            let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
+                &record,
+                cleaned_note,
+                now_unix,
+                core_ttl,
+            )?;
+            (self.session_epoch.load(AtomicOrdering::SeqCst), payload)
         };
-        let record = active.vault.get_item(&iid)?;
-        let now_unix = current_unix_secs();
-        let payload = coyote_vault_core::drop_share::CoyoteDropPayload::from_record(
-            &record,
-            sender_note,
-            now_unix,
-            core_ttl,
-        )?;
         let phrase = coyote_vault_core::drop_share::generate_coyote_drop_passphrase()?;
         let kdf = coyote_vault_core::drop_share::default_drop_kdf_params()?;
-        let token =
-            coyote_vault_core::drop_share::seal_coyote_drop_passphrase(&payload, &phrase, &kdf)?;
+        let token = Zeroizing::new(coyote_vault_core::drop_share::seal_coyote_drop_passphrase(
+            &payload, &phrase, &kdf,
+        )?);
+        self.ensure_session_epoch(start_epoch)?;
         Ok(MobileCoyoteDropCreated {
-            token,
+            token: token.as_str().to_owned(),
             passphrase: Some(phrase.as_str().to_owned()),
             expires_at_unix: payload.expires_at_unix,
         })
@@ -665,6 +768,14 @@ impl CoyoteMobileVault {
             }
             _ => return Err(MobileVaultError::AuthenticationFailed),
         };
+        let (card_details, identity_details, ssh_key_details, api_credential_details) =
+            item_details_to_mobile(payload.details.as_ref());
+        let non_link_fields: Vec<CustomField> = payload
+            .custom_fields
+            .iter()
+            .filter(|cf| cf.kind != CustomFieldKind::ItemLink)
+            .cloned()
+            .collect();
         Ok(MobileCoyoteDropOpened {
             item_type: MobileItemType::from(payload.item_type),
             title: payload.title.clone(),
@@ -673,10 +784,135 @@ impl CoyoteMobileVault {
             totp: payload.totp.clone(),
             url: payload.url.clone(),
             notes: payload.notes.clone(),
+            card_details,
+            identity_details,
+            ssh_key_details,
+            api_credential_details,
+            custom_fields: custom_fields_to_mobile(&non_link_fields),
             sender_note: payload.sender_note.clone(),
             created_at_unix: payload.created_at_unix,
             expires_at_unix: payload.expires_at_unix,
         })
+    }
+
+    /// Saves a decrypted [`MobileCoyoteDropOpened`] snapshot into the active unlocked personal
+    /// vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+    /// while zeroizing all intermediate buffers and updating `MobileSummaryIndex` in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+    ///
+    /// # Returns
+    /// * `Ok(String)` created item UUID string, or `Err(MobileVaultError)`.
+    pub(super) fn save_opened_coyote_drop_impl(
+        &self,
+        mut opened: MobileCoyoteDropOpened,
+    ) -> Result<String, MobileVaultError> {
+        let result = (|| -> Result<String, MobileVaultError> {
+            let clean_title = opened.title.trim().to_owned();
+            if clean_title.is_empty() {
+                return Err(MobileVaultError::InvalidInput {
+                    reason: "Item title cannot be empty.".to_owned(),
+                });
+            }
+            let totp: Option<Zeroizing<String>> =
+                match normalize_optional_single_line(opened.totp.as_deref()) {
+                    Some(raw_totp) => {
+                        let wrapped = Zeroizing::new(raw_totp);
+                        let _ = TotpConfig::parse(wrapped.as_str())?;
+                        Some(wrapped)
+                    }
+                    None => None,
+                };
+            let mut filtered_fields: Vec<MobileCustomField> = opened
+                .custom_fields
+                .iter()
+                .filter(|cf| !cf.kind.trim().eq_ignore_ascii_case("item_link"))
+                .cloned()
+                .collect();
+            let custom_fields_res = parse_mobile_custom_fields(&filtered_fields);
+            filtered_fields.zeroize();
+            let custom_fields = custom_fields_res?;
+            let mut details_carrier = MobileItemInput {
+                item_id: None,
+                item_type: opened.item_type,
+                title: String::new(),
+                username: String::new(),
+                password: String::new(),
+                url: None,
+                notes: None,
+                totp_uri: None,
+                clear_totp: false,
+                favorite: false,
+                require_step_up: false,
+                personal_folder_id: None,
+                folder_id: None,
+                step_up_master_password: None,
+                tags: Vec::new(),
+                custom_fields: Vec::new(),
+                card: opened.card_details.clone(),
+                identity: opened.identity_details.clone(),
+                ssh_key: opened.ssh_key_details.clone().map(|mut s| {
+                    s.ssh_agent_enabled = false;
+                    s
+                }),
+                api_credential: opened.api_credential_details.clone(),
+            };
+            let details_res = build_item_details_from_input(&details_carrier);
+            details_carrier.zeroize();
+            let details = details_res?;
+
+            let mut record = VaultRecord {
+                kind: RecordKind::Real,
+                revision: 1,
+                title: clean_title,
+                username: opened.username.trim().to_owned(),
+                password: opened.password.clone(),
+                item_type: ItemType::from(opened.item_type),
+                totp: totp.as_deref().cloned(),
+                details,
+                custom_fields,
+                password_history: Vec::new(),
+                history_cleared_hlc: HlcTimestamp::default(),
+                url: normalize_optional_url(opened.url.as_deref()),
+                notes: normalize_optional_multiline(opened.notes.as_deref()),
+                updated_at_unix: current_unix_secs(),
+                folder_id: None,
+                favorite: false,
+                personal_folder_id: None,
+                tags: Vec::new(),
+                trashed_at_unix: None,
+                require_step_up: false,
+                hlc: HlcTimestamp::default(),
+                clocks: None,
+                shared_folder: None,
+                file: None,
+                integration_settings: None,
+                emergency_policy: None,
+                guardian_pass: None,
+                passkey: None,
+            };
+            let validate_res = record.validate_real_payload();
+            if let Err(err) = validate_res {
+                record.zeroize();
+                return Err(err.into());
+            }
+
+            let mut guard = self.lock_inner()?;
+            let Some(ref mut active) = guard.unlocked else {
+                record.zeroize();
+                return Err(MobileVaultError::AuthenticationFailed);
+            };
+            invalidate_stale_caches_pre_mutation(active);
+            let commit_res = active.vault.add_item(&record);
+            record.zeroize();
+            let committed_id = commit_res?;
+            upsert_cached_summary(active, &committed_id)?;
+            Ok(committed_id.to_string())
+        })();
+        opened.zeroize();
+        result
     }
 
     /// Lists non-secret encrypted file metadata (`<= 12 MiB` files) without decrypting `64 KiB`

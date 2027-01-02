@@ -52,6 +52,7 @@ struct OnboardingAndUnlockView: View {
     @State private var preVaultTab: PreVaultTab = .create
     @State private var showUnlockRecoveryOptions: Bool = false
     @State private var showUnlockEmergencySheet: Bool = false
+    @State private var showLockedCoyoteDropSheet: Bool = false
 
     @State private var masterPassword: String = ""
     @State private var confirmPassword: String = ""
@@ -142,6 +143,14 @@ struct OnboardingAndUnlockView: View {
                             emergencyRecoveryWizard
                         }
                     }
+
+                    Button {
+                        showLockedCoyoteDropSheet = true
+                    } label: {
+                        Label("Open Coyote Drop (CYDP1-)…", systemImage: "paperplane.fill")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
                 }
                 .padding(20)
             }
@@ -174,6 +183,9 @@ struct OnboardingAndUnlockView: View {
                         }
                     }
                 }
+            }
+            .sheet(isPresented: $showLockedCoyoteDropSheet) {
+                CoyoteDropOpenSheet(viewModel: viewModel)
             }
         }
     }

@@ -190,7 +190,12 @@ impl CoyoteDropPayload {
             url: record.url.clone(),
             notes: record.notes.clone(),
             details: record.details.clone(),
-            custom_fields: record.custom_fields.clone(),
+            custom_fields: record
+                .custom_fields
+                .iter()
+                .filter(|cf| cf.kind != crate::envelope::CustomFieldKind::ItemLink)
+                .cloned()
+                .collect(),
             sender_note: cleaned_note,
             created_at_unix,
             expires_at_unix,
@@ -210,6 +215,10 @@ impl CoyoteDropPayload {
     pub fn validate(&self) -> Result<(), VaultError> {
         if !valid_notes_text(self.sender_note.as_ref(), MAX_DROP_NOTE_CHARS)
             || self.expires_at_unix <= self.created_at_unix
+            || self
+                .custom_fields
+                .iter()
+                .any(|cf| cf.kind == crate::envelope::CustomFieldKind::ItemLink)
         {
             return Err(VaultError::Crypto("invalid coyote drop payload"));
         }
@@ -860,5 +869,105 @@ mod tests {
             open_coyote_drop_passphrase(&forged, &phrase, 1_700_000_500),
             Err(VaultError::AuthenticationFailed)
         ));
+    }
+
+    #[test]
+    fn from_record_strips_item_links_and_validate_rejects_crafted_item_links() {
+        use crate::envelope::{CardDetails, CustomFieldKind};
+        let created = 1_700_000_000;
+        let rec = VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Corporate Card".into(),
+            username: String::new(),
+            password: String::new(),
+            item_type: ItemType::PaymentCard,
+            totp: Some("JBSWY3DPEHPK3PXP".into()),
+            details: Some(ItemDetails::PaymentCard(CardDetails {
+                cardholder_name: "Alice Example".into(),
+                brand: Some("Visa".into()),
+                card_number: "4111111111111111".into(),
+                expiry_month: Some(12),
+                expiry_year: Some(2030),
+                cvv: Some("123".into()),
+                pin: Some("4567".into()),
+                billing_zip: Some("94107".into()),
+            })),
+            custom_fields: vec![
+                CustomField {
+                    label: "Support".into(),
+                    kind: CustomFieldKind::Text,
+                    value: "800-555-0199".into(),
+                },
+                CustomField {
+                    label: "Linked Vault Item".into(),
+                    kind: CustomFieldKind::ItemLink,
+                    value: "11111111-2222-3333-4444-555555555555".into(),
+                },
+                CustomField {
+                    label: "Portal".into(),
+                    kind: CustomFieldKind::Url,
+                    value: "https://cards.example.com".into(),
+                },
+                CustomField {
+                    label: "Recovery PIN".into(),
+                    kind: CustomFieldKind::Hidden,
+                    value: "998877".into(),
+                },
+            ],
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: None,
+            notes: Some("Line 1\nLine 2".into()),
+            updated_at_unix: created,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            require_step_up: false,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
+            passkey: None,
+        };
+
+        let payload = CoyoteDropPayload::from_record(
+            &rec,
+            Some("Use for travel".into()),
+            created,
+            CoyoteDropTtl::OneHour,
+        )
+        .unwrap();
+        assert_eq!(payload.custom_fields.len(), 3);
+        assert!(
+            payload
+                .custom_fields
+                .iter()
+                .all(|cf| cf.kind != CustomFieldKind::ItemLink)
+        );
+        assert!(matches!(payload.details, Some(ItemDetails::PaymentCard(_))));
+
+        // Symmetric read-side validation must reject any crafted payload carrying ItemLink.
+        let mut adversarial = payload.clone();
+        adversarial.custom_fields.push(CustomField {
+            label: "Dangling".into(),
+            kind: CustomFieldKind::ItemLink,
+            value: "11111111-2222-3333-4444-555555555555".into(),
+        });
+        assert!(adversarial.validate().is_err());
+
+        let phrase = generate_coyote_drop_passphrase().unwrap();
+        let kdf = KdfParams {
+            m_cost_kib: DROP_PASSPHRASE_M_COST_KIB,
+            t_cost: DROP_PASSPHRASE_T_COST,
+            p_cost: DROP_PASSPHRASE_P_COST,
+            salt: [9u8; 16],
+        };
+        assert!(seal_coyote_drop_passphrase(&adversarial, &phrase, &kdf).is_err());
     }
 }

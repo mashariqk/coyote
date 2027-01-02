@@ -2566,6 +2566,113 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             f"crates/vault-core/src/passkey.rs:{line_no}: unzeroized stack `[u8; 32]` key-seed binding is forbidden; wrap in `Zeroizing::new([0u8; 32])`"
         )
 
+    drop_share_path = root / "crates/vault-core/src/drop_share.rs"
+    drop_share_raw = drop_share_path.read_text(encoding="utf-8")
+    drop_share_lines = drop_share_raw.splitlines()
+    drop_share_code = strip_rust_non_code_lines(drop_share_raw)
+    drop_share_tests = find_cfg_test_lines(drop_share_lines, drop_share_code)
+    drop_share_non_test = "\n".join(
+        cln for idx, cln in enumerate(drop_share_code) if idx not in drop_share_tests
+    )
+    m_drop_from = re.search(
+        r"pub\s+fn\s+from_record\b.*?pub\s+fn\s+validate\b",
+        drop_share_non_test,
+        re.S,
+    )
+    m_drop_validate = re.search(
+        r"pub\s+fn\s+validate\b.*?^\}",
+        drop_share_non_test,
+        re.S | re.M,
+    )
+    if (
+        not m_drop_from
+        or "CustomFieldKind::ItemLink" not in m_drop_from.group(0)
+        or not m_drop_validate
+        or "CustomFieldKind::ItemLink" not in m_drop_validate.group(0)
+    ):
+        errors.append(
+            "crates/vault-core/src/drop_share.rs: `CoyoteDropPayload::from_record` must strip `CustomFieldKind::ItemLink` and `CoyoteDropPayload::validate` must reject `CustomFieldKind::ItemLink`"
+        )
+
+    sharing_files_path = root / "crates/vault-uniffi/src/controller/sharing_files.rs"
+    sharing_files_raw = sharing_files_path.read_text(encoding="utf-8")
+    sharing_files_lines = sharing_files_raw.splitlines()
+    sharing_files_code = strip_rust_non_code_lines(sharing_files_raw)
+    sharing_files_tests = find_cfg_test_lines(sharing_files_lines, sharing_files_code)
+    sharing_files_non_test = "\n".join(
+        cln for idx, cln in enumerate(sharing_files_code) if idx not in sharing_files_tests
+    )
+    for fn_name in (
+        "create_coyote_drop_for_contact_impl",
+        "create_coyote_drop_with_passphrase_impl",
+    ):
+        m_fn = re.search(
+            rf"fn\s+{fn_name}\b.*?(?:pub\(super\)\s+fn\s+|^\}})",
+            sharing_files_non_test,
+            re.S | re.M,
+        )
+        body = m_fn.group(0) if m_fn else ""
+        pos_pre = body.find("verify_drop_source_item_pre_charge(")
+        pos_vel = body.find("check_and_record_velocity_guard(")
+        if (
+            pos_pre < 0
+            or pos_vel < 0
+            or pos_pre > pos_vel
+            or "record.trashed_at_unix.is_some()" not in body
+        ):
+            errors.append(
+                f"crates/vault-uniffi/src/controller/sharing_files.rs: `{fn_name}` must verify item existence/Trash pre-charge before `check_and_record_velocity_guard` and re-check `record.trashed_at_unix.is_some()`"
+            )
+
+    ios_workspace_clean = strip_swift_comments_and_strings(
+        (root / "apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift").read_text(
+            encoding="utf-8"
+        )
+    )
+    for swift_drop_call in (
+        "openCoyoteDrop(",
+        "createCoyoteDropWithPassphrase(",
+        "createCoyoteDropForContact(",
+        "saveOpenedCoyoteDrop(",
+    ):
+        if swift_drop_call not in ios_workspace_clean:
+            errors.append(
+                f"apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift: missing `{swift_drop_call}` Coyote Drop UI wiring"
+            )
+
+    android_workspace_clean = _strip_kotlin_comments_and_strings(
+        (
+            root
+            / "apps/coyote-android/app/src/main/java/com/coyotevault/android/ui/VaultWorkspaceScreens.kt"
+        ).read_text(encoding="utf-8")
+    )
+    for kt_drop_call in (
+        "openCoyoteDrop(",
+        "createCoyoteDropWithPassphrase(",
+        "createCoyoteDropForContact(",
+        "saveOpenedCoyoteDrop(",
+    ):
+        if kt_drop_call not in android_workspace_clean:
+            errors.append(
+                f"apps/coyote-android/.../VaultWorkspaceScreens.kt: missing `{kt_drop_call}` Coyote Drop UI wiring"
+            )
+
+    secret_inject_path = root / "crates/vault-cli/src/secret_inject.rs"
+    secret_inject_raw = secret_inject_path.read_text(encoding="utf-8")
+    secret_inject_lines = secret_inject_raw.splitlines()
+    secret_inject_code = strip_rust_non_code_lines(secret_inject_raw)
+    secret_inject_tests = find_cfg_test_lines(secret_inject_lines, secret_inject_code)
+    secret_inject_non_test = "\n".join(
+        cln for idx, cln in enumerate(secret_inject_code) if idx not in secret_inject_tests
+    )
+    if (
+        "cfg!(windows)" not in secret_inject_non_test
+        or ".to_ascii_uppercase()" not in secret_inject_non_test
+    ):
+        errors.append(
+            "crates/vault-cli/src/secret_inject.rs: `--env` duplicate detection must normalize keys with `to_ascii_uppercase()` under `cfg!(windows)`"
+        )
+
 
 def emit_delta_brief(root: pathlib.Path) -> None:
     diff_out = subprocess.check_output(

@@ -852,16 +852,76 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun authorizeItemStepUpWithPassword(itemId: String, masterPassword: String, onSuccess: () -> Unit = {}) {
-        runIo {
-            vault.authorizeItemStepUpWithPassword(itemId, masterPassword)
-            onSuccess()
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorMessage = null) }
+            var succeeded = false
+            try {
+                withContext(Dispatchers.IO) {
+                    vault.authorizeItemStepUpWithPassword(itemId, masterPassword)
+                }
+                succeeded = true
+            } catch (err: Throwable) {
+                presentError(err)
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+                refresh()
+            }
+            if (succeeded) {
+                onSuccess()
+            }
         }
     }
 
     fun authorizeItemStepUpWithBiometric(itemId: String, onSuccess: () -> Unit = {}) {
-        runIo {
-            vault.authorizeItemStepUpWithBiometric(itemId)
-            onSuccess()
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorMessage = null) }
+            var succeeded = false
+            try {
+                withContext(Dispatchers.IO) {
+                    vault.authorizeItemStepUpWithBiometric(itemId)
+                }
+                succeeded = true
+            } catch (err: Throwable) {
+                presentError(err)
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+                refresh()
+            }
+            if (succeeded) {
+                onSuccess()
+            }
+        }
+    }
+
+    fun createCoyoteDropForContact(
+        itemId: String,
+        recipientContactJson: String,
+        ttl: MobileCoyoteDropTtl = MobileCoyoteDropTtl.TWENTY_FOUR_HOURS,
+        senderNote: String? = null,
+        onStepUpRequired: () -> Unit = {},
+        onCreated: (MobileCoyoteDropCreated) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorMessage = null) }
+            var succeeded = false
+            try {
+                val created = withContext(Dispatchers.IO) {
+                    vault.createCoyoteDropForContact(itemId, recipientContactJson, ttl, senderNote)
+                }
+                succeeded = true
+                _state.update { it.copy(bannerMessage = "Created post-quantum Coyote Drop token.") }
+                onCreated(created)
+            } catch (err: Throwable) {
+                presentError(err)
+                if (err is MobileVaultException.StepUpRequired) {
+                    onStepUpRequired()
+                }
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+                if (succeeded || _state.value.status.unlocked) {
+                    refresh()
+                }
+            }
         }
     }
 
@@ -869,11 +929,30 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         itemId: String,
         ttl: MobileCoyoteDropTtl = MobileCoyoteDropTtl.TWENTY_FOUR_HOURS,
         senderNote: String? = null,
+        onStepUpRequired: () -> Unit = {},
         onCreated: (MobileCoyoteDropCreated) -> Unit,
     ) {
-        runIo {
-            val created = vault.createCoyoteDropWithPassphrase(itemId, ttl, senderNote)
-            onCreated(created)
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorMessage = null) }
+            var succeeded = false
+            try {
+                val created = withContext(Dispatchers.IO) {
+                    vault.createCoyoteDropWithPassphrase(itemId, ttl, senderNote)
+                }
+                succeeded = true
+                _state.update { it.copy(bannerMessage = "Created passphrase Coyote Drop token.") }
+                onCreated(created)
+            } catch (err: Throwable) {
+                presentError(err)
+                if (err is MobileVaultException.StepUpRequired) {
+                    onStepUpRequired()
+                }
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+                if (succeeded || _state.value.status.unlocked) {
+                    refresh()
+                }
+            }
         }
     }
 
@@ -993,9 +1072,81 @@ class CoyoteMobileViewModel(app: Application) : AndroidViewModel(app) {
         passphrase: String? = null,
         onOpened: (MobileCoyoteDropOpened) -> Unit,
     ) {
-        runIo {
+        val shouldRefresh = _state.value.status.unlocked
+        runIo(refreshOnFailure = shouldRefresh) {
             val opened = vault.openCoyoteDrop(token, passphrase)
-            onOpened(opened)
+            withContext(Dispatchers.Main) {
+                onOpened(opened)
+            }
+        }
+    }
+
+    fun saveOpenedCoyoteDrop(
+        opened: MobileCoyoteDropOpened,
+        onSaved: (String) -> Unit = {},
+    ) {
+        runIo {
+            val savedId = vault.saveOpenedCoyoteDrop(opened)
+            val detail = try {
+                vault.getItemDetail(savedId)
+            } catch (err: MobileVaultException.HarvestLocked) {
+                throw err
+            } catch (_: Throwable) {
+                null
+            }
+            val files = detail?.let { d ->
+                runCatching { vault.listFiles(savedId, d.trashedAtUnix != null) }
+                    .getOrDefault(emptyList())
+            }.orEmpty()
+            _state.update {
+                it.copy(
+                    selectedDetail = detail,
+                    itemAttachments = files,
+                    liveTotp = null,
+                    bannerMessage = "Saved Coyote Drop to personal vault.",
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onSaved(savedId)
+            }
+        }
+    }
+
+    fun readBoundedUtf8FromUri(
+        sourceUri: Uri,
+        maxBytes: Int = 192 * 1024,
+        onLoaded: (String) -> Unit,
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorMessage = null) }
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    val bytes = appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8_192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw MobileVaultException.InvalidInput(
+                                    "Selected file exceeds the ${maxBytes / 1024} KiB limit."
+                                )
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: throw MobileVaultException.InvalidInput("Unable to open selected file.")
+                    bytes.toString(Charsets.UTF_8)
+                }
+                onLoaded(text)
+            } catch (err: Throwable) {
+                presentError(err)
+            } finally {
+                _state.update { it.copy(isBusy = false) }
+            }
         }
     }
 

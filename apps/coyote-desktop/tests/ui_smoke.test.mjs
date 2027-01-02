@@ -2459,6 +2459,38 @@ function createTauriHarness(doc) {
           host_binary_path: "/usr/local/bin/coyote-nm-host",
           written_manifests: ["/Users/test/Library/Application Support/Mozilla/NativeMessagingHosts/com.coyotevault.nm.json"],
         };
+      case "create_coyote_drop":
+        return {
+          result: "coyote_drop_created",
+          token: "CYDP1-MOCKTOKEN",
+          passphrase: args.usePassphrase ? "amber-cedar-delta-frost-orbit" : null,
+          expires_at_unix: 1700086400,
+          output_path: null,
+        };
+      case "open_coyote_drop":
+        if (state.nextOpenedCoyoteDropPayload) {
+          return {
+            result: "coyote_drop_opened",
+            payload: state.nextOpenedCoyoteDropPayload,
+          };
+        }
+        return {
+          result: "coyote_drop_opened",
+          payload: {
+            title: "Mock Drop",
+            item_type: "login",
+            username: "alice",
+            password: "drop-password",
+            totp: null,
+            url: null,
+            notes: null,
+            details: null,
+            custom_fields: [],
+            sender_note: null,
+            created_at_unix: 1700000000,
+            expires_at_unix: 1700086400,
+          },
+        };
       default:
         throw new Error(`Unhandled Tauri invoke command in smoke test: ${cmd}`);
     }
@@ -5888,5 +5920,129 @@ test("browser extension pairing ticket copy_secret, roster rendering, background
   assert.equal(byId("browser-pairings-badge").classList.contains("ready-badge"), false);
   assert.equal(byId("browser-pairings-list").children.length, 0);
   assert.equal(byId("browser-pairings-list").hidden, true);
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test("Coyote Drop open renders all categories, TOTP, multi-line notes, custom fields, and saves to Personal Vault", async () => {
+  const byId = (id) => document.getElementById(id);
+
+  if (byId("auth-view").hidden === false) {
+    byId("show-password-unlock").click();
+    byId("unlock-password").value = "correct horse battery staple";
+    byId("unlock-submit").click();
+    await harness.flushAsync();
+  }
+  assert.equal(byId("vault-view").hidden, false);
+
+  harness.state.nextOpenedCoyoteDropPayload = {
+    title: "Corporate Travel Card",
+    item_type: "payment_card",
+    username: "",
+    password: "",
+    totp: "JBSWY3DPEHPK3PXP",
+    url: "https://cards.example.com",
+    notes: "Line one\nLine two",
+    sender_note: "Use for Q1 trip",
+    details: {
+      kind: "payment_card",
+      cardholder_name: "Alice Example",
+      brand: "Visa",
+      card_number: "4111111111111111",
+      expiry_month: 9,
+      expiry_year: 2030,
+      cvv: "321",
+      pin: "6543",
+      billing_zip: "94107",
+    },
+    custom_fields: [
+      { label: "Support Desk", kind: "text", value: "800-555-0199" },
+      { label: "Travel PIN", kind: "hidden", value: "998877" },
+      { label: "Leaked Sender Link", kind: "item_link", value: "11111111-2222-3333-4444-555555555555" },
+    ],
+    created_at_unix: 1700000000,
+    expires_at_unix: 1700086400,
+  };
+
+  await harness.flushAsync();
+  byId("open-coyote-drop-nav").click();
+  await harness.flushAsync();
+  assert.equal(byId("coyote-drop-open-modal").hidden, false);
+
+  byId("drop-open-token").value = "CYDP1-CARDTOKEN";
+  byId("drop-open-passphrase").value = "amber-cedar-delta-frost-orbit";
+  byId("coyote-drop-open-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+
+  const resultBox = byId("drop-open-result");
+  assert.equal(resultBox.hidden, false);
+  const renderedText = resultBox.textContent;
+  assert.ok(renderedText.includes("Corporate Travel Card"));
+  assert.ok(renderedText.includes("Use for Q1 trip"));
+  assert.ok(renderedText.includes("Alice Example"));
+  assert.ok(renderedText.includes("09 / 2030"));
+  assert.ok(renderedText.includes("94107"));
+  assert.ok(renderedText.includes("Line one\nLine two"));
+  assert.ok(renderedText.includes("Support Desk"));
+  assert.ok(renderedText.includes("Travel PIN"));
+  // Concealed secrets must not be exposed in DOM text before explicit Reveal
+  assert.equal(renderedText.includes("4111111111111111"), false);
+  assert.equal(renderedText.includes("JBSWY3DPEHPK3PXP"), false);
+  assert.equal(renderedText.includes("998877"), false);
+  // Vault-local item_link entries must never render
+  assert.equal(renderedText.includes("Leaked Sender Link"), false);
+
+  // Copy 2FA Seed routes through concealed copy_secret
+  const copySecretBefore = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  const copyTotpBtn = resultBox.querySelectorAll("button").find((b) => b.textContent === "Copy 2FA Seed");
+  assert.ok(copyTotpBtn, "Expected Copy 2FA Seed button");
+  copyTotpBtn.click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_secret").length, copySecretBefore + 1);
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_secret").at(-1).args.secret, "JBSWY3DPEHPK3PXP");
+
+  // Save Copy to Personal Vault invokes add_item with full category details, TOTP, notes & non-link custom fields
+  const saveBtn = resultBox.querySelectorAll("button").find((b) => b.textContent === "Save Copy to Personal Vault");
+  assert.ok(saveBtn, "Expected Save Copy to Personal Vault button when unlocked");
+  saveBtn.click();
+  await harness.flushAsync();
+
+  const lastAdd = harness.calls.filter((c) => c.cmd === "add_item").at(-1);
+  assert.ok(lastAdd, "Expected add_item invocation");
+  assert.equal(lastAdd.args.itemType, "payment_card");
+  assert.equal(lastAdd.args.title, "Corporate Travel Card");
+  assert.equal(lastAdd.args.totp, "JBSWY3DPEHPK3PXP");
+  assert.equal(lastAdd.args.notes, "Line one\nLine two");
+  assert.equal(lastAdd.args.details.kind, "payment_card");
+  assert.equal(lastAdd.args.details.card_number, "4111111111111111");
+  assert.equal(lastAdd.args.details.cvv, "321");
+  assert.equal(lastAdd.args.customFields.length, 2);
+  assert.equal(byId("coyote-drop-open-modal").hidden, true);
+  assert.equal(resultBox.children.length, 0);
+
+  // Also test Secure Note multi-line concealed rendering + Reveal toggle
+  harness.state.nextOpenedCoyoteDropPayload = {
+    title: "Incident Runbook",
+    item_type: "secure_note",
+    username: "",
+    password: "",
+    totp: null,
+    url: null,
+    notes: "Step 1: Rotate\nStep 2: Verify",
+    sender_note: null,
+    details: null,
+    custom_fields: [],
+    created_at_unix: 1700000000,
+    expires_at_unix: 1700086400,
+  };
+  byId("open-coyote-drop-nav").click();
+  await harness.flushAsync();
+  byId("drop-open-token").value = "CYDP1-NOTETOKEN";
+  byId("coyote-drop-open-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("drop-open-result").textContent.includes("Step 1: Rotate"), false);
+  const revealBtn = byId("drop-open-result").querySelectorAll("button").find((b) => b.textContent === "Reveal");
+  assert.ok(revealBtn, "Expected Reveal button for Secure Note drop");
+  revealBtn.click();
+  assert.ok(byId("drop-open-result").textContent.includes("Step 1: Rotate\nStep 2: Verify"));
   assert.deepEqual(unhandledRejections, []);
 });

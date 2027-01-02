@@ -1230,6 +1230,50 @@ pub(super) fn stream_redact<R: Read, W: Write>(
     Ok(())
 }
 
+/// Validates and parses `--env VAR=coyote://...` specifications, rejecting duplicate variable
+/// names using ASCII case-insensitive matching when `case_insensitive` is `true` (Windows
+/// environment blocks) and exact matching on POSIX.
+///
+/// # Arguments
+/// * `env_specs` - Raw `VAR=coyote://...` CLI arguments (`1..=64`).
+/// * `case_insensitive` - When `true`, normalizes deduplication keys via `to_ascii_uppercase()`.
+///
+/// # Returns
+/// `Ok((env_names, uris))` in declaration order, or an `anyhow::Error` on invalid syntax,
+/// forbidden variable name, duplicate variable collision, or invalid `coyote://` URI.
+fn validate_and_parse_env_specs(
+    env_specs: &[String],
+    case_insensitive: bool,
+) -> anyhow::Result<(Vec<String>, Vec<CoyoteSecretUri>)> {
+    if env_specs.is_empty() {
+        bail!("coyote run requires at least one --env VAR=coyote://... mapping");
+    }
+    if env_specs.len() > MAX_INJECT_REFS {
+        bail!("coyote run supports at most {MAX_INJECT_REFS} --env mappings");
+    }
+    let mut env_names = Vec::with_capacity(env_specs.len());
+    let mut uris = Vec::with_capacity(env_specs.len());
+    let mut seen_names = BTreeSet::new();
+    for spec in env_specs {
+        let Some((name, uri_raw)) = spec.split_once('=') else {
+            bail!("invalid --env specification (expected VAR=coyote://...)");
+        };
+        validate_env_var_name(name)?;
+        let dedup_key = if case_insensitive {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_owned()
+        };
+        if !seen_names.insert(dedup_key) {
+            bail!("duplicate --env variable `{name}`");
+        }
+        let uri = parse_coyote_secret_uri(uri_raw)?;
+        env_names.push(name.to_owned());
+        uris.push(uri);
+    }
+    Ok((env_names, uris))
+}
+
 /// Executes `coyote run --env VAR=coyote://... [--no-redact] -- <command> [args...]`, injecting
 /// secrets solely into the spawned child environment and streaming child output through the
 /// chunk-boundary-safe multi-secret redactor by default.
@@ -1249,31 +1293,10 @@ pub(super) fn run_secret_command(
     no_redact: bool,
     command: &[OsString],
 ) -> anyhow::Result<()> {
-    if env_specs.is_empty() {
-        bail!("coyote run requires at least one --env VAR=coyote://... mapping");
-    }
-    if env_specs.len() > MAX_INJECT_REFS {
-        bail!("coyote run supports at most {MAX_INJECT_REFS} --env mappings");
-    }
     let Some((program, args)) = command.split_first() else {
         bail!("coyote run requires a command after `--`");
     };
-
-    let mut env_names = Vec::with_capacity(env_specs.len());
-    let mut uris = Vec::with_capacity(env_specs.len());
-    let mut seen_names = BTreeSet::new();
-    for spec in env_specs {
-        let Some((name, uri_raw)) = spec.split_once('=') else {
-            bail!("invalid --env specification (expected VAR=coyote://...)");
-        };
-        validate_env_var_name(name)?;
-        if !seen_names.insert(name.to_owned()) {
-            bail!("duplicate --env variable `{name}`");
-        }
-        let uri = parse_coyote_secret_uri(uri_raw)?;
-        env_names.push(name.to_owned());
-        uris.push(uri);
-    }
+    let (env_names, uris) = validate_and_parse_env_specs(env_specs, cfg!(windows))?;
 
     let resolved_values = resolve_secret_uris(cli, &uris)?;
     let needles = if no_redact {
@@ -1842,5 +1865,24 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+
+        // Case 7 (SEC-INJECT-01): Windows case-insensitive --env duplicate detection rejects
+        // case-colliding variable names while preserving POSIX case-sensitive distinct names.
+        let colliding = vec![
+            "Api_Key=coyote://current/11111111-1111-1111-1111-111111111111/password".to_owned(),
+            "API_KEY=coyote://current/22222222-2222-2222-2222-222222222222/password".to_owned(),
+        ];
+        let win_err = validate_and_parse_env_specs(&colliding, true).unwrap_err();
+        assert!(
+            win_err.to_string().contains("duplicate --env variable"),
+            "unexpected error: {win_err}"
+        );
+        let posix_ok = validate_and_parse_env_specs(&colliding, false).unwrap();
+        assert_eq!(posix_ok.0, vec!["Api_Key", "API_KEY"]);
+        let exact_dup = vec![
+            "API_KEY=coyote://current/11111111-1111-1111-1111-111111111111/password".to_owned(),
+            "API_KEY=coyote://current/22222222-2222-2222-2222-222222222222/password".to_owned(),
+        ];
+        assert!(validate_and_parse_env_specs(&exact_dup, false).is_err());
     }
 }

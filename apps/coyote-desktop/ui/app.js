@@ -509,15 +509,17 @@ const {
   updateNewItemSplitButton
 } = bound_composerFormUi;
 const {
-  closeFolderContextMenu, closeVaultSwitcherMenu, createCoyoteDropShare, createNewVaultProfile,
-  fillSelect, folderName, formatBytes, lockForProfileSwitch, openConnectFromSwitcher,
-  openCoyoteDropCreateModal, openCoyoteDropOpenModal, openCoyoteDropShare,
-  openDeletePersonalFolderModal, openFolderContextMenu, openPersonalFolder,
-  openSharedStepUpModal, populateFileParentSelect, populateFileParentSelectPaged,
-  populateLocationSelects, refreshFiles, refreshFolders, refreshPersonalFolders,
-  renderFilesTable, renderVaultQuickSwitch, renderVaultSwitcherMenu, scrubCoyoteDropModals,
-  sortedActiveFiles, submitCoyoteDropCreate, switchToProfile, syncFileFolderLock,
-  syncSharedFolder, unshareCurrentSharedItem, unshareSharedFile
+  buildAddItemArgsFromDropPayload, closeFolderContextMenu, closeVaultSwitcherMenu,
+  createCoyoteDropShare, createNewVaultProfile, fillSelect, folderName, formatBytes,
+  lockForProfileSwitch, openConnectFromSwitcher, openCoyoteDropCreateModal,
+  openCoyoteDropOpenModal, openCoyoteDropShare, openDeletePersonalFolderModal,
+  openFolderContextMenu, openPersonalFolder, openSharedStepUpModal,
+  populateFileParentSelect, populateFileParentSelectPaged, populateLocationSelects,
+  refreshFiles, refreshFolders, refreshPersonalFolders, renderFilesTable,
+  renderOpenedCoyoteDropResult, renderVaultQuickSwitch, renderVaultSwitcherMenu,
+  saveOpenedCoyoteDropToPersonalVault, scrubCoyoteDropModals, sortedActiveFiles,
+  submitCoyoteDropCreate, switchToProfile, syncFileFolderLock, syncSharedFolder,
+  unshareCurrentSharedItem, unshareSharedFile
 } = bound_foldersSharingUi;
 const {
   csvUnsupportedCounts, executeVaultExport, exportApiFormat, exportExtensionForFormat,
@@ -2886,29 +2888,14 @@ byId("coyote-drop-open-form").addEventListener("submit", async (event) => {
   const gen = coyoteDropModalGeneration;
   const tokenOrPath = byId("drop-open-token").value.trim();
   const passphrase = byId("drop-open-passphrase").value || null;
+  byId("drop-open-passphrase").value = "";
   try {
     const res = await openCoyoteDropShare(tokenOrPath, passphrase);
     if (epoch !== workspaceEpoch || gen !== coyoteDropModalGeneration || activeModal !== "coyote-drop-open-modal") {
       return;
     }
     const payload = res.payload || {};
-    const box = byId("drop-open-result");
-    clearChildren(box);
-    const titleEl = document.createElement("strong");
-    titleEl.textContent = payload.title || "Coyote Drop";
-    const metaEl = document.createElement("p");
-    metaEl.className = "muted";
-    metaEl.textContent = [payload.username, payload.url, payload.sender_note].filter(Boolean).join(" · ");
-    box.append(titleEl, metaEl);
-    if (payload.password) {
-      const pwRow = document.createElement("div");
-      pwRow.className = "row";
-      const copyBtn = makeButton("Copy Password", () => copy_secret(payload.password, "Drop password copied."), "secondary");
-      pwRow.append(copyBtn);
-      box.append(pwRow);
-    }
-    box.hidden = false;
-    byId("drop-open-passphrase").value = "";
+    renderOpenedCoyoteDropResult(payload);
     notify("Coyote Drop decrypted.");
   } catch (error) {
     if (epoch !== workspaceEpoch || gen !== coyoteDropModalGeneration || activeModal !== "coyote-drop-open-modal") {

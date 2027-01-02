@@ -325,21 +325,24 @@ pub(super) fn build_item_details_from_input(
     }
 }
 
-/// Converts a decrypted [`VaultRecord`] into [`MobileItemDetail`].
+/// Projects core [`ItemDetails`] into typed FFI category option tuples (`card`, `identity`,
+/// `ssh_key`, `api_credential`).
 ///
 /// # Arguments
-/// * `item_id` - Item [`Uuid`].
-/// * `record` - Decrypted [`VaultRecord`].
-/// * `attachment_count` - Active file attachment count.
+/// * `details` - Optional core [`ItemDetails`] payload.
 ///
 /// # Returns
-/// * [`MobileItemDetail`].
-pub(super) fn record_to_mobile_detail(
-    item_id: Uuid,
-    record: &VaultRecord,
-    attachment_count: u32,
-) -> MobileItemDetail {
-    let (card, identity, ssh_key, api_credential) = match &record.details {
+/// * Tuple `(Option<MobileCardDetails>, Option<MobileIdentityDetails>, Option<MobileSshKeyDetails>, Option<MobileApiCredentialDetails>)`.
+#[allow(clippy::type_complexity)]
+pub(super) fn item_details_to_mobile(
+    details: Option<&ItemDetails>,
+) -> (
+    Option<MobileCardDetails>,
+    Option<MobileIdentityDetails>,
+    Option<MobileSshKeyDetails>,
+    Option<MobileApiCredentialDetails>,
+) {
+    match details {
         Some(ItemDetails::PaymentCard(c)) => (
             Some(MobileCardDetails {
                 cardholder_name: c.cardholder_name.clone(),
@@ -396,7 +399,24 @@ pub(super) fn record_to_mobile_detail(
             }),
         ),
         None => (None, None, None, None),
-    };
+    }
+}
+
+/// Converts a decrypted [`VaultRecord`] into [`MobileItemDetail`].
+///
+/// # Arguments
+/// * `item_id` - Item [`Uuid`].
+/// * `record` - Decrypted [`VaultRecord`].
+/// * `attachment_count` - Active file attachment count.
+///
+/// # Returns
+/// * [`MobileItemDetail`].
+pub(super) fn record_to_mobile_detail(
+    item_id: Uuid,
+    record: &VaultRecord,
+    attachment_count: u32,
+) -> MobileItemDetail {
+    let (card, identity, ssh_key, api_credential) = item_details_to_mobile(record.details.as_ref());
 
     MobileItemDetail {
         item_id: item_id.to_string(),

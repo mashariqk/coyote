@@ -226,6 +226,7 @@ private fun OnboardingAndUnlockScreen(
     var preVaultTab by remember { mutableIntStateOf(0) }
     var showUnlockRecoveryOptions by remember { mutableStateOf(false) }
     var showUnlockEmergencyDialog by remember { mutableStateOf(false) }
+    var showLockedCoyoteDropDialog by remember { mutableStateOf(false) }
     var confirmShreddedReset by remember { mutableStateOf(false) }
 
     var masterPassword by remember { mutableStateOf("") }
@@ -572,6 +573,21 @@ private fun OnboardingAndUnlockScreen(
                 }
             }
         }
+
+        OutlinedButton(
+            onClick = { showLockedCoyoteDropDialog = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Open Coyote Drop (CYDP1-)…")
+        }
+    }
+
+    if (showLockedCoyoteDropDialog) {
+        CoyoteDropOpenDialog(
+            uiState = uiState,
+            viewModel = viewModel,
+            onDismiss = { showLockedCoyoteDropDialog = false },
+        )
     }
 
     if (showUnlockEmergencyDialog) {

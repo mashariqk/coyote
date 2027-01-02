@@ -598,6 +598,319 @@ export async function openCoyoteDropShare(ctx, tokenOrPath, passphrase) {
 }
 
 /**
+ * Converts a decrypted `CoyoteDropPayload` into canonical `add_item` Tauri command arguments,
+ * stripping any vault-local `item_link` custom fields and defaulting imported SSH keys to
+ * `ssh_agent_enabled: false` until explicitly opted in.
+ * @param {object} payload - Decrypted `CoyoteDropPayload` returned by `open_coyote_drop`.
+ * @param {object} ctx - Per-window controller context.
+ * @returns {object} Command argument map ready for `invoke("add_item", ...)`.
+ */
+export function buildAddItemArgsFromDropPayload(ctx, payload) {
+  const itemType = payload?.item_type || "login";
+  const rawDetails = payload?.details || null;
+  let details = null;
+  if (rawDetails && rawDetails.kind === "payment_card") {
+    details = {
+      kind: "payment_card",
+      cardholder_name: rawDetails.cardholder_name || "",
+      brand: rawDetails.brand || null,
+      card_number: rawDetails.card_number ?? null,
+      expiry_month: rawDetails.expiry_month ?? null,
+      expiry_year: rawDetails.expiry_year ?? null,
+      cvv: rawDetails.cvv ?? null,
+      pin: rawDetails.pin ?? null,
+      billing_zip: rawDetails.billing_zip || null
+    };
+  } else if (rawDetails && rawDetails.kind === "identity") {
+    details = {
+      kind: "identity",
+      full_name: rawDetails.full_name || "",
+      email: rawDetails.email || null,
+      phone: rawDetails.phone || null,
+      company: rawDetails.company || null,
+      address_line1: rawDetails.address_line1 || null,
+      address_line2: rawDetails.address_line2 || null,
+      city: rawDetails.city || null,
+      state_or_region: rawDetails.state_or_region || null,
+      postal_code: rawDetails.postal_code || null,
+      country: rawDetails.country || null,
+      id_number: rawDetails.id_number ?? null
+    };
+  } else if (rawDetails && rawDetails.kind === "ssh_key") {
+    details = {
+      kind: "ssh_key",
+      public_key: rawDetails.public_key || "",
+      private_key: rawDetails.private_key ?? null,
+      fingerprint: rawDetails.fingerprint || null,
+      key_type: rawDetails.key_type || null,
+      ssh_agent_enabled: false
+    };
+  } else if (rawDetails && rawDetails.kind === "api_credential") {
+    details = {
+      kind: "api_credential",
+      access_key_id: rawDetails.access_key_id || "",
+      scope: rawDetails.scope || null,
+      expires_at_unix: rawDetails.expires_at_unix ?? null
+    };
+  }
+  const customFields = (Array.isArray(payload?.custom_fields) ? payload.custom_fields : [])
+    .filter((cf) => cf && cf.kind !== "item_link" && String(cf.label || "").trim().length > 0)
+    .map((cf) => ({
+      label: cf.label,
+      kind: cf.kind || "text",
+      value: cf.value ?? "",
+      existing_index: null
+    }));
+  return {
+    title: payload?.title || "Coyote Drop",
+    username: payload?.username || "",
+    password: payload?.password || "",
+    itemType,
+    totp: payload?.totp || null,
+    details,
+    customFields,
+    url: payload?.url || null,
+    notes: payload?.notes || null,
+    folderId: null,
+    favorite: false,
+    personalFolderId: null,
+    tags: [],
+    requireStepUp: false
+  };
+}
+
+/**
+ * Saves an opened Coyote Drop payload into the active unlocked Personal Vault via `add_item`,
+ * closes and scrubs `#coyote-drop-open-modal`, refreshes the item summary in `O(1)`, and selects
+ * the saved item unless an unsaved editor draft is open.
+ * @param {object} payload - Decrypted `CoyoteDropPayload` snapshot to save.
+ * @param {HTMLButtonElement|null} buttonEl - Trigger button disabled while saving.
+ * @param {object} ctx - Per-window controller context.
+ * @returns {Promise<void>} Resolves once saved and refreshed or error reported.
+ */
+export async function saveOpenedCoyoteDropToPersonalVault(ctx, payload, buttonEl) {
+  if (ctx.s.sessionState !== "unlocked") return;
+  const epoch = ctx.s.workspaceEpoch;
+  const gen = ctx.s.coyoteDropModalGeneration;
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = "Saving…";
+  }
+  try {
+    const response = await ctx.invoke("add_item", ctx.f.buildAddItemArgsFromDropPayload(payload));
+    if (epoch !== ctx.s.workspaceEpoch || ctx.s.sessionState !== "unlocked") return;
+    if (gen === ctx.s.coyoteDropModalGeneration && ctx.s.activeModal === "coyote-drop-open-modal") {
+      ctx.f.closeModal();
+    }
+    const savedId = response?.id;
+    if (savedId) {
+      await Promise.all([
+        ctx.f.refreshSingleItemSummary(savedId),
+        ctx.f.syncGenerationAfterLocalMutation()
+      ]);
+      if (epoch === ctx.s.workspaceEpoch && ctx.s.sessionState === "unlocked" && !ctx.f.hasDirtyOpenItemForm()) {
+        await ctx.f.selectItem(savedId, true);
+      }
+    }
+    ctx.f.notify("Saved copy to Personal Vault.");
+  } catch (error) {
+    if (buttonEl && buttonEl.isConnected) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = "Save Copy to Personal Vault";
+    }
+    if (epoch === ctx.s.workspaceEpoch) {
+      ctx.f.notify(ctx.f.friendlyError(error), true);
+    }
+  }
+}
+
+/**
+ * Renders every populated field of a decrypted `CoyoteDropPayload` (all 6 item categories, TOTP
+ * seed, multi-line notes, category details, and custom fields) inside `#drop-open-result` strictly
+ * via `createElement` + `textContent` with concealed `copy_secret` / `copyPublicText` actions and
+ * an unlocked `"Save Copy to Personal Vault"` action.
+ * @param {object} payload - Decrypted `CoyoteDropPayload` object returned by `open_coyote_drop`.
+ * @param {object} ctx - Per-window controller context.
+ * @returns {void} Populates and reveals `#drop-open-result`.
+ */
+export function renderOpenedCoyoteDropResult(ctx, payload) {
+  const box = ctx.byId("drop-open-result");
+  if (!box) return;
+  ctx.f.clearChildren(box);
+  const itemType = payload?.item_type || "login";
+
+  const header = ctx.doc.createElement("div");
+  header.className = "drop-result-header";
+  header.append(ctx.f.makeBadge(ctx.f.itemTypeLabel(itemType)));
+  const titleEl = ctx.doc.createElement("strong");
+  titleEl.textContent = payload?.title || "Coyote Drop";
+  header.append(titleEl);
+  box.append(header);
+
+  if (payload?.sender_note) {
+    const noteBox = ctx.doc.createElement("p");
+    noteBox.className = "muted drop-result-multiline";
+    noteBox.textContent = `Sender note: ${payload.sender_note}`;
+    box.append(noteBox);
+  }
+
+  const fieldsList = ctx.doc.createElement("div");
+  fieldsList.className = "drop-result-fields";
+
+  const appendPublicField = (label, value, options = {}) => {
+    if (value === null || value === undefined || value === "") return;
+    const textValue = String(value);
+    const row = ctx.doc.createElement("div");
+    row.className = "drop-result-field";
+    const meta = ctx.doc.createElement("div");
+    meta.className = "drop-result-field-copy";
+    const labelEl = ctx.doc.createElement("span");
+    labelEl.className = "eyebrow";
+    labelEl.textContent = label;
+    const valueEl = ctx.doc.createElement(options.multiline ? "pre" : "div");
+    valueEl.className = options.multiline ? "drop-result-value drop-result-multiline" : "drop-result-value";
+    if (options.mono) valueEl.classList.add("mono");
+    valueEl.textContent = textValue;
+    meta.append(labelEl, valueEl);
+    const actions = ctx.doc.createElement("div");
+    actions.className = "row";
+    if (options.copyable !== false) {
+      actions.append(
+        ctx.f.makeButton("Copy", () => ctx.f.copyPublicText(textValue, `${label} copied.`), "secondary")
+      );
+    }
+    row.append(meta, actions);
+    fieldsList.append(row);
+  };
+
+  const appendSecretField = (label, secretValue, options = {}) => {
+    if (secretValue === null || secretValue === undefined || secretValue === "") return;
+    const textValue = String(secretValue);
+    let revealed = false;
+    const row = ctx.doc.createElement("div");
+    row.className = "drop-result-field";
+    const meta = ctx.doc.createElement("div");
+    meta.className = "drop-result-field-copy";
+    const labelEl = ctx.doc.createElement("span");
+    labelEl.className = "eyebrow";
+    labelEl.textContent = label;
+    const valueEl = ctx.doc.createElement(options.multiline ? "pre" : "div");
+    valueEl.className = options.multiline ? "drop-result-value drop-result-multiline" : "drop-result-value";
+    if (options.mono) valueEl.classList.add("mono");
+    valueEl.textContent = "••••••••••••";
+    meta.append(labelEl, valueEl);
+    const actions = ctx.doc.createElement("div");
+    actions.className = "row";
+    const toggleBtn = ctx.f.makeButton("Reveal", () => {
+      revealed = !revealed;
+      valueEl.textContent = revealed ? textValue : "••••••••••••";
+      toggleBtn.textContent = revealed ? "Hide" : "Reveal";
+    }, "secondary");
+    const copyBtn = ctx.f.makeButton(
+      options.copyLabel || "Copy",
+      () => ctx.f.copy_secret(textValue, `${label} copied.`),
+      "secondary"
+    );
+    actions.append(toggleBtn, copyBtn);
+    row.append(meta, actions);
+    fieldsList.append(row);
+  };
+
+  appendPublicField(itemType === "ssh_key" ? "Username / Host" : "Username", payload?.username);
+  const passwordLabel = itemType === "api_credential"
+    ? "API Secret / Token"
+    : itemType === "ssh_key"
+      ? "Key Passphrase"
+      : "Password";
+  appendSecretField(passwordLabel, payload?.password, {
+    mono: true,
+    copyLabel: itemType === "login" ? "Copy Password" : "Copy Secret"
+  });
+  appendSecretField("2FA Secret (TOTP)", payload?.totp, { mono: true, copyLabel: "Copy 2FA Seed" });
+  appendPublicField("Website / URL", payload?.url);
+
+  const details = payload?.details || null;
+  if (details && details.kind === "payment_card") {
+    appendPublicField("Cardholder", details.cardholder_name);
+    appendPublicField("Brand", details.brand, { copyable: false });
+    appendSecretField("Card Number", details.card_number, { mono: true });
+    if (details.expiry_month != null || details.expiry_year != null) {
+      const mm = details.expiry_month != null ? String(details.expiry_month).padStart(2, "0") : "--";
+      const yy = details.expiry_year != null ? String(details.expiry_year) : "----";
+      appendPublicField("Expiry", `${mm} / ${yy}`);
+    }
+    appendSecretField("CVV", details.cvv, { mono: true });
+    appendSecretField("PIN", details.pin, { mono: true });
+    appendPublicField("Billing ZIP", details.billing_zip);
+  } else if (details && details.kind === "identity") {
+    appendPublicField("Full Name", details.full_name);
+    appendPublicField("Email", details.email);
+    appendPublicField("Phone", details.phone);
+    appendPublicField("Company", details.company);
+    const addrParts = [
+      details.address_line1,
+      details.address_line2,
+      [details.city, details.state_or_region, details.postal_code].filter(Boolean).join(", "),
+      details.country
+    ].filter(Boolean);
+    if (addrParts.length > 0) {
+      appendPublicField("Address", addrParts.join("\n"), { multiline: true });
+    }
+    appendSecretField("ID / Passport #", details.id_number, { mono: true });
+  } else if (details && details.kind === "ssh_key") {
+    appendPublicField("Key Type", details.key_type, { copyable: false });
+    appendPublicField("Fingerprint", details.fingerprint, { mono: true });
+    appendPublicField("Public Key", details.public_key, { multiline: true, mono: true });
+    appendSecretField("Private Key", details.private_key, { multiline: true, mono: true });
+  } else if (details && details.kind === "api_credential") {
+    appendPublicField("Access Key ID", details.access_key_id, { mono: true });
+    appendPublicField("Scope", details.scope, { multiline: true });
+    if (details.expires_at_unix != null) {
+      const expDate = new Date(Number(details.expires_at_unix) * 1000);
+      const expLabel = Number.isFinite(expDate.getTime())
+        ? expDate.toISOString().slice(0, 10)
+        : String(details.expires_at_unix);
+      appendPublicField("Expires", expLabel, { copyable: false });
+    }
+  }
+
+  if (payload?.notes) {
+    if (itemType === "secure_note") {
+      appendSecretField("Secure Note", payload.notes, { multiline: true, copyLabel: "Copy Note" });
+    } else {
+      appendPublicField("Notes", payload.notes, { multiline: true });
+    }
+  }
+
+  const customFields = (Array.isArray(payload?.custom_fields) ? payload.custom_fields : [])
+    .filter((cf) => cf && cf.kind !== "item_link");
+  for (const cf of customFields) {
+    const label = cf.label || "Custom Field";
+    if (cf.kind === "hidden") {
+      appendSecretField(label, cf.value, { mono: true });
+    } else {
+      appendPublicField(label, cf.value);
+    }
+  }
+
+  box.append(fieldsList);
+
+  if (ctx.s.sessionState === "unlocked") {
+    const saveRow = ctx.doc.createElement("div");
+    saveRow.className = "row drop-result-actions";
+    const saveBtn = ctx.f.makeButton(
+      "Save Copy to Personal Vault",
+      () => ctx.f.saveOpenedCoyoteDropToPersonalVault(payload, saveBtn),
+      "primary"
+    );
+    saveRow.append(saveBtn);
+    box.append(saveRow);
+  }
+
+  box.hidden = false;
+}
+
+/**
  * Opens `#shared-step-up-modal` to collect human Master Password + Device Key Step-Up
  * confirmation before crossing a Shared Vault cryptographic boundary (moving an item into a
  * shared folder, inviting a member, or revoking/rotating a shared folder key).

@@ -31,25 +31,198 @@ pub(crate) fn parse_drop_ttl(
 }
 
 /// Prints a Coyote Drop text field to stdout while rejecting raw terminal control or BiDi
-/// characters when stdout is an interactive terminal.
+/// characters in either label or value when stdout is an interactive terminal.
 ///
 /// # Arguments
 /// * `label` - Human-readable field prefix (e.g., `"Password"`).
 /// * `value` - Decrypted field string value to print.
 ///
 /// # Returns
-/// `Ok(())` when printed safely, or an `anyhow::Error` if terminal safety checks reject control/BiDi chars.
+/// `Ok(())` when printed safely, or an `anyhow::Error` if terminal checks reject control/BiDi chars.
 pub(crate) fn print_drop_field(label: &str, value: &str) -> anyhow::Result<()> {
-    if std::io::stdout().is_terminal()
-        && value.chars().any(|ch| {
+    let has_terminal_hazard = |text: &str| {
+        text.chars().any(|ch| {
             (ch.is_control() && ch != '\n') || coyote_vault_core::envelope::is_bidi_control(ch)
         })
+    };
+    if std::io::stdout().is_terminal() && (has_terminal_hazard(label) || has_terminal_hazard(value))
     {
+        let safe_label = if has_terminal_hazard(label) {
+            label.escape_default().to_string()
+        } else {
+            label.to_owned()
+        };
         bail!(
-            "refusing to write control or bidirectional characters in {label} to an interactive terminal; pipe stdout to inspect safely"
+            "refusing to write control or bidirectional characters in {safe_label} to an interactive terminal; pipe stdout to inspect safely"
         );
     }
     println!("{label}: {value}");
+    Ok(())
+}
+
+/// Collects all populated display `(label, Zeroizing<value>)` rows for a decrypted
+/// `CoyoteDropPayload` across all six item categories, TOTP secrets, structured details, and
+/// non-link custom fields so copied secrets are scrubbed automatically on drop.
+///
+/// # Arguments
+/// * `payload` - Decrypted and validated `CoyoteDropPayload`.
+///
+/// # Returns
+/// Ordered `Vec<(String, Zeroizing<String>)>` of field labels and zeroizing values to print via
+/// [`print_drop_field`].
+pub(crate) fn format_drop_display_fields(
+    payload: &coyote_vault_core::drop_share::CoyoteDropPayload,
+) -> Vec<(String, Zeroizing<String>)> {
+    let mut rows: Vec<(String, Zeroizing<String>)> = Vec::new();
+    let mut push_row = |label: String, value: String| {
+        rows.push((label, Zeroizing::new(value)));
+    };
+    push_row(
+        "Item type".to_owned(),
+        item_type_name(payload.item_type).to_owned(),
+    );
+    push_row("Title".to_owned(), payload.title.clone());
+    if !payload.username.is_empty() || payload.item_type == ItemType::Login {
+        push_row("Username".to_owned(), payload.username.clone());
+    }
+    if !payload.password.is_empty() || payload.item_type == ItemType::Login {
+        let label = match payload.item_type {
+            ItemType::ApiCredential => "API secret",
+            ItemType::SshKey => "Key passphrase",
+            _ => "Password",
+        };
+        push_row(label.to_owned(), payload.password.clone());
+    }
+    if let Some(ref totp) = payload.totp {
+        push_row("TOTP".to_owned(), totp.clone());
+    }
+    if let Some(ref url) = payload.url {
+        push_row("URL".to_owned(), url.clone());
+    }
+    match payload.details.as_ref() {
+        Some(ItemDetails::PaymentCard(card)) => {
+            if !card.cardholder_name.is_empty() {
+                push_row("Cardholder".to_owned(), card.cardholder_name.clone());
+            }
+            if let Some(ref brand) = card.brand {
+                push_row("Brand".to_owned(), brand.clone());
+            }
+            if !card.card_number.is_empty() {
+                push_row("Card Number".to_owned(), card.card_number.clone());
+            }
+            match (card.expiry_month, card.expiry_year) {
+                (Some(month), Some(year)) => {
+                    push_row("Expiry".to_owned(), format!("{month:02}/{year:04}"));
+                }
+                (Some(month), None) => {
+                    push_row("Expiry month".to_owned(), format!("{month:02}"));
+                }
+                (None, Some(year)) => {
+                    push_row("Expiry year".to_owned(), year.to_string());
+                }
+                (None, None) => {}
+            }
+            if let Some(ref cvv) = card.cvv {
+                push_row("CVV".to_owned(), cvv.clone());
+            }
+            if let Some(ref pin) = card.pin {
+                push_row("PIN".to_owned(), pin.clone());
+            }
+            if let Some(ref zip) = card.billing_zip {
+                push_row("Billing ZIP".to_owned(), zip.clone());
+            }
+        }
+        Some(ItemDetails::Identity(identity)) => {
+            if !identity.full_name.is_empty() {
+                push_row("Full name".to_owned(), identity.full_name.clone());
+            }
+            if let Some(ref email) = identity.email {
+                push_row("Email".to_owned(), email.clone());
+            }
+            if let Some(ref phone) = identity.phone {
+                push_row("Phone".to_owned(), phone.clone());
+            }
+            if let Some(ref company) = identity.company {
+                push_row("Company".to_owned(), company.clone());
+            }
+            if let Some(ref line1) = identity.address_line1 {
+                push_row("Address".to_owned(), line1.clone());
+            }
+            if let Some(ref line2) = identity.address_line2 {
+                push_row("Address 2".to_owned(), line2.clone());
+            }
+            if let Some(ref city) = identity.city {
+                push_row("City".to_owned(), city.clone());
+            }
+            if let Some(ref region) = identity.state_or_region {
+                push_row("Region".to_owned(), region.clone());
+            }
+            if let Some(ref postal) = identity.postal_code {
+                push_row("Postal code".to_owned(), postal.clone());
+            }
+            if let Some(ref country) = identity.country {
+                push_row("Country".to_owned(), country.clone());
+            }
+            if let Some(ref id_number) = identity.id_number {
+                push_row("ID / Passport / SSN".to_owned(), id_number.clone());
+            }
+        }
+        Some(ItemDetails::SshKey(ssh)) => {
+            if let Some(ref key_type) = ssh.key_type {
+                push_row("Key type".to_owned(), key_type.clone());
+            }
+            if let Some(ref fp) = ssh.fingerprint {
+                push_row("Fingerprint".to_owned(), fp.clone());
+            }
+            if !ssh.public_key.is_empty() {
+                push_row("Public key".to_owned(), ssh.public_key.clone());
+            }
+            if !ssh.private_key.is_empty() {
+                push_row("Private key".to_owned(), ssh.private_key.clone());
+            }
+        }
+        Some(ItemDetails::ApiCredential(api)) => {
+            if !api.access_key_id.is_empty() {
+                push_row("Access key ID".to_owned(), api.access_key_id.clone());
+            }
+            if let Some(ref scope) = api.scope {
+                push_row("Scope".to_owned(), scope.clone());
+            }
+            if let Some(expires_at) = api.expires_at_unix {
+                push_row("Expires at (unix)".to_owned(), expires_at.to_string());
+            }
+        }
+        None => {}
+    }
+    for cf in payload
+        .custom_fields
+        .iter()
+        .filter(|cf| cf.kind != CustomFieldKind::ItemLink)
+    {
+        push_row(format!("Custom field ({})", cf.label), cf.value.clone());
+    }
+    if let Some(ref note) = payload.notes {
+        push_row("Notes".to_owned(), note.clone());
+    }
+    if let Some(ref sender_note) = payload.sender_note {
+        push_row("Sender note".to_owned(), sender_note.clone());
+    }
+    rows
+}
+
+/// Prints all populated fields of a decrypted `CoyoteDropPayload` through [`print_drop_field`].
+///
+/// # Arguments
+/// * `payload` - Decrypted and validated `CoyoteDropPayload`.
+///
+/// # Returns
+/// `Ok(())` when every field prints cleanly, or an `anyhow::Error` if terminal checks fail.
+pub(crate) fn print_drop_payload(
+    payload: &coyote_vault_core::drop_share::CoyoteDropPayload,
+) -> anyhow::Result<()> {
+    for (label, value) in format_drop_display_fields(payload) {
+        print_drop_field(&label, value.as_str())?;
+    }
     Ok(())
 }
 
@@ -160,18 +333,7 @@ pub(crate) fn drop_command(cli: &Cli, command: &DropCommand) -> anyhow::Result<(
                 let now_unix = current_unix_seconds()?;
                 Box::new(session.vault.open_coyote_drop_pqc(&token_buf, now_unix)?)
             };
-            print_drop_field("Title", &payload.title)?;
-            print_drop_field("Username", &payload.username)?;
-            print_drop_field("Password", &payload.password)?;
-            if let Some(ref url) = payload.url {
-                print_drop_field("URL", url)?;
-            }
-            if let Some(ref note) = payload.notes {
-                print_drop_field("Notes", note)?;
-            }
-            if let Some(ref sender_note) = payload.sender_note {
-                print_drop_field("Sender note", sender_note)?;
-            }
+            print_drop_payload(&payload)?;
             if *save {
                 if let Some((ref client, _)) = daemon_handle {
                     match client.request_detailed(&DaemonRequest::AddItem {
@@ -191,10 +353,20 @@ pub(crate) fn drop_command(cli: &Cli, command: &DropCommand) -> anyhow::Result<(
                         favorite: false,
                         personal_folder_id: None,
                         tags: Vec::new(),
-                        details: payload.details.as_ref().map(core_details_to_daemon_input),
+                        details: payload.details.as_ref().map(|d| {
+                            let mut input = core_details_to_daemon_input(d);
+                            if let coyote_vault_daemon::protocol::ItemDetailsInput::SshKey(
+                                ref mut ssh,
+                            ) = input
+                            {
+                                ssh.ssh_agent_enabled = false;
+                            }
+                            input
+                        }),
                         custom_fields: payload
                             .custom_fields
                             .iter()
+                            .filter(|cf| cf.kind != CustomFieldKind::ItemLink)
                             .map(core_custom_field_to_daemon_input)
                             .collect(),
                         require_step_up: false,
@@ -214,8 +386,18 @@ pub(crate) fn drop_command(cli: &Cli, command: &DropCommand) -> anyhow::Result<(
                     )?;
                     rec.item_type = payload.item_type;
                     rec.totp = payload.totp.clone();
-                    rec.details = payload.details.clone();
-                    rec.custom_fields = payload.custom_fields.clone();
+                    rec.details = payload.details.clone().map(|mut d| {
+                        if let ItemDetails::SshKey(ref mut ssh) = d {
+                            ssh.ssh_agent_enabled = false;
+                        }
+                        d
+                    });
+                    rec.custom_fields = payload
+                        .custom_fields
+                        .iter()
+                        .filter(|cf| cf.kind != CustomFieldKind::ItemLink)
+                        .cloned()
+                        .collect();
                     let saved_id = session.vault.add_item(&rec)?;
                     flush_cli_mutation_to_data_dir(&mut session)?;
                     println!("Saved as {saved_id}");
@@ -2790,4 +2972,181 @@ pub(crate) fn export_recovery_qr(
         println!("{}", bundle.grouped_code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod drop_display_tests {
+    use super::*;
+    use coyote_vault_core::{
+        drop_share::{CoyoteDropPayload, CoyoteDropTtl},
+        envelope::{
+            ApiCredentialDetails, CardDetails, CustomField, CustomFieldKind, IdentityDetails,
+            ItemDetails, ItemType, RecordKind, SshKeyDetails, VaultRecord,
+        },
+        sync::HlcTimestamp,
+    };
+
+    fn make_real_record(item_type: ItemType, details: Option<ItemDetails>) -> VaultRecord {
+        VaultRecord {
+            kind: RecordKind::Real,
+            revision: 1,
+            title: "Multi-Type Drop".into(),
+            username: String::new(),
+            password: String::new(),
+            item_type,
+            totp: Some("JBSWY3DPEHPK3PXP".into()),
+            details,
+            custom_fields: vec![
+                CustomField {
+                    label: "Region".into(),
+                    kind: CustomFieldKind::Text,
+                    value: "us-west-2".into(),
+                },
+                CustomField {
+                    label: "Linked Secret".into(),
+                    kind: CustomFieldKind::ItemLink,
+                    value: "11111111-2222-3333-4444-555555555555".into(),
+                },
+                CustomField {
+                    label: "Backup Code".into(),
+                    kind: CustomFieldKind::Hidden,
+                    value: "987654".into(),
+                },
+            ],
+            password_history: Vec::new(),
+            history_cleared_hlc: HlcTimestamp::default(),
+            url: Some("https://console.example.com".into()),
+            notes: Some("Line A\nLine B".into()),
+            updated_at_unix: 1_700_000_000,
+            folder_id: None,
+            favorite: false,
+            personal_folder_id: None,
+            tags: Vec::new(),
+            trashed_at_unix: None,
+            require_step_up: false,
+            hlc: HlcTimestamp::default(),
+            clocks: None,
+            shared_folder: None,
+            file: None,
+            integration_settings: None,
+            emergency_policy: None,
+            guardian_pass: None,
+            passkey: None,
+        }
+    }
+
+    #[test]
+    fn format_drop_display_fields_covers_all_categories_and_omits_item_links() {
+        let card_rec = make_real_record(
+            ItemType::PaymentCard,
+            Some(ItemDetails::PaymentCard(CardDetails {
+                cardholder_name: "Alice".into(),
+                brand: Some("Visa".into()),
+                card_number: "4111111111111111".into(),
+                expiry_month: Some(7),
+                expiry_year: Some(2031),
+                cvv: Some("321".into()),
+                pin: Some("1234".into()),
+                billing_zip: Some("94107".into()),
+            })),
+        );
+        let card_payload = CoyoteDropPayload::from_record(
+            &card_rec,
+            Some("Travel card".into()),
+            1_700_000_000,
+            CoyoteDropTtl::OneHour,
+        )
+        .unwrap();
+        let rows: Vec<(String, String)> = format_drop_display_fields(&card_payload)
+            .into_iter()
+            .map(|(k, v)| (k, v.as_str().to_owned()))
+            .collect();
+        assert!(rows.contains(&("Item type".into(), "Payment card".into())));
+        assert!(rows.contains(&("TOTP".into(), "JBSWY3DPEHPK3PXP".into())));
+        assert!(rows.contains(&("Cardholder".into(), "Alice".into())));
+        assert!(rows.contains(&("Card Number".into(), "4111111111111111".into())));
+        assert!(rows.contains(&("Expiry".into(), "07/2031".into())));
+        assert!(rows.contains(&("CVV".into(), "321".into())));
+        assert!(rows.contains(&("PIN".into(), "1234".into())));
+        assert!(rows.contains(&("Billing ZIP".into(), "94107".into())));
+        assert!(rows.contains(&("Custom field (Region)".into(), "us-west-2".into())));
+        assert!(rows.contains(&("Custom field (Backup Code)".into(), "987654".into())));
+        assert!(
+            rows.iter().all(|(k, _)| !k.contains("Linked Secret")),
+            "ItemLink custom fields must never appear in drop display"
+        );
+
+        let id_rec = make_real_record(
+            ItemType::Identity,
+            Some(ItemDetails::Identity(IdentityDetails {
+                full_name: "Bob Example".into(),
+                email: Some("bob@example.com".into()),
+                phone: Some("+1-555-0100".into()),
+                company: Some("Coyote".into()),
+                address_line1: Some("100 Main St".into()),
+                address_line2: Some("Ste 4".into()),
+                city: Some("Austin".into()),
+                state_or_region: Some("TX".into()),
+                postal_code: Some("78701".into()),
+                country: Some("US".into()),
+                id_number: Some("P1234567".into()),
+            })),
+        );
+        let id_rows: Vec<(String, String)> = format_drop_display_fields(
+            &CoyoteDropPayload::from_record(&id_rec, None, 1_700_000_000, CoyoteDropTtl::OneHour)
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k, v.as_str().to_owned()))
+        .collect();
+        assert!(id_rows.contains(&("Item type".into(), "Identity".into())));
+        assert!(id_rows.contains(&("Full name".into(), "Bob Example".into())));
+        assert!(id_rows.contains(&("ID / Passport / SSN".into(), "P1234567".into())));
+
+        let mut ssh_rec = make_real_record(
+            ItemType::SshKey,
+            Some(ItemDetails::SshKey(SshKeyDetails {
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample test@host".into(),
+                private_key:
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+                        .into(),
+                fingerprint: Some("SHA256:abcdef".into()),
+                key_type: Some("ssh-ed25519".into()),
+                ssh_agent_enabled: true,
+            })),
+        );
+        ssh_rec.username = "deploy".into();
+        let ssh_rows: Vec<(String, String)> = format_drop_display_fields(
+            &CoyoteDropPayload::from_record(&ssh_rec, None, 1_700_000_000, CoyoteDropTtl::OneHour)
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k, v.as_str().to_owned()))
+        .collect();
+        assert!(ssh_rows.contains(&("Item type".into(), "SSH key".into())));
+        assert!(ssh_rows.contains(&("Fingerprint".into(), "SHA256:abcdef".into())));
+        assert!(ssh_rows.iter().any(|(k, _)| k == "Private key"));
+
+        let mut api_rec = make_real_record(
+            ItemType::ApiCredential,
+            Some(ItemDetails::ApiCredential(ApiCredentialDetails {
+                access_key_id: "AKIAEXAMPLE".into(),
+                scope: Some("read:all".into()),
+                expires_at_unix: Some(1_800_000_000),
+            })),
+        );
+        api_rec.password = "secret-api-token".into();
+        let api_rows: Vec<(String, String)> = format_drop_display_fields(
+            &CoyoteDropPayload::from_record(&api_rec, None, 1_700_000_000, CoyoteDropTtl::OneHour)
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k, v.as_str().to_owned()))
+        .collect();
+        assert!(api_rows.contains(&("Item type".into(), "API credential".into())));
+        assert!(api_rows.contains(&("API secret".into(), "secret-api-token".into())));
+        assert!(api_rows.contains(&("Access key ID".into(), "AKIAEXAMPLE".into())));
+        assert!(api_rows.contains(&("Scope".into(), "read:all".into())));
+        assert!(api_rows.contains(&("Expires at (unix)".into(), "1800000000".into())));
+    }
 }

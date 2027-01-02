@@ -3575,6 +3575,140 @@ fn phase_3d_mobile_step_up_leases_adr006_unshare_and_coyote_drop() {
     assert_eq!(pqc_opened.password, "ultra-secret-mobile-pw");
     assert_eq!(pqc_opened.sender_note.as_deref(), Some("For you"));
 
+    // 5b. BUG-DROP-03 + BUG-DROP-01: non-existent and trashed items must fail pre-charge without
+    //     burning Velocity Guard slots, ItemLink custom fields must be stripped, and multi-category
+    //     details + custom fields + TOTP + notes must round-trip through `save_opened_coyote_drop`.
+    let card_item_id = owner
+        .save_item(MobileItemInput {
+            item_id: None,
+            item_type: MobileItemType::PaymentCard,
+            title: "Corporate Travel Card".into(),
+            username: String::new(),
+            password: String::new(),
+            url: Some("https://cards.example.com".into()),
+            notes: Some("Line 1\nLine 2".into()),
+            totp_uri: Some("JBSWY3DPEHPK3PXP".into()),
+            clear_totp: false,
+            favorite: false,
+            require_step_up: false,
+            personal_folder_id: None,
+            folder_id: None,
+            step_up_master_password: None,
+            tags: Vec::new(),
+            custom_fields: vec![
+                MobileCustomField {
+                    label: "Support".into(),
+                    kind: "text".into(),
+                    value: "800-555-0199".into(),
+                },
+                MobileCustomField {
+                    label: "Secret PIN Hint".into(),
+                    kind: "hidden".into(),
+                    value: "998877".into(),
+                },
+                MobileCustomField {
+                    label: "Sender Vault Link".into(),
+                    kind: "item_link".into(),
+                    value: protected_id.clone(),
+                },
+            ],
+            card: Some(MobileCardDetails {
+                cardholder_name: "Alice Owner".into(),
+                brand: Some("Visa".into()),
+                card_number: "4111111111111111".into(),
+                expiry_month: Some(11),
+                expiry_year: Some(2030),
+                cvv: Some("321".into()),
+                pin: Some("6543".into()),
+                billing_zip: Some("94107".into()),
+            }),
+            identity: None,
+            ssh_key: None,
+            api_credential: None,
+        })
+        .unwrap();
+    let card_drop = owner
+        .create_coyote_drop_with_passphrase(
+            card_item_id.clone(),
+            MobileCoyoteDropTtl::TwentyFourHours,
+            Some("Use for flight booking".into()),
+        )
+        .unwrap();
+    let opened_card = recip
+        .open_coyote_drop(card_drop.token, card_drop.passphrase)
+        .unwrap();
+    assert_eq!(opened_card.item_type, MobileItemType::PaymentCard);
+    assert_eq!(opened_card.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+    assert_eq!(opened_card.notes.as_deref(), Some("Line 1\nLine 2"));
+    assert_eq!(
+        opened_card
+            .card_details
+            .as_ref()
+            .map(|c| c.card_number.as_str()),
+        Some("4111111111111111")
+    );
+    assert_eq!(
+        opened_card
+            .card_details
+            .as_ref()
+            .and_then(|c| c.cvv.as_deref()),
+        Some("321")
+    );
+    assert_eq!(opened_card.custom_fields.len(), 2);
+    assert!(
+        opened_card
+            .custom_fields
+            .iter()
+            .all(|cf| cf.kind != "item_link"),
+        "sender-vault ItemLink UUIDs must be stripped from Coyote Drops"
+    );
+
+    let saved_copy_id = recip.save_opened_coyote_drop(opened_card).unwrap();
+    let saved_copy = recip.get_item_detail(saved_copy_id).unwrap();
+    assert_eq!(saved_copy.item_type, MobileItemType::PaymentCard);
+    assert!(saved_copy.has_totp);
+    assert_eq!(saved_copy.notes.as_deref(), Some("Line 1\nLine 2"));
+    assert_eq!(
+        saved_copy.card.as_ref().map(|c| c.card_number.as_str()),
+        Some("4111111111111111")
+    );
+    assert_eq!(saved_copy.custom_fields.len(), 2);
+
+    // Trash `card_item_id` and issue 12 failing drop attempts across trashed + missing IDs:
+    // none may consume Velocity Guard slots or trigger `HarvestLocked`!
+    owner.set_item_trashed(card_item_id.clone(), true).unwrap();
+    let recip_card_for_trash = recip.export_contact_card_json().unwrap();
+    for _ in 0..6 {
+        let err_phrase = owner
+            .create_coyote_drop_with_passphrase(
+                card_item_id.clone(),
+                MobileCoyoteDropTtl::OneHour,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err_phrase, MobileVaultError::InvalidInput { .. }));
+        let err_pqc = owner
+            .create_coyote_drop_for_contact(
+                card_item_id.clone(),
+                recip_card_for_trash.clone(),
+                MobileCoyoteDropTtl::OneHour,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err_pqc, MobileVaultError::InvalidInput { .. }));
+        let missing_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            owner
+                .create_coyote_drop_with_passphrase(missing_id, MobileCoyoteDropTtl::OneHour, None)
+                .unwrap_err(),
+            MobileVaultError::NotFound
+        );
+    }
+    assert!(
+        owner.status().unwrap().unlocked,
+        "pre-charge NotFound / Trashed rejections must not trip Velocity Guard"
+    );
+
     // Locking clears the 60s lease immediately, and passphrase drop still opens!
     owner.lock();
     let locked_opened = owner

@@ -1885,6 +1885,20 @@ public protocol CoyoteMobileVaultProtocol: AnyObject, Sendable {
     func saveLogin(itemId: String?, title: String, username: String, password: String, url: String?, totpUri: String?, preserveExistingTotp: Bool, notes: String?, favorite: Bool, tags: [String]) throws  -> String
     
     /**
+     * Saves a decrypted [`MobileCoyoteDropOpened`] payload into the active unlocked personal
+     * vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+     * while updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+     *
+     * # Returns
+     * * `Ok(String)` newly created item UUID string, or `Err(MobileVaultError)`.
+     */
+    func saveOpenedCoyoteDrop(opened: MobileCoyoteDropOpened) throws  -> String
+    
+    /**
      * Enrolls an Emergency Distress PIN after re-verifying the current Master Password + Device Key.
      *
      * # Arguments
@@ -4074,6 +4088,26 @@ open func saveLogin(itemId: String?, title: String, username: String, password: 
 }
     
     /**
+     * Saves a decrypted [`MobileCoyoteDropOpened`] payload into the active unlocked personal
+     * vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+     * while updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+     *
+     * # Returns
+     * * `Ok(String)` newly created item UUID string, or `Err(MobileVaultError)`.
+     */
+open func saveOpenedCoyoteDrop(opened: MobileCoyoteDropOpened)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileVaultError_lift) {
+    uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_opened_coyote_drop(self.uniffiClonePointer(),
+        FfiConverterTypeMobileCoyoteDropOpened_lower(opened),$0
+    )
+})
+}
+    
+    /**
      * Enrolls an Emergency Distress PIN after re-verifying the current Master Password + Device Key.
      *
      * # Arguments
@@ -4998,13 +5032,18 @@ public struct MobileCoyoteDropOpened {
     public var totp: String?
     public var url: String?
     public var notes: String?
+    public var cardDetails: MobileCardDetails?
+    public var identityDetails: MobileIdentityDetails?
+    public var sshKeyDetails: MobileSshKeyDetails?
+    public var apiCredentialDetails: MobileApiCredentialDetails?
+    public var customFields: [MobileCustomField]
     public var senderNote: String?
     public var createdAtUnix: Int64
     public var expiresAtUnix: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(itemType: MobileItemType, title: String, username: String, password: String, totp: String?, url: String?, notes: String?, senderNote: String?, createdAtUnix: Int64, expiresAtUnix: Int64) {
+    public init(itemType: MobileItemType, title: String, username: String, password: String, totp: String?, url: String?, notes: String?, cardDetails: MobileCardDetails?, identityDetails: MobileIdentityDetails?, sshKeyDetails: MobileSshKeyDetails?, apiCredentialDetails: MobileApiCredentialDetails?, customFields: [MobileCustomField], senderNote: String?, createdAtUnix: Int64, expiresAtUnix: Int64) {
         self.itemType = itemType
         self.title = title
         self.username = username
@@ -5012,6 +5051,11 @@ public struct MobileCoyoteDropOpened {
         self.totp = totp
         self.url = url
         self.notes = notes
+        self.cardDetails = cardDetails
+        self.identityDetails = identityDetails
+        self.sshKeyDetails = sshKeyDetails
+        self.apiCredentialDetails = apiCredentialDetails
+        self.customFields = customFields
         self.senderNote = senderNote
         self.createdAtUnix = createdAtUnix
         self.expiresAtUnix = expiresAtUnix
@@ -5046,6 +5090,21 @@ extension MobileCoyoteDropOpened: Equatable, Hashable {
         if lhs.notes != rhs.notes {
             return false
         }
+        if lhs.cardDetails != rhs.cardDetails {
+            return false
+        }
+        if lhs.identityDetails != rhs.identityDetails {
+            return false
+        }
+        if lhs.sshKeyDetails != rhs.sshKeyDetails {
+            return false
+        }
+        if lhs.apiCredentialDetails != rhs.apiCredentialDetails {
+            return false
+        }
+        if lhs.customFields != rhs.customFields {
+            return false
+        }
         if lhs.senderNote != rhs.senderNote {
             return false
         }
@@ -5066,6 +5125,11 @@ extension MobileCoyoteDropOpened: Equatable, Hashable {
         hasher.combine(totp)
         hasher.combine(url)
         hasher.combine(notes)
+        hasher.combine(cardDetails)
+        hasher.combine(identityDetails)
+        hasher.combine(sshKeyDetails)
+        hasher.combine(apiCredentialDetails)
+        hasher.combine(customFields)
         hasher.combine(senderNote)
         hasher.combine(createdAtUnix)
         hasher.combine(expiresAtUnix)
@@ -5088,6 +5152,11 @@ public struct FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer {
                 totp: FfiConverterOptionString.read(from: &buf), 
                 url: FfiConverterOptionString.read(from: &buf), 
                 notes: FfiConverterOptionString.read(from: &buf), 
+                cardDetails: FfiConverterOptionTypeMobileCardDetails.read(from: &buf), 
+                identityDetails: FfiConverterOptionTypeMobileIdentityDetails.read(from: &buf), 
+                sshKeyDetails: FfiConverterOptionTypeMobileSshKeyDetails.read(from: &buf), 
+                apiCredentialDetails: FfiConverterOptionTypeMobileApiCredentialDetails.read(from: &buf), 
+                customFields: FfiConverterSequenceTypeMobileCustomField.read(from: &buf), 
                 senderNote: FfiConverterOptionString.read(from: &buf), 
                 createdAtUnix: FfiConverterInt64.read(from: &buf), 
                 expiresAtUnix: FfiConverterInt64.read(from: &buf)
@@ -5102,6 +5171,11 @@ public struct FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.totp, into: &buf)
         FfiConverterOptionString.write(value.url, into: &buf)
         FfiConverterOptionString.write(value.notes, into: &buf)
+        FfiConverterOptionTypeMobileCardDetails.write(value.cardDetails, into: &buf)
+        FfiConverterOptionTypeMobileIdentityDetails.write(value.identityDetails, into: &buf)
+        FfiConverterOptionTypeMobileSshKeyDetails.write(value.sshKeyDetails, into: &buf)
+        FfiConverterOptionTypeMobileApiCredentialDetails.write(value.apiCredentialDetails, into: &buf)
+        FfiConverterSequenceTypeMobileCustomField.write(value.customFields, into: &buf)
         FfiConverterOptionString.write(value.senderNote, into: &buf)
         FfiConverterInt64.write(value.createdAtUnix, into: &buf)
         FfiConverterInt64.write(value.expiresAtUnix, into: &buf)
@@ -11347,6 +11421,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_login() != 3746) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_opened_coyote_drop() != 54300) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_set_distress_pin() != 24409) {

@@ -1020,6 +1020,8 @@ internal open class UniffiVTableCallbackInterfaceMobileSecureStore(
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1216,6 +1218,8 @@ fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_run_lookout_aud
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_item(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_login(
+): Short
+fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_opened_coyote_drop(
 ): Short
 fun uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_set_distress_pin(
 ): Short
@@ -1499,6 +1503,8 @@ fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_run_lookout_audit(`pt
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_item(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_login(`ptr`: Pointer,`itemId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`username`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`totpUri`: RustBuffer.ByValue,`preserveExistingTotp`: Byte,`notes`: RustBuffer.ByValue,`favorite`: Byte,`tags`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_opened_coyote_drop(`ptr`: Pointer,`opened`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_set_distress_pin(`ptr`: Pointer,`currentMasterPassword`: RustBuffer.ByValue,`distressPin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1927,6 +1933,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_login() != 3746.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_save_opened_coyote_drop() != 54300.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_coyote_vault_uniffi_checksum_method_coyotemobilevault_set_distress_pin() != 24409.toShort()) {
@@ -3799,6 +3808,20 @@ public interface CoyoteMobileVaultInterface {
      * * `Ok(String)` committed item UUID string, or `Err(MobileVaultError)`.
      */
     fun `saveLogin`(`itemId`: kotlin.String?, `title`: kotlin.String, `username`: kotlin.String, `password`: kotlin.String, `url`: kotlin.String?, `totpUri`: kotlin.String?, `preserveExistingTotp`: kotlin.Boolean, `notes`: kotlin.String?, `favorite`: kotlin.Boolean, `tags`: List<kotlin.String>): kotlin.String
+    
+    /**
+     * Saves a decrypted [`MobileCoyoteDropOpened`] payload into the active unlocked personal
+     * vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+     * while updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+     *
+     * # Returns
+     * * `Ok(String)` newly created item UUID string, or `Err(MobileVaultError)`.
+     */
+    fun `saveOpenedCoyoteDrop`(`opened`: MobileCoyoteDropOpened): kotlin.String
     
     /**
      * Enrolls an Emergency Distress PIN after re-verifying the current Master Password + Device Key.
@@ -6354,6 +6377,31 @@ open class CoyoteMobileVault: Disposable, AutoCloseable, CoyoteMobileVaultInterf
 
     
     /**
+     * Saves a decrypted [`MobileCoyoteDropOpened`] payload into the active unlocked personal
+     * vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+     * while updating `MobileSummaryIndex` in `O(1)`.
+     *
+     * # Arguments
+     * * `&self` - Mobile vault handle.
+     * * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+     *
+     * # Returns
+     * * `Ok(String)` newly created item UUID string, or `Err(MobileVaultError)`.
+     */
+    @Throws(MobileVaultException::class)override fun `saveOpenedCoyoteDrop`(`opened`: MobileCoyoteDropOpened): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileVaultException) { _status ->
+    UniffiLib.INSTANCE.uniffi_coyote_vault_uniffi_fn_method_coyotemobilevault_save_opened_coyote_drop(
+        it, FfiConverterTypeMobileCoyoteDropOpened.lower(`opened`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Enrolls an Emergency Distress PIN after re-verifying the current Master Password + Device Key.
      *
      * # Arguments
@@ -7000,6 +7048,11 @@ data class MobileCoyoteDropOpened (
     var `totp`: kotlin.String?, 
     var `url`: kotlin.String?, 
     var `notes`: kotlin.String?, 
+    var `cardDetails`: MobileCardDetails?, 
+    var `identityDetails`: MobileIdentityDetails?, 
+    var `sshKeyDetails`: MobileSshKeyDetails?, 
+    var `apiCredentialDetails`: MobileApiCredentialDetails?, 
+    var `customFields`: List<MobileCustomField>, 
     var `senderNote`: kotlin.String?, 
     var `createdAtUnix`: kotlin.Long, 
     var `expiresAtUnix`: kotlin.Long
@@ -7021,6 +7074,11 @@ public object FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer<Mob
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeMobileCardDetails.read(buf),
+            FfiConverterOptionalTypeMobileIdentityDetails.read(buf),
+            FfiConverterOptionalTypeMobileSshKeyDetails.read(buf),
+            FfiConverterOptionalTypeMobileApiCredentialDetails.read(buf),
+            FfiConverterSequenceTypeMobileCustomField.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterLong.read(buf),
@@ -7035,6 +7093,11 @@ public object FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer<Mob
             FfiConverterOptionalString.allocationSize(value.`totp`) +
             FfiConverterOptionalString.allocationSize(value.`url`) +
             FfiConverterOptionalString.allocationSize(value.`notes`) +
+            FfiConverterOptionalTypeMobileCardDetails.allocationSize(value.`cardDetails`) +
+            FfiConverterOptionalTypeMobileIdentityDetails.allocationSize(value.`identityDetails`) +
+            FfiConverterOptionalTypeMobileSshKeyDetails.allocationSize(value.`sshKeyDetails`) +
+            FfiConverterOptionalTypeMobileApiCredentialDetails.allocationSize(value.`apiCredentialDetails`) +
+            FfiConverterSequenceTypeMobileCustomField.allocationSize(value.`customFields`) +
             FfiConverterOptionalString.allocationSize(value.`senderNote`) +
             FfiConverterLong.allocationSize(value.`createdAtUnix`) +
             FfiConverterLong.allocationSize(value.`expiresAtUnix`)
@@ -7048,6 +7111,11 @@ public object FfiConverterTypeMobileCoyoteDropOpened: FfiConverterRustBuffer<Mob
             FfiConverterOptionalString.write(value.`totp`, buf)
             FfiConverterOptionalString.write(value.`url`, buf)
             FfiConverterOptionalString.write(value.`notes`, buf)
+            FfiConverterOptionalTypeMobileCardDetails.write(value.`cardDetails`, buf)
+            FfiConverterOptionalTypeMobileIdentityDetails.write(value.`identityDetails`, buf)
+            FfiConverterOptionalTypeMobileSshKeyDetails.write(value.`sshKeyDetails`, buf)
+            FfiConverterOptionalTypeMobileApiCredentialDetails.write(value.`apiCredentialDetails`, buf)
+            FfiConverterSequenceTypeMobileCustomField.write(value.`customFields`, buf)
             FfiConverterOptionalString.write(value.`senderNote`, buf)
             FfiConverterLong.write(value.`createdAtUnix`, buf)
             FfiConverterLong.write(value.`expiresAtUnix`, buf)

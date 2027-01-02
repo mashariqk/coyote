@@ -443,6 +443,7 @@ private struct ItemDetailSheet: View {
     @State private var showAttachmentExporter = false
     @State private var unsharePassword: String = ""
     @State private var showUnsharePrompt: Bool = false
+    @State private var showCoyoteDropCreateSheet: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -732,6 +733,14 @@ private struct ItemDetailSheet: View {
                 }
 
                 Section("Actions") {
+                    if detail.trashedAtUnix == nil {
+                        Button {
+                            showCoyoteDropCreateSheet = true
+                        } label: {
+                            Label("Share via Coyote Drop…", systemImage: "paperplane.fill")
+                        }
+                    }
+
                     if detail.folderId != nil && detail.trashedAtUnix == nil {
                         DisclosureGroup("Unshare Item to Personal Vault", isExpanded: $showUnsharePrompt) {
                             CoyoteRevealableSecureField(
@@ -782,6 +791,9 @@ private struct ItemDetailSheet: View {
             }
             .sheet(isPresented: $showEditor) {
                 ItemEditorSheet(viewModel: viewModel, existing: detail, initialType: detail.itemType)
+            }
+            .sheet(isPresented: $showCoyoteDropCreateSheet) {
+                CoyoteDropCreateSheet(viewModel: viewModel, detail: detail)
             }
             .fileImporter(
                 isPresented: $showAttachImporter,
@@ -1712,6 +1724,7 @@ private struct GuardianDraft: Identifiable {
     @State private var cxfExportFilename = "coyote-passkeys.coyote-cxf"
     @State private var showCxfExporter = false
     @State private var showCxfImporter = false
+    @State private var showCoyoteDropOpenSheet = false
 
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -1723,6 +1736,7 @@ private struct GuardianDraft: Identifiable {
                 }
                 vaultProfilesSection
                 blindPoolSyncSection
+                coyoteDropSection
                 passkeyCxfPortabilitySection
                 personalAndSharedFoldersSection
                 simpleLoginSection
@@ -1737,6 +1751,22 @@ private struct GuardianDraft: Identifiable {
             .navigationTitle("Security & Sync")
             .onReceive(timer) { tick in
                 nowUnix = Int64(tick.timeIntervalSince1970)
+            }
+            .sheet(isPresented: $showCoyoteDropOpenSheet) {
+                CoyoteDropOpenSheet(viewModel: viewModel)
+            }
+        }
+    }
+
+    private var coyoteDropSection: some View {
+        Section("Coyote Drop (One-Off Secret Share)") {
+            Text("Decrypt an expiring CYDP1- token or .coyote-drop file offline and optionally save a copy into your personal vault.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                showCoyoteDropOpenSheet = true
+            } label: {
+                Label("Open Coyote Drop (CYDP1-)…", systemImage: "paperplane.fill")
             }
         }
     }
@@ -2633,6 +2663,552 @@ private struct GuardianDraft: Identifiable {
                 Task { await viewModel.resetLocalVaultAuthenticated(masterPassword: pw) }
             }
             .disabled(resetVaultPassword.isEmpty)
+        }
+    }
+}
+
+// MARK: - Coyote Drop (CYDP1-) Create & Open Sheets
+
+struct CoyoteDropCreateSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var viewModel: CoyoteMobileViewModel
+    let detail: MobileItemDetail
+
+    private enum DropMode: String, CaseIterable {
+        case passphrase = "5-Word Passphrase"
+        case contact = "Recipient .coyote-contact"
+    }
+
+    @State private var mode: DropMode = .passphrase
+    @State private var recipientContactJson: String = ""
+    @State private var ttl: MobileCoyoteDropTtl = .twentyFourHours
+    @State private var senderNote: String = ""
+    @State private var stepUpPassword: String = ""
+    @State private var stepUpPromptVisible: Bool = false
+    @State private var showContactImporter: Bool = false
+    @State private var createdDrop: MobileCoyoteDropCreated?
+    @State private var revealPassphrase: Bool = false
+
+    private var needsStepUpControls: Bool {
+        stepUpPromptVisible
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let err = viewModel.errorMessage, !err.isEmpty {
+                    Section {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("Item") {
+                    LabeledContent("Title", value: detail.title)
+                    LabeledContent("Type", value: detail.itemType.displayLabel)
+                }
+
+                Section("Protection Mode") {
+                    Picker("Mode", selection: $mode) {
+                        ForEach(DropMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if mode == .contact {
+                        TextField(
+                            "Paste Recipient .coyote-contact JSON",
+                            text: $recipientContactJson,
+                            axis: .vertical
+                        )
+                        .lineLimit(3...6)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        Button {
+                            showContactImporter = true
+                        } label: {
+                            Label("Import .coyote-contact File…", systemImage: "doc.badge.plus")
+                        }
+                    }
+                }
+
+                Section("Expiry & Optional Note") {
+                    Picker("Expires After", selection: $ttl) {
+                        Text("1 hour").tag(MobileCoyoteDropTtl.oneHour)
+                        Text("24 hours").tag(MobileCoyoteDropTtl.twentyFourHours)
+                        Text("7 days").tag(MobileCoyoteDropTtl.sevenDays)
+                        Text("30 days").tag(MobileCoyoteDropTtl.thirtyDays)
+                    }
+                    TextField(
+                        "Optional encrypted note (<= 512 chars)",
+                        text: $senderNote,
+                        axis: .vertical
+                    )
+                    .lineLimit(2...4)
+                }
+
+                if needsStepUpControls {
+                    Section("Item Step-Up Authorization") {
+                        Text("This protected item requires Step-Up verification before sealing a Coyote Drop.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        CoyoteRevealableSecureField(
+                            placeholder: "Master Password for Step-Up",
+                            text: $stepUpPassword
+                        )
+                        if viewModel.status.biometricEnrolled && !viewModel.status.lockedByHarvestGuard {
+                            Button {
+                                Task {
+                                    let ok = await viewModel.authorizeItemStepUpWithBiometric(itemId: detail.itemId)
+                                    if ok {
+                                        stepUpPromptVisible = false
+                                        await executeCreateDrop()
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    "Authorize with \(viewModel.biometryLabel) & Create",
+                                    systemImage: viewModel.biometrySymbol
+                                )
+                            }
+                            .disabled(viewModel.isBusy || (mode == .contact && recipientContactJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                        }
+                    }
+                }
+
+                Section {
+                    Button {
+                        let pw = stepUpPassword
+                        stepUpPassword = ""
+                        Task {
+                            if needsStepUpControls && !pw.isEmpty {
+                                let ok = await viewModel.authorizeItemStepUp(
+                                    itemId: detail.itemId,
+                                    masterPassword: pw
+                                )
+                                if !ok { return }
+                                stepUpPromptVisible = false
+                            }
+                            await executeCreateDrop()
+                        }
+                    } label: {
+                        Text(viewModel.isBusy ? "Sealing Coyote Drop…" : "Create Coyote Drop")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(
+                        viewModel.isBusy
+                            || (mode == .contact && recipientContactJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            || (needsStepUpControls && stepUpPassword.isEmpty)
+                    )
+                }
+
+                if let created = createdDrop {
+                    Section("Sealed CYDP1- Token") {
+                        Text(created.token)
+                            .font(.caption2.monospaced())
+                            .lineLimit(5)
+                        LabeledContent(
+                            "Expires",
+                            value: Date(timeIntervalSince1970: TimeInterval(created.expiresAtUnix))
+                                .formatted(date: .abbreviated, time: .shortened)
+                        )
+                        Button("Copy CYDP1 Token (30s)") {
+                            viewModel.copyDirectSecret(created.token, label: "CYDP1 token")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .foregroundStyle(.black)
+
+                        if let phrase = created.passphrase, !phrase.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Share 5-Word Passphrase Separately")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(revealPassphrase ? phrase : "••••-••••-••••-••••-••••")
+                                    .font(.system(.body, design: .monospaced))
+                                HStack {
+                                    Button(revealPassphrase ? "Hide" : "Reveal") {
+                                        revealPassphrase.toggle()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    Button("Copy Passphrase (30s)") {
+                                        viewModel.copyDirectSecret(phrase, label: "Drop passphrase")
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Share via Coyote Drop")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .fileImporter(
+                isPresented: $showContactImporter,
+                allowedContentTypes: [.json, .plainText, .data],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task {
+                        if let loaded = await viewModel.readBoundedUtf8File(url: url, maxBytes: 64 * 1024) {
+                            recipientContactJson = loaded
+                        }
+                    }
+                }
+            }
+            .onChange(of: viewModel.status.unlocked) { wasUnlocked, isUnlocked in
+                if wasUnlocked && !isUnlocked {
+                    recipientContactJson = ""
+                    senderNote = ""
+                    stepUpPassword = ""
+                    stepUpPromptVisible = false
+                    createdDrop = nil
+                    revealPassphrase = false
+                }
+            }
+            .onDisappear {
+                recipientContactJson = ""
+                senderNote = ""
+                stepUpPassword = ""
+                stepUpPromptVisible = false
+                createdDrop = nil
+                revealPassphrase = false
+            }
+        }
+    }
+
+    private func executeCreateDrop() async {
+        let trimmedNote = senderNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let noteArg: String? = trimmedNote.isEmpty ? nil : trimmedNote
+        let result: MobileCoyoteDropCreated?
+        if mode == .contact {
+            result = await viewModel.createCoyoteDropForContact(
+                itemId: detail.itemId,
+                recipientContactJson: recipientContactJson,
+                ttl: ttl,
+                senderNote: noteArg
+            )
+        } else {
+            result = await viewModel.createCoyoteDropWithPassphrase(
+                itemId: detail.itemId,
+                ttl: ttl,
+                senderNote: noteArg
+            )
+        }
+        if let created = result {
+            createdDrop = created
+            revealPassphrase = false
+        } else if viewModel.errorMessage?.localizedCaseInsensitiveContains("step-up") == true {
+            stepUpPromptVisible = true
+        }
+    }
+}
+
+struct CoyoteDropOpenSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var viewModel: CoyoteMobileViewModel
+
+    @State private var tokenInput: String = ""
+    @State private var passphraseInput: String = ""
+    @State private var showDropFileImporter: Bool = false
+    @State private var openedDrop: MobileCoyoteDropOpened?
+    @State private var revealedFields: Set<String> = []
+    @State private var savingCopy: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let err = viewModel.errorMessage, !err.isEmpty {
+                    Section {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("Decrypt CYDP1- Coyote Drop") {
+                    Text("Passphrase-protected drops open even while your vault is locked. Contact Card drops require your unlocked vault.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Paste CYDP1- token", text: $tokenInput, axis: .vertical)
+                        .lineLimit(3...6)
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        showDropFileImporter = true
+                    } label: {
+                        Label("Import .coyote-drop File…", systemImage: "doc.badge.plus")
+                    }
+                    CoyoteRevealableSecureField(
+                        placeholder: "Passphrase (required for passphrase drops)",
+                        text: $passphraseInput
+                    )
+                    Button {
+                        let rawToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rawPass = passphraseInput
+                        passphraseInput = ""
+                        Task {
+                            let res = await viewModel.openCoyoteDrop(
+                                token: rawToken,
+                                passphrase: rawPass.isEmpty ? nil : rawPass
+                            )
+                            if let res {
+                                openedDrop = res
+                                revealedFields = []
+                            }
+                        }
+                    } label: {
+                        Text(viewModel.isBusy ? "Decrypting…" : "Decrypt Coyote Drop")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.yellow)
+                    .foregroundStyle(.black)
+                    .disabled(viewModel.isBusy || tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let opened = openedDrop {
+                    Section(opened.itemType.displayLabel) {
+                        LabeledContent("Title", value: opened.title)
+                        if let note = opened.senderNote, !note.isEmpty {
+                            LabeledContent("Sender Note", value: note)
+                        }
+                        if !opened.username.isEmpty {
+                            publicFieldRow(
+                                label: opened.itemType == .sshKey ? "Username / Host" : "Username",
+                                value: opened.username
+                            )
+                        }
+                        if !opened.password.isEmpty {
+                            concealedFieldRow(
+                                key: "password",
+                                label: opened.itemType == .apiCredential
+                                    ? "API Secret / Token"
+                                    : (opened.itemType == .sshKey ? "Key Passphrase" : "Password"),
+                                value: opened.password
+                            )
+                        }
+                        if let totp = opened.totp, !totp.isEmpty {
+                            concealedFieldRow(key: "totp", label: "2FA Secret (TOTP)", value: totp)
+                        }
+                        if let url = opened.url, !url.isEmpty {
+                            publicFieldRow(label: "Website / URL", value: url)
+                        }
+
+                        if let card = opened.cardDetails {
+                            if !card.cardholderName.isEmpty {
+                                publicFieldRow(label: "Cardholder", value: card.cardholderName)
+                            }
+                            if let brand = card.brand, !brand.isEmpty {
+                                LabeledContent("Brand", value: brand)
+                            }
+                            if !card.cardNumber.isEmpty {
+                                concealedFieldRow(key: "card_number", label: "Card Number", value: card.cardNumber)
+                            }
+                            if card.expiryMonth != nil || card.expiryYear != nil {
+                                let mm = card.expiryMonth.map { String(format: "%02d", $0) } ?? "--"
+                                let yy = card.expiryYear.map { String(format: "%04d", $0) } ?? "----"
+                                LabeledContent("Expires", value: "\(mm) / \(yy)")
+                            }
+                            if let cvv = card.cvv, !cvv.isEmpty {
+                                concealedFieldRow(key: "card_cvv", label: "CVV", value: cvv)
+                            }
+                            if let pin = card.pin, !pin.isEmpty {
+                                concealedFieldRow(key: "card_pin", label: "PIN", value: pin)
+                            }
+                            if let zip = card.billingZip, !zip.isEmpty {
+                                publicFieldRow(label: "Billing ZIP", value: zip)
+                            }
+                        }
+
+                        if let id = opened.identityDetails {
+                            if !id.fullName.isEmpty {
+                                publicFieldRow(label: "Full Name", value: id.fullName)
+                            }
+                            if let email = id.email, !email.isEmpty { publicFieldRow(label: "Email", value: email) }
+                            if let phone = id.phone, !phone.isEmpty { publicFieldRow(label: "Phone", value: phone) }
+                            if let company = id.company, !company.isEmpty { publicFieldRow(label: "Company", value: company) }
+                            let addrLines = [
+                                id.addressLine1,
+                                id.addressLine2,
+                                [id.city, id.stateOrRegion, id.postalCode].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", "),
+                                id.country
+                            ].compactMap { $0 }.filter { !$0.isEmpty }
+                            if !addrLines.isEmpty {
+                                publicFieldRow(label: "Address", value: addrLines.joined(separator: "\n"))
+                            }
+                            if let idNum = id.idNumber, !idNum.isEmpty {
+                                concealedFieldRow(key: "identity_id", label: "ID / Passport #", value: idNum)
+                            }
+                        }
+
+                        if let ssh = opened.sshKeyDetails {
+                            if let kt = ssh.keyType, !kt.isEmpty { LabeledContent("Key Type", value: kt) }
+                            if let fp = ssh.fingerprint, !fp.isEmpty {
+                                publicFieldRow(label: "Fingerprint", value: fp)
+                            }
+                            if !ssh.publicKey.isEmpty {
+                                publicFieldRow(label: "Public Key", value: ssh.publicKey)
+                            }
+                            if !ssh.privateKey.isEmpty {
+                                concealedFieldRow(key: "ssh_private", label: "Private Key", value: ssh.privateKey)
+                            }
+                        }
+
+                        if let api = opened.apiCredentialDetails {
+                            if !api.accessKeyId.isEmpty {
+                                publicFieldRow(label: "Access Key ID", value: api.accessKeyId)
+                            }
+                            if let scope = api.scope, !scope.isEmpty {
+                                publicFieldRow(label: "Scope", value: scope)
+                            }
+                            if let exp = api.expiresAtUnix {
+                                LabeledContent(
+                                    "Expires",
+                                    value: Date(timeIntervalSince1970: TimeInterval(exp))
+                                        .formatted(date: .abbreviated, time: .omitted)
+                                )
+                            }
+                        }
+
+                        if let notes = opened.notes, !notes.isEmpty {
+                            if opened.itemType == .secureNote {
+                                concealedFieldRow(key: "secure_note", label: "Secure Note", value: notes)
+                            } else {
+                                publicFieldRow(label: "Notes", value: notes)
+                            }
+                        }
+                    }
+
+                    let visibleCustomFields = opened.customFields.filter { $0.kind != "item_link" }
+                    if !visibleCustomFields.isEmpty {
+                        Section("Custom Fields") {
+                            ForEach(Array(visibleCustomFields.enumerated()), id: \.offset) { idx, cf in
+                                if cf.kind == "hidden" {
+                                    concealedFieldRow(
+                                        key: "cf_\(idx)",
+                                        label: cf.label,
+                                        value: cf.value
+                                    )
+                                } else {
+                                    publicFieldRow(label: cf.label, value: cf.value)
+                                }
+                            }
+                        }
+                    }
+
+                    if viewModel.status.unlocked {
+                        Section {
+                            Button {
+                                savingCopy = true
+                                Task {
+                                    let savedId = await viewModel.saveOpenedCoyoteDrop(opened)
+                                    savingCopy = false
+                                    if savedId != nil {
+                                        dismiss()
+                                    }
+                                }
+                            } label: {
+                                Text(savingCopy ? "Saving to Vault…" : "Save to Vault")
+                                    .fontWeight(.semibold)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.yellow)
+                            .foregroundStyle(.black)
+                            .disabled(savingCopy || viewModel.isBusy)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Open Coyote Drop")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .fileImporter(
+                isPresented: $showDropFileImporter,
+                allowedContentTypes: [.plainText, .data],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task {
+                        if let loaded = await viewModel.readBoundedUtf8File(url: url, maxBytes: 192 * 1024) {
+                            tokenInput = loaded
+                        }
+                    }
+                }
+            }
+            .onChange(of: viewModel.status.unlocked) { wasUnlocked, isUnlocked in
+                if wasUnlocked && !isUnlocked {
+                    tokenInput = ""
+                    passphraseInput = ""
+                    openedDrop = nil
+                    revealedFields = []
+                }
+            }
+            .onDisappear {
+                tokenInput = ""
+                passphraseInput = ""
+                openedDrop = nil
+                revealedFields = []
+            }
+        }
+    }
+
+    private func publicFieldRow(label: String, value: String) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(.callout)
+            }
+            Spacer()
+            Button("Copy") {
+                ExpiringPasteboard.copyPublicText(value)
+                viewModel.bannerMessage = "Copied \(label)."
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
+    private func concealedFieldRow(key: String, label: String, value: String) -> some View {
+        let isShown = revealedFields.contains(key)
+        return HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(isShown ? value : "••••••••••••")
+                    .font(.system(.callout, design: .monospaced))
+            }
+            Spacer()
+            Button {
+                if isShown {
+                    revealedFields.remove(key)
+                } else {
+                    revealedFields.insert(key)
+                }
+            } label: {
+                Image(systemName: isShown ? "eye.slash" : "eye")
+            }
+            .buttonStyle(.borderless)
+            Button("Copy (30s)") {
+                viewModel.copyDirectSecret(value, label: label)
+            }
+            .buttonStyle(.bordered)
         }
     }
 }

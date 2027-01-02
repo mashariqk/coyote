@@ -1442,6 +1442,23 @@ impl CoyoteMobileVault {
         self.open_coyote_drop_impl(token, passphrase)
     }
 
+    /// Saves a decrypted [`MobileCoyoteDropOpened`] payload into the active unlocked personal
+    /// vault, preserving all category details, TOTP secrets, notes, and non-link custom fields
+    /// while updating `MobileSummaryIndex` in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `&self` - Mobile vault handle.
+    /// * `opened` - Decrypted [`MobileCoyoteDropOpened`] snapshot to import.
+    ///
+    /// # Returns
+    /// * `Ok(String)` newly created item UUID string, or `Err(MobileVaultError)`.
+    pub fn save_opened_coyote_drop(
+        &self,
+        opened: MobileCoyoteDropOpened,
+    ) -> Result<String, MobileVaultError> {
+        self.save_opened_coyote_drop_impl(opened)
+    }
+
     /// Lists non-secret encrypted file metadata (`<= 12 MiB` files) without decrypting `64 KiB`
     /// `vault_blocks` chunks (`0` SQLite reads when `attached_to_item_id` has no attachments!).
     ///

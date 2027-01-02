@@ -876,6 +876,72 @@ public final class CoyoteMobileViewModel: ObservableObject {
         return ok
     }
 
+    public func copyDirectSecret(_ secret: String, label: String) {
+        guard !secret.isEmpty else { return }
+        ExpiringPasteboard.copySecret(secret)
+        bannerMessage = "\(label) copied (clears in 30s)."
+    }
+
+    public func readBoundedUtf8File(url: URL, maxBytes: Int = 192 * 1024) async -> String? {
+        errorMessage = nil
+        do {
+            let text = try await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey])
+                if values.isRegularFile == false {
+                    throw MobileVaultError.InvalidInput(
+                        reason: "Selected file must be a regular file."
+                    )
+                }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+                if data.count > maxBytes {
+                    throw MobileVaultError.InvalidInput(
+                        reason: "Selected file exceeds the \(maxBytes / 1024) KiB limit."
+                    )
+                }
+                guard let decoded = String(data: data, encoding: .utf8) else {
+                    throw MobileVaultError.InvalidInput(
+                        reason: "Selected file is not valid UTF-8 text."
+                    )
+                }
+                return decoded
+            }.value
+            return text
+        } catch {
+            presentError(error)
+            return nil
+        }
+    }
+
+    public func createCoyoteDropForContact(
+        itemId: String,
+        recipientContactJson: String,
+        ttl: MobileCoyoteDropTtl = .twentyFourHours,
+        senderNote: String? = nil
+    ) async -> MobileCoyoteDropCreated? {
+        guard let handle = vault else { return nil }
+        var created: MobileCoyoteDropCreated?
+        await runAsync {
+            try handle.createCoyoteDropForContact(
+                itemId: itemId,
+                recipientContactJson: recipientContactJson,
+                ttl: ttl,
+                senderNote: senderNote
+            )
+        } onSuccess: { result in
+            created = result
+            self.bannerMessage = "Created post-quantum Coyote Drop token."
+        }
+        return created
+    }
+
     public func createCoyoteDropWithPassphrase(
         itemId: String,
         ttl: MobileCoyoteDropTtl = .twentyFourHours,
@@ -891,6 +957,7 @@ public final class CoyoteMobileViewModel: ObservableObject {
             )
         } onSuccess: { result in
             created = result
+            self.bannerMessage = "Created passphrase Coyote Drop token."
         }
         return created
     }
@@ -898,12 +965,27 @@ public final class CoyoteMobileViewModel: ObservableObject {
     public func openCoyoteDrop(token: String, passphrase: String? = nil) async -> MobileCoyoteDropOpened? {
         guard let handle = vault else { return nil }
         var opened: MobileCoyoteDropOpened?
-        await runAsync {
+        let shouldRefreshOnFailure = status.unlocked
+        await runAsync(refreshOnFailure: shouldRefreshOnFailure) {
             try handle.openCoyoteDrop(token: token, passphrase: passphrase)
         } onSuccess: { result in
             opened = result
         }
         return opened
+    }
+
+    public func saveOpenedCoyoteDrop(_ opened: MobileCoyoteDropOpened) async -> String? {
+        guard let handle = vault else { return nil }
+        var savedId: String?
+        await runAsync {
+            try handle.saveOpenedCoyoteDrop(opened: opened)
+        } onSuccess: { newId in
+            savedId = newId
+            self.bannerMessage = "Saved Coyote Drop to personal vault."
+            self.refreshStatusAndList()
+            self.loadItemDetail(itemId: newId)
+        }
+        return savedId
     }
 
     // MARK: - FIDO Passkey Portability (CXF)

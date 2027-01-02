@@ -2324,6 +2324,14 @@ input.backup-code { color: var(--text-primary); }
   .large-type-character { font-size: 22px; }
   .large-type-tile { min-width: 32px; }
 }
+.drop-result-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.drop-result-fields { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; margin-top: 8px; }
+.drop-result-field { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-inset, rgba(255, 255, 255, 0.04)); }
+.drop-result-field-copy { min-width: 0; flex: 1; }
+.drop-result-value { margin: 2px 0 0; word-break: break-word; font-size: 0.92rem; }
+.drop-result-multiline { white-space: pre-wrap; font-family: inherit; }
+.drop-result-value.mono { font-family: var(--font-mono, ui-monospace, monospace); }
+.drop-result-actions { margin-top: 12px; justify-content: flex-end; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
