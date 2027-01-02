@@ -243,6 +243,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands_security::open_item_url,
             commands_security::save_recovery_png,
             clipboard::clear_clipboard,
+            clipboard::clear_locked_drop_secrets,
             commands_vault::daemon_status,
             commands_vault::create_vault,
             commands_vault::connect_vault_data_folder,
@@ -429,6 +430,9 @@ mod tests {
                 active_keyfile_path: std::sync::Mutex::new(None),
                 onboarding_backup_keyfile: std::sync::Mutex::new(None),
                 approved_reveal_paths: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                locked_drop_secrets: std::sync::Mutex::new(Vec::new()),
+                locked_drop_epoch: std::sync::atomic::AtomicU64::new(0),
+                last_known_unlocked: std::sync::atomic::AtomicBool::new(false),
                 hard_lock_on_close: std::sync::atomic::AtomicBool::new(false),
                 biometric_enrolled: std::sync::atomic::AtomicBool::new(false),
                 explicit_quit_requested: std::sync::atomic::AtomicBool::new(false),
@@ -2102,5 +2106,158 @@ if (typeof pb.releaseGlobally === 'function') { pb.releaseGlobally(); }
         );
 
         server.stop();
+    }
+
+    #[test]
+    fn locked_drop_secret_allowlist_matches_only_payload_secrets_and_clears_on_revoke() {
+        let temp = TempDir::new().unwrap();
+        let state = desktop_state(
+            temp.path().join("run"),
+            temp.path().join("state"),
+            None,
+            None,
+        );
+        let payload: coyote_vault_daemon::protocol::CoyoteDropPayload =
+            serde_json::from_value(serde_json::json!({
+                "title": "Locked Card Drop",
+                "item_type": "payment_card",
+                "username": "public-user",
+                "password": "drop-primary-secret",
+                "totp": "JBSWY3DPEHPK3PXP",
+                "url": "https://example.com",
+                "notes": "non-secret card note",
+                "details": {
+                    "kind": "payment_card",
+                    "cardholder_name": "Alice Public",
+                    "brand": "Visa",
+                    "card_number": "4111111111111111",
+                    "expiry_month": 9,
+                    "expiry_year": 2030,
+                    "cvv": "321",
+                    "pin": "6543",
+                    "billing_zip": "94107"
+                },
+                "custom_fields": [
+                    { "label": "Public Label", "kind": "text", "value": "public-value" },
+                    { "label": "Secret Field", "kind": "hidden", "value": "hidden-custom-secret" }
+                ],
+                "sender_note": "hi",
+                "created_at_unix": 1700000000,
+                "expires_at_unix": 1700086400
+            }))
+            .unwrap();
+
+        let initial_epoch = state
+            .locked_drop_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(state.set_locked_drop_secrets_from_payload_if_epoch(&payload, initial_epoch));
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("drop-primary-secret"))
+        );
+        assert!(state.is_authorized_locked_drop_secret(&SensitiveString::new("JBSWY3DPEHPK3PXP")));
+        assert!(state.is_authorized_locked_drop_secret(&SensitiveString::new("4111111111111111")));
+        assert!(state.is_authorized_locked_drop_secret(&SensitiveString::new("321")));
+        assert!(state.is_authorized_locked_drop_secret(&SensitiveString::new("6543")));
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("hidden-custom-secret"))
+        );
+        // Public fields, empty strings, and unrelated workspace secrets are rejected.
+        assert!(!state.is_authorized_locked_drop_secret(&SensitiveString::new("public-user")));
+        assert!(!state.is_authorized_locked_drop_secret(&SensitiveString::new("public-value")));
+        assert!(
+            !state.is_authorized_locked_drop_secret(&SensitiveString::new("non-secret card note"))
+        );
+        assert!(
+            !state
+                .is_authorized_locked_drop_secret(&SensitiveString::new("arbitrary-stolen-secret"))
+        );
+        assert!(!state.is_authorized_locked_drop_secret(&SensitiveString::new("")));
+
+        // Steady-state locked polls (`locked -> locked`) and `clear_approved_reveal_paths()` must
+        // NOT wipe an active locked-screen Coyote Drop secret allowlist.
+        state.clear_approved_reveal_paths();
+        state.note_daemon_unlocked_state(false);
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("drop-primary-secret"))
+        );
+
+        // SecureNote payload authorizes its `notes` body.
+        let note_payload: coyote_vault_daemon::protocol::CoyoteDropPayload =
+            serde_json::from_value(serde_json::json!({
+                "title": "Secret Note",
+                "item_type": "secure_note",
+                "username": "",
+                "password": "",
+                "totp": null,
+                "url": null,
+                "notes": "top-secret-note-body",
+                "details": null,
+                "custom_fields": [],
+                "sender_note": null,
+                "created_at_unix": 1700000000,
+                "expires_at_unix": 1700086400
+            }))
+            .unwrap();
+        assert!(state.set_locked_drop_secrets_from_payload_if_epoch(&note_payload, initial_epoch));
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
+        assert!(
+            !state.is_authorized_locked_drop_secret(&SensitiveString::new("drop-primary-secret"))
+        );
+
+        // Explicit modal scrub (`clear_locked_drop_secrets`) advances epoch so stale in-flight
+        // opens cannot repopulate secrets after the modal closed or hid.
+        state.clear_locked_drop_secrets();
+        assert!(
+            !state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
+        assert!(!state.set_locked_drop_secrets_from_payload_if_epoch(&note_payload, initial_epoch));
+        assert!(
+            !state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
+
+        // A fresh epoch repopulates while locked, and an unlock or `unlocked -> locked` transition
+        // immediately revokes it.
+        let fresh_epoch = state
+            .locked_drop_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(state.set_locked_drop_secrets_from_payload_if_epoch(&note_payload, fresh_epoch));
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
+        state.note_daemon_unlocked_state(true);
+        assert!(
+            !state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
+        // While unlocked, locked-drop population is rejected; transitioning `unlocked -> locked`
+        // also bumps the epoch and clears any stale entries.
+        let unlocked_epoch = state
+            .locked_drop_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !state.set_locked_drop_secrets_from_payload_if_epoch(&note_payload, unlocked_epoch)
+        );
+        state.note_daemon_unlocked_state(false);
+        assert_ne!(
+            state
+                .locked_drop_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            unlocked_epoch
+        );
+
+        // Locking via `scrub_active_clipboard()` resets `last_known_unlocked = false` immediately
+        // so an immediate post-lock Coyote Drop open populates without waiting for `daemon_status`.
+        state.note_daemon_unlocked_state(true);
+        state.scrub_active_clipboard();
+        let post_lock_epoch = state
+            .locked_drop_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            state.set_locked_drop_secrets_from_payload_if_epoch(&note_payload, post_lock_epoch)
+        );
+        assert!(
+            state.is_authorized_locked_drop_secret(&SensitiveString::new("top-secret-note-body"))
+        );
     }
 }

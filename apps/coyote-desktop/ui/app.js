@@ -509,9 +509,9 @@ const {
   updateNewItemSplitButton
 } = bound_composerFormUi;
 const {
-  buildAddItemArgsFromDropPayload, closeFolderContextMenu, closeVaultSwitcherMenu,
-  createCoyoteDropShare, createNewVaultProfile, fillSelect, folderName, formatBytes,
-  lockForProfileSwitch, openConnectFromSwitcher, openCoyoteDropCreateModal,
+  buildAddItemArgsFromDropPayload, clearCoyoteDropCreateOutput, closeFolderContextMenu,
+  closeVaultSwitcherMenu, createCoyoteDropShare, createNewVaultProfile, fillSelect, folderName,
+  formatBytes, lockForProfileSwitch, openConnectFromSwitcher, openCoyoteDropCreateModal,
   openCoyoteDropOpenModal, openCoyoteDropShare, openDeletePersonalFolderModal,
   openFolderContextMenu, openPersonalFolder, openSharedStepUpModal,
   populateFileParentSelect, populateFileParentSelectPaged, populateLocationSelects,
@@ -2859,9 +2859,13 @@ byId("menu-unshare-item")?.addEventListener("click", () => {
   if (currentItem?.id) unshareCurrentSharedItem(currentItem.id);
 });
 byId("open-coyote-drop-nav")?.addEventListener("click", openCoyoteDropOpenModal);
+byId("auth-open-coyote-drop").addEventListener("click", openCoyoteDropOpenModal);
 byId("drop-create-mode")?.addEventListener("change", () => {
   byId("drop-create-contact-row").hidden = byId("drop-create-mode").value !== "pqc";
+  clearCoyoteDropCreateOutput();
 });
+byId("drop-create-ttl")?.addEventListener("change", clearCoyoteDropCreateOutput);
+byId("drop-create-note")?.addEventListener("input", clearCoyoteDropCreateOutput);
 byId("choose-drop-contact")?.addEventListener("click", async () => {
   const epoch = workspaceEpoch;
   const gen = coyoteDropModalGeneration;
@@ -2870,6 +2874,7 @@ byId("choose-drop-contact")?.addEventListener("click", async () => {
     return;
   }
   setPathInput("drop-create-contact-path", selected);
+  clearCoyoteDropCreateOutput();
 });
 byId("coyote-drop-create-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -2892,6 +2897,9 @@ byId("coyote-drop-open-form").addEventListener("submit", async (event) => {
   try {
     const res = await openCoyoteDropShare(tokenOrPath, passphrase);
     if (epoch !== workspaceEpoch || gen !== coyoteDropModalGeneration || activeModal !== "coyote-drop-open-modal") {
+      if (epoch !== workspaceEpoch || activeModal !== "coyote-drop-open-modal") {
+        invoke("clear_locked_drop_secrets").catch(() => {});
+      }
       return;
     }
     const payload = res.payload || {};
@@ -3491,10 +3499,18 @@ byId("item-form").addEventListener("change", () => { itemFormDirty = true; });
 
 start();
 window.addEventListener("focus", syncForegroundState);
-window.addEventListener("pagehide", stopRecoveryCamera);
+window.addEventListener("pagehide", () => {
+  stopRecoveryCamera();
+  scrubCoyoteDropModals();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopRecoveryCamera();
+    if (activeModal === "coyote-drop-create-modal" || activeModal === "coyote-drop-open-modal") {
+      closeModal();
+    } else {
+      scrubCoyoteDropModals();
+    }
   } else {
     syncForegroundState();
   }

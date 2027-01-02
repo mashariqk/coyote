@@ -815,6 +815,9 @@ pub struct DesktopInner {
     pub(super) active_keyfile_path: Mutex<Option<PathBuf>>,
     pub(super) onboarding_backup_keyfile: Mutex<Option<PathBuf>>,
     pub(super) approved_reveal_paths: Mutex<std::collections::VecDeque<PathBuf>>,
+    pub(super) locked_drop_secrets: Mutex<Vec<SensitiveString>>,
+    pub(super) locked_drop_epoch: AtomicU64,
+    pub(super) last_known_unlocked: AtomicBool,
     pub(super) hard_lock_on_close: AtomicBool,
     pub(super) biometric_enrolled: AtomicBool,
     pub(super) explicit_quit_requested: AtomicBool,
@@ -886,6 +889,9 @@ impl DesktopState {
                 active_keyfile_path: Mutex::new(None),
                 onboarding_backup_keyfile: Mutex::new(None),
                 approved_reveal_paths: Mutex::new(std::collections::VecDeque::new()),
+                locked_drop_secrets: Mutex::new(Vec::new()),
+                locked_drop_epoch: AtomicU64::new(0),
+                last_known_unlocked: AtomicBool::new(false),
                 app_handle: Mutex::new(None),
             }),
         })
@@ -1426,6 +1432,8 @@ impl DesktopState {
     /// * `()` after scrubbing the pasteboard and recycling the warm pasteboard worker.
     pub(super) fn scrub_active_clipboard(&self) {
         self.clipboard_lock_epoch.fetch_add(1, Ordering::SeqCst);
+        self.clear_locked_drop_secrets();
+        self.last_known_unlocked.store(false, Ordering::SeqCst);
         let _guard = self
             .clipboard_io_lock
             .lock()
@@ -1482,6 +1490,8 @@ impl DesktopState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         set_onboarding_backup_keyfile_inner(self, None);
         self.clear_approved_reveal_paths();
+        self.clear_locked_drop_secrets();
+        self.last_known_unlocked.store(false, Ordering::SeqCst);
         let client = self
             .cached_client()
             .or_else(|| connect_verified(&self.runtime_dir).ok().map(Arc::new));
@@ -1653,10 +1663,12 @@ impl DesktopState {
                 DaemonResponse::Status { ref status } => status.clone(),
                 _ => return Err("daemon returned an unexpected status response".into()),
             };
-            if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+            let is_unlocked = status.state == coyote_vault_daemon::protocol::SessionState::Unlocked;
+            if !is_unlocked {
                 set_onboarding_backup_keyfile_inner(self, None);
                 self.clear_approved_reveal_paths();
             }
+            self.note_daemon_unlocked_state(is_unlocked);
             return Ok(status);
         }
         let status = match send_fn(DaemonRequest::Status)? {
@@ -1666,6 +1678,7 @@ impl DesktopState {
         if status.state == coyote_vault_daemon::protocol::SessionState::ColdLocked {
             set_onboarding_backup_keyfile_inner(self, None);
             self.clear_approved_reveal_paths();
+            self.note_daemon_unlocked_state(false);
             *checked = true;
             return Ok(status);
         }
@@ -1675,6 +1688,8 @@ impl DesktopState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         set_onboarding_backup_keyfile_inner(self, None);
         self.clear_approved_reveal_paths();
+        self.clear_locked_drop_secrets();
+        self.last_known_unlocked.store(false, Ordering::SeqCst);
         match send_fn(DaemonRequest::Lock { hard: true })? {
             DaemonResponse::Locked {
                 state: coyote_vault_daemon::protocol::SessionState::ColdLocked,

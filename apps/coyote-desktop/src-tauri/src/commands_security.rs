@@ -1488,6 +1488,7 @@ pub(super) async fn complete_emergency_recovery(
                 );
             }
             state.clear_approved_reveal_paths();
+            state.note_daemon_unlocked_state(true);
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
             set_onboarding_backup_keyfile(

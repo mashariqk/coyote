@@ -733,18 +733,28 @@ def gate_4_webview_guardrails(root: pathlib.Path, errors: list[str]) -> int:
             if tok in txt:
                 errors.append(f"{rel}: browser extension JS contains forbidden token `{tok}`")
 
-    for mobile_glob, lang_label in (
-        ((root / "apps/coyote-ios/CoyoteVault").rglob("*.swift"), "iOS Swift"),
-        ((root / "apps/coyote-ios/AutoFillExtension").rglob("*.swift"), "iOS AutoFill Swift"),
-        (
-            (root / "apps/coyote-android/app/src/main/java/com/coyotevault/android").rglob("*.kt"),
-            "Android Kotlin",
-        ),
+    ios_mobile_files = [
+        p
+        for p in sorted((root / "apps/coyote-ios").rglob("*.swift"))
+        if "Generated" not in p.relative_to(root / "apps/coyote-ios").parts
+    ]
+    android_mobile_files = [
+        p
+        for p in sorted((root / "apps/coyote-android/app/src/main").rglob("*.kt"))
+        if "uniffi" not in p.relative_to(root / "apps/coyote-android/app/src/main").parts
+    ]
+    for mobile_files, lang_label in (
+        (ios_mobile_files, "iOS Swift"),
+        (android_mobile_files, "Android Kotlin"),
     ):
-        for m_path in sorted(mobile_glob):
+        for m_path in mobile_files:
             rel = m_path.relative_to(root).as_posix()
             txt = m_path.read_text(encoding="utf-8")
             m_lines = txt.splitlines()
+            if len(m_lines) > 4500:
+                errors.append(
+                    f"{rel}: {lang_label} source length {len(m_lines)} exceeds 4,500-line ceiling"
+                )
             if len(m_lines) < 2 or m_lines[0] != COPYRIGHT_LINE or m_lines[1] != SPDX_LINE:
                 errors.append(f"{rel}:1: missing two-line Coyote Apache-2.0 SPDX header")
             for forbidden_crypto in ("XChaCha20", "Argon2id", "ML-KEM-1024", "rusqlite"):
@@ -2624,11 +2634,28 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
                 f"crates/vault-uniffi/src/controller/sharing_files.rs: `{fn_name}` must verify item existence/Trash pre-charge before `check_and_record_velocity_guard` and re-check `record.trashed_at_unix.is_some()`"
             )
 
-    ios_workspace_clean = strip_swift_comments_and_strings(
-        (root / "apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift").read_text(
-            encoding="utf-8"
-        )
-    )
+    ios_workspace_raw = (
+        root / "apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift"
+    ).read_text(encoding="utf-8")
+    def _extract_brace_block(src: str, header_regex: str) -> str:
+        m_hdr = re.search(header_regex, src)
+        if not m_hdr:
+            return ""
+        open_idx = src.find("{", m_hdr.end() - 1)
+        if open_idx < 0:
+            return ""
+        depth = 0
+        for pos in range(open_idx, len(src)):
+            ch = src[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[m_hdr.start() : pos + 1]
+        return ""
+
+    ios_workspace_clean = strip_swift_comments_and_strings(ios_workspace_raw)
     for swift_drop_call in (
         "openCoyoteDrop(",
         "createCoyoteDropWithPassphrase(",
@@ -2639,23 +2666,202 @@ def gate_7_workflows_and_packaging(root: pathlib.Path, errors: list[str]) -> Non
             errors.append(
                 f"apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift: missing `{swift_drop_call}` Coyote Drop UI wiring"
             )
+    ios_create_sheet = _extract_brace_block(
+        ios_workspace_clean, r"struct\s+CoyoteDropCreateSheet\b[^{]*\{"
+    )
+    ios_open_sheet = _extract_brace_block(
+        ios_workspace_clean, r"struct\s+CoyoteDropOpenSheet\b[^{]*\{"
+    )
+    if (
+        not ios_create_sheet
+        or "scenePhase" not in ios_create_sheet
+        or "nextPhase == .background" not in ios_create_sheet
+        or ".onChange(of: mode)" not in ios_create_sheet
+        or ".onChange(of: ttl)" not in ios_create_sheet
+        or ".onChange(of: recipientContactJson)" not in ios_create_sheet
+        or ".onChange(of: senderNote)" not in ios_create_sheet
+        or "createdDrop = nil" not in ios_create_sheet
+    ):
+        errors.append(
+            "apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift: `CoyoteDropCreateSheet` must scrub on `scenePhase == .background` and clear stale `createdDrop` on mode/TTL/contact/note change"
+        )
+    if (
+        not ios_open_sheet
+        or "scenePhase" not in ios_open_sheet
+        or "nextPhase == .background" not in ios_open_sheet
+        or "openedDrop = nil" not in ios_open_sheet
+    ):
+        errors.append(
+            "apps/coyote-ios/CoyoteVault/Views/VaultWorkspaceView.swift: `CoyoteDropOpenSheet` must scrub `openedDrop`/inputs on `scenePhase == .background`"
+        )
+    ios_onboarding_clean = strip_swift_comments_and_strings(
+        (root / "apps/coyote-ios/CoyoteVault/Views/OnboardingAndUnlockView.swift").read_text(
+            encoding="utf-8"
+        )
+    )
+    ios_onboarding_struct = _extract_brace_block(
+        ios_onboarding_clean, r"struct\s+OnboardingAndUnlockView\b[^{]*\{"
+    )
+    if (
+        not ios_onboarding_struct
+        or "scenePhase" not in ios_onboarding_struct
+        or "nextPhase == .background" not in ios_onboarding_struct
+        or "showLockedCoyoteDropSheet = false" not in ios_onboarding_struct
+    ):
+        errors.append(
+            "apps/coyote-ios/CoyoteVault/Views/OnboardingAndUnlockView.swift: must dismiss `showLockedCoyoteDropSheet` on `scenePhase == .background`"
+        )
 
-    android_workspace_clean = _strip_kotlin_comments_and_strings(
+    android_portability_path = (
+        root
+        / "apps/coyote-android/app/src/main/java/com/coyotevault/android/ui/VaultPortabilityScreens.kt"
+    )
+    if not android_portability_path.is_file():
+        errors.append(
+            "apps/coyote-android/.../VaultPortabilityScreens.kt: extracted portability/Coyote Drop UI file is missing"
+        )
+    else:
+        android_portability_clean = _strip_kotlin_comments_and_strings(
+            android_portability_path.read_text(encoding="utf-8")
+        )
+        for kt_drop_call in (
+            "openCoyoteDrop(",
+            "createCoyoteDropWithPassphrase(",
+            "createCoyoteDropForContact(",
+            "saveOpenedCoyoteDrop(",
+        ):
+            if kt_drop_call not in android_portability_clean:
+                errors.append(
+                    f"apps/coyote-android/.../VaultPortabilityScreens.kt: missing `{kt_drop_call}` Coyote Drop UI wiring"
+                )
+        kt_create = _extract_brace_block(
+            android_portability_clean, r"fun\s+CoyoteDropCreateDialog\b[^{]*\{"
+        )
+        kt_open = _extract_brace_block(
+            android_portability_clean, r"fun\s+CoyoteDropOpenDialog\b[^{]*\{"
+        )
+        if (
+            not kt_create
+            or "Lifecycle.Event.ON_STOP" not in kt_create
+            or "!viewModel.isExternalDocumentPickerActive()" not in kt_create
+            or kt_create.count("clearCreatedDropOutput()") < 6
+        ):
+            errors.append(
+                "apps/coyote-android/.../VaultPortabilityScreens.kt: `CoyoteDropCreateDialog` must scrub on `ON_STOP` and clear stale `createdDrop` on mode/TTL/contact/note changes"
+            )
+        if (
+            not kt_open
+            or "Lifecycle.Event.ON_STOP" not in kt_open
+            or "!viewModel.isExternalDocumentPickerActive()" not in kt_open
+            or "openedDrop = null" not in kt_open
+        ):
+            errors.append(
+                "apps/coyote-android/.../VaultPortabilityScreens.kt: `CoyoteDropOpenDialog` must scrub `openedDrop`/inputs on `ON_STOP`"
+            )
+
+    android_main_clean = _strip_kotlin_comments_and_strings(
         (
             root
-            / "apps/coyote-android/app/src/main/java/com/coyotevault/android/ui/VaultWorkspaceScreens.kt"
+            / "apps/coyote-android/app/src/main/java/com/coyotevault/android/ui/MainActivity.kt"
         ).read_text(encoding="utf-8")
     )
-    for kt_drop_call in (
-        "openCoyoteDrop(",
-        "createCoyoteDropWithPassphrase(",
-        "createCoyoteDropForContact(",
-        "saveOpenedCoyoteDrop(",
+    kt_onboarding_fn = _extract_brace_block(
+        android_main_clean, r"fun\s+OnboardingAndUnlockScreen\b[^{]*\{"
+    )
+    if (
+        not kt_onboarding_fn
+        or "Lifecycle.Event.ON_STOP" not in kt_onboarding_fn
+        or "!viewModel.isExternalDocumentPickerActive()" not in kt_onboarding_fn
+        or "showLockedCoyoteDropDialog = false" not in kt_onboarding_fn
     ):
-        if kt_drop_call not in android_workspace_clean:
-            errors.append(
-                f"apps/coyote-android/.../VaultWorkspaceScreens.kt: missing `{kt_drop_call}` Coyote Drop UI wiring"
+        errors.append(
+            "apps/coyote-android/.../MainActivity.kt: `OnboardingAndUnlockScreen` must dismiss `showLockedCoyoteDropDialog` on non-picker `ON_STOP`"
+        )
+
+    desktop_clipboard_rs = "\n".join(
+        strip_rust_non_code_lines(
+            (root / "apps/coyote-desktop/src-tauri/src/clipboard.rs").read_text(
+                encoding="utf-8"
             )
+        )
+    )
+    copy_secret_fn = _extract_brace_block(
+        desktop_clipboard_rs, r"async\s+fn\s+copy_secret\b[^{]*\{"
+    )
+    if (
+        not copy_secret_fn
+        or "require_unlocked_session(&state)?" not in copy_secret_fn
+        or "is_authorized_locked_drop_secret(&secret)" not in copy_secret_fn
+    ):
+        errors.append(
+            "apps/coyote-desktop/src-tauri/src/clipboard.rs: `copy_secret` must enforce `require_unlocked_session(&state)?` by default and restrict locked drop copies to `is_authorized_locked_drop_secret(&secret)`"
+        )
+
+    desktop_session_ui = (
+        root / "apps/coyote-desktop/ui/modules/workspace_session_ui.js"
+    ).read_text(encoding="utf-8")
+    m_outage_fn = re.search(
+        r"export\s+function\s+hideRevealedReadOnlySecretsForOutage\b.*?^\}",
+        desktop_session_ui,
+        re.S | re.M,
+    )
+    if (
+        not m_outage_fn
+        or '"coyote-drop-create-modal"' not in m_outage_fn.group(0)
+        or '"coyote-drop-open-modal"' not in m_outage_fn.group(0)
+        or "scrubCoyoteDropModals()" not in m_outage_fn.group(0)
+    ):
+        errors.append(
+            "apps/coyote-desktop/ui/modules/workspace_session_ui.js: `hideRevealedReadOnlySecretsForOutage` must close or scrub active Coyote Drop modals"
+        )
+
+    desktop_folders_ui = (
+        root / "apps/coyote-desktop/ui/modules/folders_sharing_ui.js"
+    ).read_text(encoding="utf-8")
+    m_drop_args_fn = re.search(
+        r"export\s+function\s+buildAddItemArgsFromDropPayload\b.*?^\}",
+        desktop_folders_ui,
+        re.S | re.M,
+    )
+    if not m_drop_args_fn:
+        errors.append(
+            "apps/coyote-desktop/ui/modules/folders_sharing_ui.js: missing `buildAddItemArgsFromDropPayload`"
+        )
+    else:
+        drop_args_body = m_drop_args_fn.group(0)
+        for req_expr in (
+            "card_number: rawDetails.card_number || null",
+            "cvv: rawDetails.cvv || null",
+            "pin: rawDetails.pin || null",
+            "id_number: rawDetails.id_number || null",
+            "private_key: rawDetails.private_key || null",
+            "expiry_month: rawDetails.expiry_month ?? null",
+            "expiry_year: rawDetails.expiry_year ?? null",
+            "expires_at_unix: rawDetails.expires_at_unix ?? null",
+        ):
+            if req_expr not in drop_args_body:
+                errors.append(
+                    f"apps/coyote-desktop/ui/modules/folders_sharing_ui.js: `buildAddItemArgsFromDropPayload` must contain `{req_expr}`"
+                )
+
+    desktop_index_html = (root / "apps/coyote-desktop/ui/index.html").read_text(
+        encoding="utf-8"
+    )
+    desktop_app_js = (root / "apps/coyote-desktop/ui/app.js").read_text(encoding="utf-8")
+    if 'id="auth-open-coyote-drop"' not in desktop_index_html:
+        errors.append(
+            'apps/coyote-desktop/ui/index.html: `#auth-view` must expose `id="auth-open-coyote-drop"` secondary button'
+        )
+    if (
+        'byId("auth-open-coyote-drop").addEventListener("click", openCoyoteDropOpenModal)'
+        not in desktop_app_js
+        or 'byId("drop-create-ttl")?.addEventListener("change", clearCoyoteDropCreateOutput)'
+        not in desktop_app_js
+        or "clearCoyoteDropCreateOutput();" not in desktop_app_js
+    ):
+        errors.append(
+            "apps/coyote-desktop/ui/app.js: must bind `#auth-open-coyote-drop` to `openCoyoteDropOpenModal` and clear stale sealed drop output on `#drop-create-mode` & `#drop-create-ttl` changes"
+        )
 
     secret_inject_path = root / "crates/vault-cli/src/secret_inject.rs"
     secret_inject_raw = secret_inject_path.read_text(encoding="utf-8")

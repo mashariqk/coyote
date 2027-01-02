@@ -2671,6 +2671,7 @@ private struct GuardianDraft: Identifiable {
 
 struct CoyoteDropCreateSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var viewModel: CoyoteMobileViewModel
     let detail: MobileItemDetail
 
@@ -2688,6 +2689,8 @@ struct CoyoteDropCreateSheet: View {
     @State private var showContactImporter: Bool = false
     @State private var createdDrop: MobileCoyoteDropCreated?
     @State private var revealPassphrase: Bool = false
+    @State private var dropLifecycleEpoch: UInt64 = 0
+    @State private var isBackgrounded: Bool = false
 
     private var needsStepUpControls: Bool {
         stepUpPromptVisible
@@ -2716,6 +2719,7 @@ struct CoyoteDropCreateSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .disabled(viewModel.isBusy)
 
                     if mode == .contact {
                         TextField(
@@ -2731,6 +2735,7 @@ struct CoyoteDropCreateSheet: View {
                         } label: {
                             Label("Import .coyote-contact File…", systemImage: "doc.badge.plus")
                         }
+                        .disabled(viewModel.isBusy)
                     }
                 }
 
@@ -2741,6 +2746,7 @@ struct CoyoteDropCreateSheet: View {
                         Text("7 days").tag(MobileCoyoteDropTtl.sevenDays)
                         Text("30 days").tag(MobileCoyoteDropTtl.thirtyDays)
                     }
+                    .disabled(viewModel.isBusy)
                     TextField(
                         "Optional encrypted note (<= 512 chars)",
                         text: $senderNote,
@@ -2760,12 +2766,14 @@ struct CoyoteDropCreateSheet: View {
                         )
                         if viewModel.status.biometricEnrolled && !viewModel.status.lockedByHarvestGuard {
                             Button {
+                                let expectedEpoch = dropLifecycleEpoch
                                 Task {
                                     let ok = await viewModel.authorizeItemStepUpWithBiometric(itemId: detail.itemId)
-                                    if ok {
-                                        stepUpPromptVisible = false
-                                        await executeCreateDrop()
+                                    guard ok, expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+                                        return
                                     }
+                                    stepUpPromptVisible = false
+                                    await executeCreateDrop(expectedEpoch: expectedEpoch)
                                 }
                             } label: {
                                 Label(
@@ -2781,6 +2789,7 @@ struct CoyoteDropCreateSheet: View {
                 Section {
                     Button {
                         let pw = stepUpPassword
+                        let expectedEpoch = dropLifecycleEpoch
                         stepUpPassword = ""
                         Task {
                             if needsStepUpControls && !pw.isEmpty {
@@ -2788,10 +2797,12 @@ struct CoyoteDropCreateSheet: View {
                                     itemId: detail.itemId,
                                     masterPassword: pw
                                 )
-                                if !ok { return }
+                                guard ok, expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+                                    return
+                                }
                                 stepUpPromptVisible = false
                             }
-                            await executeCreateDrop()
+                            await executeCreateDrop(expectedEpoch: expectedEpoch)
                         }
                     } label: {
                         Text(viewModel.isBusy ? "Sealing Coyote Drop…" : "Create Coyote Drop")
@@ -2856,15 +2867,54 @@ struct CoyoteDropCreateSheet: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
+                    let expectedEpoch = dropLifecycleEpoch
                     Task {
                         if let loaded = await viewModel.readBoundedUtf8File(url: url, maxBytes: 64 * 1024) {
+                            guard expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+                                return
+                            }
                             recipientContactJson = loaded
                         }
                     }
                 }
             }
+            .onChange(of: mode) { _, _ in
+                dropLifecycleEpoch &+= 1
+                createdDrop = nil
+                revealPassphrase = false
+            }
+            .onChange(of: ttl) { _, _ in
+                dropLifecycleEpoch &+= 1
+                createdDrop = nil
+                revealPassphrase = false
+            }
+            .onChange(of: recipientContactJson) { _, _ in
+                dropLifecycleEpoch &+= 1
+                createdDrop = nil
+                revealPassphrase = false
+            }
+            .onChange(of: senderNote) { _, _ in
+                dropLifecycleEpoch &+= 1
+                createdDrop = nil
+                revealPassphrase = false
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                isBackgrounded = (nextPhase == .background)
+                if nextPhase == .background {
+                    dropLifecycleEpoch &+= 1
+                    stepUpPassword = ""
+                    stepUpPromptVisible = false
+                    createdDrop = nil
+                    revealPassphrase = false
+                    if !showContactImporter {
+                        recipientContactJson = ""
+                        senderNote = ""
+                    }
+                }
+            }
             .onChange(of: viewModel.status.unlocked) { wasUnlocked, isUnlocked in
                 if wasUnlocked && !isUnlocked {
+                    dropLifecycleEpoch &+= 1
                     recipientContactJson = ""
                     senderNote = ""
                     stepUpPassword = ""
@@ -2874,6 +2924,7 @@ struct CoyoteDropCreateSheet: View {
                 }
             }
             .onDisappear {
+                dropLifecycleEpoch &+= 1
                 recipientContactJson = ""
                 senderNote = ""
                 stepUpPassword = ""
@@ -2884,7 +2935,10 @@ struct CoyoteDropCreateSheet: View {
         }
     }
 
-    private func executeCreateDrop() async {
+    private func executeCreateDrop(expectedEpoch: UInt64) async {
+        guard expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+            return
+        }
         let trimmedNote = senderNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let noteArg: String? = trimmedNote.isEmpty ? nil : trimmedNote
         let result: MobileCoyoteDropCreated?
@@ -2902,6 +2956,9 @@ struct CoyoteDropCreateSheet: View {
                 senderNote: noteArg
             )
         }
+        guard expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+            return
+        }
         if let created = result {
             createdDrop = created
             revealPassphrase = false
@@ -2913,7 +2970,9 @@ struct CoyoteDropCreateSheet: View {
 
 struct CoyoteDropOpenSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var viewModel: CoyoteMobileViewModel
+    @Binding var isImporterActive: Bool
 
     @State private var tokenInput: String = ""
     @State private var passphraseInput: String = ""
@@ -2921,6 +2980,16 @@ struct CoyoteDropOpenSheet: View {
     @State private var openedDrop: MobileCoyoteDropOpened?
     @State private var revealedFields: Set<String> = []
     @State private var savingCopy: Bool = false
+    @State private var dropLifecycleEpoch: UInt64 = 0
+    @State private var isBackgrounded: Bool = false
+
+    init(
+        viewModel: CoyoteMobileViewModel,
+        isImporterActive: Binding<Bool> = .constant(false)
+    ) {
+        self.viewModel = viewModel
+        self._isImporterActive = isImporterActive
+    }
 
     var body: some View {
         NavigationStack {
@@ -2954,12 +3023,16 @@ struct CoyoteDropOpenSheet: View {
                     Button {
                         let rawToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         let rawPass = passphraseInput
+                        let expectedEpoch = dropLifecycleEpoch
                         passphraseInput = ""
                         Task {
                             let res = await viewModel.openCoyoteDrop(
                                 token: rawToken,
                                 passphrase: rawPass.isEmpty ? nil : rawPass
                             )
+                            guard expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+                                return
+                            }
                             if let res {
                                 openedDrop = res
                                 revealedFields = []
@@ -3142,15 +3215,35 @@ struct CoyoteDropOpenSheet: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
+                    let expectedEpoch = dropLifecycleEpoch
                     Task {
                         if let loaded = await viewModel.readBoundedUtf8File(url: url, maxBytes: 192 * 1024) {
+                            guard expectedEpoch == dropLifecycleEpoch, !isBackgrounded else {
+                                return
+                            }
                             tokenInput = loaded
                         }
                     }
                 }
             }
+            .onChange(of: showDropFileImporter) { _, active in
+                isImporterActive = active
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                isBackgrounded = (nextPhase == .background)
+                if nextPhase == .background {
+                    dropLifecycleEpoch &+= 1
+                    passphraseInput = ""
+                    openedDrop = nil
+                    revealedFields = []
+                    if !showDropFileImporter {
+                        tokenInput = ""
+                    }
+                }
+            }
             .onChange(of: viewModel.status.unlocked) { wasUnlocked, isUnlocked in
                 if wasUnlocked && !isUnlocked {
+                    dropLifecycleEpoch &+= 1
                     tokenInput = ""
                     passphraseInput = ""
                     openedDrop = nil
@@ -3158,6 +3251,8 @@ struct CoyoteDropOpenSheet: View {
                 }
             }
             .onDisappear {
+                dropLifecycleEpoch &+= 1
+                isImporterActive = false
                 tokenInput = ""
                 passphraseInput = ""
                 openedDrop = nil

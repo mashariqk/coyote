@@ -465,6 +465,7 @@ export async function unshareCurrentSharedItem(ctx, itemId) {
  */
 export function scrubCoyoteDropModals(ctx) {
   ctx.s.coyoteDropModalGeneration += 1;
+  ctx.invoke("clear_locked_drop_secrets").catch(() => {});
   for (const id of [
     "drop-create-token-output",
     "drop-create-passphrase-output",
@@ -482,6 +483,22 @@ export function scrubCoyoteDropModals(ctx) {
     ctx.f.clearChildren(ctx.byId("drop-open-result"));
     ctx.byId("drop-open-result").hidden = true;
   }
+}
+
+/**
+ * Clears any previously rendered sealed `CYDP1-` token and generated passphrase inside
+ * `#coyote-drop-create-modal` and bumps `coyoteDropModalGeneration` whenever protection mode or
+ * expiry TTL changes so stale output is never copied after switching options.
+ * Inputs: None.
+ * @param {object} ctx - Per-window controller context.
+ * @returns {void}
+ */
+export function clearCoyoteDropCreateOutput(ctx) {
+  ctx.s.coyoteDropModalGeneration += 1;
+  if (ctx.byId("drop-create-token-output")) ctx.byId("drop-create-token-output").value = "";
+  if (ctx.byId("drop-create-passphrase-output")) ctx.byId("drop-create-passphrase-output").value = "";
+  if (ctx.byId("drop-create-passphrase-row")) ctx.byId("drop-create-passphrase-row").hidden = true;
+  if (ctx.byId("drop-create-result")) ctx.byId("drop-create-result").hidden = true;
 }
 
 /**
@@ -614,11 +631,11 @@ export function buildAddItemArgsFromDropPayload(ctx, payload) {
       kind: "payment_card",
       cardholder_name: rawDetails.cardholder_name || "",
       brand: rawDetails.brand || null,
-      card_number: rawDetails.card_number ?? null,
+      card_number: rawDetails.card_number || null,
       expiry_month: rawDetails.expiry_month ?? null,
       expiry_year: rawDetails.expiry_year ?? null,
-      cvv: rawDetails.cvv ?? null,
-      pin: rawDetails.pin ?? null,
+      cvv: rawDetails.cvv || null,
+      pin: rawDetails.pin || null,
       billing_zip: rawDetails.billing_zip || null
     };
   } else if (rawDetails && rawDetails.kind === "identity") {
@@ -634,13 +651,13 @@ export function buildAddItemArgsFromDropPayload(ctx, payload) {
       state_or_region: rawDetails.state_or_region || null,
       postal_code: rawDetails.postal_code || null,
       country: rawDetails.country || null,
-      id_number: rawDetails.id_number ?? null
+      id_number: rawDetails.id_number || null
     };
   } else if (rawDetails && rawDetails.kind === "ssh_key") {
     details = {
       kind: "ssh_key",
       public_key: rawDetails.public_key || "",
-      private_key: rawDetails.private_key ?? null,
+      private_key: rawDetails.private_key || null,
       fingerprint: rawDetails.fingerprint || null,
       key_type: rawDetails.key_type || null,
       ssh_agent_enabled: false
@@ -808,7 +825,7 @@ export function renderOpenedCoyoteDropResult(ctx, payload) {
     }, "secondary");
     const copyBtn = ctx.f.makeButton(
       options.copyLabel || "Copy",
-      () => ctx.f.copy_secret(textValue, `${label} copied.`),
+      () => ctx.f.copy_secret(textValue, `${label} copied.`, { allowWhileLockedDrop: true }),
       "secondary"
     );
     actions.append(toggleBtn, copyBtn);

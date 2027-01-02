@@ -713,6 +713,7 @@ pub fn spawn_tray_activity_monitor(
                 };
 
                 if let DaemonResponse::VaultActivity { activity } = resp {
+                    watch_state.note_daemon_unlocked_state(activity.unlocked);
                     let secret_accessed = activity.unlocked
                         && ((known_unlocked && activity.seq > since_seq)
                             || (!known_unlocked && activity.seq > 0));

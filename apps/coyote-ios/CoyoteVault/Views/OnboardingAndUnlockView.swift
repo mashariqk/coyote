@@ -47,12 +47,14 @@ struct CoyoteRevealableSecureField: View {
 }
 
 struct OnboardingAndUnlockView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var viewModel: CoyoteMobileViewModel
 
     @State private var preVaultTab: PreVaultTab = .create
     @State private var showUnlockRecoveryOptions: Bool = false
     @State private var showUnlockEmergencySheet: Bool = false
     @State private var showLockedCoyoteDropSheet: Bool = false
+    @State private var isLockedDropImporterActive: Bool = false
 
     @State private var masterPassword: String = ""
     @State private var confirmPassword: String = ""
@@ -185,7 +187,15 @@ struct OnboardingAndUnlockView: View {
                 }
             }
             .sheet(isPresented: $showLockedCoyoteDropSheet) {
-                CoyoteDropOpenSheet(viewModel: viewModel)
+                CoyoteDropOpenSheet(
+                    viewModel: viewModel,
+                    isImporterActive: $isLockedDropImporterActive
+                )
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase == .background && !showFolderPicker && !isLockedDropImporterActive {
+                    showLockedCoyoteDropSheet = false
+                }
             }
         }
     }

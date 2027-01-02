@@ -2038,7 +2038,7 @@ export function startClipboardCountdown(ctx, view) {
   ctx.s.clipboardExpiresAt = Date.now() + view.clear_after_secs * 1000;
   const update = () => {
     const remaining = Math.max(0, Math.ceil((ctx.s.clipboardExpiresAt - Date.now()) / 1000));
-    ctx.byId("clipboard-timer-pill").hidden = remaining <= 0 || ctx.s.sessionState !== "unlocked";
+    ctx.byId("clipboard-timer-pill").hidden = remaining <= 0 || ctx.s.activeRustClipboardGeneration <= 0;
     ctx.byId("clipboard-timer-label").textContent = `Clipboard clears in ${remaining}s`;
     ctx.byId("clipboard-ring").style.strokeDashoffset = String(81.68 * (1 - remaining / view.clear_after_secs));
     if (remaining <= 0) {

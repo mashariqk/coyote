@@ -184,9 +184,9 @@ export function resetDegradedWorkspaceState(ctx) {
 }
 
 /**
- * Conceals revealed read-only secrets (live TOTP, clipboard timer pill, Large Type modal, and
- * revealed Inspector secret rows) after repeated daemon status failures while leaving any open
- * `#item-form` draft intact.
+ * Conceals revealed read-only secrets (live TOTP, clipboard timer pill, Large Type modal,
+ * Coyote Drop modals, and revealed Inspector secret rows) after repeated daemon status failures
+ * while leaving any open `#item-form` draft intact.
  * Inputs: None.
  * @param {object} ctx - Per-window controller context.
  * @returns {void} Hides transient read-only secrets and re-renders a masked Inspector if open.
@@ -198,6 +198,11 @@ export function hideRevealedReadOnlySecretsForOutage(ctx) {
     ctx.f.closeModal();
   } else {
     ctx.f.clearLargeType();
+  }
+  if (ctx.s.activeModal === "coyote-drop-create-modal" || ctx.s.activeModal === "coyote-drop-open-modal") {
+    ctx.f.closeModal();
+  } else {
+    ctx.f.scrubCoyoteDropModals();
   }
   if (ctx.c.revealedInspectorFields.size > 0) {
     ctx.c.revealedInspectorFields.clear();
@@ -1265,16 +1270,24 @@ export function bindEyeToggle(ctx, button) {
  * auto-clear countdown pill.
  * @param {string} value - Secret string to place on the native concealed clipboard.
  * @param {string} label - Toast confirmation message to display on success.
+ * @param {{allowWhileLockedDrop?: boolean}} [options] - Optional copy flags; only `#coyote-drop-open-modal` passes `allowWhileLockedDrop: true`.
  * @param {object} ctx - Per-window controller context.
  * @returns {Promise<boolean>} Resolves to `true` when copied, or `false` if empty or rejected.
  */
-export async function copy_secret(ctx, value, label) {
-  if (ctx.s.sessionState !== "unlocked") return false;
+export async function copy_secret(ctx, value, label, options = {}) {
+  const wasUnlocked = ctx.s.sessionState === "unlocked";
+  const allowLockedDrop = Boolean(
+    !wasUnlocked &&
+    options?.allowWhileLockedDrop &&
+    ctx.s.activeModal === "coyote-drop-open-modal"
+  );
+  if (!wasUnlocked && !allowLockedDrop) return false;
   if (!value) { ctx.f.notify("There is no secret to copy."); return false; }
   const epoch = ctx.s.workspaceEpoch;
   try {
-    const countdown = await ctx.invoke("copy_secret", { secret: value });
-    if (epoch !== ctx.s.workspaceEpoch || ctx.s.sessionState !== "unlocked") return false;
+    const args = allowLockedDrop ? { secret: value, allowLockedDrop: true } : { secret: value };
+    const countdown = await ctx.invoke("copy_secret", args);
+    if (epoch !== ctx.s.workspaceEpoch || (wasUnlocked && ctx.s.sessionState !== "unlocked")) return false;
     ctx.f.startClipboardCountdown(countdown);
     ctx.f.notify(label);
     return true;
@@ -1473,6 +1486,7 @@ export function scrubTransientSecretsForBackground(ctx) {
   ctx.f.scrubRecoveryQr();
   ctx.f.clearGenerator();
   ctx.f.clearLargeType();
+  ctx.f.scrubCoyoteDropModals();
   ctx.f.scrubBrowserPairingTicketDom();
   ctx.f.scrubEmergencyRecoveryDomAndState();
   if (ctx.byId("item-form").hidden && ctx.s.currentItem && ctx.s.sessionState === "unlocked") {

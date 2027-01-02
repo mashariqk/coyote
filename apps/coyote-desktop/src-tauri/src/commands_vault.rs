@@ -120,6 +120,157 @@ impl DesktopInner {
             .clear();
     }
 
+    /// Zeroizes and clears all cached secret values from a locked-screen `open_coyote_drop`
+    /// payload and increments `locked_drop_epoch` so in-flight opens cannot repopulate stale
+    /// secrets and subsequent locked `copy_secret` requests fail closed.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state owning `locked_drop_secrets` and `locked_drop_epoch`.
+    ///
+    /// # Returns
+    /// * `()` after advancing `locked_drop_epoch` and clearing `locked_drop_secrets`.
+    pub(crate) fn clear_locked_drop_secrets(&self) {
+        let mut guard = self
+            .locked_drop_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.locked_drop_epoch.fetch_add(1, Ordering::SeqCst);
+        guard.clear();
+    }
+
+    /// Tracks `coyoted` unlock-state transitions so steady-state `locked -> locked` status polls
+    /// preserve an active locked-screen Coyote Drop secret allowlist while `locked -> unlocked`
+    /// and `unlocked -> locked` transitions immediately clear `locked_drop_secrets`.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state tracking `last_known_unlocked`.
+    /// * `unlocked` - Latest `coyoted` session state (`true` when `SessionState::Unlocked`).
+    ///
+    /// # Returns
+    /// * `()` after updating `last_known_unlocked` and clearing `locked_drop_secrets` on any
+    ///   unlocked state or `unlocked -> locked` edge.
+    pub(crate) fn note_daemon_unlocked_state(&self, unlocked: bool) {
+        let was_unlocked = self.last_known_unlocked.swap(unlocked, Ordering::SeqCst);
+        if unlocked || was_unlocked {
+            self.clear_locked_drop_secrets();
+        }
+    }
+
+    /// Records only the secret fields present in a locked-screen `CoyoteDropPayload` when
+    /// `locked_drop_epoch` still equals `expected_epoch` and the daemon is not unlocked, so
+    /// [`copy_secret`] with `allow_locked_drop == Some(true)` can copy decrypted drop secrets
+    /// while preventing an in-flight open from repopulating secrets after modal close or hide.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state owning `locked_drop_secrets` and `locked_drop_epoch`.
+    /// * `payload` - Decrypted `CoyoteDropPayload` returned by `coyoted`.
+    /// * `expected_epoch` - `locked_drop_epoch` captured before initiating `OpenCoyoteDrop`.
+    ///
+    /// # Returns
+    /// * `true` if `locked_drop_secrets` was updated; `false` if rejected due to a concurrent
+    ///   epoch advance or unlock transition.
+    pub(super) fn set_locked_drop_secrets_from_payload_if_epoch(
+        &self,
+        payload: &coyote_vault_daemon::protocol::CoyoteDropPayload,
+        expected_epoch: u64,
+    ) -> bool {
+        let mut secrets = Vec::new();
+        let mut push_non_empty = |value: &str| {
+            if !value.is_empty() {
+                secrets.push(SensitiveString::new(value));
+            }
+        };
+        push_non_empty(&payload.password);
+        if let Some(ref totp) = payload.totp {
+            push_non_empty(totp);
+        }
+        if payload.item_type == ItemType::SecureNote
+            && let Some(ref notes) = payload.notes
+        {
+            push_non_empty(notes);
+        }
+        if let Some(ref details) = payload.details
+            && let Ok(raw_json) = serde_json::to_string(details)
+        {
+            let wrapped_json = SensitiveString::new(raw_json);
+            if let Ok(parsed) = serde_json::from_str::<ItemDetailsInput>(wrapped_json.as_str()) {
+                match parsed {
+                    ItemDetailsInput::PaymentCard(ref card) => {
+                        if let Some(ref v) = card.card_number {
+                            push_non_empty(v.as_str());
+                        }
+                        if let Some(ref v) = card.cvv {
+                            push_non_empty(v.as_str());
+                        }
+                        if let Some(ref v) = card.pin {
+                            push_non_empty(v.as_str());
+                        }
+                    }
+                    ItemDetailsInput::Identity(ref id) => {
+                        if let Some(ref v) = id.id_number {
+                            push_non_empty(v.as_str());
+                        }
+                    }
+                    ItemDetailsInput::SshKey(ref ssh) => {
+                        if let Some(ref v) = ssh.private_key {
+                            push_non_empty(v.as_str());
+                        }
+                    }
+                    ItemDetailsInput::ApiCredential(_) => {}
+                }
+            }
+        }
+        for cf in &payload.custom_fields {
+            if cf.kind == coyote_vault_daemon::protocol::CustomFieldKind::Hidden {
+                push_non_empty(&cf.value);
+            }
+        }
+        let mut guard = self
+            .locked_drop_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.locked_drop_epoch.load(Ordering::SeqCst) != expected_epoch
+            || self.last_known_unlocked.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        *guard = secrets;
+        true
+    }
+
+    /// Checks in constant time over equal-length buffers whether `candidate` matches a secret
+    /// extracted from the currently active locked-screen `CoyoteDropPayload`.
+    ///
+    /// # Arguments
+    /// * `self` - Shared [`DesktopInner`] state holding `locked_drop_secrets`.
+    /// * `candidate` - Secret string submitted to [`copy_secret`] with `allow_locked_drop`.
+    ///
+    /// # Returns
+    /// * `true` if `candidate` is non-empty and matches an active locked drop secret; `false`
+    ///   otherwise.
+    pub(super) fn is_authorized_locked_drop_secret(&self, candidate: &SensitiveString) -> bool {
+        let needle = candidate.as_str().as_bytes();
+        if needle.is_empty() {
+            return false;
+        }
+        let guard = self
+            .locked_drop_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut matched = false;
+        for entry in guard.iter() {
+            let hay = entry.as_str().as_bytes();
+            if hay.len() == needle.len() {
+                let mut diff = 0u8;
+                for (&a, &b) in hay.iter().zip(needle.iter()) {
+                    diff |= a ^ b;
+                }
+                matched |= std::hint::black_box(diff) == 0;
+            }
+        }
+        matched
+    }
+
     /// Validates that `target_path` is a real non-symlink file or directory free of control/BiDi
     /// characters and matches either a registered/active `data_dir` or a recorded user-saved
     /// artifact path in `approved_reveal_paths`.
@@ -311,6 +462,7 @@ pub(super) fn set_active_profile_context(
     if profile_changed {
         set_onboarding_backup_keyfile(state, None);
         state.clear_approved_reveal_paths();
+        state.clear_locked_drop_secrets();
     }
 
     let cache_path = profile_id.and_then(|id| {
@@ -560,11 +712,13 @@ pub(super) async fn ensure_daemon(
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
         let response = send(&state, DaemonRequest::Status)?;
-        if let DaemonResponse::Status { ref status } = response
-            && status.state != coyote_vault_daemon::protocol::SessionState::Unlocked
-        {
-            set_onboarding_backup_keyfile(&state, None);
-            state.clear_approved_reveal_paths();
+        if let DaemonResponse::Status { ref status } = response {
+            let is_unlocked = status.state == coyote_vault_daemon::protocol::SessionState::Unlocked;
+            if !is_unlocked {
+                set_onboarding_backup_keyfile(&state, None);
+                state.clear_approved_reveal_paths();
+            }
+            state.note_daemon_unlocked_state(is_unlocked);
         }
         Ok(response)
     })
@@ -622,10 +776,12 @@ pub(super) async fn daemon_status(
     desktop_command!(state, {
         let response = send(&state, DaemonRequest::Status)?;
         if let DaemonResponse::Status { ref status } = response {
-            if status.state != coyote_vault_daemon::protocol::SessionState::Unlocked {
+            let is_unlocked = status.state == coyote_vault_daemon::protocol::SessionState::Unlocked;
+            if !is_unlocked {
                 set_onboarding_backup_keyfile(&state, None);
                 state.clear_approved_reveal_paths();
             }
+            state.note_daemon_unlocked_state(is_unlocked);
             if status.active_profile_id.is_some() {
                 let _ = set_active_profile_context(
                     &state,
@@ -732,6 +888,7 @@ pub(super) async fn create_vault(
                 );
             }
             state.clear_approved_reveal_paths();
+            state.note_daemon_unlocked_state(true);
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
             set_onboarding_backup_keyfile(&state, keyfile_path.clone());
@@ -834,6 +991,7 @@ pub(super) async fn connect_vault_data_folder(
                 );
             }
             state.clear_approved_reveal_paths();
+            state.note_daemon_unlocked_state(true);
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, keyfile_path.clone());
             set_onboarding_backup_keyfile(&state, None);
@@ -913,6 +1071,7 @@ pub(super) async fn unlock_vault(
         } = &response
         {
             state.clear_approved_reveal_paths();
+            state.note_daemon_unlocked_state(true);
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, if *used_keychain { None } else { active_keyfile });
             set_onboarding_backup_keyfile(&state, None);
@@ -967,6 +1126,7 @@ pub(super) async fn unlock_biometric(
         )?;
         if let DaemonResponse::Unlocked { ref profile, .. } = response {
             state.clear_approved_reveal_paths();
+            state.note_daemon_unlocked_state(true);
             remember_profile(&state, profile.profile_id, Some(profile.data_dir.clone()))?;
             set_active_keyfile(&state, None);
             set_onboarding_backup_keyfile(&state, None);
@@ -2605,12 +2765,37 @@ pub(super) async fn open_coyote_drop(
     passphrase: Option<SensitiveString>,
 ) -> Result<DaemonResponse, String> {
     desktop_command!(state, {
-        send(
+        let opened_while_locked = match send(&state, DaemonRequest::Status)? {
+            DaemonResponse::Status { ref status } => {
+                let is_unlocked =
+                    status.state == coyote_vault_daemon::protocol::SessionState::Unlocked;
+                state.note_daemon_unlocked_state(is_unlocked);
+                !is_unlocked
+            }
+            _ => return Err("daemon returned an unexpected status response".into()),
+        };
+        let expected_epoch = state.locked_drop_epoch.load(Ordering::SeqCst);
+        let response = send(
             &state,
             DaemonRequest::OpenCoyoteDrop {
                 token_or_path,
                 passphrase,
             },
-        )
+        );
+        match response {
+            Ok(DaemonResponse::CoyoteDropOpened { ref payload }) => {
+                if opened_while_locked {
+                    let _ = state
+                        .set_locked_drop_secrets_from_payload_if_epoch(payload, expected_epoch);
+                } else {
+                    state.clear_locked_drop_secrets();
+                }
+                response
+            }
+            other => {
+                state.clear_locked_drop_secrets();
+                other
+            }
+        }
     })
 }

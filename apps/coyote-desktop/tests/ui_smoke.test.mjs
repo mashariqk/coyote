@@ -1761,6 +1761,7 @@ function createTauriHarness(doc) {
       case "delete_file":
       case "revoke_slot":
       case "clear_clipboard":
+      case "clear_locked_drop_secrets":
       case "copy_public_text":
       case "disarm_clipboard_timer":
       case "print_window":
@@ -6044,5 +6045,154 @@ test("Coyote Drop open renders all categories, TOTP, multi-line notes, custom fi
   assert.ok(revealBtn, "Expected Reveal button for Secure Note drop");
   revealBtn.click();
   assert.ok(byId("drop-open-result").textContent.includes("Step 1: Rotate\nStep 2: Verify"));
+
+  // Prolonged daemon outage (>= 3 consecutive failures) closes and scrubs active Coyote Drop modal (SEC-DROP-BG-01)
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    harness.state.pendingDaemonStatusHook = () => {
+      throw new Error("prolonged daemon socket timeout during coyote drop");
+    };
+    window.dispatchEvent(new DomEvent("focus"));
+    await harness.flushAsync();
+  }
+  assert.equal(byId("coyote-drop-open-modal").hidden, true, "Outage must close active Coyote Drop modal");
+  assert.equal(byId("drop-open-result").hidden, true, "Outage must hide Coyote Drop result");
+  assert.equal(byId("drop-open-result").children.length, 0, "Outage must scrub decrypted Coyote Drop DOM");
+  assert.equal(byId("drop-open-token").value, "", "Outage must scrub Coyote Drop token input");
+  byId("degraded-retry-daemon").click();
+  await harness.flushAsync();
+  assert.equal(byId("workspace-degraded-banner").hidden, true);
+
+  // Empty optional detail secrets normalize to null (not "") when saving a Payment Card drop (BUG-DESKTOP-DROP-02)
+  harness.state.nextOpenedCoyoteDropPayload = {
+    title: "Card Without CVV Or PIN",
+    item_type: "payment_card",
+    username: "",
+    password: "",
+    totp: null,
+    url: null,
+    notes: null,
+    sender_note: null,
+    details: {
+      kind: "payment_card",
+      cardholder_name: "Bob Example",
+      brand: "Mastercard",
+      card_number: "",
+      expiry_month: 12,
+      expiry_year: 2029,
+      cvv: "",
+      pin: null,
+      billing_zip: "",
+    },
+    custom_fields: [],
+    created_at_unix: 1700000000,
+    expires_at_unix: 1700086400,
+  };
+  byId("open-coyote-drop-nav").click();
+  await harness.flushAsync();
+  byId("drop-open-token").value = "CYDP1-CARDEMPTYSECRETS";
+  byId("coyote-drop-open-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  const saveEmptyCardBtn = byId("drop-open-result").querySelectorAll("button").find((b) => b.textContent === "Save Copy to Personal Vault");
+  assert.ok(saveEmptyCardBtn, "Expected Save Copy to Personal Vault button");
+  saveEmptyCardBtn.click();
+  await harness.flushAsync();
+  const lastEmptyCardAdd = harness.calls.filter((c) => c.cmd === "add_item").at(-1);
+  assert.equal(lastEmptyCardAdd.args.details.kind, "payment_card");
+  assert.equal(lastEmptyCardAdd.args.details.card_number, null);
+  assert.equal(lastEmptyCardAdd.args.details.cvv, null);
+  assert.equal(lastEmptyCardAdd.args.details.pin, null);
+  assert.equal(lastEmptyCardAdd.args.details.expiry_month, 12);
+  assert.equal(lastEmptyCardAdd.args.details.expiry_year, 2029);
+
+  // Changing mode or TTL in #coyote-drop-create-modal clears stale sealed drop output (UX-DROP-STALE-01)
+  byId("menu-share-drop").click();
+  await harness.flushAsync();
+  assert.equal(byId("coyote-drop-create-modal").hidden, false);
+  byId("coyote-drop-create-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("drop-create-result").hidden, false);
+  assert.equal(byId("drop-create-token-output").value, "CYDP1-MOCKTOKEN");
+  assert.equal(byId("drop-create-passphrase-output").value, "amber-cedar-delta-frost-orbit");
+  byId("drop-create-ttl").value = "seven_days";
+  byId("drop-create-ttl").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("drop-create-result").hidden, true, "TTL change must hide stale sealed drop output");
+  assert.equal(byId("drop-create-token-output").value, "", "TTL change must clear stale CYDP1 token");
+  assert.equal(byId("drop-create-passphrase-output").value, "", "TTL change must clear stale passphrase");
+
+  byId("coyote-drop-create-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("drop-create-result").hidden, false);
+  byId("drop-create-mode").value = "pqc";
+  byId("drop-create-mode").dispatchEvent(new DomEvent("change"));
+  assert.equal(byId("drop-create-contact-row").hidden, false);
+  assert.equal(byId("drop-create-result").hidden, true, "Mode change must hide stale sealed drop output");
+  assert.equal(byId("drop-create-token-output").value, "", "Mode change must clear stale CYDP1 token");
+  assert.equal(byId("drop-create-passphrase-output").value, "", "Mode change must clear stale passphrase");
+
+  byId("drop-create-mode").value = "passphrase";
+  byId("drop-create-mode").dispatchEvent(new DomEvent("change"));
+  byId("coyote-drop-create-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("drop-create-result").hidden, false);
+  byId("drop-create-note").value = "Updated note for recipient";
+  byId("drop-create-note").dispatchEvent(new DomEvent("input"));
+  assert.equal(byId("drop-create-result").hidden, true, "Sender note edit must hide stale sealed drop output");
+  assert.equal(byId("drop-create-token-output").value, "", "Sender note edit must clear stale CYDP1 token");
+
+  // Lock vault -> open passphrase Coyote Drop from #auth-view (#auth-open-coyote-drop), copy secret, and scrub on visibilitychange hidden
+  byId("lock-button").click();
+  await harness.flushAsync();
+  assert.equal(byId("auth-view").hidden, false);
+  assert.equal(byId("auth-open-coyote-drop").hidden, false);
+
+  harness.state.nextOpenedCoyoteDropPayload = {
+    title: "Locked Screen Passphrase Login",
+    item_type: "login",
+    username: "locked-user",
+    password: "locked-drop-secret-pw",
+    totp: null,
+    url: null,
+    notes: null,
+    sender_note: null,
+    details: null,
+    custom_fields: [],
+    created_at_unix: 1700000000,
+    expires_at_unix: 1700086400,
+  };
+  byId("auth-open-coyote-drop").click();
+  await harness.flushAsync();
+  assert.equal(byId("coyote-drop-open-modal").hidden, false);
+  byId("drop-open-token").value = "CYDP1-LOCKEDTOKEN";
+  byId("drop-open-passphrase").value = "amber-cedar-delta-frost-orbit";
+  byId("coyote-drop-open-form").dispatchEvent(new DomEvent("submit"));
+  await harness.flushAsync();
+  assert.equal(byId("drop-open-result").hidden, false);
+  assert.ok(byId("drop-open-result").textContent.includes("Locked Screen Passphrase Login"));
+  assert.equal(
+    byId("drop-open-result").querySelectorAll("button").some((b) => b.textContent === "Save Copy to Personal Vault"),
+    false,
+    "Save Copy to Personal Vault must remain hidden while locked"
+  );
+  const copyLockedSecretBefore = harness.calls.filter((c) => c.cmd === "copy_secret").length;
+  const copyLockedPwBtn = byId("drop-open-result").querySelectorAll("button").find((b) => b.textContent === "Copy Password");
+  assert.ok(copyLockedPwBtn, "Expected Copy Password button in locked Coyote Drop modal");
+  copyLockedPwBtn.click();
+  await harness.flushAsync();
+  assert.equal(harness.calls.filter((c) => c.cmd === "copy_secret").length, copyLockedSecretBefore + 1);
+  const lastLockedCopy = harness.calls.filter((c) => c.cmd === "copy_secret").at(-1);
+  assert.equal(lastLockedCopy.args.secret, "locked-drop-secret-pw");
+  assert.equal(lastLockedCopy.args.allowLockedDrop, true);
+  assert.equal(byId("clipboard-timer-pill").hidden, false, "Locked-screen drop copy must show clipboard countdown pill");
+  byId("clear-clipboard-now").click();
+  await harness.flushAsync();
+  assert.equal(byId("clipboard-timer-pill").hidden, true, "Clicking Clear now must hide locked-screen clipboard countdown pill");
+
+  document.hidden = true;
+  document.dispatchEvent(new DomEvent("visibilitychange"));
+  assert.equal(byId("coyote-drop-open-modal").hidden, true, "Hiding window must close active Coyote Drop modal");
+  assert.equal(byId("drop-open-result").hidden, true, "Hiding window must hide Coyote Drop result");
+  assert.equal(byId("drop-open-result").children.length, 0, "Hiding window must scrub Coyote Drop DOM");
+  assert.equal(byId("drop-open-token").value, "", "Hiding window must scrub Coyote Drop token");
+  document.hidden = false;
   assert.deepEqual(unhandledRejections, []);
 });

@@ -889,27 +889,40 @@ pub(super) fn native_clipboard_write(
     Err("native clipboard is unsupported on this platform".into())
 }
 
-/// Copies a WebView-supplied secret (such as a generated password, `CYQ1` recovery code, or live
-/// TOTP code) to the OS clipboard with concealed/transient pasteboard markers and arms automatic
-/// timed clearing.
+/// Copies a WebView-supplied secret (such as a generated password, `CYQ1` recovery code, live
+/// TOTP code, or decrypted passphrase Coyote Drop field) to the OS clipboard with
+/// concealed/transient pasteboard markers and arms automatic timed clearing.
 ///
-/// Rejects payloads larger than [`MAX_SECRET_BYTES`] and aborts if `clipboard_lock_epoch` changes
-/// while acquiring `clipboard_io_lock`.
+/// Enforces [`require_unlocked_session`] by default so out-of-band daemon locks fail closed for
+/// every unlocked workspace caller. When `allow_locked_drop == Some(true)` and the daemon is
+/// locked, only exact secret values extracted from the active locked-screen `CoyoteDropOpened`
+/// payload are permitted. Rejects payloads larger than [`MAX_SECRET_BYTES`] and aborts if
+/// `clipboard_lock_epoch` changes while acquiring `clipboard_io_lock`.
 ///
 /// # Arguments
 /// * `state` - Managed [`DesktopState`] coordinating pasteboard locks and auto-clear generations.
 /// * `secret` - Zeroizing [`SensitiveString`] payload to place on the concealed OS clipboard.
+/// * `allow_locked_drop` - Optional flag (`Some(true)` only from `#coyote-drop-open-modal` while
+///   locked) authorizing a match against `locked_drop_secrets`.
 ///
 /// # Returns
 /// * `Ok(ClipboardCountdownView)` containing the clear interval and generation counter, or
-///   `Err(String)` if oversized, interrupted by a lock transition, or rejected by the pasteboard.
+///   `Err(String)` if locked/unauthorized, oversized, interrupted by a lock transition, or rejected
+///   by the pasteboard.
 #[tauri::command]
 pub(super) async fn copy_secret(
     state: State<'_, DesktopState>,
     secret: SensitiveString,
+    allow_locked_drop: Option<bool>,
 ) -> Result<ClipboardCountdownView, String> {
     desktop_command!(state, {
-        require_unlocked_session(&state)?;
+        if allow_locked_drop == Some(true) {
+            if !state.is_authorized_locked_drop_secret(&secret) {
+                require_unlocked_session(&state)?;
+            }
+        } else {
+            require_unlocked_session(&state)?;
+        }
         if secret.as_str().len() > MAX_SECRET_BYTES {
             return Err("secret exceeds the size boundary".into());
         }
@@ -1152,5 +1165,23 @@ pub(super) async fn clear_clipboard(state: State<'_, DesktopState>) -> Result<()
         state
             .clear_active_clipboard_with(|| native_clipboard_write(None, true))
             .map(|_| ())
+    })
+}
+
+/// Revokes and zeroizes any cached locked-screen Coyote Drop secret copy allowlist when the
+/// drop modal closes, hides, or scrubs.
+///
+/// # Arguments
+/// * `state` - Managed [`DesktopState`] owning `locked_drop_secrets`.
+///
+/// # Returns
+/// * `Ok(())` once `locked_drop_secrets` has been cleared.
+#[tauri::command]
+pub(super) async fn clear_locked_drop_secrets(
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    desktop_command!(state, {
+        state.clear_locked_drop_secrets();
+        Ok(())
     })
 }
